@@ -1069,6 +1069,7 @@ impl App {
                 matches: pane.search.as_ref().map_or(&[], |s| &s.matches[..]),
                 current_match: pane.search.as_ref().and_then(|s| s.current),
                 cursor_blink_off: self.blink_off,
+                ligatures: cfg.font_ligatures,
                 link: self
                     .hover_link
                     .as_ref()

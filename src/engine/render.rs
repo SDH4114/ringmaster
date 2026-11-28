@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::rc::Rc;
 
 use fontdue::{Font, FontSettings, Metrics};
 
 use super::fonts::{self, FontData};
-use super::grid::{Cell, Color, CursorShape, Point, Term, flags};
+use super::grid::{Cell, Color, CursorShape, Point, Row, Term, flags};
 use super::layout::Rect;
 use super::search::{self, Span};
 use crate::config::Theme;
@@ -22,6 +23,53 @@ const FALLBACK_FONTS: &[&str] = &[
 struct Glyph {
     metrics: Metrics,
     bitmap: Vec<u8>,
+}
+
+/// What to draw in a cell after ligature shaping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CellGlyph {
+    /// The character's own glyph.
+    Normal,
+    /// A different glyph from shaping (part of a ligature).
+    Glyph(u16),
+    /// Covered by a ligature glyph drawn from another cell.
+    Hidden,
+}
+
+/// Copies an alpha bitmap glyph onto the frame in color `fg`.
+#[allow(clippy::too_many_arguments)]
+fn blit(
+    buf: &mut [u32],
+    stride: usize,
+    clip: Rect,
+    glyph: &Glyph,
+    baseline: i32,
+    left: usize,
+    top: usize,
+    fg: u32,
+) {
+    let m = glyph.metrics;
+    let gx = left as i32 + m.xmin;
+    // fontdue: ymin is the bitmap's bottom edge relative to the baseline.
+    let gy = top as i32 + baseline - m.height as i32 - m.ymin;
+    for row in 0..m.height {
+        let py = gy + row as i32;
+        if py < clip.y as i32 || py >= (clip.y + clip.h) as i32 {
+            continue;
+        }
+        for col in 0..m.width {
+            let px = gx + col as i32;
+            if px < clip.x as i32 || px >= (clip.x + clip.w) as i32 {
+                continue;
+            }
+            let a = glyph.bitmap[row * m.width + col];
+            if a == 0 {
+                continue;
+            }
+            let i = py as usize * stride + px as usize;
+            buf[i] = blend(buf[i], fg, a);
+        }
+    }
 }
 
 pub struct Renderer {
@@ -40,6 +88,13 @@ pub struct Renderer {
     baseline: usize,
     /// Key: character and style (`flags::BOLD | flags::ITALIC` bits).
     cache: HashMap<(char, u8), Glyph>,
+    /// Shaped glyphs by (glyph id, style), for ligatures.
+    id_cache: HashMap<(u16, u8), Glyph>,
+    /// Font bytes per style (regular, bold, italic, bold italic) for
+    /// shaping; None where the family has no real face.
+    shape_data: [Option<fonts::FontData>; 4],
+    /// Ligature shaping per row content.
+    shape_cache: HashMap<u64, Rc<Vec<CellGlyph>>>,
 }
 
 /// The window's pixel buffer.
@@ -65,6 +120,8 @@ pub struct DrawOptions<'a> {
     pub link: Option<Span>,
     /// Blinking cursor in its "off" phase: don't draw it.
     pub cursor_blink_off: bool,
+    /// Draw programming ligatures (`->`, `!=`...) where the font has them.
+    pub ligatures: bool,
 }
 
 fn to_font(data: &FontData, what: &str) -> Result<Font, String> {
@@ -110,6 +167,14 @@ impl Renderer {
             cell_h: 1,
             baseline: 1,
             cache: HashMap::new(),
+            id_cache: HashMap::new(),
+            shape_data: [
+                Some(resolved.regular.clone()),
+                resolved.bold.clone(),
+                resolved.italic.clone(),
+                resolved.bold_italic.clone(),
+            ],
+            shape_cache: HashMap::new(),
         };
         r.update_metrics();
         Ok(r)
@@ -130,6 +195,7 @@ impl Renderer {
         self.cell_h = (ascent - descent + gap).ceil().max(1.0) as usize;
         self.baseline = (ascent + gap / 2.0).ceil() as usize;
         self.cache.clear();
+        self.id_cache.clear();
     }
 
     pub fn font_size(&self) -> f32 {
@@ -247,6 +313,11 @@ impl Renderer {
             let row = term.view_row(y);
             let line = term.view_to_line(y);
             let top = area.y + pad + y * ch;
+            let shaped = opts.ligatures.then(|| {
+                // No ligature under the cursor, so editing stays readable.
+                let cursor_col = cursor.filter(|c| c.1 == y).map(|c| c.0);
+                self.shape_row(row, cursor_col)
+            });
             for x in 0..term.cols() {
                 let cell = row.cells.get(x).copied().unwrap_or_default();
                 if cell.flags & flags::WIDE_SPACER != 0 {
@@ -292,17 +363,21 @@ impl Renderer {
                     h: ch,
                 };
                 let line_px = self.scale.round().max(1.0) as usize;
+                let style = cell.flags & (flags::BOLD | flags::ITALIC);
+                let glyph_kind = shaped
+                    .as_ref()
+                    .and_then(|s| s.get(x).copied())
+                    .unwrap_or(CellGlyph::Normal);
                 if visible && !draw_special(buf, stride, clip, cell.c, cell_rect, line_px, fg, bg) {
-                    self.draw_glyph(
-                        buf,
-                        stride,
-                        clip,
-                        cell.c,
-                        cell.flags & (flags::BOLD | flags::ITALIC),
-                        left,
-                        top,
-                        fg,
-                    );
+                    match glyph_kind {
+                        CellGlyph::Normal => {
+                            self.draw_glyph(buf, stride, clip, cell.c, style, left, top, fg)
+                        }
+                        CellGlyph::Glyph(id) => {
+                            self.draw_glyph_id(buf, stride, clip, id, style, left, top, fg)
+                        }
+                        CellGlyph::Hidden => {}
+                    }
                 }
                 if cell.flags & flags::UNDERLINE != 0 || link {
                     let uy = (top + self.baseline + 1 + self.scale as usize).min(top + ch - 1);
@@ -581,26 +656,122 @@ impl Renderer {
     ) {
         let baseline = self.baseline as i32;
         let glyph = self.glyph(c, style);
-        let m = glyph.metrics;
-        let gx = left as i32 + m.xmin;
-        // fontdue: ymin is the bitmap's bottom edge relative to the baseline.
-        let gy = top as i32 + baseline - m.height as i32 - m.ymin;
-        for row in 0..m.height {
-            let py = gy + row as i32;
-            if py < clip.y as i32 || py >= (clip.y + clip.h) as i32 {
+        blit(buf, stride, clip, glyph, baseline, left, top, fg);
+    }
+
+    /// Draws glyph `id` of the face for `style` (a shaped ligature glyph).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glyph_id(
+        &mut self,
+        buf: &mut [u32],
+        stride: usize,
+        clip: Rect,
+        id: u16,
+        style: u8,
+        left: usize,
+        top: usize,
+        fg: u32,
+    ) {
+        let baseline = self.baseline as i32;
+        let px = self.px();
+        if !self.id_cache.contains_key(&(id, style)) {
+            let Some(font) = self.face_for(style) else {
+                return;
+            };
+            let (metrics, bitmap) = font.rasterize_indexed(id, px);
+            self.id_cache.insert((id, style), Glyph { metrics, bitmap });
+        }
+        let glyph = &self.id_cache[&(id, style)];
+        blit(buf, stride, clip, glyph, baseline, left, top, fg);
+    }
+
+    /// The real face for a style, if the family has it (index 0 = regular).
+    fn face_for(&self, style: u8) -> Option<&Font> {
+        match (style & flags::BOLD != 0, style & flags::ITALIC != 0) {
+            (false, false) => self.fonts.first(),
+            (true, false) => self.bold.as_ref(),
+            (false, true) => self.italic.as_ref(),
+            (true, true) => self.bold_italic.as_ref(),
+        }
+    }
+
+    /// Ligatures for one row: shapes runs of ASCII cells of one style with
+    /// HarfBuzz (rustybuzz) and returns, per column, the glyph to draw
+    /// instead of the plain one. Cached by row content.
+    fn shape_row(&mut self, row: &Row, cursor_col: Option<usize>) -> Rc<Vec<CellGlyph>> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for cell in &row.cells {
+            (cell.c, cell.flags & (flags::BOLD | flags::ITALIC)).hash(&mut h);
+        }
+        cursor_col.hash(&mut h);
+        let key = h.finish();
+        if let Some(hit) = self.shape_cache.get(&key) {
+            return hit.clone();
+        }
+        let mut out = vec![CellGlyph::Normal; row.cells.len()];
+        let style_of = |c: &Cell| c.flags & (flags::BOLD | flags::ITALIC);
+        let shapeable = |x: usize, c: &Cell| {
+            c.c.is_ascii_graphic() && c.flags & flags::WIDE_SPACER == 0 && Some(x) != cursor_col
+        };
+        let mut x = 0;
+        while x < row.cells.len() {
+            if !shapeable(x, &row.cells[x]) {
+                x += 1;
                 continue;
             }
-            for col in 0..m.width {
-                let px = gx + col as i32;
-                if px < clip.x as i32 || px >= (clip.x + clip.w) as i32 {
-                    continue;
-                }
-                let a = glyph.bitmap[row * m.width + col];
-                if a == 0 {
-                    continue;
-                }
-                let i = py as usize * stride + px as usize;
-                buf[i] = blend(buf[i], fg, a);
+            let style = style_of(&row.cells[x]);
+            let start = x;
+            while x < row.cells.len()
+                && shapeable(x, &row.cells[x])
+                && style_of(&row.cells[x]) == style
+            {
+                x += 1;
+            }
+            if x - start >= 2 {
+                let text: String = row.cells[start..x].iter().map(|c| c.c).collect();
+                self.shape_run(&text, style, &mut out[start..x]);
+            }
+        }
+        let shaped = Rc::new(out);
+        if self.shape_cache.len() > 4096 {
+            self.shape_cache.clear();
+        }
+        self.shape_cache.insert(key, shaped.clone());
+        shaped
+    }
+
+    /// Shapes one ASCII run into `out` (one entry per character).
+    fn shape_run(&self, text: &str, style: u8, out: &mut [CellGlyph]) {
+        let idx =
+            (style & flags::BOLD != 0) as usize | ((style & flags::ITALIC != 0) as usize) << 1;
+        let (Some(data), Some(font)) = (&self.shape_data[idx], self.face_for(style)) else {
+            return;
+        };
+        let Some(face) = rustybuzz::Face::from_slice(&data.bytes, data.index) else {
+            return;
+        };
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(text);
+        let shaped = rustybuzz::shape(&face, &[], buffer);
+        let chars: Vec<char> = text.chars().collect();
+        let mut covered = vec![false; chars.len()];
+        for info in shaped.glyph_infos() {
+            // ASCII: byte cluster index == character index.
+            let i = info.cluster as usize;
+            if i >= chars.len() || covered[i] {
+                continue;
+            }
+            covered[i] = true;
+            let id = info.glyph_id as u16;
+            if id != font.lookup_glyph_index(chars[i]) {
+                out[i] = CellGlyph::Glyph(id);
+            }
+        }
+        // Characters merged into another cell's ligature glyph.
+        for (i, c) in covered.iter().enumerate() {
+            if !c {
+                out[i] = CellGlyph::Hidden;
             }
         }
     }
@@ -839,5 +1010,27 @@ mod tests {
         };
         fill_rect(&mut buf, 4, clip, 2, 1, 10, 10, 7);
         assert_eq!(buf, [0, 0, 0, 0, 0, 0, 7, 7, 0, 0, 7, 7]);
+    }
+
+    /// JetBrains Mono's `->` becomes ligature glyphs; plain text and the
+    /// cell under the cursor stay as they are.
+    #[test]
+    fn shapes_ligatures() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 1.0).expect("font");
+        let mut term = Term::new(20, 2, 0);
+        crate::engine::parser::Parser::new().advance(&mut term, b"a->b");
+        let row = term.view_row(0).clone();
+        let shaped = r.shape_row(&row, None);
+        assert_eq!(shaped[0], CellGlyph::Normal);
+        assert!(
+            matches!(shaped[1], CellGlyph::Glyph(_)),
+            "{:?}",
+            &shaped[..4]
+        );
+        assert!(matches!(shaped[2], CellGlyph::Glyph(_) | CellGlyph::Hidden));
+        assert_eq!(shaped[3], CellGlyph::Normal);
+        let shaped = r.shape_row(&row, Some(1));
+        assert_eq!(shaped[1], CellGlyph::Normal);
+        assert_eq!(shaped[2], CellGlyph::Normal);
     }
 }

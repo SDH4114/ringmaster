@@ -19,6 +19,9 @@ pub const DEFAULT_CONFIG: &str = r##"# Silk config. Every line is optional: dele
 # List them with: silk +list-fonts
 font_family = "JetBrains Mono"
 font_size = 14.0
+# Programming ligatures (-> != === ...) where the font has them
+# (JetBrains Mono and Fira Code do). Like Ghostty's calt/liga features.
+font_ligatures = true
 
 # --- Look --------------------------------------------------------------
 # Built in: "silk", "silk-light", "ember", "graphite".
@@ -154,6 +157,7 @@ palette = [
 pub struct Config {
     pub font_family: String,
     pub font_size: f32,
+    pub font_ligatures: bool,
     pub theme: String,
     pub colors: Option<ThemeFile>,
     pub padding: f32,
@@ -194,6 +198,7 @@ impl Default for Config {
         Config {
             font_family: crate::engine::fonts::DEFAULT_FAMILY.into(),
             font_size: 14.0,
+            font_ligatures: true,
             theme: "silk".into(),
             colors: None,
             padding: 10.0,
