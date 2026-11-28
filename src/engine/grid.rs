@@ -161,6 +161,9 @@ pub struct Term {
     /// Blinking asked for by the app (DECSCUSR / mode 12); None = config.
     pub cursor_blink: Option<bool>,
     pub mouse_mode: MouseMode,
+    /// Kitty keyboard protocol flags, a stack per screen (top = active).
+    kitty_stack: Vec<u8>,
+    kitty_stack_other: Vec<u8>,
     /// 1006: SGR mouse encoding.
     pub mouse_sgr: bool,
     /// 1004: send focus in/out.
@@ -210,6 +213,8 @@ impl Term {
             cursor_shape: None,
             cursor_blink: None,
             mouse_mode: MouseMode::Off,
+            kitty_stack: Vec::new(),
+            kitty_stack_other: Vec::new(),
             mouse_sgr: false,
             focus_events: false,
             cwd: None,
@@ -319,6 +324,11 @@ impl Term {
         } else if line >= top + self.rows {
             self.scroll_to_line(line + 1 - self.rows);
         }
+    }
+
+    /// Active kitty keyboard flags (0 = legacy encoding).
+    pub fn kitty_flags(&self) -> u8 {
+        self.kitty_stack.last().copied().unwrap_or(0)
     }
 
     /// Absolute lines where prompts start.
@@ -820,6 +830,7 @@ impl Term {
         }
         std::mem::swap(&mut self.screen, &mut self.other_screen);
         std::mem::swap(&mut self.saved_cursor, &mut self.saved_cursor_other);
+        std::mem::swap(&mut self.kitty_stack, &mut self.kitty_stack_other);
         self.alt_active = on;
         self.display_offset = 0;
         self.selection = None;
@@ -1314,6 +1325,33 @@ impl Perform for Term {
             }
             (None, [], b's') => self.save_cursor(),
             (None, [], b'u') => self.restore_cursor(),
+            // Kitty keyboard protocol: push / pop / set / query flags.
+            (Some(b'>'), [], b'u') => {
+                if self.kitty_stack.len() >= 16 {
+                    self.kitty_stack.remove(0);
+                }
+                self.kitty_stack.push(arg0(params, 0) as u8 & 0x1f);
+            }
+            (Some(b'<'), [], b'u') => {
+                let n = arg1(params, 0).min(self.kitty_stack.len());
+                self.kitty_stack.truncate(self.kitty_stack.len() - n);
+            }
+            (Some(b'='), [], b'u') => {
+                let flags = arg0(params, 0) as u8 & 0x1f;
+                if self.kitty_stack.is_empty() {
+                    self.kitty_stack.push(0);
+                }
+                let top = self.kitty_stack.last_mut().expect("not empty");
+                match arg1(params, 1) {
+                    2 => *top |= flags,
+                    3 => *top &= !flags,
+                    _ => *top = flags,
+                }
+            }
+            (Some(b'?'), [], b'u') => {
+                let reply = format!("\x1b[?{}u", self.kitty_flags());
+                self.responses.extend_from_slice(reply.as_bytes());
+            }
             (None, [b' '], b'q') => {
                 // Odd = blinking, even = steady; 0 = back to the defaults.
                 self.cursor_blink = match arg0(params, 0) {
@@ -1684,5 +1722,19 @@ mod tests {
         assert_eq!(t.cursor_blink, Some(true));
         let t = term_with(10, 3, b"\x1b[5 q\x1b[0 q");
         assert_eq!(t.cursor_blink, None);
+    }
+
+    #[test]
+    fn kitty_keyboard_stack() {
+        let mut t = term_with(10, 3, b"\x1b[>1u");
+        assert_eq!(t.kitty_flags(), 1);
+        Parser::new().advance(&mut t, b"\x1b[=8;2u\x1b[?u");
+        assert_eq!(t.kitty_flags(), 9);
+        assert_eq!(t.responses, b"\x1b[?9u");
+        // The alt screen has its own stack.
+        Parser::new().advance(&mut t, b"\x1b[?1049h");
+        assert_eq!(t.kitty_flags(), 0);
+        Parser::new().advance(&mut t, b"\x1b[?1049l\x1b[<u");
+        assert_eq!(t.kitty_flags(), 0);
     }
 }

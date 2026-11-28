@@ -16,7 +16,8 @@ Silk = fixed core + user layer. Users change everything outside the core through
 
 ## Terminal features (phase 2)
 - Done in v0.4: tabs, windows in one process, search, jump to prompt, mouse reporting, links.
-- Command palette, quick terminal (dropdown), undo/redo of closed tabs/splits, key tables/sequences.
+- Done in v0.5: command palette, quick terminal, undo/redo close, key sequences, global hotkeys, kitty keyboard.
+- Key tables, confirm before closing a pane with a running program, restore windows on relaunch.
 - Italic face and ligatures (Fira Code / JetBrains Mono have them).
 - GPU rendering with `wgpu`.
 - Shell integration for fish/nu; cursor shape at the prompt; ssh wrapper like Ghostty.

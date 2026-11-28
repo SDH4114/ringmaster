@@ -4,7 +4,7 @@
 
 A fast terminal for macOS, written in Rust. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
 
-Status: early (0.4). Windows, native tabs and splits in one process.
+Status: early (0.5). Windows, native tabs and splits in one process.
 
 ## Requirements
 - macOS 11+
@@ -33,6 +33,12 @@ cp -R target/release/Silk.app /Applications/
 - Shell integration (zsh, bash): Cmd+Up / Cmd+Down jump between prompts, new tabs and splits open in the shell's folder (OSC 7), automatic tab title
 - Links: Cmd+hover underlines a URL, Cmd+click opens it
 - OSC 52 clipboard writes, notifications (OSC 9 / 777), bell bounces the Dock icon when Silk is in the background
+- Command palette: Cmd+Shift+P, type to filter, Enter runs
+- Undo close: Cmd+Z brings back a closed split, tab or window with its running shell (for `undo_timeout` seconds), Cmd+Shift+Z closes it again
+- Quick terminal: a dropdown terminal at the top of the screen (`toggle_quick_terminal`), best bound globally: `keybind = global:ctrl+alt+grave=toggle_quick_terminal`
+- Key sequences (`keybind = ctrl+a>n=new_tab`) and system-wide `global:` keybinds
+- Kitty keyboard protocol (disambiguate, all keys as escapes) for neovim, helix and others
+- Italic (synthetic), blinking cursor, Shift+click extends a selection, Cmd+Shift+V pastes the last mouse selection
 - Save screen/scrollback/selection to a file (Cmd+Shift+J pastes its path, Cmd+Ctrl+Shift+J copies it, Cmd+Alt+Shift+J opens it)
 - Selection: drag, double-click word, triple-click line; Cmd+C/V; optional copy-on-select
 - Fonts: JetBrains Mono and Fira Code built in, plus any installed monospace font by name

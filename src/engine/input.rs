@@ -97,6 +97,16 @@ pub struct KeyInput<'a> {
     pub mods: u8,
     pub app_cursor: bool,
     pub option_as_alt: bool,
+    /// Kitty keyboard protocol flags from the app (0 = legacy).
+    pub kitty: u8,
+}
+
+/// Kitty keyboard flags Silk understands.
+pub mod kitty {
+    /// Disambiguate escape codes.
+    pub const DISAMBIGUATE: u8 = 1;
+    /// Report all keys (text too) as escape codes.
+    pub const ALL_AS_ESCAPES: u8 = 8;
 }
 
 /// The character a physical key has on a US layout. Used as a fallback so
@@ -139,6 +149,70 @@ pub fn physical_char(key: PhysicalKey) -> Option<char> {
 /// Bytes to send to the shell for a key press, or None if the key sends
 /// nothing (Cmd combos, bare modifiers, dead keys...).
 pub fn encode(input: &KeyInput) -> Option<Vec<u8>> {
+    if input.kitty & (kitty::DISAMBIGUATE | kitty::ALL_AS_ESCAPES) != 0
+        && let Some(bytes) = encode_kitty(input)
+    {
+        return Some(bytes);
+    }
+    encode_legacy(input)
+}
+
+/// Kitty keyboard protocol (`CSI code;mods u`) for the keys whose legacy
+/// encoding is ambiguous, or for all keys with ALL_AS_ESCAPES. None =
+/// the legacy bytes are already what kitty sends (arrows, F-keys...).
+fn encode_kitty(input: &KeyInput) -> Option<Vec<u8>> {
+    let m = input.mods;
+    let all = input.kitty & kitty::ALL_AS_ESCAPES != 0;
+    let alt = m & mods::ALT != 0 && (input.option_as_alt || all);
+    // Kitty modifier value: 1 + shift + 2*alt + 4*ctrl + 8*super.
+    let bits = (m & mods::SHIFT != 0) as u8
+        + 2 * alt as u8
+        + 4 * (m & mods::CTRL != 0) as u8
+        + 8 * (m & mods::SUPER != 0) as u8;
+    if bits & 8 != 0 && !all {
+        return None; // Cmd combos stay Silk's own.
+    }
+    let csi = |code: u32| {
+        if bits == 0 {
+            format!("\x1b[{code}u").into_bytes()
+        } else {
+            format!("\x1b[{code};{}u", bits + 1).into_bytes()
+        }
+    };
+    if let Key::Named(named) = input.key {
+        use NamedKey::*;
+        let code = match named {
+            Escape => 27,
+            Enter => 13,
+            Tab => 9,
+            Backspace => 127,
+            Space => 32,
+            _ => return None,
+        };
+        // Escape is always ambiguous; Enter/Tab/Backspace only with mods.
+        return (code == 27 || all || bits != 0).then(|| csi(code));
+    }
+    let plain = match input.key_plain {
+        Key::Character(s) => s.chars().next(),
+        _ => None,
+    }?;
+    // Ctrl/Alt on a non-Latin layout: report the Latin key, so apps see
+    // ctrl+c, not ctrl+с (Silk does the same in legacy mode).
+    let base = if bits & 6 != 0 && !plain.is_ascii() {
+        input.physical.unwrap_or(plain)
+    } else {
+        plain
+    };
+    let code = base.to_lowercase().next().unwrap_or(base) as u32;
+    // Plain and Shift+key still type text unless every key is an escape.
+    let text_only = bits & !1 == 0;
+    if text_only && !all {
+        return None;
+    }
+    Some(csi(code))
+}
+
+fn encode_legacy(input: &KeyInput) -> Option<Vec<u8>> {
     let m = input.mods;
     if m & mods::SUPER != 0 {
         return None;
@@ -329,6 +403,7 @@ mod tests {
             mods,
             app_cursor,
             option_as_alt: true,
+            kitty: 0,
         })
     }
 
@@ -359,6 +434,7 @@ mod tests {
             mods: mods::CTRL,
             app_cursor: false,
             option_as_alt: false,
+            kitty: 0,
         });
         assert_eq!(bytes, Some(vec![3]));
     }
@@ -429,5 +505,65 @@ mod tests {
             vec![0x1b, b'[', b'M', 35, 33, 33]
         );
         assert!(encode_mouse(LEFT, MouseAction::Press, 300, 0, 0, false).is_none());
+    }
+
+    fn kenc(key: Key, plain: Key, text: Option<&str>, mods: u8, flags: u8) -> Option<Vec<u8>> {
+        encode(&KeyInput {
+            key: &key,
+            key_plain: &plain,
+            text,
+            physical: Some('c'),
+            mods,
+            app_cursor: false,
+            option_as_alt: false,
+            kitty: flags,
+        })
+    }
+
+    #[test]
+    fn kitty_disambiguate() {
+        use winit::keyboard::NamedKey;
+        let f = kitty::DISAMBIGUATE;
+        let esc = Key::Named(NamedKey::Escape);
+        assert_eq!(
+            kenc(esc.clone(), esc, None, 0, f),
+            Some(b"\x1b[27u".to_vec())
+        );
+        // Text stays text, ctrl combos become CSI u.
+        assert_eq!(kenc(ch("a"), ch("a"), Some("a"), 0, f), Some(b"a".to_vec()));
+        assert_eq!(
+            kenc(ch("c"), ch("c"), None, mods::CTRL, f),
+            Some(b"\x1b[99;5u".to_vec())
+        );
+        // Russian layout: ctrl+с reports the Latin c.
+        assert_eq!(
+            kenc(ch("с"), ch("с"), None, mods::CTRL, f),
+            Some(b"\x1b[99;5u".to_vec())
+        );
+        let enter = Key::Named(NamedKey::Enter);
+        assert_eq!(
+            kenc(enter.clone(), enter.clone(), None, 0, f),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            kenc(enter.clone(), enter, None, mods::SHIFT, f),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        // Arrows keep their (already unambiguous) form.
+        let up = Key::Named(NamedKey::ArrowUp);
+        assert_eq!(kenc(up.clone(), up, None, 0, f), Some(b"\x1b[A".to_vec()));
+    }
+
+    #[test]
+    fn kitty_all_keys_as_escapes() {
+        let f = kitty::DISAMBIGUATE | kitty::ALL_AS_ESCAPES;
+        assert_eq!(
+            kenc(ch("a"), ch("a"), Some("a"), 0, f),
+            Some(b"\x1b[97u".to_vec())
+        );
+        assert_eq!(
+            kenc(ch("A"), ch("a"), Some("A"), mods::SHIFT, f),
+            Some(b"\x1b[97;2u".to_vec())
+        );
     }
 }

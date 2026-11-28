@@ -119,7 +119,11 @@ pub const DEFAULT_KEYBINDS: &str = r#"# Silk keybinds, Ghostty syntax. Ghostty's
 # write_selection_file:copy|paste|open. Other: adjust_selection:<dir>, copy_url_to_clipboard,
 # copy_title_to_clipboard, prompt_surface_title, prompt_tab_title, set_tab_title:<t>,
 # toggle_readonly, toggle_secure_input, toggle_mouse_reporting.
-# Modifiers: shift, ctrl, alt (opt), super (cmd). Prefixes: performable:, unconsumed:
+# Modifiers: shift, ctrl, alt (opt), super (cmd). Prefixes: performable:, unconsumed:,
+# global: (works while Silk is in the background, e.g.
+#   keybind = global:ctrl+alt+grave=toggle_quick_terminal)
+# Sequences: keybind = ctrl+a>n=new_tab
+# More: toggle_command_palette, undo, redo, toggle_quick_terminal, paste_from_selection.
 "#;
 
 const THEME_EXAMPLE: &str = r##"# Copy this file to <name>.toml, edit it and set `theme = "<name>"` in config.toml.

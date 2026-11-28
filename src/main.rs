@@ -1267,6 +1267,7 @@ impl App {
             mods,
             app_cursor: p.term.app_cursor,
             option_as_alt,
+            kitty: p.term.kitty_flags(),
         });
         if let Some(bytes) = bytes
             && !p.read_only
@@ -2079,6 +2080,17 @@ impl App {
         let Some(point) = self.point_in(id) else {
             return;
         };
+        // Shift+click extends the selection to here (and keeps dragging).
+        if self.modifiers.shift_key()
+            && let Some(w) = win!(self)
+            && let Some(p) = w.panes.get_mut(&id)
+            && let Some(sel) = &mut p.term.selection
+        {
+            sel.head = point;
+            self.drag = Some((id, sel.anchor));
+            w.window.request_redraw();
+            return;
+        }
         let now = Instant::now();
         let cell = (point.line, point.col);
         let count = match self.last_click {

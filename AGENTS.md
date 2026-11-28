@@ -8,7 +8,7 @@ Haos leads decisions. Claude implements at Haos's request.
 Branding: web/thread motif, red on dark (icon = red silk web + dew drop). **Never use spider names, images or spider logos.**
 
 ## Status
-v0.4.0 (2026-11-28), active. Working: multiple windows in one process + native macOS tabs, native menu bar + right-click menu, splits, reflow, Ghostty keybinds and most Ghostty actions, mouse reporting, scrollback search, shell integration (OSC 133 prompt marks, OSC 7 cwd, title), Cmd+click links, OSC 52/9/777, fonts by name, themes, shell by name, prompt (zsh/bash), app bundle with icon. Out of scope for now: browser (`browser.md`), MCP. Ghostty actions still `NotYet`: command palette, quick terminal, inspector, undo/redo, key tables, background opacity (`ideas.md`).
+v0.5.0 (2026-11-28), active. Working: multiple windows in one process + native macOS tabs, command palette, undo/redo close, quick terminal, key sequences, `global:` hotkeys, kitty keyboard protocol, synthetic italic, cursor blink, native menu bar + right-click menu, splits, reflow, Ghostty keybinds and most Ghostty actions, mouse reporting, scrollback search, shell integration (OSC 133 prompt marks, OSC 7 cwd, title), Cmd+click links, OSC 52/9/777, fonts by name, themes, shell by name, prompt (zsh/bash), app bundle with icon. Out of scope for now: browser (`browser.md`), MCP. Ghostty actions still `NotYet`: inspector, key tables, background opacity, set_window_theme (`ideas.md`).
 
 ## Stack
 Rust edition 2024 (rustc 1.97 via Homebrew), Cargo. Crates: `winit` 0.30 (`ApplicationHandler`), `softbuffer` 0.4 (CPU framebuffer, 0x00RRGGBB), `fontdue` 0.9 (rasterizing), `ttf-parser` 0.25 (font names; already a fontdue dependency), `libc` (PTY, proc_pidinfo), `serde` + `toml`, `dirs`, `unicode-width`, `muda` 0.21 (native macOS menus, default features off), `objc2` 0.6 + `objc2-app-kit`/`objc2-foundation` 0.3 (native tabs, NSWindow calls winit lacks).
@@ -16,7 +16,8 @@ Rust edition 2024 (rustc 1.97 via Homebrew), Cargo. Crates: `winit` 0.30 (`Appli
 ## Structure
 ```
 src/main.rs          App (all windows) + Win (one window/tab): event loop, panes/layout, Actions, search bar, mouse/keys, CLI
-src/macos.rs         AppKit helpers: NSWindow from winit, native tab group (add/move/overview), zoom, hide app
+src/macos.rs         AppKit helpers: NSWindow from winit, native tab group (add/move/overview), zoom, hide/activate app; `hotkeys`: Carbon global hotkeys
+src/palette.rs       command palette entries + fuzzy filter (pure, tested)
 src/menu.rs          menu bar (Silk/File/Edit/View/Window/Help) + right-click menu; Command enum
 src/config.rs        USER LAYER: Config (all options), Theme + built-in themes, UserLayer::load
 src/engine/          CORE, fixed
@@ -47,7 +48,7 @@ scripts/bundle.sh    builds target/release/Silk.app
 
 ## Commands (verified)
 - Run: `cargo run --release`
-- Test: `cargo test` (85 tests, incl. real-PTY shell round trip and real zsh/bash prompt integration)
+- Test: `cargo test` (97 tests, incl. real-PTY shell round trip and real zsh/bash prompt integration)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh`; icon: `swift scripts/make_icon.swift assets/icon.png 1024`
 - Debug bytes: `SILK_TRACE=/tmp/silk.trace cargo run` (`<<` from the shell, `>>` to it)
@@ -63,6 +64,10 @@ scripts/bundle.sh    builds target/release/Silk.app
 - Shell startup files are installed when `prompt`/`right_prompt` is set or `shell_integration` is on (default): zsh via a generated `.zshenv` in `~/Library/Caches/silk/shell/zsh` + `ZDOTDIR`, with a precmd hook moved to the end of `precmd_functions` after `.zshrc`. bash via `--rcfile` that emulates login.
 - All windows and tabs live in one process. Tabs are native macOS tabs (each tab = NSWindow), like Ghostty on macOS, not drawn by Silk.
 - Shell integration (`shell_integration = true`) also uses the zsh ZDOTDIR / bash --rcfile files, even without a custom prompt: precmd prints OSC 133;A + OSC 7 + title, preexec OSC 133;C + command title.
+- Undo close keeps the real thing alive: a closed window is hidden (`Win.closed_until`), a closed split goes to `App.stash` with the layout before the close; both expire after `undo_timeout`. Shell exits are not undoable. The last open window really closes.
+- Quick terminal = a normal `Win` created borderless/on-top at the top of the key window's screen, own tabbing id `silk-quick`; hides on focus loss.
+- `global:` keybinds use Carbon `RegisterEventHotKey` (no Accessibility permission), re-registered on reload.
+- Key sequences: `App.pending_keys`; a prefix wins over a single-key binding; a key that breaks a sequence is then tried alone; bare modifier presses are ignored.
 - OSC 52 may write the clipboard (`clipboard_write`), never read it. Search "next" walks toward older output.
 - Config in `~/.config/silk/` (XDG style, like Ghostty).
 - winit's default menu is off (`with_default_menu(false)`); Silk installs its own after launch. Quit is Silk's own Action (clean exit), not NSApp terminate.
@@ -80,6 +85,7 @@ scripts/bundle.sh    builds target/release/Silk.app
 - Haos uses a Russian layout: shortcuts and Ctrl/Alt fall back to the physical key.
 - Keybind split: the key may be `=` or `+` (`super+==...`, `super++=...`).
 - Prompt marks are a `Row.prompt` flag: reflow keeps it on the first row of a logical line; erasing whole rows (ED) clears it, EL does not (zsh PROMPT_SP erases the prompt row with EL).
+- A new window may get `Focused(false)` before it is ever shown: the quick terminal's autohide checks it really had focus.
 - Mouse reporting: Shift bypasses it; a drag keeps reporting to the pane it started in.
 - To drive Silk in tests from osascript on a Russian layout use `key code`, not `keystroke`; System Events `click at` doesn't reach winit, post CGEvents instead.
-- Not supported yet: italic face, ligatures, color emoji, combining chars, key sequences (`a>b`), `global:`, background opacity (softbuffer has no alpha), command palette, quick terminal.
+- Not supported yet: real italic faces (italic is a synthetic slant), ligatures, color emoji, combining chars, key tables, background opacity (softbuffer has no alpha), kitty keyboard flags 2/4/16 and kitty graphics, inspector.
