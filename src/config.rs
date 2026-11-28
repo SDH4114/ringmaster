@@ -97,6 +97,10 @@ word_separators = " \t'\"│`|:;,()[]{}<>$"
 # Seconds a closed split, tab or window can come back with Cmd+Z (its
 # shell keeps running meanwhile). 0 = off. Cmd+Shift+Z closes it again.
 undo_timeout = 5.0
+# Run shells in the Silk core, so they keep running when a window closes
+# or Silk quits (`silk ls` lists them; relaunching reattaches). Off =
+# every shell belongs to its window.
+core = true
 # Reopen windows, tabs and splits (in the same folders) after quitting
 # with Cmd+Q: "always", "never", or "default" = follow macOS "Close
 # windows when quitting an application" (Desktop & Dock settings).
@@ -186,6 +190,7 @@ pub struct Config {
     pub desktop_notifications: bool,
     pub link_url: bool,
     pub undo_timeout: f32,
+    pub core: bool,
     pub window_save_state: String,
     pub confirm_close: bool,
     pub quick_terminal_height: f32,
@@ -228,6 +233,7 @@ impl Default for Config {
             desktop_notifications: true,
             link_url: true,
             undo_timeout: 5.0,
+            core: true,
             window_save_state: "always".into(),
             confirm_close: true,
             quick_terminal_height: 0.4,

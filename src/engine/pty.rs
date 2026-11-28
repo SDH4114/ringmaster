@@ -120,28 +120,7 @@ impl Pty {
 
     /// The shell's current folder (macOS `proc_pidinfo`), for new splits.
     pub fn cwd(&self) -> Option<PathBuf> {
-        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-        let n = unsafe {
-            libc::proc_pidinfo(
-                self.child,
-                libc::PROC_PIDVNODEPATHINFO,
-                0,
-                &mut info as *mut _ as *mut libc::c_void,
-                size,
-            )
-        };
-        if n != size {
-            return None;
-        }
-        let raw = info.pvi_cdir.vip_path.as_flattened();
-        let bytes: Vec<u8> = raw
-            .iter()
-            .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
-            .collect();
-        let path = PathBuf::from(OsStr::from_bytes(&bytes));
-        path.is_dir().then_some(path)
+        cwd_of(self.child)
     }
 
     pub fn pid(&self) -> libc::pid_t {
@@ -261,6 +240,32 @@ impl Pty {
             libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
         }
     }
+}
+
+/// Current folder of process `pid` (macOS proc_pidinfo).
+pub fn cwd_of(pid: libc::pid_t) -> Option<PathBuf> {
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    let raw = info.pvi_cdir.vip_path.as_flattened();
+    let bytes: Vec<u8> = raw
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    let path = PathBuf::from(OsStr::from_bytes(&bytes));
+    path.is_dir().then_some(path)
 }
 
 /// Debug aid: with `SILK_TRACE=/path/file` every byte to (`>>`) and from

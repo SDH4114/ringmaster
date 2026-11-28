@@ -1,6 +1,7 @@
 //! Silk: a terminal for macOS. This file is the glue between the window
 //! (winit), the core (`engine`) and the user layer (`config`).
 
+mod backend;
 mod config;
 mod daemon;
 mod engine;
@@ -27,6 +28,9 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
+
+use backend::Backend;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -62,6 +66,8 @@ const MULTI_CLICK: Duration = Duration::from_millis(400);
 enum UserEvent {
     PtyOutput(PaneId, Vec<u8>),
     PtyExited(PaneId),
+    /// A core terminal changed size (in order with its output).
+    CoreResize(PaneId, usize, usize),
     /// A menu item was chosen (menu bar or right-click menu).
     Menu(muda::MenuId),
     /// "Change … Title" finished for this pane (or its window, if the
@@ -71,13 +77,17 @@ enum UserEvent {
     GlobalKey(u32),
     /// The user said "Close" in the "a program is running" dialog.
     ConfirmClose(WindowId, Action),
+    /// A lifecycle event from the core (status, title, created...).
+    Core(serde_json::Value),
+    /// The connection to the core closed.
+    CoreGone,
 }
 
 /// One shell: terminal state + parser + process.
 struct Pane {
     term: Term,
     parser: Parser,
-    pty: Pty,
+    pty: Backend,
     /// Keyboard and paste input is ignored (output still shows).
     read_only: bool,
     /// Title set from the menu; wins over the shell's title.
@@ -280,7 +290,11 @@ impl Win {
             if let Some(p) = self.panes.get_mut(&id)
                 && (cols, rows) != (p.term.cols(), p.term.rows())
             {
-                p.term.resize(cols, rows);
+                // A core terminal's copy resizes when the core says so
+                // (UserEvent::CoreResize), in order with its output.
+                if p.pty.answers_queries() {
+                    p.term.resize(cols, rows);
+                }
                 p.pty.resize(
                     cols as u16,
                     rows as u16,
@@ -352,6 +366,11 @@ struct Click {
 
 struct App {
     proxy: EventLoopProxy<UserEvent>,
+    /// Connection to the Silk core (opened on first use).
+    core: Option<Arc<daemon::Client>>,
+    core_routes: backend::CoreRoutes,
+    /// The core terminal the next `open_window` shows (session restore).
+    attach_next: Option<String>,
     user: UserLayer,
     wins: HashMap<WindowId, Win>,
     /// Window the current event or action is for.
@@ -419,6 +438,9 @@ impl App {
             active: None,
             key_win: None,
             next_id: 1,
+            core: None,
+            core_routes: Default::default(),
+            attach_next: None,
             modifiers: ModifiersState::empty(),
             mouse: PhysicalPosition::new(0.0, 0.0),
             drag: None,
@@ -457,6 +479,19 @@ impl App {
         rows: usize,
         cwd: PathBuf,
     ) -> Result<(PaneId, Pane), String> {
+        self.open_pane(cols, rows, cwd, None)
+    }
+
+    /// A pane for a new shell, or (with `existing`) for a terminal that
+    /// already runs in the core. With `core = true` shells run in the core,
+    /// so they survive the window; if the core can't be reached, locally.
+    fn open_pane(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        cwd: PathBuf,
+        existing: Option<String>,
+    ) -> Result<(PaneId, Pane), String> {
         let cfg = &self.user.config;
         let spec = shell::build(
             &ShellOptions {
@@ -469,9 +504,17 @@ impl App {
             },
             &shell::integration_dir(),
         );
-        let pty = Pty::spawn(&spec, cols as u16, rows as u16).map_err(|e| format!("pty: {e}"))?;
         let id = self.next_id;
         self.next_id += 1;
+        if self.user.config.core || existing.is_some() {
+            match self.core_pane(id, cols, rows, spec.clone(), existing.clone()) {
+                Ok(pane) => return Ok((id, pane)),
+                Err(e) if existing.is_some() => return Err(e),
+                Err(e) => eprintln!("silk: core: {e}; starting the shell in this window"),
+            }
+        }
+        let cfg = &self.user.config;
+        let pty = Pty::spawn(&spec, cols as u16, rows as u16).map_err(|e| format!("pty: {e}"))?;
         let data = self.proxy.clone();
         let exit = self.proxy.clone();
         pty.spawn_reader(
@@ -486,12 +529,174 @@ impl App {
         let pane = Pane {
             term: Term::new(cols, rows, cfg.scrollback_lines),
             parser: Parser::new(),
-            pty,
+            pty: Backend::Local(pty),
             read_only: false,
             title_override: None,
             search: None,
         };
         Ok((id, pane))
+    }
+
+    /// Reattaches core terminal `attach` if it still runs, else a new
+    /// shell in `cwd`.
+    fn pane_or_shell(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        cwd: PathBuf,
+        attach: Option<String>,
+    ) -> Result<(PaneId, Pane), String> {
+        if attach.is_some() {
+            match self.open_pane(cols, rows, cwd.clone(), attach) {
+                Ok(p) => return Ok(p),
+                Err(e) => eprintln!("silk: reattach: {e}; starting a new shell"),
+            }
+        }
+        self.spawn_pane(cols, rows, cwd)
+    }
+
+    /// The connection to the core, opened (and the core started) on first
+    /// use. Its output reaches panes through `core_routes`.
+    fn core_client(&mut self) -> Result<Arc<daemon::Client>, String> {
+        if let Some(c) = &self.core {
+            return Ok(c.clone());
+        }
+        let stream = daemon::connect()?;
+        let proxy = self.proxy.clone();
+        let routes = self.core_routes.clone();
+        let client = daemon::Client::open(stream, move |ev| {
+            let Some(ev) = ev else {
+                let _ = proxy.send_event(UserEvent::CoreGone);
+                return;
+            };
+            let pane_of = |t: &str| routes.lock().ok().and_then(|r| r.get(t).copied());
+            if let Some((t, bytes)) = daemon::data_event(&ev) {
+                if let Some(pane) = pane_of(t) {
+                    let _ = proxy.send_event(UserEvent::PtyOutput(pane, bytes));
+                }
+                return;
+            }
+            if ev["ev"] == "resize"
+                && let Some(pane) = ev["t"].as_str().and_then(pane_of)
+            {
+                let n = |k: &str| ev[k].as_u64().unwrap_or(1) as usize;
+                let _ = proxy.send_event(UserEvent::CoreResize(pane, n("cols"), n("rows")));
+                return;
+            }
+            if ev["ev"] == "exit"
+                && let Some(pane) = ev["t"].as_str().and_then(pane_of)
+            {
+                let _ = proxy.send_event(UserEvent::PtyExited(pane));
+            }
+            let _ = proxy.send_event(UserEvent::Core(ev));
+        })?;
+        let client = Arc::new(client);
+        self.core = Some(client.clone());
+        Ok(client)
+    }
+
+    fn core_pane(
+        &mut self,
+        pane: PaneId,
+        cols: usize,
+        rows: usize,
+        spec: shell::SpawnSpec,
+        existing: Option<String>,
+    ) -> Result<Pane, String> {
+        use daemon::proto::{Display, Op, Run};
+        let client = self.core_client()?;
+        let fail = |e: daemon::proto::ErrorBody| e.message;
+        let existing_was_some = existing.is_some();
+        let t = match existing {
+            Some(t) => t,
+            None => {
+                let cwd = spec.cwd.to_string_lossy().into_owned();
+                let v = client
+                    .call(Op::Run(Run {
+                        spec: Some(spec),
+                        cwd: Some(cwd),
+                        cols: Some(cols as u16),
+                        rows: Some(rows as u16),
+                        parent: None,
+                        window: true,
+                        notify: false,
+                        ..Run::default()
+                    }))
+                    .map_err(fail)?;
+                v["id"]
+                    .as_str()
+                    .ok_or("the core gave no terminal id")?
+                    .to_string()
+            }
+        };
+        if let Ok(mut r) = self.core_routes.lock() {
+            r.insert(t.clone(), pane);
+        }
+        let theme = &self.user.theme;
+        // A running terminal keeps its size until the window lays out, so
+        // its program redraws once, not twice.
+        let reattach = existing_was_some;
+        let (acols, arows) = if reattach {
+            (0, 0)
+        } else {
+            (cols as u16, rows as u16)
+        };
+        let attached = client.call(Op::Attach {
+            t: t.clone(),
+            cols: acols,
+            rows: arows,
+            display: Some(Display {
+                fg: theme.foreground,
+                bg: theme.background,
+                cursor: theme.cursor,
+                cell_w: 0,
+                cell_h: 0,
+            }),
+        });
+        let v = match attached {
+            Ok(v) => v,
+            Err(e) => {
+                if let Ok(mut r) = self.core_routes.lock() {
+                    r.remove(&t);
+                }
+                return Err(e.message);
+            }
+        };
+        if v["info"]["state"] == "finished" {
+            if let Ok(mut r) = self.core_routes.lock() {
+                r.remove(&t);
+            }
+            return Err(format!("{t} has exited"));
+        }
+        // The snapshot is drawn at the terminal's own size, then fitted.
+        let size = |k: &str, ours: usize| v["info"][k].as_u64().map_or(ours, |n| n as usize);
+        let mut term = Term::new(
+            size("cols", cols),
+            size("rows", rows),
+            self.user.config.scrollback_lines,
+        );
+        let mut parser = Parser::new();
+        if let Some(snap) = v["snapshot"].as_str().and_then(engine::grid::base64_decode) {
+            parser.advance(&mut term, &snap);
+            // Replies to queries in the snapshot were the core's to give.
+            term.responses.clear();
+            term.requests.clear();
+        }
+
+        Ok(Pane {
+            term,
+            parser,
+            pty: Backend::Core(backend::CoreTerm {
+                id: t,
+                client,
+                pid: v["info"]["pid"].as_i64().unwrap_or(0) as i32,
+                keep: std::cell::Cell::new(false),
+                routes: self.core_routes.clone(),
+            }),
+            read_only: false,
+            title_override: None,
+            search: None,
+        })
     }
 
     /// Opens a window with one shell in `cwd`. With `tab_of`, the window
@@ -551,7 +756,8 @@ impl App {
 
         let size = window.inner_size();
         let (cols, rows) = renderer.grid_size(size.width as usize, size.height as usize);
-        let (id, pane) = self.spawn_pane(cols, rows, cwd)?;
+        let attach = self.attach_next.take();
+        let (id, pane) = self.pane_or_shell(cols, rows, cwd, attach)?;
         pane.pty.resize(
             cols as u16,
             rows as u16,
@@ -1024,13 +1230,19 @@ impl App {
                 .iter()
                 .filter_map(|id| self.wins.get(id))
                 .map(|w| {
-                    let tree = w.layout.tree().map(&mut |pid| {
-                        w.panes
+                    let tree = w.layout.tree().map(&mut |pid| session::Leaf {
+                        cwd: w
+                            .panes
                             .get(&pid)
                             .and_then(Self::pane_cwd)
                             .unwrap_or_else(|| home.clone())
                             .to_string_lossy()
-                            .into_owned()
+                            .into_owned(),
+                        terminal: w
+                            .panes
+                            .get(&pid)
+                            .and_then(|p| p.pty.core_id())
+                            .map(String::from),
                     });
                     session::SavedTab {
                         title: w.title_override.clone(),
@@ -1072,11 +1284,19 @@ impl App {
         for saved in s.windows {
             let mut group: Vec<WindowId> = Vec::new();
             for tab in saved.tabs {
-                let tree = tab.layout.to_tree().map(&mut |c| folder(c));
-                let leaves: Vec<PathBuf> = tree.leaves().into_iter().cloned().collect();
-                let Ok(wid) =
-                    self.open_window(event_loop, leaves[0].clone(), group.first().copied(), None)
-                else {
+                let tree = tab
+                    .layout
+                    .to_tree()
+                    .map(&mut |l| (folder(l.cwd), l.terminal));
+                let leaves: Vec<(PathBuf, Option<String>)> =
+                    tree.leaves().into_iter().cloned().collect();
+                self.attach_next = leaves[0].1.clone();
+                let Ok(wid) = self.open_window(
+                    event_loop,
+                    leaves[0].0.clone(),
+                    group.first().copied(),
+                    None,
+                ) else {
                     continue;
                 };
                 if group.is_empty() {
@@ -1109,7 +1329,7 @@ impl App {
     fn fill_layout(
         &mut self,
         wid: WindowId,
-        tree: &Tree<PathBuf>,
+        tree: &Tree<(PathBuf, Option<String>)>,
         focused: usize,
     ) -> Result<(), String> {
         let leaves = tree.leaves();
@@ -1126,8 +1346,8 @@ impl App {
         };
         let mut ids = vec![first];
         let mut panes = Vec::new();
-        for cwd in &leaves[1..] {
-            let (id, pane) = self.spawn_pane(cols, rows, (*cwd).clone())?;
+        for (cwd, terminal) in &leaves[1..] {
+            let (id, pane) = self.pane_or_shell(cols, rows, cwd.clone(), terminal.clone())?;
             ids.push(id);
             panes.push((id, pane));
         }
@@ -1343,7 +1563,9 @@ impl App {
             let p = &mut st.pane;
             p.parser.advance(&mut p.term, bytes);
             let replies = std::mem::take(&mut p.term.responses);
-            p.pty.write(&replies);
+            if p.pty.answers_queries() {
+                p.pty.write(&replies);
+            }
             p.term.requests.clear();
             return;
         }
@@ -1357,7 +1579,9 @@ impl App {
         p.parser.advance(&mut p.term, bytes);
         if !p.term.responses.is_empty() {
             let replies = std::mem::take(&mut p.term.responses);
-            p.pty.write(&replies);
+            if p.pty.answers_queries() {
+                p.pty.write(&replies);
+            }
         }
         if let Some(search) = &mut p.search {
             search.dirty = true;
@@ -1380,6 +1604,9 @@ impl App {
         }
     }
 
+    /// Lifecycle news from the core (statuses for badges and the sidebar).
+    fn on_core_event(&mut self, _ev: &serde_json::Value) {}
+
     /// Something a program in pane `id` asked for (OSC 52, 9, 777, BEL...).
     fn on_term_request(&mut self, id: PaneId, request: Request) {
         let cfg = &self.user.config;
@@ -1401,6 +1628,8 @@ impl App {
                         .request_user_attention(Some(UserAttentionType::Informational));
                 }
             }
+            Request::ColorQuery(_)
+                if w.panes.get(&id).is_some_and(|p| !p.pty.answers_queries()) => {}
             Request::ColorQuery(n) => {
                 let color = match n {
                     10 => theme.foreground,
@@ -1771,6 +2000,16 @@ impl App {
                 return true;
             }
             Action::CloseAllWindows | Action::Quit => {
+                if matches!(action, Action::Quit) {
+                    // Quitting leaves core terminals running; relaunching
+                    // reattaches them.
+                    for w in self.wins.values() {
+                        w.panes.values().for_each(|p| p.pty.keep());
+                    }
+                    for st in self.stash.values() {
+                        st.pane.pty.keep();
+                    }
+                }
                 if matches!(action, Action::Quit)
                     && session::enabled(&self.user.config.window_save_state)
                 {
@@ -2862,6 +3101,22 @@ impl ApplicationHandler<UserEvent> for App {
                     self.perform(event_loop, &action);
                     self.confirmed = false;
                 }
+            }
+            UserEvent::Core(ev) => self.on_core_event(&ev),
+            UserEvent::CoreResize(id, cols, rows) => {
+                if let Some(st) = self.stash.get_mut(&id) {
+                    st.pane.term.resize(cols, rows);
+                } else if self.activate_pane_window(id)
+                    && let Some(w) = win!(self)
+                    && let Some(p) = w.panes.get_mut(&id)
+                {
+                    p.term.resize(cols, rows);
+                    w.window.request_redraw();
+                }
+            }
+            UserEvent::CoreGone => {
+                eprintln!("silk: lost the connection to the core");
+                self.core = None;
             }
             UserEvent::GlobalKey(i) => {
                 self.active = self.key_win.or(self.active);

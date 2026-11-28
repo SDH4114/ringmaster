@@ -347,29 +347,51 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             rows,
             cell_w,
             cell_h,
-        } => core.term(&t).map(|t| {
-            resize(t, cols, rows, cell_w, cell_h);
-            json!(true)
-        }),
+        } => core
+            .term(&t)
+            .map(|t| (t.id, resize(t, cols, rows, cell_w, cell_h)))
+            .map(|(id, changed)| {
+                if changed {
+                    resized_event(&core, id, None);
+                }
+                json!(true)
+            }),
         Op::Attach {
             t,
             cols,
             rows,
             display,
-        } => core.term(&t).map(|t| {
-            if let Some(d) = display {
-                t.display = d;
-            }
-            let (cw, ch) = (t.display.cell_w, t.display.cell_h);
-            if t.live() {
-                resize(t, cols, rows, cw, ch);
-            }
-            t.viewers.insert(conn);
-            json!({
-                "info": t.info(),
-                "snapshot": proto::b64(&t.term.snapshot()),
+        } => core
+            .term(&t)
+            .map(|t| {
+                if let Some(d) = display {
+                    t.display = d;
+                }
+                let (cw, ch) = (t.display.cell_w, t.display.cell_h);
+                // 0×0 = keep the size (the viewer resizes once it knows its own).
+                if t.live() && cols > 0 && rows > 0 {
+                    resize(t, cols, rows, cw, ch);
+                }
+                t.viewers.insert(conn);
+                json!({
+                    "info": t.info(),
+                    "snapshot": proto::b64(&t.term.snapshot()),
+                })
             })
-        }),
+            .map(|v| {
+                // Queued while still locked, so no `data` event for this
+                // terminal can get ahead of the snapshot.
+                core.send_to(conn, json!({"id": req_id, "ok": v}).to_string());
+                if let Some(id) = v["info"]["id"]
+                    .as_str()
+                    .and_then(|t| t.strip_prefix('t')?.parse().ok())
+                {
+                    // Other windows showing it follow the new size.
+                    resized_event(&core, id, Some(conn));
+                }
+                Value::Null
+            })
+            .map(|_| LATER),
         Op::Detach { t } => core.term(&t).map(|t| {
             t.viewers.remove(&conn);
             json!(true)
@@ -453,8 +475,14 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
         }
         Op::Stop => return Reply::Stop,
     };
-    Reply::Now(result)
+    match result {
+        Ok(v) if v == LATER => Reply::Later,
+        other => Reply::Now(other),
+    }
 }
+
+/// A result that was already sent from inside `handle`.
+const LATER: Value = Value::String(String::new());
 
 fn send(
     core: &mut Core,
@@ -544,19 +572,33 @@ fn key_bytes(key: &str) -> Vec<u8> {
     key.as_bytes().to_vec()
 }
 
-fn resize(t: &mut Terminal, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
+/// Returns true if the grid size changed (viewers must follow: see the
+/// `resize` event).
+fn resize(t: &mut Terminal, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> bool {
     let (cols, rows) = (cols.max(1), rows.max(1));
     if cell_w > 0 {
         t.display.cell_w = cell_w;
         t.display.cell_h = cell_h;
         t.term.cell_px = (cell_w as usize, cell_h as usize);
     }
-    if (cols, rows) != (t.cols, t.rows) {
+    let changed = (cols, rows) != (t.cols, t.rows);
+    if changed {
         t.cols = cols;
         t.rows = rows;
         t.term.resize(cols as usize, rows as usize);
     }
     t.pty.resize(cols, rows, t.display.cell_w, t.display.cell_h);
+    changed
+}
+
+/// Tells viewers (except `skip`) the new size, in order with the output,
+/// so their copies of the screen resize at the same point in the stream.
+fn resized_event(core: &Core, id: u32, skip: Option<ConnId>) {
+    let Some(t) = core.terms.get(&id) else { return };
+    let line = json!({"ev": "resize", "t": t.tid(), "cols": t.cols, "rows": t.rows}).to_string();
+    for conn in t.viewers.iter().filter(|c| Some(**c) != skip) {
+        core.send_to(*conn, line.clone());
+    }
 }
 
 fn kill(t: &mut Terminal) {

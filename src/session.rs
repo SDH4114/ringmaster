@@ -44,8 +44,18 @@ pub struct SavedTab {
 pub struct SavedNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The core terminal it showed (`t3`): reattached if still running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<Box<SavedSplit>>,
+}
+
+/// A saved pane: its folder and, with the core, its terminal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Leaf {
+    pub cwd: String,
+    pub terminal: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -57,10 +67,11 @@ pub struct SavedSplit {
 }
 
 impl SavedNode {
-    pub fn from_tree(tree: &Tree<String>) -> SavedNode {
+    pub fn from_tree(tree: &Tree<Leaf>) -> SavedNode {
         match tree {
-            Tree::Leaf(cwd) => SavedNode {
-                cwd: Some(cwd.clone()),
+            Tree::Leaf(leaf) => SavedNode {
+                cwd: Some(leaf.cwd.clone()),
+                terminal: leaf.terminal.clone(),
                 split: None,
             },
             Tree::Split {
@@ -70,6 +81,7 @@ impl SavedNode {
                 b,
             } => SavedNode {
                 cwd: None,
+                terminal: None,
                 split: Some(Box::new(SavedSplit {
                     horizontal: *horizontal,
                     ratio: *ratio,
@@ -81,7 +93,7 @@ impl SavedNode {
     }
 
     /// The tree of folders; a node with neither part is a pane in home.
-    pub fn to_tree(&self) -> Tree<String> {
+    pub fn to_tree(&self) -> Tree<Leaf> {
         match &self.split {
             Some(s) => Tree::Split {
                 horizontal: s.horizontal,
@@ -89,7 +101,10 @@ impl SavedNode {
                 a: Box::new(s.a.to_tree()),
                 b: Box::new(s.b.to_tree()),
             },
-            None => Tree::Leaf(self.cwd.clone().unwrap_or_default()),
+            None => Tree::Leaf(Leaf {
+                cwd: self.cwd.clone().unwrap_or_default(),
+                terminal: self.terminal.clone(),
+            }),
         }
     }
 }
@@ -157,8 +172,14 @@ mod tests {
         let tree = Tree::Split {
             horizontal: true,
             ratio: 0.3,
-            a: Box::new(Tree::Leaf("/tmp".to_string())),
-            b: Box::new(Tree::Leaf("/Users/x/my dir".to_string())),
+            a: Box::new(Tree::Leaf(Leaf {
+                cwd: "/tmp".into(),
+                terminal: Some("t4".into()),
+            })),
+            b: Box::new(Tree::Leaf(Leaf {
+                cwd: "/Users/x/my dir".into(),
+                terminal: None,
+            })),
         };
         let s = Session {
             windows: vec![SavedWindow {
@@ -174,7 +195,10 @@ mod tests {
                     },
                     SavedTab {
                         title: None,
-                        layout: SavedNode::from_tree(&Tree::Leaf("/".into())),
+                        layout: SavedNode::from_tree(&Tree::Leaf(Leaf {
+                            cwd: "/".into(),
+                            terminal: None,
+                        })),
                         focused: 0,
                     },
                 ],
