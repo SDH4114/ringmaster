@@ -1,0 +1,211 @@
+//! Window restore after relaunch (Ghostty's window-save-state): on quit,
+//! windows, their tabs, splits and each shell's folder are written to
+//! `session.toml`; the next launch opens them again. Scrollback and
+//! running programs are not restored, only fresh shells in those folders.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::layout::Tree;
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    #[serde(default)]
+    pub windows: Vec<SavedWindow>,
+}
+
+/// One window = a group of native tabs.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindow {
+    /// Logical position and inner size.
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub tabs: Vec<SavedTab>,
+    #[serde(default)]
+    pub selected: usize,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedTab {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub layout: SavedNode,
+    /// Index of the focused pane in reading order.
+    #[serde(default)]
+    pub focused: usize,
+}
+
+/// A split tree node: a pane (`cwd`) or a split. A struct rather than an
+/// enum so the TOML stays plain tables.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<Box<SavedSplit>>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedSplit {
+    pub horizontal: bool,
+    pub ratio: f32,
+    pub a: SavedNode,
+    pub b: SavedNode,
+}
+
+impl SavedNode {
+    pub fn from_tree(tree: &Tree<String>) -> SavedNode {
+        match tree {
+            Tree::Leaf(cwd) => SavedNode {
+                cwd: Some(cwd.clone()),
+                split: None,
+            },
+            Tree::Split {
+                horizontal,
+                ratio,
+                a,
+                b,
+            } => SavedNode {
+                cwd: None,
+                split: Some(Box::new(SavedSplit {
+                    horizontal: *horizontal,
+                    ratio: *ratio,
+                    a: SavedNode::from_tree(a),
+                    b: SavedNode::from_tree(b),
+                })),
+            },
+        }
+    }
+
+    /// The tree of folders; a node with neither part is a pane in home.
+    pub fn to_tree(&self) -> Tree<String> {
+        match &self.split {
+            Some(s) => Tree::Split {
+                horizontal: s.horizontal,
+                ratio: s.ratio,
+                a: Box::new(s.a.to_tree()),
+                b: Box::new(s.b.to_tree()),
+            },
+            None => Tree::Leaf(self.cwd.clone().unwrap_or_default()),
+        }
+    }
+}
+
+/// `~/Library/Application Support/silk/session.toml`, or under
+/// `$SILK_STATE_DIR` (for tests).
+pub fn path() -> PathBuf {
+    std::env::var_os("SILK_STATE_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::data_dir().map(|d| d.join("silk")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("session.toml")
+}
+
+pub fn save(session: &Session) -> Result<(), String> {
+    let path = path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = toml::to_string(session).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Reads and removes the saved session (it's written again on quit, and
+/// a session that crashes Silk shouldn't come back forever).
+pub fn take() -> Option<Session> {
+    let path = path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    match toml::from_str::<Session>(&text) {
+        Ok(s) if !s.windows.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("silk: {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+pub fn forget() {
+    let _ = std::fs::remove_file(path());
+}
+
+/// Whether to save windows on quit, from `window_save_state`:
+/// `always`, `never`, or `default` = the macOS setting "Close windows when
+/// quitting an application" (System Settings > Desktop & Dock) is off.
+pub fn enabled(mode: &str) -> bool {
+    match mode {
+        "always" => true,
+        "never" => false,
+        _ => std::process::Command::new("defaults")
+            .args(["read", "-g", "NSQuitAlwaysKeepsWindows"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_round_trip() {
+        let tree = Tree::Split {
+            horizontal: true,
+            ratio: 0.3,
+            a: Box::new(Tree::Leaf("/tmp".to_string())),
+            b: Box::new(Tree::Leaf("/Users/x/my dir".to_string())),
+        };
+        let s = Session {
+            windows: vec![SavedWindow {
+                x: 10.0,
+                y: 20.0,
+                width: 800.0,
+                height: 600.0,
+                tabs: vec![
+                    SavedTab {
+                        title: Some("build".into()),
+                        layout: SavedNode::from_tree(&tree),
+                        focused: 1,
+                    },
+                    SavedTab {
+                        title: None,
+                        layout: SavedNode::from_tree(&Tree::Leaf("/".into())),
+                        focused: 0,
+                    },
+                ],
+                selected: 1,
+            }],
+        };
+        let text = toml::to_string(&s).unwrap();
+        let back: Session = toml::from_str(&text).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.windows[0].tabs[0].layout.to_tree(), tree);
+    }
+
+    #[test]
+    fn save_and_take_once() {
+        let dir = std::env::temp_dir().join(format!("silk-session-{}", std::process::id()));
+        // SAFETY: only this test reads SILK_STATE_DIR.
+        unsafe { std::env::set_var("SILK_STATE_DIR", &dir) };
+        save(&Session {
+            windows: vec![SavedWindow {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                tabs: vec![],
+                selected: 0,
+            }],
+        })
+        .unwrap();
+        assert!(take().is_some());
+        assert!(take().is_none(), "taken sessions are gone");
+        let _ = std::fs::remove_dir_all(dir);
+        unsafe { std::env::remove_var("SILK_STATE_DIR") };
+    }
+}

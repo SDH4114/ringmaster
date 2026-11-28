@@ -7,6 +7,7 @@ mod macos;
 mod menu;
 mod palette;
 mod present;
+mod session;
 
 /// The window events and actions currently apply to.
 macro_rules! win {
@@ -40,7 +41,7 @@ use config::UserLayer;
 use engine::action::{Action, CloseTabMode, SplitTarget, TabTarget, WriteMode, WriteWhat};
 use engine::grid::{MouseMode, Point, Request, Selection, Term};
 use engine::input::{self, KeyInput, MouseAction, mouse_button};
-use engine::layout::{Layout, PaneId, Rect};
+use engine::layout::{Layout, PaneId, Rect, Tree};
 use engine::parser::Parser;
 use engine::pty::Pty;
 use engine::render::{self, DrawOptions, Frame, Renderer};
@@ -976,6 +977,170 @@ impl App {
         }
     }
 
+    /// Folder of a pane's shell for saving: its OSC 7 report, else the
+    /// process's own cwd.
+    fn pane_cwd(p: &Pane) -> Option<PathBuf> {
+        p.term
+            .cwd
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|d| d.is_dir())
+            .or_else(|| p.pty.cwd())
+    }
+
+    /// All open windows (not the quick terminal) as a saved session.
+    fn session(&self) -> session::Session {
+        let mut seen = std::collections::HashSet::new();
+        let mut windows = Vec::new();
+        // Stable order: windows by their AppKit number.
+        let mut ids: Vec<(usize, WindowId)> = self
+            .open_windows()
+            .filter(|(id, _)| Some(**id) != self.quick)
+            .map(|(id, w)| (w.ns_id, *id))
+            .collect();
+        ids.sort();
+        for (_, id) in ids {
+            if seen.contains(&id) {
+                continue;
+            }
+            let mut group = self.tabs_of(id);
+            if group.is_empty() {
+                group = vec![id];
+            }
+            seen.extend(group.iter().copied());
+            let Some(first) = self.wins.get(&group[0]) else {
+                continue;
+            };
+            let scale = first.window.scale_factor();
+            let pos = first
+                .window
+                .outer_position()
+                .map(|p| p.to_logical::<f64>(scale))
+                .unwrap_or(LogicalPosition::new(100.0, 100.0));
+            let size = first.window.inner_size().to_logical::<f64>(scale);
+            let home = self.user.config.start_dir();
+            let tabs = group
+                .iter()
+                .filter_map(|id| self.wins.get(id))
+                .map(|w| {
+                    let tree = w.layout.tree().map(&mut |pid| {
+                        w.panes
+                            .get(&pid)
+                            .and_then(Self::pane_cwd)
+                            .unwrap_or_else(|| home.clone())
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                    session::SavedTab {
+                        title: w.title_override.clone(),
+                        layout: session::SavedNode::from_tree(&tree),
+                        focused: w
+                            .layout
+                            .panes()
+                            .iter()
+                            .position(|p| *p == w.focused)
+                            .unwrap_or(0),
+                    }
+                })
+                .collect();
+            let selected = self
+                .key_win
+                .and_then(|k| group.iter().position(|g| *g == k))
+                .unwrap_or(0);
+            windows.push(session::SavedWindow {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                tabs,
+                selected,
+            });
+        }
+        session::Session { windows }
+    }
+
+    /// Reopens saved windows, tabs and splits (fresh shells in the saved
+    /// folders). False if nothing could be opened.
+    fn restore_session(&mut self, event_loop: &ActiveEventLoop, s: session::Session) -> bool {
+        let home = self.user.config.start_dir();
+        let folder = |cwd: String| {
+            let p = PathBuf::from(cwd);
+            if p.is_dir() { p } else { home.clone() }
+        };
+        let mut any = false;
+        for saved in s.windows {
+            let mut group: Vec<WindowId> = Vec::new();
+            for tab in saved.tabs {
+                let tree = tab.layout.to_tree().map(&mut |c| folder(c));
+                let leaves: Vec<PathBuf> = tree.leaves().into_iter().cloned().collect();
+                let Ok(wid) =
+                    self.open_window(event_loop, leaves[0].clone(), group.first().copied(), None)
+                else {
+                    continue;
+                };
+                if group.is_empty() {
+                    let w = &self.wins[&wid];
+                    w.window
+                        .set_outer_position(LogicalPosition::new(saved.x, saved.y));
+                    let _ = w
+                        .window
+                        .request_inner_size(LogicalSize::new(saved.width, saved.height));
+                }
+                group.push(wid);
+                any = true;
+                if let Err(e) = self.fill_layout(wid, &tree, tab.focused) {
+                    eprintln!("silk: restoring splits: {e}");
+                }
+                if let Some(w) = self.wins.get_mut(&wid) {
+                    w.title_override = tab.title;
+                    w.update_title();
+                }
+            }
+            if let Some(id) = group.get(saved.selected).or(group.first()) {
+                self.focus_window(*id);
+            }
+        }
+        any
+    }
+
+    /// Gives a freshly opened window (one pane) the saved split `tree`:
+    /// the first leaf is the existing pane, the rest get new shells.
+    fn fill_layout(
+        &mut self,
+        wid: WindowId,
+        tree: &Tree<PathBuf>,
+        focused: usize,
+    ) -> Result<(), String> {
+        let leaves = tree.leaves();
+        if leaves.len() < 2 {
+            return Ok(());
+        }
+        let (first, cols, rows) = {
+            let w = &self.wins[&wid];
+            (
+                w.focused,
+                w.panes[&w.focused].term.cols(),
+                w.panes[&w.focused].term.rows(),
+            )
+        };
+        let mut ids = vec![first];
+        let mut panes = Vec::new();
+        for cwd in &leaves[1..] {
+            let (id, pane) = self.spawn_pane(cols, rows, (*cwd).clone())?;
+            ids.push(id);
+            panes.push((id, pane));
+        }
+        let mut next = ids.iter().copied();
+        let shaped = tree.clone().map(&mut |_| next.next().unwrap_or(first));
+        let w = self.wins.get_mut(&wid).ok_or("window is gone")?;
+        w.panes.extend(panes);
+        w.layout = Layout::from_tree(&shaped);
+        w.focused = ids.get(focused).copied().unwrap_or(first);
+        w.relayout();
+        w.window.request_redraw();
+        Ok(())
+    }
+
     /// Selects tab `index` (0-based, clamped) of the active window's group.
     fn goto_tab(&self, index: TabTarget) -> bool {
         let Some(active) = self.active else {
@@ -1603,6 +1768,15 @@ impl App {
                 return true;
             }
             Action::CloseAllWindows | Action::Quit => {
+                if matches!(action, Action::Quit)
+                    && session::enabled(&self.user.config.window_save_state)
+                {
+                    if let Err(e) = session::save(&self.session()) {
+                        eprintln!("silk: saving windows: {e}");
+                    }
+                } else {
+                    session::forget();
+                }
                 self.wins.clear();
                 event_loop.exit();
                 return true;
@@ -2646,8 +2820,17 @@ impl ApplicationHandler<UserEvent> for App {
         if !self.wins.is_empty() {
             return;
         }
+        let restored = session::enabled(&self.user.config.window_save_state)
+            .then(session::take)
+            .flatten()
+            .is_some_and(|s| self.restore_session(event_loop, s));
         let cwd = self.user.config.start_dir();
-        match self.open_window(event_loop, cwd, None, None) {
+        let opened = if restored {
+            Ok(())
+        } else {
+            self.open_window(event_loop, cwd, None, None).map(|_| ())
+        };
+        match opened {
             Ok(_) => {
                 self.theme_name = self.user.config.theme.clone();
                 self.install_menu_bar();

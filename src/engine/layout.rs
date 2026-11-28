@@ -188,6 +188,99 @@ impl Layout {
     }
 }
 
+/// The split tree with any value at the leaves: used to save a layout
+/// (leaves = working folders) and rebuild it with new panes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tree<T> {
+    Leaf(T),
+    Split {
+        /// Side by side (`a` left); otherwise stacked (`a` on top).
+        horizontal: bool,
+        ratio: f32,
+        a: Box<Tree<T>>,
+        b: Box<Tree<T>>,
+    },
+}
+
+impl<T> Tree<T> {
+    pub fn map<U>(self, f: &mut impl FnMut(T) -> U) -> Tree<U> {
+        match self {
+            Tree::Leaf(v) => Tree::Leaf(f(v)),
+            Tree::Split {
+                horizontal,
+                ratio,
+                a,
+                b,
+            } => {
+                let a = Box::new(a.map(f));
+                let b = Box::new(b.map(f));
+                Tree::Split {
+                    horizontal,
+                    ratio,
+                    a,
+                    b,
+                }
+            }
+        }
+    }
+
+    /// Leaves in reading order (the same order as `Layout::panes`).
+    pub fn leaves(&self) -> Vec<&T> {
+        match self {
+            Tree::Leaf(v) => vec![v],
+            Tree::Split { a, b, .. } => {
+                let mut out = a.leaves();
+                out.extend(b.leaves());
+                out
+            }
+        }
+    }
+}
+
+impl Layout {
+    pub fn tree(&self) -> Tree<PaneId> {
+        fn walk(n: &Node) -> Tree<PaneId> {
+            match n {
+                Node::Leaf(id) => Tree::Leaf(*id),
+                Node::Split { axis, ratio, a, b } => Tree::Split {
+                    horizontal: *axis == Axis::Horizontal,
+                    ratio: *ratio,
+                    a: Box::new(walk(a)),
+                    b: Box::new(walk(b)),
+                },
+            }
+        }
+        walk(&self.root)
+    }
+
+    pub fn from_tree(tree: &Tree<PaneId>) -> Layout {
+        fn walk(t: &Tree<PaneId>) -> Node {
+            match t {
+                Tree::Leaf(id) => Node::Leaf(*id),
+                Tree::Split {
+                    horizontal,
+                    ratio,
+                    a,
+                    b,
+                } => Node::Split {
+                    axis: if *horizontal {
+                        Axis::Horizontal
+                    } else {
+                        Axis::Vertical
+                    },
+                    ratio: ratio.clamp(0.05, 0.95),
+                    a: Box::new(walk(a)),
+                    b: Box::new(walk(b)),
+                },
+            }
+        }
+        Layout {
+            root: walk(tree),
+            divider: 2,
+        }
+    }
+}
+
 fn collect(node: &Node, out: &mut Vec<PaneId>) {
     match node {
         Node::Leaf(id) => out.push(*id),
@@ -356,6 +449,18 @@ fn equalize_node(node: &mut Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_round_trip() {
+        let mut l = Layout::new(1);
+        l.split(1, 2, Direction::Right);
+        l.split(2, 3, Direction::Up);
+        let t = l.tree();
+        assert_eq!(t.leaves(), vec![&1, &3, &2]);
+        let back = Layout::from_tree(&t.clone().map(&mut |id| id + 10));
+        assert_eq!(back.panes(), vec![11, 13, 12]);
+        assert_eq!(back.tree(), t.map(&mut |id| id + 10));
+    }
 
     const AREA: Rect = Rect {
         x: 0,
