@@ -28,11 +28,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState};
-use winit::platform::macos::{EventLoopBuilderExtMacOS, WindowAttributesExtMacOS, WindowExtMacOS};
+use winit::platform::macos::{EventLoopBuilderExtMacOS, WindowAttributesExtMacOS};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId, WindowLevel};
 
@@ -475,6 +475,7 @@ impl App {
         event_loop: &ActiveEventLoop,
         cwd: PathBuf,
         tab_of: Option<WindowId>,
+        quick: Option<(LogicalPosition<f64>, LogicalSize<f64>)>,
     ) -> Result<WindowId, String> {
         let cfg = self.user.config.clone();
 
@@ -485,11 +486,20 @@ impl App {
             (cfg.columns as usize * probe.cell_w + pad) as f64,
             (cfg.rows as usize * probe.cell_h + pad) as f64,
         );
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("Silk")
             .with_inner_size(logical)
             .with_min_inner_size(LogicalSize::new(200.0, 100.0))
             .with_tabbing_identifier("silk");
+        if let Some((pos, size)) = quick {
+            // Quick terminal: borderless, on top, across the top of a screen.
+            attrs = attrs
+                .with_inner_size(size)
+                .with_position(pos)
+                .with_decorations(false)
+                .with_window_level(WindowLevel::AlwaysOnTop)
+                .with_tabbing_identifier("silk-quick");
+        }
         let window = Rc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
 
         let renderer = Renderer::new(
@@ -501,10 +511,12 @@ impl App {
         // The scale-1 estimate rounds cells differently than Retina does;
         // now that the real cell size is known, ask for an exact fit.
         let pad = renderer.padding_px() * 2;
-        let _ = window.request_inner_size(PhysicalSize::new(
-            (cfg.columns as usize * renderer.cell_w + pad) as u32,
-            (cfg.rows as usize * renderer.cell_h + pad) as u32,
-        ));
+        if quick.is_none() {
+            let _ = window.request_inner_size(PhysicalSize::new(
+                (cfg.columns as usize * renderer.cell_w + pad) as u32,
+                (cfg.rows as usize * renderer.cell_h + pad) as u32,
+            ));
+        }
         let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
         let surface =
             softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
@@ -578,7 +590,7 @@ impl App {
         };
         let cwd = self.inherited_cwd(inherit);
         let host = if as_tab { self.active } else { None };
-        match self.open_window(event_loop, cwd, host) {
+        match self.open_window(event_loop, cwd, host, None) {
             Ok(_) => true,
             Err(e) => {
                 eprintln!("silk: new window: {e}");
@@ -647,28 +659,26 @@ impl App {
             }
             return true;
         }
+        // On the screen the user works on (the key window's), else the main one.
+        let monitor = self
+            .key_win
+            .and_then(|id| self.wins.get(&id))
+            .and_then(|w| w.window.current_monitor())
+            .or_else(|| event_loop.primary_monitor());
+        let Some(m) = monitor else { return false };
+        let scale = m.scale_factor();
+        let pos: LogicalPosition<f64> = m.position().to_logical(scale);
+        let full: LogicalSize<f64> = m.size().to_logical(scale);
+        let fraction = self.user.config.quick_terminal_height.clamp(0.1, 1.0) as f64;
+        let size = LogicalSize::new(full.width, full.height * fraction);
         let cwd = self.user.config.start_dir();
-        let Ok(id) = self.open_window(event_loop, cwd, None) else {
+        let Ok(id) = self.open_window(event_loop, cwd, None, Some((pos, size))) else {
             return false;
         };
         self.quick = Some(id);
-        let fraction = self.user.config.quick_terminal_height.clamp(0.1, 1.0) as f64;
-        let w = &self.wins[&id];
-        let window = &w.window;
-        window.set_tabbing_identifier("silk-quick");
-        window.set_decorations(false);
-        window.set_window_level(WindowLevel::AlwaysOnTop);
-        if let Some(m) = window
-            .current_monitor()
-            .or_else(|| event_loop.primary_monitor())
-        {
-            let (pos, size) = (m.position(), m.size());
-            // Below the menu bar: macOS keeps windows out of it anyway.
-            window.set_outer_position(pos);
-            let _ = window.request_inner_size(PhysicalSize::new(
-                size.width,
-                (size.height as f64 * fraction) as u32,
-            ));
+        if let Some(w) = self.wins.get_mut(&id) {
+            w.has_focus = false; // set for real by WindowEvent::Focused
+            w.window.focus_window();
         }
         macos::activate_app();
         true
@@ -2163,7 +2173,8 @@ impl App {
         };
         let Some(w) = win!(self) else { return };
         if let Some(p) = w.panes.get_mut(&id) {
-            p.term.selection = Some(Selection { anchor, head });
+            // A click (or jitter inside one cell) selects nothing.
+            p.term.selection = (head != anchor).then_some(Selection { anchor, head });
         }
         w.window.request_redraw();
     }
@@ -2372,7 +2383,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let cwd = self.user.config.start_dir();
-        match self.open_window(event_loop, cwd, None) {
+        match self.open_window(event_loop, cwd, None, None) {
             Ok(_) => {
                 self.theme_name = self.user.config.theme.clone();
                 self.install_menu_bar();
@@ -2438,8 +2449,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if focused {
                     self.key_win = Some(id);
                 } else if self.quick == Some(id) {
-                    // Like Ghostty's quick-terminal-autohide.
-                    if let Some(w) = self.wins.get(&id) {
+                    // Like Ghostty's quick-terminal-autohide. Only after it
+                    // really had focus: a new window may report a focus loss
+                    // before it is ever shown.
+                    if let Some(w) = self.wins.get(&id)
+                        && w.has_focus
+                    {
                         w.window.set_visible(false);
                     }
                     self.drag = None;
