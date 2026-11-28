@@ -41,6 +41,20 @@ pub struct Binding {
 #[derive(Clone, Debug, Default)]
 pub struct Keybinds {
     map: HashMap<Trigger, Binding>,
+    /// Key sequences (`ctrl+a>n=...`), two keys or more.
+    sequences: HashMap<Vec<Trigger>, Binding>,
+    /// `global:` bindings: work even when Silk is in the background.
+    globals: Vec<Trigger>,
+}
+
+/// Result of looking up the keys typed so far.
+#[derive(Debug, PartialEq)]
+pub enum SeqMatch<'a> {
+    /// A full binding.
+    Done(&'a Binding),
+    /// The start of a longer sequence: wait for the next key.
+    Prefix,
+    None,
 }
 
 /// Ghostty's macOS defaults (from `ghostty +list-keybinds --default`).
@@ -166,11 +180,14 @@ impl Keybinds {
     fn apply_one(&mut self, value: &str) -> Result<(), String> {
         if value == "clear" {
             self.map.clear();
+            self.sequences.clear();
+            self.globals.clear();
             return Ok(());
         }
         let mut value = value;
         let mut performable = false;
         let mut unconsumed = false;
+        let mut global = false;
         loop {
             if let Some(rest) = value.strip_prefix("performable:") {
                 performable = true;
@@ -178,33 +195,81 @@ impl Keybinds {
             } else if let Some(rest) = value.strip_prefix("unconsumed:") {
                 unconsumed = true;
                 value = rest;
-            } else if value.starts_with("global:") || value.starts_with("all:") {
-                return Err(format!("`{value}`: global:/all: are not supported yet"));
+            } else if let Some(rest) = value.strip_prefix("global:") {
+                global = true;
+                value = rest;
+            } else if let Some(rest) = value.strip_prefix("all:") {
+                // Silk has one app per user: `all:` is the same as plain.
+                value = rest;
             } else {
                 break;
             }
         }
-        let (trigger, action) = split_binding(value)?;
+        let (mut keys, action) = split_binding(value)?;
         let text = action.trim().to_string();
         let action = Action::parse(action)?;
+        if global && keys.len() > 1 {
+            return Err(format!("`{value}`: global: can't be a key sequence"));
+        }
         if action == Action::Unbind {
-            self.map.remove(&trigger);
+            if keys.len() == 1 {
+                let t = keys.remove(0);
+                self.globals.retain(|g| *g != t);
+                self.map.remove(&t);
+            } else {
+                self.sequences.remove(&keys);
+            }
+            return Ok(());
+        }
+        let binding = Binding {
+            action,
+            performable,
+            unconsumed,
+            text,
+        };
+        if keys.len() == 1 {
+            let t = keys.remove(0);
+            self.globals.retain(|g| *g != t);
+            if global {
+                self.globals.push(t.clone());
+            }
+            self.map.insert(t, binding);
         } else {
-            self.map.insert(
-                trigger,
-                Binding {
-                    action,
-                    performable,
-                    unconsumed,
-                    text,
-                },
-            );
+            self.sequences.insert(keys, binding);
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn lookup(&self, trigger: &Trigger) -> Option<&Binding> {
         self.map.get(trigger)
+    }
+
+    /// Looks up the keys typed so far (`typed` has at least one key). A
+    /// sequence prefix wins over a single-key binding of the same key.
+    pub fn lookup_seq(&self, typed: &[Trigger]) -> SeqMatch<'_> {
+        if let Some(b) = self.sequences.get(typed) {
+            return SeqMatch::Done(b);
+        }
+        let is_prefix = self
+            .sequences
+            .keys()
+            .any(|k| k.len() > typed.len() && k.starts_with(typed));
+        if is_prefix {
+            return SeqMatch::Prefix;
+        }
+        match typed {
+            [one] => self.map.get(one).map_or(SeqMatch::None, SeqMatch::Done),
+            _ => SeqMatch::None,
+        }
+    }
+
+    /// `global:` triggers with their bindings.
+    pub fn globals(&self) -> Vec<(Trigger, Binding)> {
+        self.globals
+            .iter()
+            .filter_map(|t| Some((t.clone(), self.map.get(t)?.clone())))
+            .collect()
     }
 
     /// Keys bound to `action`, fewest modifiers first (stable order), for
@@ -225,7 +290,18 @@ impl Keybinds {
         let mut out: Vec<(String, String)> = self
             .map
             .iter()
-            .map(|(t, b)| (t.to_string(), b.text.clone()))
+            .map(|(t, b)| {
+                let g = if self.globals.contains(t) {
+                    "global:"
+                } else {
+                    ""
+                };
+                (format!("{g}{t}"), b.text.clone())
+            })
+            .chain(self.sequences.iter().map(|(keys, b)| {
+                let names: Vec<String> = keys.iter().map(Trigger::to_string).collect();
+                (names.join(">"), b.text.clone())
+            }))
             .collect();
         out.sort();
         out
@@ -251,26 +327,34 @@ impl std::fmt::Display for Trigger {
     }
 }
 
-/// Splits `trigger=action`. The key itself may be `=` or `+`
-/// (`super+==...`, `super++=...`), so split at the first `=` that leaves
-/// a valid trigger on the left.
-fn split_binding(s: &str) -> Result<(Trigger, &str), String> {
-    // `a>b` is a key sequence (a trailing `>` would just be the `>` key).
-    if let Some(eq) = s.find('=')
-        && s[..eq.saturating_sub(1)].contains('>')
-    {
-        return Err(format!("`{s}`: key sequences are not supported yet"));
-    }
+/// Splits `keys=action`, where keys is one trigger or a sequence
+/// `a>b>c`. The key itself may be `=` or `+` (`super+==...`,
+/// `super++=...`), so split at the first `=` that leaves valid keys.
+fn split_binding(s: &str) -> Result<(Vec<Trigger>, &str), String> {
     let mut first_err = None;
     for (i, _) in s.match_indices('=') {
-        match parse_trigger(&s[..i]) {
-            Ok(trigger) => return Ok((trigger, &s[i + 1..])),
+        match parse_keys(&s[..i]) {
+            Ok(keys) => return Ok((keys, &s[i + 1..])),
             Err(e) => {
                 first_err.get_or_insert(e);
             }
         }
     }
     Err(first_err.unwrap_or_else(|| format!("missing `=` in `{s}`")))
+}
+
+/// `a>b>c` → three triggers. A `>` that ends a trigger with nothing
+/// after it is the `>` key itself (`shift+>`).
+fn parse_keys(s: &str) -> Result<Vec<Trigger>, String> {
+    let mut parts: Vec<String> = Vec::new();
+    for piece in s.split('>') {
+        match parts.last_mut() {
+            // An empty piece means the previous trigger ended in `>`.
+            Some(last) if piece.is_empty() && !last.ends_with('>') => last.push('>'),
+            _ => parts.push(piece.to_string()),
+        }
+    }
+    parts.iter().map(|p| parse_trigger(p)).collect()
 }
 
 fn parse_trigger(s: &str) -> Result<Trigger, String> {
@@ -429,5 +513,75 @@ mod tests {
                 .is_empty()
         );
         assert!(kb.lookup(&t(mods::CTRL, 'c')).unwrap().performable);
+    }
+
+    #[test]
+    fn key_sequences() {
+        let mut kb = Keybinds::default();
+        assert!(
+            kb.apply("keybind = ctrl+a>n=new_tab\nkeybind = ctrl+a>ctrl+a>c=clear_screen")
+                .is_empty()
+        );
+        let ctrl_a = Trigger {
+            mods: mods::CTRL,
+            key: KeyName::Char('a'),
+        };
+        let n = Trigger {
+            mods: 0,
+            key: KeyName::Char('n'),
+        };
+        let c = Trigger {
+            mods: 0,
+            key: KeyName::Char('c'),
+        };
+        assert_eq!(
+            kb.lookup_seq(std::slice::from_ref(&ctrl_a)),
+            SeqMatch::Prefix
+        );
+        assert!(matches!(
+            kb.lookup_seq(&[ctrl_a.clone(), n.clone()]),
+            SeqMatch::Done(b) if b.action == Action::NewTab
+        ));
+        assert_eq!(
+            kb.lookup_seq(&[ctrl_a.clone(), ctrl_a.clone()]),
+            SeqMatch::Prefix
+        );
+        assert!(matches!(
+            kb.lookup_seq(&[ctrl_a.clone(), ctrl_a.clone(), c]),
+            SeqMatch::Done(_)
+        ));
+        assert_eq!(
+            kb.lookup_seq(&[ctrl_a.clone(), ctrl_a.clone(), n.clone()]),
+            SeqMatch::None
+        );
+        assert!(kb.apply("keybind = ctrl+a>n=unbind").is_empty());
+        assert_eq!(kb.lookup_seq(&[ctrl_a, n]), SeqMatch::None);
+    }
+
+    #[test]
+    fn greater_than_key_is_not_a_sequence() {
+        let mut kb = Keybinds::default();
+        assert!(kb.apply("keybind = shift+>=new_tab").is_empty());
+        let t = Trigger {
+            mods: mods::SHIFT,
+            key: KeyName::Char('>'),
+        };
+        assert!(kb.lookup(&t).is_some());
+    }
+
+    #[test]
+    fn global_bindings() {
+        let mut kb = Keybinds::default();
+        assert!(
+            kb.apply("keybind = global:super+grave=toggle_quick_terminal")
+                .is_empty()
+        );
+        let g = kb.globals();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].1.action, Action::ToggleQuickTerminal);
+        // Also a normal binding while Silk is focused.
+        assert!(kb.lookup(&g[0].0).is_some());
+        assert!(!kb.apply("keybind = global:a>b=new_tab").is_empty());
+        assert!(kb.apply("keybind = all:super+t=new_tab").is_empty());
     }
 }

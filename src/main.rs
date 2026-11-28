@@ -5,6 +5,7 @@ mod config;
 mod engine;
 mod macos;
 mod menu;
+mod palette;
 
 /// The window events and actions currently apply to.
 macro_rules! win {
@@ -31,7 +32,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState};
-use winit::platform::macos::{EventLoopBuilderExtMacOS, WindowAttributesExtMacOS};
+use winit::platform::macos::{EventLoopBuilderExtMacOS, WindowAttributesExtMacOS, WindowExtMacOS};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId, WindowLevel};
 
@@ -51,6 +52,8 @@ use engine::shell::{self, ShellOptions};
 /// many times a second; resizing the shell each time makes it redraw its
 /// prompt for a width that is already gone, which leaves copies behind.
 const RESIZE_SETTLE: Duration = Duration::from_millis(60);
+/// Half a cursor blink period.
+const BLINK: Duration = Duration::from_millis(600);
 /// Max time between clicks of a double/triple click.
 const MULTI_CLICK: Duration = Duration::from_millis(400);
 
@@ -62,6 +65,8 @@ enum UserEvent {
     /// "Change … Title" finished for this pane (or its window, if the
     /// flag is set). None = back to the automatic title.
     SetTitle(PaneId, bool, Option<String>),
+    /// A `global:` hotkey was pressed (index into `App.global_actions`).
+    GlobalKey(u32),
 }
 
 /// One shell: terminal state + parser + process.
@@ -158,6 +163,29 @@ impl Search {
     }
 }
 
+enum KeyOutcome {
+    /// Part of a key sequence: wait for more.
+    Pending,
+    Binding(engine::keybind::Binding),
+    Nothing,
+}
+
+fn is_modifier_key(key: &Key) -> bool {
+    use winit::keyboard::NamedKey;
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::CapsLock
+                | NamedKey::Fn
+        )
+    )
+}
+
 /// Tells the app in `p` whether it has focus (mode 1004).
 fn send_focus(p: &mut Pane, on: bool) {
     if p.term.focus_events {
@@ -194,6 +222,12 @@ struct Win {
     on_top: bool,
     /// Tab/window title set by the user; wins over the pane's title.
     title_override: Option<String>,
+    /// Closed by the user but kept (hidden) for Undo until then.
+    closed_until: Option<Instant>,
+    /// A tab of the same group, to rejoin on Undo.
+    tab_host: Option<WindowId>,
+    /// Open command palette.
+    palette: Option<palette::Palette>,
 }
 
 impl Win {
@@ -282,6 +316,21 @@ impl Win {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Undoable {
+    Window(WindowId),
+    Pane(PaneId),
+}
+
+/// A pane closed by the user, still running, waiting for Undo.
+struct Stashed {
+    pane: Pane,
+    win: WindowId,
+    /// The window's layout just before the close.
+    layout: Layout,
+    until: Instant,
+}
+
 #[derive(Clone, Copy)]
 struct Click {
     at: Instant,
@@ -307,10 +356,29 @@ struct App {
     /// Sub-line remainder of trackpad scrolling, in pixels.
     scroll_pixels: f64,
     resize_deadline: Option<Instant>,
+    /// Blinking cursor is in its hidden phase; next toggle time.
+    blink_off: bool,
+    blink_at: Instant,
     menu_bar: Option<menu::MenuBar>,
     /// Commands of the right-click menu that is (or was last) open.
     context_commands: HashMap<muda::MenuId, menu::Command>,
     secure_input: bool,
+    /// Closed things Undo can bring back (most recent last), and what
+    /// Undo brought back (for Redo).
+    undo: Vec<Undoable>,
+    redo: Vec<Undoable>,
+    /// Panes closed by the user, kept alive for Undo.
+    stash: HashMap<PaneId, Stashed>,
+    /// The quick terminal's window, once created.
+    quick: Option<WindowId>,
+    /// Actions of the registered `global:` hotkeys.
+    global_actions: Vec<Action>,
+    /// Keys of a key sequence typed so far (`ctrl+a>n`).
+    pending_keys: Vec<engine::keybind::Trigger>,
+    /// Command palette entries (built once).
+    palette_entries: Vec<(&'static str, Action)>,
+    /// Last text selected with the mouse (paste_from_selection).
+    selection_clip: Option<String>,
     /// Link under the mouse while Cmd is held: pane, where, URL.
     hover_link: Option<(PaneId, Span, String)>,
     /// Button an app is receiving mouse reports for (press → release).
@@ -336,10 +404,20 @@ impl App {
             last_click: None,
             scroll_pixels: 0.0,
             resize_deadline: None,
+            blink_off: false,
+            blink_at: Instant::now(),
             menu_bar: None,
             context_commands: HashMap::new(),
             secure_input: false,
             hover_link: None,
+            selection_clip: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            stash: HashMap::new(),
+            quick: None,
+            global_actions: Vec::new(),
+            pending_keys: Vec::new(),
+            palette_entries: palette::entries(),
             mouse_held: None,
             last_motion: None,
             theme_name: String::new(),
@@ -454,6 +532,9 @@ impl App {
             ns_id: 0,
             on_top: false,
             title_override: None,
+            closed_until: None,
+            tab_host: None,
+            palette: None,
         };
         win.ns_id = macos::ns_id(&win.window);
         if let Some(host) = tab_of.and_then(|h| self.wins.get(&h)) {
@@ -507,9 +588,245 @@ impl App {
     }
 
     /// Closes a window and its shells; quits after the last one.
+    /// Windows the user can see (not closed-but-kept-for-undo).
+    fn open_windows(&self) -> impl Iterator<Item = (&WindowId, &Win)> {
+        self.wins.iter().filter(|(_, w)| w.closed_until.is_none())
+    }
+
+    /// How long closed things stay restorable; None = undo is off.
+    fn undo_deadline(&self) -> Option<Instant> {
+        let secs = self.user.config.undo_timeout;
+        (secs > 0.0).then(|| Instant::now() + Duration::from_secs_f32(secs))
+    }
+
+    /// Closes a window by the user's request: it is hidden and kept for
+    /// `undo_timeout` (its shells keep running), then dropped. The last
+    /// open window really closes (and Silk quits).
+    fn close_window_undoable(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        let others = self.open_windows().filter(|(w, _)| **w != id).count();
+        let Some(until) = self.undo_deadline().filter(|_| others > 0) else {
+            self.close_window(event_loop, id);
+            return;
+        };
+        let host = self.tabs_of(id).into_iter().find(|t| *t != id);
+        let Some(w) = self.wins.get_mut(&id) else {
+            return;
+        };
+        w.closed_until = Some(until);
+        w.tab_host = host;
+        w.window.set_visible(false);
+        self.undo.push(Undoable::Window(id));
+        self.redo.clear();
+        self.forget_window(id);
+    }
+
+    /// Drops `id` from the focus bookkeeping.
+    fn forget_window(&mut self, id: WindowId) {
+        if self.drag.is_some() && self.active == Some(id) {
+            self.drag = None;
+        }
+        if self.active == Some(id) {
+            self.active = None;
+        }
+        if self.key_win == Some(id) {
+            self.key_win = None;
+        }
+    }
+
+    /// Shows, focuses or hides the dropdown quick terminal.
+    fn toggle_quick(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if let Some(id) = self.quick.filter(|id| self.wins.contains_key(id)) {
+            let w = &self.wins[&id];
+            let shown = w.window.is_visible().unwrap_or(false);
+            if shown && w.has_focus {
+                w.window.set_visible(false);
+            } else {
+                w.window.set_visible(true);
+                w.window.focus_window();
+                macos::activate_app();
+            }
+            return true;
+        }
+        let cwd = self.user.config.start_dir();
+        let Ok(id) = self.open_window(event_loop, cwd, None) else {
+            return false;
+        };
+        self.quick = Some(id);
+        let fraction = self.user.config.quick_terminal_height.clamp(0.1, 1.0) as f64;
+        let w = &self.wins[&id];
+        let window = &w.window;
+        window.set_tabbing_identifier("silk-quick");
+        window.set_decorations(false);
+        window.set_window_level(WindowLevel::AlwaysOnTop);
+        if let Some(m) = window
+            .current_monitor()
+            .or_else(|| event_loop.primary_monitor())
+        {
+            let (pos, size) = (m.position(), m.size());
+            // Below the menu bar: macOS keeps windows out of it anyway.
+            window.set_outer_position(pos);
+            let _ = window.request_inner_size(PhysicalSize::new(
+                size.width,
+                (size.height as f64 * fraction) as u32,
+            ));
+        }
+        macos::activate_app();
+        true
+    }
+
+    /// Keys while the command palette is open. Returns true if used.
+    fn palette_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
+        use winit::keyboard::NamedKey;
+        if self.modifiers.super_key() {
+            return false; // Cmd shortcuts still work (and Cmd+Shift+P closes it).
+        }
+        let entries = &self.palette_entries;
+        let Some(w) = win!(self) else { return false };
+        let Some(pal) = &mut w.palette else {
+            return false;
+        };
+        let hits = palette::filter(entries, &pal.query);
+        let mut run = None;
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => w.palette = None,
+            Key::Named(NamedKey::ArrowDown) => {
+                pal.selected = (pal.selected + 1).min(hits.len().saturating_sub(1));
+            }
+            Key::Named(NamedKey::ArrowUp) => pal.selected = pal.selected.saturating_sub(1),
+            Key::Named(NamedKey::Enter) => {
+                run = hits.get(pal.selected).map(|&i| entries[i].1.clone());
+                w.palette = None;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                pal.query.pop();
+                pal.selected = 0;
+            }
+            _ => {
+                if let Some(t) = event
+                    .text
+                    .as_deref()
+                    .filter(|t| !t.chars().any(char::is_control))
+                {
+                    pal.query.push_str(t);
+                    pal.selected = 0;
+                }
+            }
+        }
+        w.window.request_redraw();
+        if let Some(action) = run {
+            self.perform(event_loop, &action);
+        }
+        true
+    }
+
+    /// Undo: brings back the last thing closed that still exists.
+    fn undo_close(&mut self) -> bool {
+        while let Some(item) = self.undo.pop() {
+            let restored = match item {
+                Undoable::Window(id) => self.restore_window(id),
+                Undoable::Pane(id) => self.restore_pane(id),
+            };
+            if restored {
+                self.redo.push(item);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn redo_close(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(item) = self.redo.pop() else {
+            return false;
+        };
+        let redo = std::mem::take(&mut self.redo);
+        match item {
+            Undoable::Window(id) => self.close_window_undoable(event_loop, id),
+            Undoable::Pane(id) => self.close_pane(event_loop, id, true),
+        }
+        self.redo = redo;
+        true
+    }
+
+    fn restore_window(&mut self, id: WindowId) -> bool {
+        let Some(w) = self.wins.get_mut(&id) else {
+            return false;
+        };
+        if w.closed_until.take().is_none() {
+            return false;
+        }
+        let host = w.tab_host.take();
+        w.window.set_visible(true);
+        match host
+            .and_then(|h| self.wins.get(&h))
+            .filter(|h| h.closed_until.is_none())
+        {
+            Some(h) => macos::add_tab(&h.window, &self.wins[&id].window),
+            None => self.wins[&id].window.focus_window(),
+        }
+        self.active = Some(id);
+        true
+    }
+
+    fn restore_pane(&mut self, id: PaneId) -> bool {
+        let Some(st) = self.stash.remove(&id) else {
+            return false;
+        };
+        let Some(w) = self
+            .wins
+            .get_mut(&st.win)
+            .filter(|w| w.closed_until.is_none())
+        else {
+            // Its window is gone: the shell goes with it.
+            return false;
+        };
+        // Same panes as before the close (minus this one)? Then the old
+        // layout comes back exactly, ratios included.
+        let mut before = st.layout.panes();
+        before.retain(|p| *p != id);
+        let mut now = w.layout.panes();
+        before.sort_unstable();
+        now.sort_unstable();
+        if before == now {
+            let divider = w.layout.divider;
+            w.layout = st.layout;
+            w.layout.divider = divider;
+        } else {
+            w.layout
+                .split(w.focused, id, engine::layout::Direction::Right);
+        }
+        w.panes.insert(id, st.pane);
+        w.zoomed = false;
+        w.set_focus(id);
+        w.relayout();
+        w.window.focus_window();
+        self.active = Some(st.win);
+        true
+    }
+
+    /// Drops closed windows and panes whose undo time ran out. Returns the
+    /// next expiry, for the event loop's wake-up.
+    fn expire_undo(&mut self, now: Instant) -> Option<Instant> {
+        let dead: Vec<WindowId> = self
+            .wins
+            .iter()
+            .filter(|(_, w)| w.closed_until.is_some_and(|t| t <= now))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dead {
+            self.wins.remove(&id);
+        }
+        self.stash.retain(|_, st| st.until > now);
+        let windows = self.wins.values().filter_map(|w| w.closed_until);
+        let panes = self.stash.values().map(|st| st.until);
+        windows.chain(panes).min()
+    }
+
     fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         if self.wins.remove(&id).is_none() {
             return;
+        }
+        if self.quick == Some(id) {
+            self.quick = None;
         }
         if self.drag.is_some() && self.active == Some(id) {
             self.drag = None;
@@ -520,7 +837,7 @@ impl App {
         if self.key_win == Some(id) {
             self.key_win = None;
         }
-        if self.wins.is_empty() {
+        if self.open_windows().next().is_none() {
             event_loop.exit();
         }
     }
@@ -533,8 +850,7 @@ impl App {
         macos::tab_ids(&w.window)
             .into_iter()
             .filter_map(|ns| {
-                self.wins
-                    .iter()
+                self.open_windows()
                     .find(|(_, w)| w.ns_id == ns)
                     .map(|(wid, _)| *wid)
             })
@@ -652,6 +968,7 @@ impl App {
                 bold_is_bright: cfg.bold_is_bright,
                 matches: pane.search.as_ref().map_or(&[], |s| &s.matches[..]),
                 current_match: pane.search.as_ref().and_then(|s| s.current),
+                cursor_blink_off: self.blink_off,
                 link: self
                     .hover_link
                     .as_ref()
@@ -664,9 +981,44 @@ impl App {
                     .draw_overlay(&mut frame, rect, &search.label(), theme);
             }
         }
+        if let Some(pal) = &w.palette {
+            let hits = palette::filter(&self.palette_entries, &pal.query);
+            let rows: Vec<(String, String)> = hits
+                .iter()
+                .map(|&i| {
+                    let (title, action) = &self.palette_entries[i];
+                    let keys = self
+                        .user
+                        .keybinds
+                        .triggers_for(action)
+                        .first()
+                        .map(menu::trigger_label)
+                        .unwrap_or_default();
+                    (title.to_string(), keys)
+                })
+                .collect();
+            w.renderer
+                .draw_palette(&mut frame, full, &pal.query, &rows, pal.selected, theme);
+        }
         if let Err(e) = buffer.present() {
             eprintln!("silk: present: {e}");
         }
+    }
+
+    /// The focused window, if its focused pane has a blinking cursor.
+    fn blinking_window(&self) -> Option<WindowId> {
+        let id = self.key_win?;
+        let w = self.wins.get(&id)?;
+        let p = w.panes.get(&w.focused)?;
+        let blink = p.term.cursor_blink.unwrap_or(self.user.config.cursor_blink);
+        (w.has_focus && blink && p.term.cursor_on_screen().is_some()).then_some(id)
+    }
+
+    /// Shows the cursor and starts a new blink period (after typing or
+    /// output, so the cursor never vanishes while things happen).
+    fn restart_blink(&mut self) {
+        self.blink_off = false;
+        self.blink_at = Instant::now() + BLINK;
     }
 
     /// Makes the window that holds `pane` the active one.
@@ -683,6 +1035,15 @@ impl App {
     }
 
     fn on_pty_output(&mut self, id: PaneId, bytes: &[u8]) {
+        if let Some(st) = self.stash.get_mut(&id) {
+            // Closed but kept for Undo: keep its screen up to date.
+            let p = &mut st.pane;
+            p.parser.advance(&mut p.term, bytes);
+            let replies = std::mem::take(&mut p.term.responses);
+            p.pty.write(&replies);
+            p.term.requests.clear();
+            return;
+        }
         if !self.activate_pane_window(id) {
             return;
         }
@@ -699,6 +1060,7 @@ impl App {
             search.dirty = true;
         }
         let requests = std::mem::take(&mut p.term.requests);
+        let focused_output = id == w.focused && w.has_focus;
         if p.term.title_changed {
             p.term.title_changed = false;
             if id == w.focused {
@@ -707,6 +1069,9 @@ impl App {
         }
         // winit merges many redraw requests into one frame.
         w.window.request_redraw();
+        if focused_output {
+            self.restart_blink();
+        }
         for r in requests {
             self.on_term_request(id, r);
         }
@@ -751,19 +1116,45 @@ impl App {
 
     /// A shell exited (or its pane was closed): drop the pane, give its
     /// space to the neighbor, and close the window after the last one.
-    fn close_pane(&mut self, event_loop: &ActiveEventLoop, id: PaneId) {
+    /// `undoable`: closed by the user (not by the shell exiting), so it
+    /// can come back with Undo for a while.
+    fn close_pane(&mut self, event_loop: &ActiveEventLoop, id: PaneId, undoable: bool) {
+        if !undoable && self.stash.remove(&id).is_some() {
+            return;
+        }
         if !self.activate_pane_window(id) {
             return;
         }
+        let until = self.undo_deadline().filter(|_| undoable);
         let Some(w) = win!(self) else { return };
-        if w.panes.remove(&id).is_none() {
-            return;
-        }
-        if w.panes.is_empty() {
+        if w.panes.len() == 1 {
             let wid = w.window.id();
-            self.close_window(event_loop, wid);
+            if undoable {
+                self.close_window_undoable(event_loop, wid);
+            } else {
+                self.close_window(event_loop, wid);
+            }
             return;
         }
+        let layout = w.layout.clone();
+        let wid = w.window.id();
+        let Some(pane) = w.panes.remove(&id) else {
+            return;
+        };
+        if let Some(until) = until {
+            self.stash.insert(
+                id,
+                Stashed {
+                    pane,
+                    win: wid,
+                    layout,
+                    until,
+                },
+            );
+            self.undo.push(Undoable::Pane(id));
+            self.redo.clear();
+        }
+        let Some(w) = win!(self) else { return };
         if w.focused == id {
             w.focused = w.layout.next(id, -1).filter(|p| *p != id).unwrap_or(id);
         }
@@ -811,20 +1202,36 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
+        self.restart_blink();
+        if self.palette_key(event_loop, event) {
+            return;
+        }
         let mods = input::mods_bits(self.modifiers);
         let key_plain = event.key_without_modifiers();
         let physical = input::physical_char(event.physical_key);
 
         // Match the layout's key first, then the physical (US) key, so
         // Cmd+K works on a Russian layout too.
-        let binding = input::trigger_for(&key_plain, mods)
-            .and_then(|t| self.user.keybinds.lookup(&t))
-            .or_else(|| {
-                let c = physical?.to_string();
-                let t = input::trigger_for(&Key::Character(c.as_str().into()), mods)?;
-                self.user.keybinds.lookup(&t)
-            })
-            .cloned();
+        let candidates: Vec<engine::keybind::Trigger> = [
+            input::trigger_for(&key_plain, mods),
+            physical.and_then(|c| {
+                let c = c.to_string();
+                input::trigger_for(&Key::Character(c.as_str().into()), mods)
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let binding = if is_modifier_key(&event.logical_key) {
+            // Shift/Ctrl/... alone never end or break a key sequence.
+            None
+        } else {
+            match self.match_keys(&candidates) {
+                KeyOutcome::Pending => return,
+                KeyOutcome::Binding(b) => Some(b),
+                KeyOutcome::Nothing => None,
+            }
+        };
         if let Some(binding) = binding {
             let performed = self.perform(event_loop, &binding.action);
             let consumed = (performed || !binding.performable) && !binding.unconsumed;
@@ -861,6 +1268,35 @@ impl App {
             }
             w.window.request_redraw();
         }
+    }
+
+    /// Feeds a key into keybind matching (with any key sequence in
+    /// progress). A key that breaks a sequence is then tried on its own.
+    fn match_keys(&mut self, candidates: &[engine::keybind::Trigger]) -> KeyOutcome {
+        use engine::keybind::SeqMatch;
+        for _ in 0..2 {
+            for t in candidates {
+                let mut typed = self.pending_keys.clone();
+                typed.push(t.clone());
+                match self.user.keybinds.lookup_seq(&typed) {
+                    SeqMatch::Done(b) => {
+                        let b = b.clone();
+                        self.pending_keys.clear();
+                        return KeyOutcome::Binding(b);
+                    }
+                    SeqMatch::Prefix => {
+                        self.pending_keys = typed;
+                        return KeyOutcome::Pending;
+                    }
+                    SeqMatch::None => {}
+                }
+            }
+            if self.pending_keys.is_empty() {
+                break;
+            }
+            self.pending_keys.clear();
+        }
+        KeyOutcome::Nothing
     }
 
     /// Typing into the open search bar: text edits the query, Enter /
@@ -909,7 +1345,7 @@ impl App {
                 let Some(id) = win_ref!(self).map(|w| w.focused) else {
                     return false;
                 };
-                self.close_pane(event_loop, id);
+                self.close_pane(event_loop, id, true);
                 return true;
             }
             Action::ReloadConfig => {
@@ -932,7 +1368,7 @@ impl App {
                 };
                 let any = !doomed.is_empty();
                 for t in doomed {
-                    self.close_window(event_loop, t);
+                    self.close_window_undoable(event_loop, t);
                 }
                 return any;
             }
@@ -946,7 +1382,7 @@ impl App {
                     tabs.push(active);
                 }
                 for t in tabs {
-                    self.close_window(event_loop, t);
+                    self.close_window_undoable(event_loop, t);
                 }
                 return true;
             }
@@ -958,7 +1394,7 @@ impl App {
             Action::GotoWindow(delta) => {
                 // One entry per window, i.e. per tab group's selected tab.
                 let mut groups: Vec<(Vec<WindowId>, WindowId)> = Vec::new();
-                let mut ids: Vec<WindowId> = self.wins.keys().copied().collect();
+                let mut ids: Vec<WindowId> = self.open_windows().map(|(id, _)| *id).collect();
                 ids.sort_by_key(|id| self.wins[id].ns_id);
                 for id in ids {
                     if groups.iter().any(|(g, _)| g.contains(&id)) {
@@ -998,6 +1434,9 @@ impl App {
                 self.ask_title(*window);
                 return true;
             }
+            Action::Undo => return self.undo_close(),
+            Action::Redo => return self.redo_close(event_loop),
+            Action::ToggleQuickTerminal => return self.toggle_quick(event_loop),
             Action::ToggleMouseReporting => {
                 // For this session; reload_config brings back the file's value.
                 self.user.config.mouse_reporting = !self.user.config.mouse_reporting;
@@ -1034,6 +1473,16 @@ impl App {
                 }
                 None => false,
             },
+            Action::PasteFromSelection => {
+                let Some(text) = self.selection_clip.clone() else {
+                    return false;
+                };
+                let Some(p) = w.focused_pane().filter(|p| !p.read_only) else {
+                    return false;
+                };
+                paste(p, &text);
+                true
+            }
             Action::PasteFromClipboard => {
                 let Some(text) = pbpaste() else { return false };
                 let Some(p) = w.focused_pane().filter(|p| !p.read_only) else {
@@ -1296,6 +1745,14 @@ impl App {
                 w.window.request_redraw();
                 moved
             }
+            Action::ToggleCommandPalette => {
+                w.palette = match w.palette {
+                    Some(_) => None,
+                    None => Some(palette::Palette::new()),
+                };
+                w.window.request_redraw();
+                true
+            }
             Action::EndSearch => {
                 let ended = w.focused_pane().is_some_and(|p| p.search.take().is_some());
                 w.window.request_redraw();
@@ -1315,12 +1772,29 @@ impl App {
             | Action::ToggleSecureInput
             | Action::PromptTitle { .. }
             | Action::ToggleMouseReporting
-            | Action::CopyUrlToClipboard => unreachable!("handled above"),
+            | Action::CopyUrlToClipboard
+            | Action::Undo
+            | Action::Redo
+            | Action::ToggleQuickTerminal => unreachable!("handled above"),
         };
         if settle {
             self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
         }
         done
+    }
+
+    /// (Re)registers `global:` keybinds as system-wide hotkeys.
+    fn register_globals(&mut self) {
+        let globals = self.user.keybinds.globals();
+        let triggers: Vec<_> = globals.iter().map(|(t, _)| t.clone()).collect();
+        self.global_actions = globals.into_iter().map(|(_, b)| b.action).collect();
+        let proxy = self.proxy.clone();
+        let failed = macos::hotkeys::register(&triggers, move |i| {
+            let _ = proxy.send_event(UserEvent::GlobalKey(i));
+        });
+        for t in failed {
+            eprintln!("silk: global keybind `{t}` could not be registered");
+        }
     }
 
     fn install_menu_bar(&mut self) {
@@ -1447,6 +1921,7 @@ impl App {
         self.user = UserLayer::load();
         self.theme_name = self.user.config.theme.clone();
         self.install_menu_bar();
+        self.register_globals();
         let cfg = &self.user.config;
         for w in self.wins.values_mut() {
             match Renderer::new(
@@ -1624,10 +2099,12 @@ impl App {
             _ => p.term.select_line(point),
         }
         if count > 1
-            && copy_on_select
             && let Some(text) = p.term.selection_text()
         {
-            pbcopy(&text);
+            if copy_on_select {
+                pbcopy(&text);
+            }
+            self.selection_clip = Some(text);
         }
         w.window.request_redraw();
     }
@@ -1657,14 +2134,14 @@ impl App {
         let Some((id, _)) = self.drag.take() else {
             return;
         };
-        if !self.user.config.copy_on_select {
-            return;
-        }
         let text = win_ref!(self)
             .and_then(|w| w.panes.get(&id))
             .and_then(|p| p.term.selection_text());
         if let Some(text) = text {
-            pbcopy(&text);
+            if self.user.config.copy_on_select {
+                pbcopy(&text);
+            }
+            self.selection_clip = Some(text);
         }
     }
 
@@ -1899,6 +2376,7 @@ impl ApplicationHandler<UserEvent> for App {
             Ok(_) => {
                 self.theme_name = self.user.config.theme.clone();
                 self.install_menu_bar();
+                self.register_globals();
             }
             Err(e) => {
                 eprintln!("silk: {e}");
@@ -1910,11 +2388,17 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::PtyOutput(id, bytes) => self.on_pty_output(id, &bytes),
-            UserEvent::PtyExited(id) => self.close_pane(event_loop, id),
+            UserEvent::PtyExited(id) => self.close_pane(event_loop, id, false),
             UserEvent::Menu(id) => {
                 // Menu commands go to the window the user was typing in.
                 self.active = self.key_win.or(self.active);
                 self.on_menu(event_loop, &id);
+            }
+            UserEvent::GlobalKey(i) => {
+                self.active = self.key_win.or(self.active);
+                if let Some(action) = self.global_actions.get(i as usize).cloned() {
+                    self.perform(event_loop, &action);
+                }
             }
             UserEvent::SetTitle(id, window, title) => {
                 if self.activate_pane_window(id)
@@ -1937,7 +2421,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.active = Some(id);
         match event {
-            WindowEvent::CloseRequested => self.close_window(event_loop, id),
+            WindowEvent::CloseRequested => self.close_window_undoable(event_loop, id),
             WindowEvent::Resized(_) => {
                 self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
                 if let Some(w) = win_ref!(self) {
@@ -1953,6 +2437,12 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(focused) => {
                 if focused {
                     self.key_win = Some(id);
+                } else if self.quick == Some(id) {
+                    // Like Ghostty's quick-terminal-autohide.
+                    if let Some(w) = self.wins.get(&id) {
+                        w.window.set_visible(false);
+                    }
+                    self.drag = None;
                 } else {
                     // The button release may go to another app.
                     self.drag = None;
@@ -2010,17 +2500,39 @@ impl ApplicationHandler<UserEvent> for App {
         ) {
             bar.set_read_only(w.panes.get(&w.focused).is_some_and(|p| p.read_only));
         }
-        match self.resize_deadline {
-            Some(deadline) if Instant::now() >= deadline => {
-                self.resize_deadline = None;
-                for w in self.wins.values_mut() {
-                    w.relayout();
-                }
-                event_loop.set_control_flow(ControlFlow::Wait);
+        let now = Instant::now();
+        if self.resize_deadline.is_some_and(|d| now >= d) {
+            self.resize_deadline = None;
+            for w in self.wins.values_mut() {
+                w.relayout();
             }
-            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
+        // Cursor blink: only the key window's focused pane blinks.
+        let blinking = self.blinking_window();
+        if let Some(id) = blinking {
+            if now >= self.blink_at {
+                self.blink_off = !self.blink_off;
+                self.blink_at = now + BLINK;
+                if let Some(w) = self.wins.get(&id) {
+                    w.window.request_redraw();
+                }
+            }
+        } else if self.blink_off {
+            self.blink_off = false;
+        }
+        let expiry = self.expire_undo(now);
+        let wake = [
+            self.resize_deadline,
+            blinking.map(|_| self.blink_at),
+            expiry,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        event_loop.set_control_flow(match wake {
+            Some(t) => ControlFlow::WaitUntil(t),
+            None => ControlFlow::Wait,
+        });
     }
 }
 

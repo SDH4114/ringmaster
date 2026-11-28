@@ -128,6 +128,40 @@ fn accelerator(t: &Trigger) -> Option<Accelerator> {
     Some(Accelerator::new(m, code))
 }
 
+/// A trigger as macOS shows shortcuts: `⌃⌥⇧⌘K`.
+pub fn trigger_label(t: &Trigger) -> String {
+    let mut out = String::new();
+    for (bit, sym) in [
+        (mods::CTRL, '⌃'),
+        (mods::ALT, '⌥'),
+        (mods::SHIFT, '⇧'),
+        (mods::SUPER, '⌘'),
+    ] {
+        if t.mods & bit != 0 {
+            out.push(sym);
+        }
+    }
+    match &t.key {
+        KeyName::Char(c) => out.extend(c.to_uppercase()),
+        KeyName::Named(n) => out.push_str(match n.as_str() {
+            "arrow_up" => "↑",
+            "arrow_down" => "↓",
+            "arrow_left" => "←",
+            "arrow_right" => "→",
+            "enter" => "↩",
+            "backspace" => "⌫",
+            "tab" => "⇥",
+            "escape" => "⎋",
+            "page_up" => "⇞",
+            "page_down" => "⇟",
+            "home" => "↖",
+            "end" => "↘",
+            other => other,
+        }),
+    }
+    out
+}
+
 /// The first key bound to `action` that a menu can show.
 fn shortcut(keybinds: &Keybinds, action: &Action) -> Option<Accelerator> {
     keybinds.triggers_for(action).iter().find_map(accelerator)

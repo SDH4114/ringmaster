@@ -158,6 +158,8 @@ pub struct Term {
     pub cursor_visible: bool,
     /// Shape requested by the app (DECSCUSR); None = use the config.
     pub cursor_shape: Option<CursorShape>,
+    /// Blinking asked for by the app (DECSCUSR / mode 12); None = config.
+    pub cursor_blink: Option<bool>,
     pub mouse_mode: MouseMode,
     /// 1006: SGR mouse encoding.
     pub mouse_sgr: bool,
@@ -206,6 +208,7 @@ impl Term {
             bracketed_paste: false,
             cursor_visible: true,
             cursor_shape: None,
+            cursor_blink: None,
             mouse_mode: MouseMode::Off,
             mouse_sgr: false,
             focus_events: false,
@@ -855,6 +858,7 @@ impl Term {
                     _ => MouseMode::Any,
                 }
             }
+            12 => self.cursor_blink = Some(on),
             1004 => self.focus_events = on,
             1006 => self.mouse_sgr = on,
             _ => {}
@@ -1311,6 +1315,12 @@ impl Perform for Term {
             (None, [], b's') => self.save_cursor(),
             (None, [], b'u') => self.restore_cursor(),
             (None, [b' '], b'q') => {
+                // Odd = blinking, even = steady; 0 = back to the defaults.
+                self.cursor_blink = match arg0(params, 0) {
+                    0 => None,
+                    n @ 1..=6 => Some(n % 2 == 1),
+                    _ => self.cursor_blink,
+                };
                 self.cursor_shape = match arg0(params, 0) {
                     0 => None,
                     1 | 2 => Some(CursorShape::Block),
@@ -1663,5 +1673,16 @@ mod tests {
         assert_eq!(t.selection.unwrap().head, Point { line: 0, col: 0 });
         t.adjust_selection(Adjust::End);
         assert_eq!(t.selection.unwrap().head, Point { line: 2, col: 4 });
+    }
+
+    #[test]
+    fn cursor_blink_from_app() {
+        let t = term_with(10, 3, b"\x1b[2 q");
+        assert_eq!(t.cursor_blink, Some(false));
+        assert_eq!(t.cursor_shape, Some(CursorShape::Block));
+        let t = term_with(10, 3, b"\x1b[5 q");
+        assert_eq!(t.cursor_blink, Some(true));
+        let t = term_with(10, 3, b"\x1b[5 q\x1b[0 q");
+        assert_eq!(t.cursor_blink, None);
     }
 }

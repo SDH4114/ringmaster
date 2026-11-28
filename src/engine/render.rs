@@ -36,7 +36,8 @@ pub struct Renderer {
     pub cell_w: usize,
     pub cell_h: usize,
     baseline: usize,
-    cache: HashMap<(char, bool), Glyph>,
+    /// Key: character and style (`flags::BOLD | flags::ITALIC` bits).
+    cache: HashMap<(char, u8), Glyph>,
 }
 
 /// The window's pixel buffer.
@@ -60,6 +61,8 @@ pub struct DrawOptions<'a> {
     pub current_match: Option<Span>,
     /// Link under the mouse while Cmd is held: drawn underlined.
     pub link: Option<Span>,
+    /// Blinking cursor in its "off" phase: don't draw it.
+    pub cursor_blink_off: bool,
 }
 
 fn to_font(data: &FontData, what: &str) -> Result<Font, String> {
@@ -162,18 +165,28 @@ impl Renderer {
         (col.min(cols - 1), row.min(rows - 1))
     }
 
-    fn glyph(&mut self, c: char, bold: bool) -> &Glyph {
+    fn glyph(&mut self, c: char, style: u8) -> &Glyph {
         let px = self.px();
         let fonts = &self.fonts;
+        let bold = style & flags::BOLD != 0;
+        let italic = style & flags::ITALIC != 0;
         let bold_font = self.bold.as_ref().filter(|f| f.has_glyph(c));
-        self.cache.entry((c, bold)).or_insert_with(|| {
-            if bold && let Some(font) = bold_font {
-                let (metrics, bitmap) = font.rasterize(c, px);
-                return Glyph { metrics, bitmap };
+        self.cache.entry((c, style)).or_insert_with(|| {
+            let (mut metrics, mut bitmap, real_bold) = match bold_font {
+                Some(font) if bold => {
+                    let (m, b) = font.rasterize(c, px);
+                    (m, b, true)
+                }
+                _ => {
+                    let font = fonts.iter().find(|f| f.has_glyph(c)).unwrap_or(&fonts[0]);
+                    let (m, b) = font.rasterize(c, px);
+                    (m, b, false)
+                }
+            };
+            if italic && metrics.width > 0 {
+                (metrics, bitmap) = slant(metrics, &bitmap);
             }
-            let font = fonts.iter().find(|f| f.has_glyph(c)).unwrap_or(&fonts[0]);
-            let (mut metrics, mut bitmap) = font.rasterize(c, px);
-            if bold && metrics.width > 0 {
+            if bold && !real_bold && metrics.width > 0 {
                 // No bold face: fake it by smearing the glyph one pixel right.
                 let (w, h) = (metrics.width, metrics.height);
                 let mut wide = vec![0u8; (w + 1) * h];
@@ -251,7 +264,7 @@ impl Renderer {
                     bg = theme.selection_background;
                 }
                 let link = opts.link.is_some_and(|l| l.contains(here));
-                let is_cursor = cursor == Some((x, y));
+                let is_cursor = cursor == Some((x, y)) && !(opts.focused && opts.cursor_blink_off);
                 if is_cursor && shape == CursorShape::Block && opts.focused {
                     fg = theme.cursor_text;
                     bg = theme.cursor;
@@ -274,7 +287,7 @@ impl Renderer {
                         stride,
                         clip,
                         cell.c,
-                        cell.flags & flags::BOLD != 0,
+                        cell.flags & (flags::BOLD | flags::ITALIC),
                         left,
                         top,
                         fg,
@@ -398,10 +411,102 @@ impl Renderer {
         let ty = top + (box_h - ch) / 2;
         for (i, c) in shown.iter().enumerate() {
             let x = left + cw + i * cw;
-            self.draw_glyph(buf, width, clip, *c, false, x, ty, theme.foreground);
+            self.draw_glyph(buf, width, clip, *c, 0, x, ty, theme.foreground);
         }
         let cx = left + cw + shown.len() * cw;
         fill_rect(buf, width, clip, cx, ty, edge * 2, ch, theme.cursor);
+    }
+
+    /// The command palette: a query line and a list of (title, shortcut)
+    /// rows near the top of `area`, `selected` highlighted.
+    pub fn draw_palette(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        query: &str,
+        rows: &[(String, String)],
+        selected: usize,
+        theme: &Theme,
+    ) {
+        let (width, height) = (frame.width, frame.height);
+        let buf = &mut *frame.buf;
+        let clip = Rect {
+            w: area.w.min(width.saturating_sub(area.x)),
+            h: area.h.min(height.saturating_sub(area.y)),
+            ..area
+        };
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let pad = self.padding_px().max(cw);
+        let edge = self.scale.round().max(1.0) as usize;
+        let cells = (area.w.saturating_sub(pad * 2) / cw).clamp(10, 64);
+        let visible = rows.len().min(12);
+        let box_w = cells * cw;
+        let box_h = (visible + 1) * ch + ch / 2 + edge * 2;
+        let left = area.x + (area.w.saturating_sub(box_w)) / 2;
+        let top = area.y + pad * 2;
+        fill_rect(buf, width, clip, left, top, box_w, box_h, theme.cursor);
+        fill_rect(
+            buf,
+            width,
+            clip,
+            left + edge,
+            top + edge,
+            box_w.saturating_sub(edge * 2),
+            box_h.saturating_sub(edge * 2),
+            theme.background,
+        );
+        let text_cells = cells - 2;
+        let put =
+            |s: &mut Self, buf: &mut [u32], text: &str, x0: usize, y: usize, max: usize, fg| {
+                for (i, c) in text.chars().take(max).enumerate() {
+                    s.draw_glyph(buf, width, clip, c, 0, x0 + i * cw, y, fg);
+                }
+            };
+        // Query line with a bar cursor.
+        let qy = top + edge + ch / 4;
+        let q = format!("> {query}");
+        let shown: String = q
+            .chars()
+            .skip(q.chars().count().saturating_sub(text_cells - 1))
+            .collect();
+        put(
+            self,
+            buf,
+            &shown,
+            left + cw,
+            qy,
+            text_cells,
+            theme.foreground,
+        );
+        let cx = left + cw + shown.chars().count() * cw;
+        fill_rect(buf, width, clip, cx, qy, edge * 2, ch, theme.cursor);
+        // Keep the selected row in the visible window of rows.
+        let first = selected.saturating_sub(visible.saturating_sub(1));
+        for (i, (title, keys)) in rows.iter().skip(first).take(visible).enumerate() {
+            let y = qy + (i + 1) * ch + ch / 4;
+            let is_sel = first + i == selected;
+            if is_sel {
+                fill_rect(
+                    buf,
+                    width,
+                    clip,
+                    left + edge,
+                    y,
+                    box_w.saturating_sub(edge * 2),
+                    ch,
+                    theme.selection_background,
+                );
+            }
+            let fg = if is_sel {
+                theme.selection_foreground
+            } else {
+                theme.foreground
+            };
+            let key_len = keys.chars().count().min(text_cells / 2);
+            put(self, buf, title, left + cw, y, text_cells - key_len - 1, fg);
+            let kx = left + cw + (text_cells - key_len) * cw;
+            put(self, buf, keys, kx, y, key_len, theme.palette[8]);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -411,13 +516,13 @@ impl Renderer {
         stride: usize,
         clip: Rect,
         c: char,
-        bold: bool,
+        style: u8,
         left: usize,
         top: usize,
         fg: u32,
     ) {
         let baseline = self.baseline as i32;
-        let glyph = self.glyph(c, bold);
+        let glyph = self.glyph(c, style);
         let m = glyph.metrics;
         let gx = left as i32 + m.xmin;
         // fontdue: ymin is the bitmap's bottom edge relative to the baseline.
@@ -553,6 +658,27 @@ fn draw_special(
     true
 }
 
+/// Synthetic italic: shears the bitmap so rows above the baseline lean
+/// right (no font Silk ships has an italic face).
+fn slant(m: Metrics, bitmap: &[u8]) -> (Metrics, Vec<u8>) {
+    const SLANT: f32 = 0.2;
+    let (w, h) = (m.width, m.height);
+    // Height of each row above the baseline (negative = descender).
+    let off = |y: usize| ((((h - 1 - y) as i32 + m.ymin) as f32) * SLANT).round() as i32;
+    let min = (0..h).map(off).min().unwrap_or(0);
+    let max = (0..h).map(off).max().unwrap_or(0);
+    let nw = w + (max - min) as usize;
+    let mut out = vec![0u8; nw * h];
+    for y in 0..h {
+        let shift = (off(y) - min) as usize;
+        out[y * nw + shift..y * nw + shift + w].copy_from_slice(&bitmap[y * w..(y + 1) * w]);
+    }
+    let mut metrics = m;
+    metrics.width = nw;
+    metrics.xmin += min;
+    (metrics, out)
+}
+
 fn resolve(color: Color, default: u32, theme: &Theme) -> u32 {
     match color {
         Color::Default => default,
@@ -617,6 +743,26 @@ pub fn fill_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slant_leans_top_right() {
+        // A 1-pixel-wide vertical bar, 10 rows, sitting on the baseline.
+        let m = Metrics {
+            width: 1,
+            height: 10,
+            ymin: 0,
+            ..Default::default()
+        };
+        let (sm, bits) = slant(m, &[255; 10]);
+        assert_eq!(sm.width, 3);
+        let col = |y: usize| {
+            bits[y * sm.width..(y + 1) * sm.width]
+                .iter()
+                .position(|&a| a > 0)
+        };
+        assert_eq!(col(9), Some(0)); // bottom row stays put
+        assert_eq!(col(0), Some(2)); // top row moved right
+    }
 
     #[test]
     fn blend_endpoints() {

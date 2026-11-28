@@ -28,6 +28,8 @@ theme = "silk"
 padding = 10
 # "block", "bar" or "underline"
 cursor_style = "block"
+# Blink the cursor (programs can still turn it on/off for themselves).
+cursor_blink = true
 # Bold text in the 8 basic colors uses the bright variant.
 bold_is_bright = false
 # Panes without focus fade toward the background (1.0 = no fading).
@@ -84,6 +86,12 @@ link_url = true
 # Characters that end a word for double-click selection.
 word_separators = " \t'\"│`|:;,()[]{}<>$"
 
+# Seconds a closed split, tab or window can come back with Cmd+Z (its
+# shell keeps running meanwhile). 0 = off. Cmd+Shift+Z closes it again.
+undo_timeout = 5.0
+# Quick terminal (toggle_quick_terminal): share of the screen height.
+quick_terminal_height = 0.4
+
 # --- Window -----------------------------------------------------------
 # Size of a new window, in cells.
 columns = 110
@@ -138,6 +146,7 @@ pub struct Config {
     pub colors: Option<ThemeFile>,
     pub padding: f32,
     pub cursor_style: String,
+    pub cursor_blink: bool,
     pub bold_is_bright: bool,
     pub unfocused_split_opacity: f32,
     pub split_divider_color: String,
@@ -154,6 +163,8 @@ pub struct Config {
     pub clipboard_write: bool,
     pub desktop_notifications: bool,
     pub link_url: bool,
+    pub undo_timeout: f32,
+    pub quick_terminal_height: f32,
     pub scrollback_lines: usize,
     pub option_as_alt: bool,
     pub copy_on_select: bool,
@@ -172,6 +183,7 @@ impl Default for Config {
             colors: None,
             padding: 10.0,
             cursor_style: "block".into(),
+            cursor_blink: true,
             bold_is_bright: false,
             unfocused_split_opacity: 0.85,
             split_divider_color: String::new(),
@@ -188,6 +200,8 @@ impl Default for Config {
             clipboard_write: true,
             desktop_notifications: true,
             link_url: true,
+            undo_timeout: 5.0,
+            quick_terminal_height: 0.4,
             scrollback_lines: 10_000,
             option_as_alt: false,
             copy_on_select: false,

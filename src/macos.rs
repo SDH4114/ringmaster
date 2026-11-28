@@ -108,3 +108,276 @@ pub fn toggle_app_hidden() {
         app.hide(None);
     }
 }
+
+/// Brings Silk to the front (the quick terminal is shown from anywhere).
+pub fn activate_app() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
+    }
+}
+
+/// System-wide hotkeys for `global:` keybinds (Carbon RegisterEventHotKey:
+/// works while Silk is in the background and needs no Accessibility
+/// permission, unlike an event tap).
+pub mod hotkeys {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    use crate::engine::keybind::{KeyName, Trigger, mods};
+
+    #[repr(C)]
+    struct EventTypeSpec {
+        class: u32,
+        kind: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct EventHotKeyId {
+        signature: u32,
+        id: u32,
+    }
+
+    type Handler = extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn GetApplicationEventTarget() -> *mut c_void;
+        fn InstallEventHandler(
+            target: *mut c_void,
+            handler: Handler,
+            count: u32,
+            types: *const EventTypeSpec,
+            user_data: *mut c_void,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn RegisterEventHotKey(
+            key_code: u32,
+            modifiers: u32,
+            id: EventHotKeyId,
+            target: *mut c_void,
+            options: u32,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn UnregisterEventHotKey(hotkey: *mut c_void) -> i32;
+        fn GetEventParameter(
+            event: *mut c_void,
+            name: u32,
+            desired_type: u32,
+            actual_type: *mut u32,
+            size: usize,
+            actual_size: *mut usize,
+            data: *mut c_void,
+        ) -> i32;
+    }
+
+    const KEYBOARD_CLASS: u32 = u32::from_be_bytes(*b"keyb");
+    const HOTKEY_PRESSED: u32 = 5;
+    const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+    const TYPE_HOTKEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+    const SIGNATURE: u32 = u32::from_be_bytes(*b"silk");
+
+    struct State {
+        callback: Box<dyn Fn(u32) + Send>,
+        /// Registered hotkey refs (raw pointers kept as usize for Send).
+        refs: Vec<usize>,
+        handler_installed: bool,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    extern "C" fn on_hotkey(_: *mut c_void, event: *mut c_void, _: *mut c_void) -> i32 {
+        let mut id = EventHotKeyId::default();
+        // SAFETY: Carbon hands us a valid hotkey event; we read its ID.
+        let err = unsafe {
+            GetEventParameter(
+                event,
+                DIRECT_OBJECT,
+                TYPE_HOTKEY_ID,
+                std::ptr::null_mut(),
+                size_of::<EventHotKeyId>(),
+                std::ptr::null_mut(),
+                (&mut id as *mut EventHotKeyId).cast(),
+            )
+        };
+        if err == 0
+            && id.signature == SIGNATURE
+            && let Ok(state) = STATE.lock()
+            && let Some(s) = state.as_ref()
+        {
+            (s.callback)(id.id);
+        }
+        0
+    }
+
+    /// macOS virtual key code (US layout positions) for a trigger key.
+    pub fn key_code(key: &KeyName) -> Option<u32> {
+        Some(match key {
+            KeyName::Char(c) => match c {
+                'a' => 0,
+                's' => 1,
+                'd' => 2,
+                'f' => 3,
+                'h' => 4,
+                'g' => 5,
+                'z' => 6,
+                'x' => 7,
+                'c' => 8,
+                'v' => 9,
+                'b' => 11,
+                'q' => 12,
+                'w' => 13,
+                'e' => 14,
+                'r' => 15,
+                'y' => 16,
+                't' => 17,
+                '1' => 18,
+                '2' => 19,
+                '3' => 20,
+                '4' => 21,
+                '6' => 22,
+                '5' => 23,
+                '=' => 24,
+                '9' => 25,
+                '7' => 26,
+                '-' => 27,
+                '8' => 28,
+                '0' => 29,
+                ']' => 30,
+                'o' => 31,
+                'u' => 32,
+                '[' => 33,
+                'i' => 34,
+                'p' => 35,
+                'l' => 37,
+                'j' => 38,
+                '\'' => 39,
+                'k' => 40,
+                ';' => 41,
+                '\\' => 42,
+                ',' => 43,
+                '/' => 44,
+                'n' => 45,
+                'm' => 46,
+                '.' => 47,
+                ' ' => 49,
+                '`' => 50,
+                _ => return None,
+            },
+            KeyName::Named(n) => match n.as_str() {
+                "enter" => 36,
+                "tab" => 48,
+                "backspace" => 51,
+                "escape" => 53,
+                "delete" => 117,
+                "home" => 115,
+                "end" => 119,
+                "page_up" => 116,
+                "page_down" => 121,
+                "arrow_left" => 123,
+                "arrow_right" => 124,
+                "arrow_down" => 125,
+                "arrow_up" => 126,
+                "f1" => 122,
+                "f2" => 120,
+                "f3" => 99,
+                "f4" => 118,
+                "f5" => 96,
+                "f6" => 97,
+                "f7" => 98,
+                "f8" => 100,
+                "f9" => 101,
+                "f10" => 109,
+                "f11" => 103,
+                "f12" => 111,
+                _ => return None,
+            },
+        })
+    }
+
+    fn carbon_mods(m: u8) -> u32 {
+        let mut out = 0;
+        if m & mods::SUPER != 0 {
+            out |= 1 << 8;
+        }
+        if m & mods::SHIFT != 0 {
+            out |= 1 << 9;
+        }
+        if m & mods::ALT != 0 {
+            out |= 1 << 11;
+        }
+        if m & mods::CTRL != 0 {
+            out |= 1 << 12;
+        }
+        out
+    }
+
+    /// Replaces all registered hotkeys. `callback` gets the index into
+    /// `triggers` of the one pressed. Returns the triggers that failed
+    /// (unknown key or taken by another app).
+    pub fn register(triggers: &[Trigger], callback: impl Fn(u32) + Send + 'static) -> Vec<Trigger> {
+        let Ok(mut guard) = STATE.lock() else {
+            return triggers.to_vec();
+        };
+        let state = guard.get_or_insert_with(|| State {
+            callback: Box::new(|_| {}),
+            refs: Vec::new(),
+            handler_installed: false,
+        });
+        for r in state.refs.drain(..) {
+            // SAFETY: refs come from RegisterEventHotKey and are dropped once.
+            unsafe {
+                UnregisterEventHotKey(r as *mut c_void);
+            }
+        }
+        state.callback = Box::new(callback);
+        if !state.handler_installed && !triggers.is_empty() {
+            let spec = EventTypeSpec {
+                class: KEYBOARD_CLASS,
+                kind: HOTKEY_PRESSED,
+            };
+            // SAFETY: plain Carbon call on the main thread; the handler is
+            // a static function and lives forever.
+            let err = unsafe {
+                InstallEventHandler(
+                    GetApplicationEventTarget(),
+                    on_hotkey,
+                    1,
+                    &spec,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            state.handler_installed = err == 0;
+        }
+        let mut failed = Vec::new();
+        for (i, t) in triggers.iter().enumerate() {
+            let Some(code) = key_code(&t.key) else {
+                failed.push(t.clone());
+                continue;
+            };
+            let mut out = std::ptr::null_mut();
+            let id = EventHotKeyId {
+                signature: SIGNATURE,
+                id: i as u32,
+            };
+            // SAFETY: valid arguments; `out` receives the hotkey ref.
+            let err = unsafe {
+                RegisterEventHotKey(
+                    code,
+                    carbon_mods(t.mods),
+                    id,
+                    GetApplicationEventTarget(),
+                    0,
+                    &mut out,
+                )
+            };
+            if err == 0 {
+                state.refs.push(out as usize);
+            } else {
+                failed.push(t.clone());
+            }
+        }
+        failed
+    }
+}

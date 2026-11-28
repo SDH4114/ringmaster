@@ -67,6 +67,8 @@ pub enum Adjust {
 pub enum Action {
     CopyToClipboard,
     PasteFromClipboard,
+    /// Paste the last mouse selection (Silk's own selection clipboard).
+    PasteFromSelection,
     SelectAll,
     IncreaseFontSize(f32),
     DecreaseFontSize(f32),
@@ -137,6 +139,13 @@ pub enum Action {
     NavigateSearch(bool),
     EndSearch,
     SearchSelection,
+    /// Bring back the last closed split/tab/window (within `undo_timeout`).
+    Undo,
+    /// Close again what Undo brought back.
+    Redo,
+    ToggleCommandPalette,
+    /// Dropdown terminal from the top of the screen.
+    ToggleQuickTerminal,
     /// Raw bytes for the PTY (`text:`, `csi:`, `esc:`).
     Text(Vec<u8>),
     /// Consume the key and do nothing.
@@ -150,12 +159,7 @@ pub enum Action {
 
 /// Ghostty actions we know about but haven't built yet.
 const NOT_YET: &[&str] = &[
-    "toggle_command_palette",
     "inspector",
-    "undo",
-    "redo",
-    "paste_from_selection",
-    "toggle_quick_terminal",
     "toggle_background_opacity",
     "check_for_updates",
     "show_on_screen_keyboard",
@@ -186,6 +190,7 @@ impl Action {
         Ok(match name {
             "copy_to_clipboard" => Action::CopyToClipboard,
             "paste_from_clipboard" => Action::PasteFromClipboard,
+            "paste_from_selection" => Action::PasteFromSelection,
             "select_all" => Action::SelectAll,
             "increase_font_size" => Action::IncreaseFontSize(float(1.0)?),
             "decrease_font_size" => Action::DecreaseFontSize(float(1.0)?),
@@ -332,6 +337,10 @@ impl Action {
             }),
             "end_search" => Action::EndSearch,
             "search_selection" => Action::SearchSelection,
+            "undo" => Action::Undo,
+            "redo" => Action::Redo,
+            "toggle_command_palette" => Action::ToggleCommandPalette,
+            "toggle_quick_terminal" => Action::ToggleQuickTerminal,
             "text" => Action::Text(unescape(param.unwrap_or(""))?),
             "csi" => Action::Text([b"\x1b[", param.unwrap_or("").as_bytes()].concat()),
             "esc" => Action::Text([b"\x1b", param.unwrap_or("").as_bytes()].concat()),
@@ -443,7 +452,11 @@ mod tests {
             Action::parse("adjust_selection:page_up"),
             Ok(Action::AdjustSelection(Adjust::PageUp))
         );
-        assert_eq!(Action::parse("undo"), Ok(Action::NotYet("undo".into())));
+        assert_eq!(Action::parse("undo"), Ok(Action::Undo));
+        assert_eq!(
+            Action::parse("inspector:toggle"),
+            Ok(Action::NotYet("inspector".into()))
+        );
         assert!(Action::parse("goto_tab").is_err());
         assert!(Action::parse("new_split:sideways").is_err());
         assert!(Action::parse("nope").is_err());
