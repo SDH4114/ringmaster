@@ -94,6 +94,10 @@ struct Pane {
     title_override: Option<String>,
     /// Open search bar, if any.
     search: Option<Search>,
+    /// What the program reported about itself (OSC 7501), if anything.
+    status: Option<engine::status::Report>,
+    /// A `done` the user has looked at (no badge any more).
+    status_seen: bool,
 }
 
 /// Search in a pane's scrollback (Ghostty's start_search & co).
@@ -217,6 +221,30 @@ impl Pane {
             base.to_string()
         }
     }
+
+    /// Agent state worth showing: (urgency, symbol, words). Higher
+    /// urgency wins when a tab has several agents.
+    fn badge(&self) -> Option<(u8, &'static str, String)> {
+        let s = self.status.as_ref()?;
+        let what = if s.app.is_empty() {
+            "agent"
+        } else {
+            s.app.as_str()
+        };
+        match s.state.as_str() {
+            "blocked" => {
+                let why = s.kind.as_deref().unwrap_or("needs you");
+                Some((4, "●", format!("{what}: {why}")))
+            }
+            "error" => Some((3, "✕", format!("{what}: error"))),
+            "done" if !self.status_seen => Some((2, "✓", format!("{what}: done"))),
+            "working" => {
+                let pct = s.progress.map(|p| format!(" {p}%")).unwrap_or_default();
+                Some((1, "◌", format!("{what}: working{pct}")))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The window and everything in it.
@@ -319,6 +347,9 @@ impl Win {
             send_focus(p, true);
         }
         self.update_title();
+        if self.has_focus {
+            self.mark_seen(id);
+        }
     }
 
     fn focused_pane(&mut self) -> Option<&mut Pane> {
@@ -326,13 +357,36 @@ impl Win {
     }
 
     fn title(&self) -> String {
-        match &self.title_override {
+        let base = match &self.title_override {
             Some(t) => t.clone(),
             None => self
                 .panes
                 .get(&self.focused)
                 .map(Pane::title)
                 .unwrap_or_else(|| "Silk".into()),
+        };
+        // The tab shows its most urgent agent, so a blocked one is
+        // visible from any other tab.
+        match self
+            .panes
+            .values()
+            .filter_map(Pane::badge)
+            .max_by_key(|b| b.0)
+        {
+            Some((_, symbol, _)) => format!("{symbol} {base}"),
+            None => base,
+        }
+    }
+
+    /// The user is looking at pane `id`: its `done` badge goes away.
+    fn mark_seen(&mut self, id: PaneId) {
+        if let Some(p) = self.panes.get_mut(&id)
+            && p.status.as_ref().is_some_and(|s| s.state == "done")
+            && !p.status_seen
+        {
+            p.status_seen = true;
+            self.update_title();
+            self.window.request_redraw();
         }
     }
 
@@ -533,6 +587,8 @@ impl App {
             read_only: false,
             title_override: None,
             search: None,
+            status: None,
+            status_seen: false,
         };
         Ok((id, pane))
     }
@@ -696,6 +752,10 @@ impl App {
             read_only: false,
             title_override: None,
             search: None,
+            status: serde_json::from_value(v["info"]["status"].clone())
+                .ok()
+                .flatten(),
+            status_seen: false,
         })
     }
 
@@ -1475,6 +1535,9 @@ impl App {
             } else if focused && let Some((table, _)) = self.key_tables.last() {
                 // Which key table is active, like a vim mode indicator.
                 w.renderer.draw_overlay(&mut frame, rect, table, theme);
+            } else if let Some((_, symbol, words)) = pane.badge() {
+                w.renderer
+                    .draw_overlay(&mut frame, rect, &format!("{symbol} {words}"), theme);
             }
         }
         if w.inspector
@@ -1604,6 +1667,38 @@ impl App {
         }
     }
 
+    /// A program reported its status (OSC 7501). Only its own record
+    /// counts here; child records (subagents) are for the sidebar.
+    fn on_status(&mut self, id: PaneId, report: engine::status::Report) {
+        if !report.id.is_empty() {
+            return;
+        }
+        let notify_on = self.user.config.desktop_notifications;
+        let Some(w) = win!(self) else { return };
+        let looking = w.has_focus && w.focused == id;
+        let Some(p) = w.panes.get_mut(&id) else {
+            return;
+        };
+        let before = p.status.as_ref().map(|s| s.state.clone());
+        let after = report.state.clone();
+        p.status = (after != "clear").then_some(report);
+        p.status_seen = looking;
+        let became = |s: &str| after == s && before.as_deref() != Some(s);
+        // Tell the user when an agent needs them or finished, unless they
+        // are looking at it.
+        if !looking && (became("blocked") || became("done") || became("error")) {
+            let words = p.badge().map(|b| b.2).unwrap_or_else(|| after.clone());
+            let msg = p.status.as_ref().map(|s| s.msg.clone()).unwrap_or_default();
+            if notify_on {
+                notify(&words, if msg.is_empty() { &p.term.title } else { &msg });
+            }
+            w.window
+                .request_user_attention(Some(UserAttentionType::Informational));
+        }
+        w.update_title();
+        w.window.request_redraw();
+    }
+
     /// Lifecycle news from the core (statuses for badges and the sidebar).
     fn on_core_event(&mut self, _ev: &serde_json::Value) {}
 
@@ -1643,8 +1738,15 @@ impl App {
                     p.pty.write(reply.as_bytes());
                 }
             }
-            // Agent status is the core's business (sidebar, badges).
-            Request::Status(_) => {}
+            Request::Status(report) => self.on_status(id, report),
+            Request::Prompt => {
+                if let Some(p) = w.panes.get_mut(&id)
+                    && p.status.take().is_some()
+                {
+                    w.update_title();
+                    w.window.request_redraw();
+                }
+            }
         }
     }
 
@@ -3182,6 +3284,9 @@ impl ApplicationHandler<UserEvent> for App {
                     w.has_focus = focused;
                     if let Some(p) = w.panes.get_mut(&w.focused) {
                         send_focus(p, focused);
+                    }
+                    if focused {
+                        w.mark_seen(w.focused);
                     }
                     w.window.request_redraw();
                 }

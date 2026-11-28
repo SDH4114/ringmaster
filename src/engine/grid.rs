@@ -95,6 +95,8 @@ pub enum Request {
     ColorQuery(u8),
     /// OSC 7501: the program reports its status.
     Status(super::status::Report),
+    /// The shell printed a new prompt (OSC 133;A).
+    Prompt,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1668,6 +1670,8 @@ impl Perform for Term {
             "133" => {
                 if rest.starts_with('A') && !self.alt_active {
                     self.screen[self.cursor.y].prompt = true;
+                    // The shell is back in front: whatever ran is over.
+                    self.requests.push(Request::Prompt);
                 }
             }
             // 52;<targets>;<base64>. Reading the clipboard ("?") is not
@@ -2032,5 +2036,17 @@ mod tests {
         assert_eq!(b.mouse_mode, MouseMode::Normal);
         Parser::new().advance(&mut b, b"\x1b[?1049l");
         assert!(b.screen_text().starts_with("main"));
+    }
+
+    #[test]
+    fn status_and_prompt_requests() {
+        let mut t = Term::new(20, 3, 10);
+        Parser::new().advance(
+            &mut t,
+            b"\x1b]7501;state=working:app=x\x1b\\\x1b]133;A\x07\x1b]7501;?\x07",
+        );
+        assert!(matches!(&t.requests[0], Request::Status(r) if r.state == "working"));
+        assert_eq!(t.requests[1], Request::Prompt);
+        assert!(String::from_utf8_lossy(&t.responses).starts_with("\x1b]7501;?:states="));
     }
 }

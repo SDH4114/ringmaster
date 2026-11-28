@@ -812,6 +812,13 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
             Request::Status(report) => {
                 changed |= apply_status(t, report);
             }
+            // Back at the shell prompt: an agent that ended without
+            // saying so has no status any more.
+            Request::Prompt if t.status.is_some() || !t.records.is_empty() => {
+                t.status = None;
+                t.records.clear();
+                changed = true;
+            }
             // Clipboard, notifications and the bell are for the windows,
             // which parse the same bytes.
             _ => {}
