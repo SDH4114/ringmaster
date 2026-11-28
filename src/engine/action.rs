@@ -1,0 +1,451 @@
+//! Everything the user layer (keybinds, later mods) can ask the core to do.
+//! Names and parameters follow Ghostty's action names.
+
+use super::layout::Direction;
+
+/// Target of `goto_split`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SplitTarget {
+    Previous,
+    Next,
+    Dir(Direction),
+}
+
+/// Target of `goto_tab` / `next_tab` / `previous_tab` / `last_tab`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TabTarget {
+    /// 0-based.
+    Index(usize),
+    Last,
+    /// Relative to the current tab, wrapping around.
+    Offset(isize),
+}
+
+/// Which tabs `close_tab` closes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CloseTabMode {
+    This,
+    Other,
+    Right,
+}
+
+/// What `write_*_file` writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WriteWhat {
+    Screen,
+    Scrollback,
+    Selection,
+}
+
+/// What `write_*_file` does with the file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WriteMode {
+    /// Copy the file path to the clipboard.
+    Copy,
+    /// Paste the file path into the terminal.
+    Paste,
+    /// Open the file in the default text editor.
+    Open,
+}
+
+/// Direction of `adjust_selection`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Adjust {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    BeginningOfLine,
+    EndOfLine,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    CopyToClipboard,
+    PasteFromClipboard,
+    SelectAll,
+    IncreaseFontSize(f32),
+    DecreaseFontSize(f32),
+    ResetFontSize,
+    SetFontSize(f32),
+    ClearScreen,
+    Reset,
+    ScrollToTop,
+    ScrollToBottom,
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollPageLines(i32),
+    NewWindow,
+    CloseSurface,
+    CloseWindow,
+    Quit,
+    OpenConfig,
+    ReloadConfig,
+    ToggleFullscreen,
+    NewSplit(Direction),
+    GotoSplit(SplitTarget),
+    /// Move a divider: direction and logical pixels.
+    ResizeSplit(Direction, u16),
+    EqualizeSplits,
+    ToggleSplitZoom,
+    NewTab,
+    GotoTab(TabTarget),
+    /// Move the current tab by this many places.
+    MoveTab(isize),
+    CloseTab(CloseTabMode),
+    CloseAllWindows,
+    /// Focus the next (+1) or previous (-1) window.
+    GotoWindow(isize),
+    ToggleTabOverview,
+    MoveTabToNewWindow,
+    ToggleMaximize,
+    ToggleWindowFloatOnTop,
+    ToggleWindowDecorations,
+    ResetWindowSize,
+    ToggleVisibility,
+    ToggleReadonly,
+    ToggleSecureInput,
+    ToggleMouseReporting,
+    /// Ask for a title: the pane's (surface) or the tab/window's.
+    PromptTitle {
+        window: bool,
+    },
+    /// Set a title; empty = back to the automatic one.
+    SetTitle {
+        window: bool,
+        title: String,
+    },
+    CopyTitleToClipboard,
+    CopyUrlToClipboard,
+    /// Jump this many prompts up (negative) or down.
+    JumpToPrompt(i32),
+    ScrollToSelection,
+    /// Scroll by a fraction of a page (negative = up).
+    ScrollPageFractional(f32),
+    /// Scroll so this row of history (0 = oldest) is at the top.
+    ScrollToRow(usize),
+    WriteFile(WriteWhat, WriteMode),
+    AdjustSelection(Adjust),
+    StartSearch,
+    /// Search for this text (empty ends the search).
+    Search(String),
+    /// Next (true) or previous (false) match.
+    NavigateSearch(bool),
+    EndSearch,
+    SearchSelection,
+    /// Raw bytes for the PTY (`text:`, `csi:`, `esc:`).
+    Text(Vec<u8>),
+    /// Consume the key and do nothing.
+    Ignore,
+    /// Remove an existing binding (only meaningful while parsing).
+    Unbind,
+    /// A real Ghostty action Silk doesn't implement yet (tabs, splits,
+    /// search...). The key is still consumed so it doesn't leak into the shell.
+    NotYet(String),
+}
+
+/// Ghostty actions we know about but haven't built yet.
+const NOT_YET: &[&str] = &[
+    "toggle_command_palette",
+    "inspector",
+    "undo",
+    "redo",
+    "paste_from_selection",
+    "toggle_quick_terminal",
+    "toggle_background_opacity",
+    "check_for_updates",
+    "show_on_screen_keyboard",
+    "show_gtk_inspector",
+    "activate_key_table",
+    "activate_key_table_once",
+    "deactivate_key_table",
+    "deactivate_all_key_tables",
+    "end_key_sequence",
+    "set_window_theme",
+    "crash",
+];
+
+impl Action {
+    /// Parses `name` or `name:param`.
+    pub fn parse(s: &str) -> Result<Action, String> {
+        let s = s.trim();
+        let (name, param) = match s.split_once(':') {
+            Some((n, p)) => (n, Some(p)),
+            None => (s, None),
+        };
+        let float = |default: f32| -> Result<f32, String> {
+            match param {
+                None => Ok(default),
+                Some(p) => p.trim().parse().map_err(|_| format!("bad number in `{s}`")),
+            }
+        };
+        Ok(match name {
+            "copy_to_clipboard" => Action::CopyToClipboard,
+            "paste_from_clipboard" => Action::PasteFromClipboard,
+            "select_all" => Action::SelectAll,
+            "increase_font_size" => Action::IncreaseFontSize(float(1.0)?),
+            "decrease_font_size" => Action::DecreaseFontSize(float(1.0)?),
+            "reset_font_size" => Action::ResetFontSize,
+            "set_font_size" => Action::SetFontSize(float(13.0)?),
+            "clear_screen" => Action::ClearScreen,
+            "reset" => Action::Reset,
+            "scroll_to_top" => Action::ScrollToTop,
+            "scroll_to_bottom" => Action::ScrollToBottom,
+            "scroll_page_up" => Action::ScrollPageUp,
+            "scroll_page_down" => Action::ScrollPageDown,
+            "scroll_page_lines" => Action::ScrollPageLines(
+                param
+                    .ok_or("scroll_page_lines needs a number")?
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad number in `{s}`"))?,
+            ),
+            "new_window" => Action::NewWindow,
+            "close_surface" => Action::CloseSurface,
+            "close_window" => Action::CloseWindow,
+            "quit" => Action::Quit,
+            "open_config" => Action::OpenConfig,
+            "reload_config" => Action::ReloadConfig,
+            "toggle_fullscreen" => Action::ToggleFullscreen,
+            "new_split" => {
+                let p = param.unwrap_or("auto").trim();
+                // "auto" splits along the longer side; Silk picks right.
+                let dir = if p == "auto" {
+                    Some(Direction::Right)
+                } else {
+                    Direction::parse(p)
+                };
+                Action::NewSplit(dir.ok_or_else(|| format!("bad direction in `{s}`"))?)
+            }
+            "goto_split" => Action::GotoSplit(match param.map(str::trim) {
+                Some("previous") => SplitTarget::Previous,
+                Some("next") => SplitTarget::Next,
+                Some(d) => SplitTarget::Dir(
+                    Direction::parse(d).ok_or_else(|| format!("bad target in `{s}`"))?,
+                ),
+                None => return Err(format!("`{s}` needs a target")),
+            }),
+            "resize_split" => {
+                let p = param.ok_or_else(|| format!("`{s}` needs <direction>,<pixels>"))?;
+                let (d, px) = p.split_once(',').unwrap_or((p, "10"));
+                let dir =
+                    Direction::parse(d.trim()).ok_or_else(|| format!("bad direction in `{s}`"))?;
+                let px = px
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad number in `{s}`"))?;
+                Action::ResizeSplit(dir, px)
+            }
+            "equalize_splits" => Action::EqualizeSplits,
+            "toggle_split_zoom" => Action::ToggleSplitZoom,
+            "new_tab" => Action::NewTab,
+            "next_tab" => Action::GotoTab(TabTarget::Offset(1)),
+            "previous_tab" => Action::GotoTab(TabTarget::Offset(-1)),
+            "last_tab" => Action::GotoTab(TabTarget::Last),
+            "goto_tab" => {
+                let n: usize = int(s, param)?;
+                Action::GotoTab(TabTarget::Index(n.max(1) - 1))
+            }
+            "move_tab" => Action::MoveTab(int(s, param)?),
+            "close_tab" => Action::CloseTab(match param.map(str::trim) {
+                None | Some("this") => CloseTabMode::This,
+                Some("other") => CloseTabMode::Other,
+                Some("right") => CloseTabMode::Right,
+                Some(_) => return Err(format!("bad mode in `{s}`")),
+            }),
+            "close_all_windows" => Action::CloseAllWindows,
+            "goto_window" => Action::GotoWindow(match param.map(str::trim) {
+                Some("next") => 1,
+                Some("previous") => -1,
+                _ => return Err(format!("`{s}` needs next or previous")),
+            }),
+            "toggle_tab_overview" => Action::ToggleTabOverview,
+            "move_tab_to_new_window" => Action::MoveTabToNewWindow,
+            "toggle_maximize" => Action::ToggleMaximize,
+            "toggle_window_float_on_top" => Action::ToggleWindowFloatOnTop,
+            "toggle_window_decorations" => Action::ToggleWindowDecorations,
+            "reset_window_size" => Action::ResetWindowSize,
+            "toggle_visibility" => Action::ToggleVisibility,
+            "toggle_readonly" => Action::ToggleReadonly,
+            "toggle_secure_input" => Action::ToggleSecureInput,
+            "toggle_mouse_reporting" => Action::ToggleMouseReporting,
+            "prompt_surface_title" => Action::PromptTitle { window: false },
+            "prompt_tab_title" | "prompt_window_title" => Action::PromptTitle { window: true },
+            "set_surface_title" => Action::SetTitle {
+                window: false,
+                title: param.unwrap_or("").to_string(),
+            },
+            "set_tab_title" | "set_window_title" => Action::SetTitle {
+                window: true,
+                title: param.unwrap_or("").to_string(),
+            },
+            "copy_title_to_clipboard" => Action::CopyTitleToClipboard,
+            "copy_url_to_clipboard" => Action::CopyUrlToClipboard,
+            "jump_to_prompt" => Action::JumpToPrompt(int(s, param)?),
+            "scroll_to_selection" => Action::ScrollToSelection,
+            "scroll_page_fractional" => Action::ScrollPageFractional(
+                param
+                    .ok_or_else(|| format!("`{s}` needs a number"))?
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad number in `{s}`"))?,
+            ),
+            "scroll_to_row" => Action::ScrollToRow(int(s, param)?),
+            "write_screen_file" | "write_scrollback_file" | "write_selection_file" => {
+                let what = match name {
+                    "write_screen_file" => WriteWhat::Screen,
+                    "write_scrollback_file" => WriteWhat::Scrollback,
+                    _ => WriteWhat::Selection,
+                };
+                // `copy`, `paste` or `open`, optionally followed by `,plain`/`,vt`/`,html`.
+                let mode = match param.unwrap_or("paste").split(',').next().map(str::trim) {
+                    Some("copy") => WriteMode::Copy,
+                    Some("open") => WriteMode::Open,
+                    Some("paste") | None => WriteMode::Paste,
+                    Some(_) => return Err(format!("bad mode in `{s}`")),
+                };
+                Action::WriteFile(what, mode)
+            }
+            "adjust_selection" => Action::AdjustSelection(match param.map(str::trim) {
+                Some("left") => Adjust::Left,
+                Some("right") => Adjust::Right,
+                Some("up") => Adjust::Up,
+                Some("down") => Adjust::Down,
+                Some("page_up") => Adjust::PageUp,
+                Some("page_down") => Adjust::PageDown,
+                Some("home") => Adjust::Home,
+                Some("end") => Adjust::End,
+                Some("beginning_of_line") => Adjust::BeginningOfLine,
+                Some("end_of_line") => Adjust::EndOfLine,
+                _ => return Err(format!("bad direction in `{s}`")),
+            }),
+            "start_search" => Action::StartSearch,
+            "search" => Action::Search(param.unwrap_or("").to_string()),
+            "navigate_search" => Action::NavigateSearch(match param.map(str::trim) {
+                Some("next") => true,
+                Some("previous") => false,
+                _ => return Err(format!("`{s}` needs next or previous")),
+            }),
+            "end_search" => Action::EndSearch,
+            "search_selection" => Action::SearchSelection,
+            "text" => Action::Text(unescape(param.unwrap_or(""))?),
+            "csi" => Action::Text([b"\x1b[", param.unwrap_or("").as_bytes()].concat()),
+            "esc" => Action::Text([b"\x1b", param.unwrap_or("").as_bytes()].concat()),
+            "ignore" => Action::Ignore,
+            "unbind" => Action::Unbind,
+            n if NOT_YET.contains(&n) => Action::NotYet(n.to_string()),
+            _ => return Err(format!("unknown action `{name}`")),
+        })
+    }
+}
+
+/// A required integer parameter.
+fn int<T: std::str::FromStr>(s: &str, param: Option<&str>) -> Result<T, String> {
+    param
+        .ok_or_else(|| format!("`{s}` needs a number"))?
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad number in `{s}`"))
+}
+
+/// Zig-style string escapes used by Ghostty's `text:` action.
+fn unescape(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push(b'\n'),
+            Some('r') => out.push(b'\r'),
+            Some('t') => out.push(b'\t'),
+            Some('\\') => out.push(b'\\'),
+            Some('\'') => out.push(b'\''),
+            Some('"') => out.push(b'"'),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                let byte =
+                    u8::from_str_radix(&hex, 16).map_err(|_| format!("bad \\x escape in `{s}`"))?;
+                out.push(byte);
+            }
+            other => return Err(format!("bad escape `\\{}` in `{s}`", other.unwrap_or(' '))),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_params() {
+        assert_eq!(
+            Action::parse("increase_font_size:1.5"),
+            Ok(Action::IncreaseFontSize(1.5))
+        );
+        assert_eq!(
+            Action::parse("copy_to_clipboard:mixed"),
+            Ok(Action::CopyToClipboard)
+        );
+        assert_eq!(Action::parse("text:\\x15"), Ok(Action::Text(vec![0x15])));
+        assert_eq!(Action::parse("esc:b"), Ok(Action::Text(b"\x1bb".to_vec())));
+        assert_eq!(
+            Action::parse("new_split:right"),
+            Ok(Action::NewSplit(Direction::Right))
+        );
+        assert_eq!(
+            Action::parse("goto_split:previous"),
+            Ok(Action::GotoSplit(SplitTarget::Previous))
+        );
+        assert_eq!(
+            Action::parse("goto_split:up"),
+            Ok(Action::GotoSplit(SplitTarget::Dir(Direction::Up)))
+        );
+        assert_eq!(
+            Action::parse("resize_split:left,10"),
+            Ok(Action::ResizeSplit(Direction::Left, 10))
+        );
+        assert_eq!(Action::parse("new_tab"), Ok(Action::NewTab));
+        assert_eq!(
+            Action::parse("goto_tab:1"),
+            Ok(Action::GotoTab(TabTarget::Index(0)))
+        );
+        assert_eq!(
+            Action::parse("previous_tab"),
+            Ok(Action::GotoTab(TabTarget::Offset(-1)))
+        );
+        assert_eq!(Action::parse("move_tab:-1"), Ok(Action::MoveTab(-1)));
+        assert_eq!(
+            Action::parse("close_tab:other"),
+            Ok(Action::CloseTab(CloseTabMode::Other))
+        );
+        assert_eq!(
+            Action::parse("jump_to_prompt:-1"),
+            Ok(Action::JumpToPrompt(-1))
+        );
+        assert_eq!(
+            Action::parse("write_screen_file:copy,plain"),
+            Ok(Action::WriteFile(WriteWhat::Screen, WriteMode::Copy))
+        );
+        assert_eq!(
+            Action::parse("navigate_search:previous"),
+            Ok(Action::NavigateSearch(false))
+        );
+        assert_eq!(
+            Action::parse("adjust_selection:page_up"),
+            Ok(Action::AdjustSelection(Adjust::PageUp))
+        );
+        assert_eq!(Action::parse("undo"), Ok(Action::NotYet("undo".into())));
+        assert!(Action::parse("goto_tab").is_err());
+        assert!(Action::parse("new_split:sideways").is_err());
+        assert!(Action::parse("nope").is_err());
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "silk"
+version = "0.4.0"
+edition = "2024"
+
+[dependencies]
+dirs = "7.0.0"
+fontdue = "0.9.5"
+libc = "0.2.191"
+muda = { version = "0.21.2", default-features = false }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWindowTabGroup", "NSGraphics"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator"] }
+serde = { version = "1.0.229", features = ["derive"] }
+softbuffer = "0.4.8"
+toml = "1.2.1"
+ttf-parser = "0.25"
+unicode-width = "0.2.3"
+winit = "0.30.13"
+
+# Our own code: light optimizations so the CPU renderer is smooth in debug builds.
+[profile.dev]
+opt-level = 1
+
+# Dependencies: fully optimized even in debug builds.
+[profile.dev.package."*"]
+opt-level = 3

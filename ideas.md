@@ -1,0 +1,22 @@
+# Ideas (not in the MVP)
+
+Silk = fixed core + user layer. Users change everything outside the core through plain files in `~/.config/silk/`.
+
+## Customization
+- **Mods in Lua** (`mlua`): hook core events (`on_output`, `on_command_finished`, `on_key`) and call Actions. Lua is familiar to Neovim users.
+- **Theme gallery** + `silk +list-themes`; auto light/dark switch with macOS appearance.
+- **Layouts**: saved tabs/splits per project, opened with one command.
+- **Status bar segments** defined in config: git branch, time, battery, current dir.
+- **Command palette** (`super+shift+p`): entries come from built-in Actions, user Actions and mods.
+- **`~/.config/silk/AGENTS.md`** so the user's AI agent knows how to edit their config.
+
+## Agents
+- Agent status per tab (working / done / waiting on you), reported through an escape sequence.
+- Notifications when a long command or agent finishes.
+
+## Terminal features (phase 2)
+- Done in v0.4: tabs, windows in one process, search, jump to prompt, mouse reporting, links.
+- Command palette, quick terminal (dropdown), undo/redo of closed tabs/splits, key tables/sequences.
+- Italic face and ligatures (Fira Code / JetBrains Mono have them).
+- GPU rendering with `wgpu`.
+- Shell integration for fish/nu; cursor shape at the prompt; ssh wrapper like Ghostty.

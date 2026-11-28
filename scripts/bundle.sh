@@ -1,0 +1,48 @@
+#!/bin/sh
+# Builds target/release/Silk.app (release binary + icon + Info.plist).
+# Usage: scripts/bundle.sh
+set -eu
+cd "$(dirname "$0")/.."
+
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+APP=target/release/Silk.app
+
+cargo build --release
+
+# Icon: render the PNG if missing, then build an .icns from it.
+[ -f assets/icon.png ] || swift scripts/make_icon.swift assets/icon.png 1024
+ICONSET=target/Silk.iconset
+rm -rf "$ICONSET"
+mkdir -p "$ICONSET"
+for size in 16 32 128 256 512; do
+  sips -z $size $size assets/icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  sips -z $double $double assets/icon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+done
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Silk.icns"
+cp target/release/silk "$APP/Contents/MacOS/silk"
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Silk</string>
+  <key>CFBundleDisplayName</key><string>Silk</string>
+  <key>CFBundleIdentifier</key><string>dev.silk.terminal</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleExecutable</key><string>silk</string>
+  <key>CFBundleIconFile</key><string>Silk</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+
+echo "Built $APP"
+echo "Install: cp -R $APP /Applications/"

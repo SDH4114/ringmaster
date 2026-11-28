@@ -1,0 +1,14 @@
+//! The Silk core. Fixed: the user layer configures it or calls Actions,
+//! but never changes it.
+
+pub mod action;
+pub mod fonts;
+pub mod grid;
+pub mod input;
+pub mod keybind;
+pub mod layout;
+pub mod parser;
+pub mod pty;
+pub mod render;
+pub mod search;
+pub mod shell;

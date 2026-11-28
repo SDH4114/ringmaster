@@ -1,0 +1,2096 @@
+//! Silk: a terminal for macOS. This file is the glue between the window
+//! (winit), the core (`engine`) and the user layer (`config`).
+
+mod config;
+mod engine;
+mod macos;
+mod menu;
+
+/// The window events and actions currently apply to.
+macro_rules! win {
+    ($s:ident) => {
+        $s.active.and_then(|id| $s.wins.get_mut(&id))
+    };
+}
+macro_rules! win_ref {
+    ($s:ident) => {
+        $s.active.and_then(|id| $s.wins.get(&id))
+    };
+}
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState};
+use winit::platform::macos::{EventLoopBuilderExtMacOS, WindowAttributesExtMacOS};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId, WindowLevel};
+
+use config::UserLayer;
+use engine::action::{Action, CloseTabMode, SplitTarget, TabTarget, WriteMode, WriteWhat};
+use engine::grid::{MouseMode, Point, Request, Selection, Term};
+use engine::input::{self, KeyInput, MouseAction, mouse_button};
+use engine::layout::{Layout, PaneId, Rect};
+use engine::parser::Parser;
+use engine::pty::Pty;
+use engine::render::{self, DrawOptions, Frame, Renderer};
+use engine::search::{self, Span};
+use engine::shell::{self, ShellOptions};
+
+/// Wait this long after the last window resize before resizing the grids.
+/// During live resizing (and the full-screen animation) the size changes
+/// many times a second; resizing the shell each time makes it redraw its
+/// prompt for a width that is already gone, which leaves copies behind.
+const RESIZE_SETTLE: Duration = Duration::from_millis(60);
+/// Max time between clicks of a double/triple click.
+const MULTI_CLICK: Duration = Duration::from_millis(400);
+
+enum UserEvent {
+    PtyOutput(PaneId, Vec<u8>),
+    PtyExited(PaneId),
+    /// A menu item was chosen (menu bar or right-click menu).
+    Menu(muda::MenuId),
+    /// "Change … Title" finished for this pane (or its window, if the
+    /// flag is set). None = back to the automatic title.
+    SetTitle(PaneId, bool, Option<String>),
+}
+
+/// One shell: terminal state + parser + process.
+struct Pane {
+    term: Term,
+    parser: Parser,
+    pty: Pty,
+    /// Keyboard and paste input is ignored (output still shows).
+    read_only: bool,
+    /// Title set from the menu; wins over the shell's title.
+    title_override: Option<String>,
+    /// Open search bar, if any.
+    search: Option<Search>,
+}
+
+/// Search in a pane's scrollback (Ghostty's start_search & co).
+struct Search {
+    query: String,
+    matches: Vec<Span>,
+    current: Option<Span>,
+    /// Matches must be found again (new query or new output).
+    dirty: bool,
+    /// The query changed: select the match nearest the bottom.
+    reselect: bool,
+}
+
+impl Search {
+    fn new(query: String) -> Search {
+        Search {
+            query,
+            matches: Vec::new(),
+            current: None,
+            dirty: true,
+            reselect: true,
+        }
+    }
+
+    fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.dirty = true;
+        self.reselect = true;
+    }
+
+    fn refresh(&mut self, term: &mut Term) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.matches = search::find_all(term, &self.query);
+        let still_there = self.current.filter(|c| self.matches.contains(c));
+        if self.reselect || still_there.is_none() {
+            self.reselect = false;
+            let bottom = term.view_to_line(term.rows() - 1);
+            self.current = self
+                .matches
+                .iter()
+                .rev()
+                .find(|m| m.start.line <= bottom)
+                .or(self.matches.first())
+                .copied();
+            if let Some(m) = self.current {
+                term.reveal_line(m.start.line);
+            }
+        }
+    }
+
+    /// `older`: toward the top of the scrollback.
+    fn navigate(&mut self, term: &mut Term, older: bool) -> bool {
+        self.refresh(term);
+        let n = self.matches.len();
+        if n == 0 {
+            return false;
+        }
+        let i = self
+            .current
+            .and_then(|c| self.matches.iter().position(|m| *m == c));
+        let next = match i {
+            None => n - 1,
+            Some(i) if older => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+        };
+        let m = self.matches[next];
+        self.current = Some(m);
+        term.reveal_line(m.start.line);
+        true
+    }
+
+    fn label(&self) -> String {
+        let pos = self
+            .current
+            .and_then(|c| self.matches.iter().position(|m| *m == c))
+            .map_or(0, |i| i + 1);
+        format!("{}   {pos}/{}", self.query, self.matches.len())
+    }
+}
+
+/// Tells the app in `p` whether it has focus (mode 1004).
+fn send_focus(p: &mut Pane, on: bool) {
+    if p.term.focus_events {
+        p.pty.write(if on { b"\x1b[I" } else { b"\x1b[O" });
+    }
+}
+
+impl Pane {
+    fn title(&self) -> String {
+        let base = self.title_override.as_deref().unwrap_or(&self.term.title);
+        let base = if base.is_empty() { "Silk" } else { base };
+        if self.read_only {
+            format!("{base} (read-only)")
+        } else {
+            base.to_string()
+        }
+    }
+}
+
+/// The window and everything in it.
+struct Win {
+    window: Rc<Window>,
+    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    _context: softbuffer::Context<Rc<Window>>,
+    renderer: Renderer,
+    layout: Layout,
+    panes: HashMap<PaneId, Pane>,
+    focused: PaneId,
+    zoomed: bool,
+    /// This window is the key window (gets keyboard input).
+    has_focus: bool,
+    /// AppKit identity, to find our window among native tabs.
+    ns_id: usize,
+    on_top: bool,
+    /// Tab/window title set by the user; wins over the pane's title.
+    title_override: Option<String>,
+}
+
+impl Win {
+    fn area(&self) -> Rect {
+        let size = self.window.inner_size();
+        Rect {
+            x: 0,
+            y: 0,
+            w: size.width as usize,
+            h: size.height as usize,
+        }
+    }
+
+    /// Visible panes and where they are drawn.
+    fn rects(&self) -> Vec<(PaneId, Rect)> {
+        if self.zoomed {
+            vec![(self.focused, self.area())]
+        } else {
+            self.layout.rects(self.area())
+        }
+    }
+
+    fn pane_at(&self, x: f64, y: f64) -> Option<(PaneId, Rect)> {
+        self.rects().into_iter().find(|(_, r)| r.contains(x, y))
+    }
+
+    fn rect_of(&self, id: PaneId) -> Option<Rect> {
+        self.rects()
+            .into_iter()
+            .find(|(p, _)| *p == id)
+            .map(|(_, r)| r)
+    }
+
+    /// Fits every pane's grid (and its shell's size) to its rectangle.
+    fn relayout(&mut self) {
+        self.layout.divider = self.renderer.scale().round().max(1.0) as usize;
+        for (id, rect) in self.rects() {
+            let (cols, rows) = self.renderer.grid_size(rect.w, rect.h);
+            if let Some(p) = self.panes.get_mut(&id)
+                && (cols, rows) != (p.term.cols(), p.term.rows())
+            {
+                p.term.resize(cols, rows);
+                p.pty.resize(
+                    cols as u16,
+                    rows as u16,
+                    self.renderer.cell_w as u16,
+                    self.renderer.cell_h as u16,
+                );
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    /// Moves keyboard focus to pane `id` (reports focus to both apps).
+    fn set_focus(&mut self, id: PaneId) {
+        if id == self.focused {
+            return;
+        }
+        if let Some(p) = self.panes.get_mut(&self.focused) {
+            send_focus(p, false);
+        }
+        self.focused = id;
+        if let Some(p) = self.panes.get_mut(&id) {
+            send_focus(p, true);
+        }
+        self.update_title();
+    }
+
+    fn focused_pane(&mut self) -> Option<&mut Pane> {
+        self.panes.get_mut(&self.focused)
+    }
+
+    fn title(&self) -> String {
+        match &self.title_override {
+            Some(t) => t.clone(),
+            None => self
+                .panes
+                .get(&self.focused)
+                .map(Pane::title)
+                .unwrap_or_else(|| "Silk".into()),
+        }
+    }
+
+    fn update_title(&self) {
+        self.window.set_title(&self.title());
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Click {
+    at: Instant,
+    pane: PaneId,
+    cell: (usize, usize),
+    count: u8,
+}
+
+struct App {
+    proxy: EventLoopProxy<UserEvent>,
+    user: UserLayer,
+    wins: HashMap<WindowId, Win>,
+    /// Window the current event or action is for.
+    active: Option<WindowId>,
+    /// Last window that had keyboard focus (target of menu commands).
+    key_win: Option<WindowId>,
+    next_id: PaneId,
+    modifiers: ModifiersState,
+    mouse: PhysicalPosition<f64>,
+    /// Left-button drag in progress: pane and selection anchor.
+    drag: Option<(PaneId, Point)>,
+    last_click: Option<Click>,
+    /// Sub-line remainder of trackpad scrolling, in pixels.
+    scroll_pixels: f64,
+    resize_deadline: Option<Instant>,
+    menu_bar: Option<menu::MenuBar>,
+    /// Commands of the right-click menu that is (or was last) open.
+    context_commands: HashMap<muda::MenuId, menu::Command>,
+    secure_input: bool,
+    /// Link under the mouse while Cmd is held: pane, where, URL.
+    hover_link: Option<(PaneId, Span, String)>,
+    /// Button an app is receiving mouse reports for (press → release).
+    mouse_held: Option<u8>,
+    /// Last cell reported for motion, to send each cell once.
+    last_motion: Option<(usize, usize)>,
+    /// Theme picked from the View menu (this session only).
+    theme_name: String,
+}
+
+impl App {
+    fn new(proxy: EventLoopProxy<UserEvent>) -> App {
+        App {
+            proxy,
+            user: UserLayer::load(),
+            wins: HashMap::new(),
+            active: None,
+            key_win: None,
+            next_id: 1,
+            modifiers: ModifiersState::empty(),
+            mouse: PhysicalPosition::new(0.0, 0.0),
+            drag: None,
+            last_click: None,
+            scroll_pixels: 0.0,
+            resize_deadline: None,
+            menu_bar: None,
+            context_commands: HashMap::new(),
+            secure_input: false,
+            hover_link: None,
+            mouse_held: None,
+            last_motion: None,
+            theme_name: String::new(),
+        }
+    }
+
+    /// Starts a shell in `cwd` and wires its output into the event loop.
+    fn spawn_pane(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        cwd: PathBuf,
+    ) -> Result<(PaneId, Pane), String> {
+        let cfg = &self.user.config;
+        let spec = shell::build(
+            &ShellOptions {
+                shell: &cfg.shell,
+                login: cfg.shell_login,
+                prompt: &cfg.prompt,
+                right_prompt: &cfg.right_prompt,
+                integration: cfg.shell_integration,
+                cwd,
+            },
+            &shell::integration_dir(),
+        );
+        let pty = Pty::spawn(&spec, cols as u16, rows as u16).map_err(|e| format!("pty: {e}"))?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let data = self.proxy.clone();
+        let exit = self.proxy.clone();
+        pty.spawn_reader(
+            move |bytes| {
+                let _ = data.send_event(UserEvent::PtyOutput(id, bytes));
+            },
+            move || {
+                let _ = exit.send_event(UserEvent::PtyExited(id));
+            },
+        )
+        .map_err(|e| format!("pty reader: {e}"))?;
+        let pane = Pane {
+            term: Term::new(cols, rows, cfg.scrollback_lines),
+            parser: Parser::new(),
+            pty,
+            read_only: false,
+            title_override: None,
+            search: None,
+        };
+        Ok((id, pane))
+    }
+
+    /// Opens a window with one shell in `cwd`. With `tab_of`, the window
+    /// becomes a native tab next to that window.
+    fn open_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        cwd: PathBuf,
+        tab_of: Option<WindowId>,
+    ) -> Result<WindowId, String> {
+        let cfg = self.user.config.clone();
+
+        // Size the window from the cell size at scale 1 (logical pixels).
+        let probe = Renderer::new(&cfg.font_family, cfg.font_size, cfg.padding, 1.0)?;
+        let pad = probe.padding_px() * 2;
+        let logical = LogicalSize::new(
+            (cfg.columns as usize * probe.cell_w + pad) as f64,
+            (cfg.rows as usize * probe.cell_h + pad) as f64,
+        );
+        let attrs = Window::default_attributes()
+            .with_title("Silk")
+            .with_inner_size(logical)
+            .with_min_inner_size(LogicalSize::new(200.0, 100.0))
+            .with_tabbing_identifier("silk");
+        let window = Rc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
+
+        let renderer = Renderer::new(
+            &cfg.font_family,
+            cfg.font_size,
+            cfg.padding,
+            window.scale_factor() as f32,
+        )?;
+        // The scale-1 estimate rounds cells differently than Retina does;
+        // now that the real cell size is known, ask for an exact fit.
+        let pad = renderer.padding_px() * 2;
+        let _ = window.request_inner_size(PhysicalSize::new(
+            (cfg.columns as usize * renderer.cell_w + pad) as u32,
+            (cfg.rows as usize * renderer.cell_h + pad) as u32,
+        ));
+        let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
+        let surface =
+            softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
+
+        let size = window.inner_size();
+        let (cols, rows) = renderer.grid_size(size.width as usize, size.height as usize);
+        let (id, pane) = self.spawn_pane(cols, rows, cwd)?;
+        pane.pty.resize(
+            cols as u16,
+            rows as u16,
+            renderer.cell_w as u16,
+            renderer.cell_h as u16,
+        );
+
+        let mut win = Win {
+            window,
+            surface,
+            _context: context,
+            renderer,
+            layout: Layout::new(id),
+            panes: HashMap::from([(id, pane)]),
+            focused: id,
+            zoomed: false,
+            has_focus: true,
+            ns_id: 0,
+            on_top: false,
+            title_override: None,
+        };
+        win.ns_id = macos::ns_id(&win.window);
+        if let Some(host) = tab_of.and_then(|h| self.wins.get(&h)) {
+            macos::add_tab(&host.window, &win.window);
+        }
+        win.relayout();
+        let wid = win.window.id();
+        self.wins.insert(wid, win);
+        self.active = Some(wid);
+        self.key_win = Some(wid);
+        Ok(wid)
+    }
+
+    /// Working directory for a new tab/window/split started from the
+    /// focused pane.
+    fn inherited_cwd(&self, inherit: bool) -> PathBuf {
+        if inherit {
+            // The shell's own report (OSC 7) first; it is skipped if the
+            // folder doesn't exist here (e.g. reported over ssh).
+            win_ref!(self)
+                .and_then(|w| w.panes.get(&w.focused))
+                .and_then(|p| {
+                    p.term
+                        .cwd
+                        .as_ref()
+                        .map(PathBuf::from)
+                        .filter(|d| d.is_dir())
+                        .or_else(|| p.pty.cwd())
+                })
+        } else {
+            None
+        }
+        .unwrap_or_else(|| self.user.config.start_dir())
+    }
+
+    fn new_window(&mut self, event_loop: &ActiveEventLoop, as_tab: bool) -> bool {
+        let inherit = if as_tab {
+            self.user.config.tab_inherit_cwd
+        } else {
+            self.user.config.window_inherit_cwd
+        };
+        let cwd = self.inherited_cwd(inherit);
+        let host = if as_tab { self.active } else { None };
+        match self.open_window(event_loop, cwd, host) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("silk: new window: {e}");
+                false
+            }
+        }
+    }
+
+    /// Closes a window and its shells; quits after the last one.
+    fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        if self.wins.remove(&id).is_none() {
+            return;
+        }
+        if self.drag.is_some() && self.active == Some(id) {
+            self.drag = None;
+        }
+        if self.active == Some(id) {
+            self.active = None;
+        }
+        if self.key_win == Some(id) {
+            self.key_win = None;
+        }
+        if self.wins.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    /// Our windows in `id`'s native tab group, in tab order.
+    fn tabs_of(&self, id: WindowId) -> Vec<WindowId> {
+        let Some(w) = self.wins.get(&id) else {
+            return Vec::new();
+        };
+        macos::tab_ids(&w.window)
+            .into_iter()
+            .filter_map(|ns| {
+                self.wins
+                    .iter()
+                    .find(|(_, w)| w.ns_id == ns)
+                    .map(|(wid, _)| *wid)
+            })
+            .collect()
+    }
+
+    fn focus_window(&self, id: WindowId) {
+        if let Some(w) = self.wins.get(&id) {
+            w.window.focus_window();
+        }
+    }
+
+    /// Selects tab `index` (0-based, clamped) of the active window's group.
+    fn goto_tab(&self, index: TabTarget) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        let tabs = self.tabs_of(active);
+        if tabs.len() < 2 {
+            return false;
+        }
+        let cur = tabs.iter().position(|t| *t == active).unwrap_or(0);
+        let n = tabs.len();
+        let to = match index {
+            TabTarget::Index(i) => i.min(n - 1),
+            TabTarget::Last => n - 1,
+            TabTarget::Offset(d) => (cur as isize + d).rem_euclid(n as isize) as usize,
+        };
+        if to == cur {
+            return false;
+        }
+        self.focus_window(tabs[to]);
+        true
+    }
+
+    fn draw(&mut self) {
+        let Some(w) = win!(self) else { return };
+        let size = w.window.inner_size();
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
+            return;
+        };
+        if let Err(e) = w.surface.resize(nw, nh) {
+            eprintln!("silk: surface resize: {e}");
+            return;
+        }
+        let rects = w.rects();
+        for p in w.panes.values_mut() {
+            if let Some(search) = &mut p.search {
+                search.refresh(&mut p.term);
+            }
+        }
+        let dividers = if w.zoomed {
+            Vec::new()
+        } else {
+            w.layout.dividers(w.area())
+        };
+        let mut buffer = match w.surface.buffer_mut() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("silk: buffer: {e}");
+                return;
+            }
+        };
+        let theme = &self.user.theme;
+        let cfg = &self.user.config;
+        let mut frame = Frame {
+            buf: &mut buffer[..],
+            width: nw.get() as usize,
+            height: nh.get() as usize,
+        };
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: frame.width,
+            h: frame.height,
+        };
+        render::fill_rect(
+            frame.buf,
+            frame.width,
+            full,
+            0,
+            0,
+            frame.width,
+            frame.height,
+            theme.background,
+        );
+        for d in dividers {
+            render::fill_rect(
+                frame.buf,
+                frame.width,
+                full,
+                d.x,
+                d.y,
+                d.w,
+                d.h,
+                theme.split_divider,
+            );
+        }
+        let several = rects.len() > 1;
+        for (id, rect) in rects {
+            let Some(pane) = w.panes.get(&id) else {
+                continue;
+            };
+            let focused = id == w.focused;
+            let opts = DrawOptions {
+                theme,
+                cursor_shape: cfg.cursor_shape(),
+                focused: focused && w.has_focus,
+                opacity: if several && !focused {
+                    cfg.unfocused_split_opacity
+                } else {
+                    1.0
+                },
+                bold_is_bright: cfg.bold_is_bright,
+                matches: pane.search.as_ref().map_or(&[], |s| &s.matches[..]),
+                current_match: pane.search.as_ref().and_then(|s| s.current),
+                link: self
+                    .hover_link
+                    .as_ref()
+                    .filter(|(p, _, _)| *p == id)
+                    .map(|(_, span, _)| *span),
+            };
+            w.renderer.draw(&mut frame, rect, &pane.term, &opts);
+            if let Some(search) = &pane.search {
+                w.renderer
+                    .draw_overlay(&mut frame, rect, &search.label(), theme);
+            }
+        }
+        if let Err(e) = buffer.present() {
+            eprintln!("silk: present: {e}");
+        }
+    }
+
+    /// Makes the window that holds `pane` the active one.
+    fn activate_pane_window(&mut self, pane: PaneId) -> bool {
+        let found = self
+            .wins
+            .iter()
+            .find(|(_, w)| w.panes.contains_key(&pane))
+            .map(|(id, _)| *id);
+        if found.is_some() {
+            self.active = found;
+        }
+        found.is_some()
+    }
+
+    fn on_pty_output(&mut self, id: PaneId, bytes: &[u8]) {
+        if !self.activate_pane_window(id) {
+            return;
+        }
+        let Some(w) = win!(self) else { return };
+        let Some(p) = w.panes.get_mut(&id) else {
+            return;
+        };
+        p.parser.advance(&mut p.term, bytes);
+        if !p.term.responses.is_empty() {
+            let replies = std::mem::take(&mut p.term.responses);
+            p.pty.write(&replies);
+        }
+        if let Some(search) = &mut p.search {
+            search.dirty = true;
+        }
+        let requests = std::mem::take(&mut p.term.requests);
+        if p.term.title_changed {
+            p.term.title_changed = false;
+            if id == w.focused {
+                w.update_title();
+            }
+        }
+        // winit merges many redraw requests into one frame.
+        w.window.request_redraw();
+        for r in requests {
+            self.on_term_request(id, r);
+        }
+    }
+
+    /// Something a program in pane `id` asked for (OSC 52, 9, 777, BEL...).
+    fn on_term_request(&mut self, id: PaneId, request: Request) {
+        let cfg = &self.user.config;
+        let theme = &self.user.theme;
+        let Some(w) = win!(self) else { return };
+        match request {
+            Request::Clipboard(text) if cfg.clipboard_write => pbcopy(&text),
+            Request::Clipboard(_) => {}
+            Request::Notify(title, body) if cfg.desktop_notifications => {
+                let title = if title.is_empty() { w.title() } else { title };
+                notify(&title, &body);
+            }
+            Request::Notify(..) => {}
+            Request::Bell => {
+                // Like Ghostty's bell "attention": bounce the Dock icon
+                // when Silk isn't in front.
+                if !w.has_focus {
+                    w.window
+                        .request_user_attention(Some(UserAttentionType::Informational));
+                }
+            }
+            Request::ColorQuery(n) => {
+                let color = match n {
+                    10 => theme.foreground,
+                    11 => theme.background,
+                    _ => theme.cursor,
+                };
+                let (r, g, b) = ((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
+                let reply =
+                    format!("\x1b]{n};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
+                if let Some(p) = w.panes.get_mut(&id) {
+                    p.pty.write(reply.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// A shell exited (or its pane was closed): drop the pane, give its
+    /// space to the neighbor, and close the window after the last one.
+    fn close_pane(&mut self, event_loop: &ActiveEventLoop, id: PaneId) {
+        if !self.activate_pane_window(id) {
+            return;
+        }
+        let Some(w) = win!(self) else { return };
+        if w.panes.remove(&id).is_none() {
+            return;
+        }
+        if w.panes.is_empty() {
+            let wid = w.window.id();
+            self.close_window(event_loop, wid);
+            return;
+        }
+        if w.focused == id {
+            w.focused = w.layout.next(id, -1).filter(|p| *p != id).unwrap_or(id);
+        }
+        w.layout.remove(id);
+        if !w.panes.contains_key(&w.focused) {
+            w.focused = w.layout.panes()[0];
+        }
+        w.zoomed = false;
+        if self.drag.is_some_and(|(p, _)| p == id) {
+            self.drag = None;
+        }
+        w.update_title();
+        w.relayout();
+    }
+
+    fn new_split(&mut self, dir: engine::layout::Direction) -> bool {
+        let cwd = self.inherited_cwd(self.user.config.split_inherit_cwd);
+        let Some(w) = win_ref!(self) else {
+            return false;
+        };
+        // Start at the current size; relayout fixes it right after.
+        let (cols, rows) = w
+            .panes
+            .get(&w.focused)
+            .map(|p| (p.term.cols(), p.term.rows()))
+            .unwrap_or((80, 24));
+        let (id, pane) = match self.spawn_pane(cols, rows, cwd) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("silk: split: {e}");
+                return false;
+            }
+        };
+        let Some(w) = win!(self) else { return false };
+        w.panes.insert(id, pane);
+        w.layout.split(w.focused, id, dir);
+        w.set_focus(id);
+        w.zoomed = false;
+        w.update_title();
+        w.relayout();
+        true
+    }
+
+    fn on_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let mods = input::mods_bits(self.modifiers);
+        let key_plain = event.key_without_modifiers();
+        let physical = input::physical_char(event.physical_key);
+
+        // Match the layout's key first, then the physical (US) key, so
+        // Cmd+K works on a Russian layout too.
+        let binding = input::trigger_for(&key_plain, mods)
+            .and_then(|t| self.user.keybinds.lookup(&t))
+            .or_else(|| {
+                let c = physical?.to_string();
+                let t = input::trigger_for(&Key::Character(c.as_str().into()), mods)?;
+                self.user.keybinds.lookup(&t)
+            })
+            .cloned();
+        if let Some(binding) = binding {
+            let performed = self.perform(event_loop, &binding.action);
+            let consumed = (performed || !binding.performable) && !binding.unconsumed;
+            if consumed {
+                return;
+            }
+        }
+        if self.search_key(event) {
+            return;
+        }
+
+        let option_as_alt = self.user.config.option_as_alt;
+        let hide_mouse = self.user.config.mouse_hide_while_typing;
+        let Some(w) = win!(self) else { return };
+        let Some(p) = w.panes.get_mut(&w.focused) else {
+            return;
+        };
+        let bytes = input::encode(&KeyInput {
+            key: &event.logical_key,
+            key_plain: &key_plain,
+            text: event.text.as_deref(),
+            physical,
+            mods,
+            app_cursor: p.term.app_cursor,
+            option_as_alt,
+        });
+        if let Some(bytes) = bytes
+            && !p.read_only
+        {
+            p.pty.write(&bytes);
+            p.term.scroll_to_bottom();
+            if hide_mouse {
+                w.window.set_cursor_visible(false);
+            }
+            w.window.request_redraw();
+        }
+    }
+
+    /// Typing into the open search bar: text edits the query, Enter /
+    /// Shift+Enter go to the next / previous match, Escape closes it.
+    /// Returns true if the key was used.
+    fn search_key(&mut self, event: &KeyEvent) -> bool {
+        use winit::keyboard::NamedKey;
+        let shift = self.modifiers.shift_key();
+        let plain = !(self.modifiers.super_key() || self.modifiers.control_key());
+        let Some(w) = win!(self) else { return false };
+        let Some(p) = w.panes.get_mut(&w.focused) else {
+            return false;
+        };
+        let Some(search) = &mut p.search else {
+            return false;
+        };
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => p.search = None,
+            Key::Named(NamedKey::Enter) => {
+                search.navigate(&mut p.term, !shift);
+            }
+            Key::Named(NamedKey::Backspace) => {
+                let mut q = search.query.clone();
+                q.pop();
+                search.set_query(q);
+            }
+            _ => match event.text.as_deref() {
+                Some(t) if plain && !t.chars().any(char::is_control) => {
+                    let q = format!("{}{t}", search.query);
+                    search.set_query(q);
+                }
+                // Arrows, Tab and the like do nothing while searching.
+                _ => return plain,
+            },
+        }
+        w.window.request_redraw();
+        true
+    }
+
+    /// Runs an Action. Returns false if it had nothing to do (used by
+    /// `performable:` bindings).
+    fn perform(&mut self, event_loop: &ActiveEventLoop, action: &Action) -> bool {
+        match action {
+            Action::NewSplit(dir) => return self.new_split(*dir),
+            Action::CloseSurface => {
+                let Some(id) = win_ref!(self).map(|w| w.focused) else {
+                    return false;
+                };
+                self.close_pane(event_loop, id);
+                return true;
+            }
+            Action::ReloadConfig => {
+                self.reload_config();
+                return true;
+            }
+            Action::NewWindow => return self.new_window(event_loop, false),
+            Action::NewTab => return self.new_window(event_loop, true),
+            Action::GotoTab(t) => return self.goto_tab(*t),
+            Action::CloseTab(mode) => {
+                let Some(active) = self.active else {
+                    return false;
+                };
+                let tabs = self.tabs_of(active);
+                let me = tabs.iter().position(|t| *t == active).unwrap_or(0);
+                let doomed: Vec<WindowId> = match mode {
+                    CloseTabMode::This => vec![active],
+                    CloseTabMode::Other => tabs.into_iter().filter(|t| *t != active).collect(),
+                    CloseTabMode::Right => tabs.into_iter().skip(me + 1).collect(),
+                };
+                let any = !doomed.is_empty();
+                for t in doomed {
+                    self.close_window(event_loop, t);
+                }
+                return any;
+            }
+            Action::CloseWindow => {
+                // A window with tabs closes all of them, like Ghostty.
+                let Some(active) = self.active else {
+                    return false;
+                };
+                let mut tabs = self.tabs_of(active);
+                if tabs.is_empty() {
+                    tabs.push(active);
+                }
+                for t in tabs {
+                    self.close_window(event_loop, t);
+                }
+                return true;
+            }
+            Action::CloseAllWindows | Action::Quit => {
+                self.wins.clear();
+                event_loop.exit();
+                return true;
+            }
+            Action::GotoWindow(delta) => {
+                // One entry per window, i.e. per tab group's selected tab.
+                let mut groups: Vec<(Vec<WindowId>, WindowId)> = Vec::new();
+                let mut ids: Vec<WindowId> = self.wins.keys().copied().collect();
+                ids.sort_by_key(|id| self.wins[id].ns_id);
+                for id in ids {
+                    if groups.iter().any(|(g, _)| g.contains(&id)) {
+                        continue;
+                    }
+                    let tabs = self.tabs_of(id);
+                    let shown = tabs
+                        .iter()
+                        .copied()
+                        .find(|t| self.wins[t].window.is_visible().unwrap_or(true))
+                        .unwrap_or(id);
+                    groups.push((if tabs.is_empty() { vec![id] } else { tabs }, shown));
+                }
+                let Some(active) = self.active else {
+                    return false;
+                };
+                let n = groups.len();
+                if n < 2 {
+                    return false;
+                }
+                let cur = groups
+                    .iter()
+                    .position(|(g, _)| g.contains(&active))
+                    .unwrap_or(0);
+                let to = (cur as isize + delta).rem_euclid(n as isize) as usize;
+                self.focus_window(groups[to].1);
+                return true;
+            }
+            Action::ToggleSecureInput => {
+                self.secure_input = secure_input::set(!self.secure_input);
+                if let Some(bar) = &self.menu_bar {
+                    bar.set_secure_input(self.secure_input);
+                }
+                return true;
+            }
+            Action::PromptTitle { window } => {
+                self.ask_title(*window);
+                return true;
+            }
+            Action::ToggleMouseReporting => {
+                // For this session; reload_config brings back the file's value.
+                self.user.config.mouse_reporting = !self.user.config.mouse_reporting;
+                return true;
+            }
+            Action::CopyUrlToClipboard => {
+                return match self.url_under_mouse() {
+                    Some((_, _, url)) => {
+                        pbcopy(&url);
+                        true
+                    }
+                    None => false,
+                };
+            }
+            _ => {}
+        }
+
+        let Some(w) = win!(self) else { return false };
+        let area = w.area();
+        let font_size = self.user.config.font_size;
+        let scale = w.renderer.scale();
+        // Changes that may repeat quickly (held keys) resize the grids only
+        // once things settle, for the same reason as window resizes.
+        let mut settle = false;
+        let done = match action {
+            Action::CopyToClipboard => match w
+                .panes
+                .get(&w.focused)
+                .and_then(|p| p.term.selection_text())
+            {
+                Some(text) => {
+                    pbcopy(&text);
+                    true
+                }
+                None => false,
+            },
+            Action::PasteFromClipboard => {
+                let Some(text) = pbpaste() else { return false };
+                let Some(p) = w.focused_pane().filter(|p| !p.read_only) else {
+                    return false;
+                };
+                paste(p, &text);
+                true
+            }
+            Action::SelectAll => {
+                if let Some(p) = w.focused_pane() {
+                    p.term.select_all();
+                }
+                w.window.request_redraw();
+                true
+            }
+            Action::IncreaseFontSize(d) => {
+                settle = true;
+                set_font_size(w, w.renderer.font_size() + d)
+            }
+            Action::DecreaseFontSize(d) => {
+                settle = true;
+                set_font_size(w, w.renderer.font_size() - d)
+            }
+            Action::ResetFontSize => {
+                settle = true;
+                set_font_size(w, font_size)
+            }
+            Action::SetFontSize(v) => {
+                settle = true;
+                set_font_size(w, *v)
+            }
+            Action::ClearScreen => with_term(w, |t| t.clear_screen_and_scrollback()),
+            Action::Reset => with_term(w, |t| t.reset()),
+            Action::ScrollToTop => with_term(w, |t| t.scroll_to_top()),
+            Action::ScrollToBottom => with_term(w, |t| t.scroll_to_bottom()),
+            Action::ScrollPageUp => with_term(w, |t| t.scroll_view(t.rows() as isize)),
+            Action::ScrollPageDown => with_term(w, |t| t.scroll_view(-(t.rows() as isize))),
+            Action::ScrollPageLines(n) => with_term(w, |t| t.scroll_view(-(*n as isize))),
+            Action::GotoSplit(target) => {
+                let next = match target {
+                    SplitTarget::Previous => w.layout.next(w.focused, -1),
+                    SplitTarget::Next => w.layout.next(w.focused, 1),
+                    SplitTarget::Dir(d) => w.layout.neighbor(w.focused, *d, area),
+                };
+                match next {
+                    Some(id) if id != w.focused => {
+                        w.set_focus(id);
+                        w.zoomed = false;
+                        w.relayout();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Action::ResizeSplit(dir, px) => {
+                let pixels = (*px as f32 * scale).round() as usize;
+                let changed = !w.zoomed && w.layout.resize(w.focused, *dir, pixels, area);
+                if changed {
+                    settle = true;
+                    w.window.request_redraw();
+                }
+                changed
+            }
+            Action::EqualizeSplits => {
+                w.layout.equalize();
+                w.relayout();
+                true
+            }
+            Action::ToggleSplitZoom => {
+                if w.layout.len() < 2 {
+                    return false;
+                }
+                w.zoomed = !w.zoomed;
+                w.relayout();
+                true
+            }
+            Action::MoveTab(delta) => macos::move_tab(&w.window, *delta),
+            Action::ToggleTabOverview => {
+                macos::toggle_tab_overview(&w.window);
+                true
+            }
+            Action::MoveTabToNewWindow => macos::move_tab_to_new_window(&w.window),
+            Action::ToggleMaximize => {
+                macos::toggle_zoom(&w.window);
+                true
+            }
+            Action::ToggleWindowFloatOnTop => {
+                w.on_top = !w.on_top;
+                w.window.set_window_level(if w.on_top {
+                    WindowLevel::AlwaysOnTop
+                } else {
+                    WindowLevel::Normal
+                });
+                true
+            }
+            Action::ToggleWindowDecorations => {
+                w.window.set_decorations(!w.window.is_decorated());
+                true
+            }
+            Action::ResetWindowSize => {
+                let pad = w.renderer.padding_px() * 2;
+                let cfg = &self.user.config;
+                let _ = w.window.request_inner_size(PhysicalSize::new(
+                    (cfg.columns as usize * w.renderer.cell_w + pad) as u32,
+                    (cfg.rows as usize * w.renderer.cell_h + pad) as u32,
+                ));
+                true
+            }
+            Action::ToggleVisibility => {
+                macos::toggle_app_hidden();
+                true
+            }
+            Action::ToggleReadonly => {
+                if let Some(p) = w.focused_pane() {
+                    p.read_only = !p.read_only;
+                }
+                w.update_title();
+                true
+            }
+            Action::SetTitle { window, title } => {
+                let title = (!title.is_empty()).then(|| title.clone());
+                if *window {
+                    w.title_override = title;
+                } else if let Some(p) = w.focused_pane() {
+                    p.title_override = title;
+                }
+                w.update_title();
+                true
+            }
+            Action::CopyTitleToClipboard => {
+                pbcopy(&w.title());
+                true
+            }
+            Action::OpenConfig => match config::ensure_starter_files() {
+                Ok(path) => Command::new("open").arg("-t").arg(path).spawn().is_ok(),
+                Err(e) => {
+                    eprintln!("silk: open config: {e}");
+                    false
+                }
+            },
+            Action::ToggleFullscreen => {
+                let next = match w.window.fullscreen() {
+                    Some(_) => None,
+                    None => Some(Fullscreen::Borderless(None)),
+                };
+                w.window.set_fullscreen(next);
+                true
+            }
+            Action::Text(bytes) => {
+                let Some(p) = w.focused_pane().filter(|p| !p.read_only) else {
+                    return false;
+                };
+                p.pty.write(bytes);
+                p.term.scroll_to_bottom();
+                true
+            }
+            Action::Ignore => true,
+            Action::Unbind => false,
+            Action::NotYet(name) => {
+                eprintln!("silk: `{name}` is not implemented yet");
+                true
+            }
+            Action::JumpToPrompt(n) => {
+                let jumped = w.focused_pane().is_some_and(|p| p.term.jump_to_prompt(*n));
+                w.window.request_redraw();
+                jumped
+            }
+            Action::ScrollToSelection => {
+                let Some(p) = w.focused_pane() else {
+                    return false;
+                };
+                let Some(sel) = p.term.selection else {
+                    return false;
+                };
+                p.term.reveal_line(sel.head.line);
+                w.window.request_redraw();
+                true
+            }
+            Action::ScrollPageFractional(f) => with_term(w, |t| {
+                t.scroll_view(-((t.rows() as f32 * f).round() as isize))
+            }),
+            Action::ScrollToRow(n) => with_term(w, |t| t.scroll_to_line(*n)),
+            Action::AdjustSelection(adj) => {
+                let moved = w
+                    .focused_pane()
+                    .is_some_and(|p| p.term.adjust_selection(*adj));
+                w.window.request_redraw();
+                moved
+            }
+            Action::WriteFile(what, mode) => {
+                let Some(p) = w.focused_pane() else {
+                    return false;
+                };
+                let text = match what {
+                    WriteWhat::Screen => Some(p.term.screen_text()),
+                    WriteWhat::Scrollback => Some(p.term.all_text()),
+                    WriteWhat::Selection => p.term.selection_text(),
+                };
+                let Some(text) = text else { return false };
+                let Some(path) = write_temp_file(*what, &text) else {
+                    return false;
+                };
+                let path = path.to_string_lossy().into_owned();
+                match mode {
+                    WriteMode::Copy => pbcopy(&path),
+                    WriteMode::Paste if !p.read_only => paste(p, &shell_quote(&path)),
+                    WriteMode::Paste => return false,
+                    WriteMode::Open => open_path(std::path::Path::new(&path), true),
+                }
+                true
+            }
+            Action::StartSearch => {
+                if let Some(p) = w.focused_pane()
+                    && p.search.is_none()
+                {
+                    p.search = Some(Search::new(String::new()));
+                }
+                w.window.request_redraw();
+                true
+            }
+            Action::Search(text) => {
+                let Some(p) = w.focused_pane() else {
+                    return false;
+                };
+                if text.is_empty() {
+                    p.search = None;
+                } else {
+                    match &mut p.search {
+                        Some(s) => s.set_query(text.clone()),
+                        None => p.search = Some(Search::new(text.clone())),
+                    }
+                }
+                w.window.request_redraw();
+                true
+            }
+            Action::SearchSelection => {
+                let Some(p) = w.focused_pane() else {
+                    return false;
+                };
+                let Some(text) = p.term.selection_text() else {
+                    return false;
+                };
+                let query = text.lines().next().unwrap_or("").to_string();
+                match &mut p.search {
+                    Some(s) => s.set_query(query),
+                    None => p.search = Some(Search::new(query)),
+                }
+                w.window.request_redraw();
+                true
+            }
+            Action::NavigateSearch(next) => {
+                let Some(p) = w.focused_pane() else {
+                    return false;
+                };
+                let Some(search) = &mut p.search else {
+                    return false;
+                };
+                // "next" walks up into older output, like Ghostty.
+                let moved = search.navigate(&mut p.term, *next);
+                w.window.request_redraw();
+                moved
+            }
+            Action::EndSearch => {
+                let ended = w.focused_pane().is_some_and(|p| p.search.take().is_some());
+                w.window.request_redraw();
+                ended
+            }
+            Action::NewSplit(_)
+            | Action::CloseSurface
+            | Action::ReloadConfig
+            | Action::NewWindow
+            | Action::NewTab
+            | Action::GotoTab(_)
+            | Action::CloseTab(_)
+            | Action::CloseWindow
+            | Action::CloseAllWindows
+            | Action::Quit
+            | Action::GotoWindow(_)
+            | Action::ToggleSecureInput
+            | Action::PromptTitle { .. }
+            | Action::ToggleMouseReporting
+            | Action::CopyUrlToClipboard => unreachable!("handled above"),
+        };
+        if settle {
+            self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
+        }
+        done
+    }
+
+    fn install_menu_bar(&mut self) {
+        let themes = config::list_themes(&config::config_dir());
+        let bar = menu::MenuBar::build(&self.user.keybinds, &themes, &self.theme_name);
+        bar.install();
+        bar.set_secure_input(self.secure_input);
+        self.menu_bar = Some(bar);
+    }
+
+    fn on_right_click(&mut self) {
+        // A menu swallows mouse events; don't let an old drag continue.
+        self.drag = None;
+        let Some(w) = win!(self) else { return };
+        let Some((id, _)) = w.pane_at(self.mouse.x, self.mouse.y) else {
+            return;
+        };
+        if id != w.focused {
+            w.set_focus(id);
+            w.window.request_redraw();
+        }
+        let Some(p) = w.panes.get(&id) else { return };
+        let state = menu::ContextState {
+            has_selection: p.term.selection.is_some(),
+            read_only: p.read_only,
+            panes: w.layout.len(),
+            zoomed: w.zoomed,
+        };
+        let (context, commands) = menu::context_menu(&self.user.keybinds, &state);
+        self.context_commands = commands;
+        let window = w.window.clone();
+        // Blocks until the menu closes; the choice comes back as UserEvent::Menu.
+        menu::show_context_menu(&context, &window);
+    }
+
+    fn on_menu(&mut self, event_loop: &ActiveEventLoop, id: &muda::MenuId) {
+        let command = self
+            .menu_bar
+            .as_ref()
+            .and_then(|b| b.commands.get(id))
+            .or_else(|| self.context_commands.get(id))
+            .cloned();
+        let Some(command) = command else { return };
+        match command {
+            menu::Command::Action(action) => {
+                self.perform(event_loop, &action);
+            }
+            menu::Command::Theme(name) => {
+                let dir = config::config_dir();
+                self.user.theme = config::theme_with_overrides(&dir, &self.user.config, &name);
+                self.theme_name = name;
+                if let Some(bar) = &self.menu_bar {
+                    bar.set_theme(&self.theme_name);
+                }
+                for w in self.wins.values() {
+                    w.window.request_redraw();
+                }
+            }
+            menu::Command::ToggleReadOnly => {
+                self.perform(event_loop, &Action::ToggleReadonly);
+            }
+            menu::Command::RenameTerminal => self.ask_title(false),
+            menu::Command::RenameTab => self.ask_title(true),
+            menu::Command::ToggleSecureInput => {
+                self.perform(event_loop, &Action::ToggleSecureInput);
+            }
+            menu::Command::OpenConfigFolder => match config::ensure_starter_files() {
+                Ok(_) => open_path(&config::config_dir(), false),
+                Err(e) => eprintln!("silk: config folder: {e}"),
+            },
+            menu::Command::ShowAllOptions => {
+                show_text_file("silk-config-reference.toml", config::DEFAULT_CONFIG);
+            }
+            menu::Command::ShowKeybinds => {
+                let mut text = String::from(
+                    "# Silk keyboard shortcuts (Ghostty syntax).\n# Change them in ~/.config/silk/keybinds.\n\n",
+                );
+                for (trigger, action) in self.user.keybinds.entries() {
+                    text.push_str(&format!("keybind = {trigger}={action}\n"));
+                }
+                show_text_file("silk-keybinds.txt", &text);
+            }
+        }
+    }
+
+    /// Asks for a new title in a small dialog (off the main thread, so the
+    /// terminal keeps running), then sends it back as UserEvent::SetTitle.
+    /// `window`: the tab/window title instead of the pane's.
+    fn ask_title(&self, window: bool) {
+        let Some(w) = win_ref!(self) else { return };
+        let id = w.focused;
+        let current = if window {
+            w.title()
+        } else {
+            w.panes
+                .get(&id)
+                .map(|p| {
+                    p.title_override
+                        .clone()
+                        .unwrap_or_else(|| p.term.title.clone())
+                })
+                .unwrap_or_default()
+        };
+        let label = if window { "Tab" } else { "Terminal" };
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let script = format!(
+                "text returned of (display dialog \"{label} title (empty = automatic):\" \
+                 default answer \"{}\" with title \"Silk\")",
+                applescript_escape(&current)
+            );
+            let Ok(out) = Command::new("osascript").arg("-e").arg(script).output() else {
+                return;
+            };
+            if !out.status.success() {
+                return; // Cancel
+            }
+            let title = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let title = if title.is_empty() { None } else { Some(title) };
+            let _ = proxy.send_event(UserEvent::SetTitle(id, window, title));
+        });
+    }
+    fn reload_config(&mut self) {
+        self.user = UserLayer::load();
+        self.theme_name = self.user.config.theme.clone();
+        self.install_menu_bar();
+        let cfg = &self.user.config;
+        for w in self.wins.values_mut() {
+            match Renderer::new(
+                &cfg.font_family,
+                cfg.font_size,
+                cfg.padding,
+                w.window.scale_factor() as f32,
+            ) {
+                Ok(r) => w.renderer = r,
+                Err(e) => eprintln!("silk: reload font: {e}"),
+            }
+            w.relayout();
+        }
+    }
+
+    /// The cell under the mouse in `pane` (clamped to that pane).
+    fn point_in(&self, pane: PaneId) -> Option<Point> {
+        let (col, row) = self.cell_in(pane)?;
+        let p = win_ref!(self)?.panes.get(&pane)?;
+        Some(Point {
+            line: p.term.view_to_line(row),
+            col,
+        })
+    }
+
+    /// Screen cell (column, row) under the mouse in `pane`.
+    fn cell_in(&self, pane: PaneId) -> Option<(usize, usize)> {
+        let w = win_ref!(self)?;
+        let rect = w.rect_of(pane)?;
+        let p = w.panes.get(&pane)?;
+        Some(w.renderer.cell_at(
+            self.mouse.x - rect.x as f64,
+            self.mouse.y - rect.y as f64,
+            p.term.cols(),
+            p.term.rows(),
+        ))
+    }
+
+    /// The link under the mouse: pane, where it is, URL.
+    fn url_under_mouse(&self) -> Option<(PaneId, Span, String)> {
+        let w = win_ref!(self)?;
+        let (id, _) = w.pane_at(self.mouse.x, self.mouse.y)?;
+        let point = self.point_in(id)?;
+        let (url, span) = search::url_at(&w.panes.get(&id)?.term, point)?;
+        Some((id, span, url))
+    }
+
+    /// Cmd held over a link: underline it and show a hand pointer.
+    fn update_hover_link(&mut self) {
+        let want = self.modifiers.super_key() && self.user.config.link_url;
+        let link = if want { self.url_under_mouse() } else { None };
+        let changed = link.as_ref().map(|(p, s, _)| (*p, *s))
+            != self.hover_link.as_ref().map(|(p, s, _)| (*p, *s));
+        if !changed {
+            return;
+        }
+        self.hover_link = link;
+        if let Some(w) = win_ref!(self) {
+            w.window.set_cursor(if self.hover_link.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Text
+            });
+            w.window.request_redraw();
+        }
+    }
+
+    /// Sends a mouse event to the app in the pane under the mouse if it
+    /// asked for mouse events (vim, htop, tmux...). Shift bypasses this so
+    /// text can still be selected, like in Ghostty. Returns true if sent.
+    fn report_mouse(&mut self, button: u8, action: MouseAction) -> bool {
+        if !self.user.config.mouse_reporting || self.modifiers.shift_key() {
+            return false;
+        }
+        let mods = input::mods_bits(self.modifiers);
+        let Some(w) = win_ref!(self) else {
+            return false;
+        };
+        // A drag keeps reporting to the pane it started in.
+        let id = match action {
+            MouseAction::Press => w.pane_at(self.mouse.x, self.mouse.y).map(|(id, _)| id),
+            _ if self.mouse_held.is_some() => Some(w.focused),
+            _ => w.pane_at(self.mouse.x, self.mouse.y).map(|(id, _)| id),
+        };
+        let Some(id) = id else { return false };
+        let Some(p) = w.panes.get(&id) else {
+            return false;
+        };
+        let mode = p.term.mouse_mode;
+        let wheel = button >= mouse_button::WHEEL_UP;
+        let wanted = match (mode, action) {
+            (MouseMode::Off, _) => false,
+            (MouseMode::X10, MouseAction::Press) => !wheel,
+            (MouseMode::X10, _) => false,
+            (_, MouseAction::Press | MouseAction::Release) => true,
+            (MouseMode::Normal, MouseAction::Motion) => false,
+            (MouseMode::Button, MouseAction::Motion) => button != mouse_button::NONE,
+            (MouseMode::Any, MouseAction::Motion) => true,
+        };
+        if !wanted {
+            // The app has the mouse but not this event: still swallow it.
+            return mode != MouseMode::Off;
+        }
+        let sgr = p.term.mouse_sgr;
+        let Some((col, row)) = self.cell_in(id) else {
+            return false;
+        };
+        if action == MouseAction::Motion {
+            if self.last_motion == Some((col, row)) {
+                return true;
+            }
+            self.last_motion = Some((col, row));
+        }
+        let Some(bytes) = input::encode_mouse(button, action, col, row, mods, sgr) else {
+            return true;
+        };
+        if let Some(p) = win!(self).and_then(|w| w.panes.get_mut(&id)) {
+            p.pty.write(&bytes);
+        }
+        true
+    }
+
+    fn on_mouse_press(&mut self) {
+        let Some(w) = win!(self) else { return };
+        let Some((id, _)) = w.pane_at(self.mouse.x, self.mouse.y) else {
+            return;
+        };
+        if id != w.focused {
+            w.set_focus(id);
+        }
+        // Cmd+click opens a link.
+        if self.modifiers.super_key()
+            && self.user.config.link_url
+            && let Some((_, _, url)) = self.url_under_mouse()
+        {
+            if let Err(e) = Command::new("open").arg(&url).spawn() {
+                eprintln!("silk: open {url}: {e}");
+            }
+            return;
+        }
+        if self.report_mouse(mouse_button::LEFT, MouseAction::Press) {
+            self.mouse_held = Some(mouse_button::LEFT);
+            return;
+        }
+        let Some(point) = self.point_in(id) else {
+            return;
+        };
+        let now = Instant::now();
+        let cell = (point.line, point.col);
+        let count = match self.last_click {
+            Some(c) if c.pane == id && c.cell == cell && now - c.at < MULTI_CLICK => {
+                c.count % 3 + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some(Click {
+            at: now,
+            pane: id,
+            cell,
+            count,
+        });
+
+        let separators = self.user.config.word_separators.clone();
+        let copy_on_select = self.user.config.copy_on_select;
+        let Some(w) = win!(self) else { return };
+        let Some(p) = w.panes.get_mut(&id) else {
+            return;
+        };
+        match count {
+            1 => {
+                p.term.selection = None;
+                self.drag = Some((id, point));
+            }
+            2 => p.term.select_word(point, &separators),
+            _ => p.term.select_line(point),
+        }
+        if count > 1
+            && copy_on_select
+            && let Some(text) = p.term.selection_text()
+        {
+            pbcopy(&text);
+        }
+        w.window.request_redraw();
+    }
+
+    /// Middle and right buttons when an app has the mouse. True if sent.
+    fn on_other_button(&mut self, button: u8, pressed: bool) -> bool {
+        if pressed {
+            let sent = self.report_mouse(button, MouseAction::Press);
+            if sent {
+                self.mouse_held = Some(button);
+            }
+            sent
+        } else if self.mouse_held == Some(button) {
+            self.mouse_held = None;
+            self.report_mouse(button, MouseAction::Release)
+        } else {
+            false
+        }
+    }
+
+    fn on_mouse_release(&mut self) {
+        if self.mouse_held == Some(mouse_button::LEFT) {
+            self.report_mouse(mouse_button::LEFT, MouseAction::Release);
+            self.mouse_held = None;
+            return;
+        }
+        let Some((id, _)) = self.drag.take() else {
+            return;
+        };
+        if !self.user.config.copy_on_select {
+            return;
+        }
+        let text = win_ref!(self)
+            .and_then(|w| w.panes.get(&id))
+            .and_then(|p| p.term.selection_text());
+        if let Some(text) = text {
+            pbcopy(&text);
+        }
+    }
+
+    fn on_mouse_move(&mut self, position: PhysicalPosition<f64>) {
+        self.mouse = position;
+        if let Some(w) = win_ref!(self) {
+            w.window.set_cursor_visible(true);
+        }
+        self.update_hover_link();
+        let button = self.mouse_held.unwrap_or(mouse_button::NONE);
+        if self.drag.is_none() && self.report_mouse(button, MouseAction::Motion) {
+            return;
+        }
+        let Some((id, anchor)) = self.drag else {
+            return;
+        };
+        let Some(head) = self.point_in(id) else {
+            return;
+        };
+        let Some(w) = win!(self) else { return };
+        if let Some(p) = w.panes.get_mut(&id) {
+            p.term.selection = Some(Selection { anchor, head });
+        }
+        w.window.request_redraw();
+    }
+
+    fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        let Some(w) = win!(self) else { return };
+        let Some((id, _)) = w.pane_at(self.mouse.x, self.mouse.y) else {
+            return;
+        };
+        let cell_h = w.renderer.cell_h as f64;
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => (y * 3.0) as isize,
+            MouseScrollDelta::PixelDelta(p) => {
+                self.scroll_pixels += p.y;
+                let whole = (self.scroll_pixels / cell_h).trunc();
+                self.scroll_pixels -= whole * cell_h;
+                whole as isize
+            }
+        };
+        if lines == 0 {
+            return;
+        }
+        let wheel = if lines > 0 {
+            mouse_button::WHEEL_UP
+        } else {
+            mouse_button::WHEEL_DOWN
+        };
+        if self.report_mouse(wheel, MouseAction::Press) {
+            for _ in 1..lines.unsigned_abs() {
+                self.report_mouse(wheel, MouseAction::Press);
+            }
+            return;
+        }
+        let Some(w) = win!(self) else { return };
+        let Some(p) = w.panes.get_mut(&id) else {
+            return;
+        };
+        if p.term.alt_active() {
+            // Full-screen apps (less, vim) get arrow keys instead.
+            let key: &[u8] = match (lines > 0, p.term.app_cursor) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            for _ in 0..lines.unsigned_abs() {
+                p.pty.write(key);
+            }
+        } else {
+            p.term.scroll_view(lines);
+            w.window.request_redraw();
+        }
+    }
+}
+
+/// Applies at once visually; the grids follow when the resize settles.
+fn set_font_size(w: &mut Win, size: f32) -> bool {
+    w.renderer.set_font_size(size);
+    w.window.request_redraw();
+    true
+}
+
+fn with_term(w: &mut Win, f: impl FnOnce(&mut Term)) -> bool {
+    let Some(p) = w.focused_pane() else {
+        return false;
+    };
+    f(&mut p.term);
+    w.window.request_redraw();
+    true
+}
+
+fn paste(p: &mut Pane, text: &str) {
+    // Newlines become Enter; strip a nested "end paste" marker so pasted
+    // text can't break out of bracketed paste.
+    let text = text
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .replace("\x1b[201~", "");
+    if p.term.bracketed_paste {
+        p.pty.write(b"\x1b[200~");
+        p.pty.write(text.as_bytes());
+        p.pty.write(b"\x1b[201~");
+    } else {
+        p.pty.write(text.as_bytes());
+    }
+    p.term.scroll_to_bottom();
+}
+
+/// macOS Secure Keyboard Entry: other apps can't read keystrokes while on.
+mod secure_input {
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn EnableSecureEventInput() -> i32;
+        fn DisableSecureEventInput() -> i32;
+        fn IsSecureEventInputEnabled() -> u8;
+    }
+
+    /// Turns it on/off and returns the real state afterwards.
+    pub fn set(on: bool) -> bool {
+        // SAFETY: plain Carbon calls without arguments.
+        unsafe {
+            if on {
+                EnableSecureEventInput();
+            } else {
+                DisableSecureEventInput();
+            }
+            IsSecureEventInputEnabled() != 0
+        }
+    }
+}
+
+/// Escapes text for a double-quoted AppleScript string.
+fn applescript_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn open_path(path: &std::path::Path, as_text: bool) {
+    let mut cmd = Command::new("open");
+    if as_text {
+        cmd.arg("-t");
+    }
+    if let Err(e) = cmd.arg(path).spawn() {
+        eprintln!("silk: open {}: {e}", path.display());
+    }
+}
+
+/// Writes `text` to a cache file and opens it in the default text editor.
+fn show_text_file(name: &str, text: &str) {
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("silk");
+    let path = dir.join(name);
+    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)) {
+        Ok(()) => open_path(&path, true),
+        Err(e) => eprintln!("silk: {}: {e}", path.display()),
+    }
+}
+fn pbcopy(text: &str) {
+    match Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+        Ok(mut child) => {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+        Err(e) => eprintln!("silk: pbcopy: {e}"),
+    }
+}
+
+/// Writes text for `write_*_file` to a new file in the cache folder.
+fn write_temp_file(what: WriteWhat, text: &str) -> Option<PathBuf> {
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("silk")
+        .join("files");
+    let name = match what {
+        WriteWhat::Screen => "screen",
+        WriteWhat::Scrollback => "scrollback",
+        WriteWhat::Selection => "selection",
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let path = dir.join(format!("{name}-{stamp}.txt"));
+    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)) {
+        Ok(()) => Some(path),
+        Err(e) => {
+            eprintln!("silk: {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Single-quotes a path for the shell when it needs it.
+fn shell_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+~".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// A macOS notification (OSC 9 / 777), via AppleScript on a thread.
+fn notify(title: &str, body: &str) {
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        applescript_escape(body),
+        applescript_escape(title)
+    );
+    std::thread::spawn(move || {
+        let _ = Command::new("osascript").arg("-e").arg(script).output();
+    });
+}
+
+fn pbpaste() -> Option<String> {
+    let out = Command::new("pbpaste").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.wins.is_empty() {
+            return;
+        }
+        let cwd = self.user.config.start_dir();
+        match self.open_window(event_loop, cwd, None) {
+            Ok(_) => {
+                self.theme_name = self.user.config.theme.clone();
+                self.install_menu_bar();
+            }
+            Err(e) => {
+                eprintln!("silk: {e}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::PtyOutput(id, bytes) => self.on_pty_output(id, &bytes),
+            UserEvent::PtyExited(id) => self.close_pane(event_loop, id),
+            UserEvent::Menu(id) => {
+                // Menu commands go to the window the user was typing in.
+                self.active = self.key_win.or(self.active);
+                self.on_menu(event_loop, &id);
+            }
+            UserEvent::SetTitle(id, window, title) => {
+                if self.activate_pane_window(id)
+                    && let Some(w) = win!(self)
+                {
+                    if window {
+                        w.title_override = title;
+                    } else if let Some(p) = w.panes.get_mut(&id) {
+                        p.title_override = title;
+                    }
+                    w.update_title();
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if !self.wins.contains_key(&id) {
+            return;
+        }
+        self.active = Some(id);
+        match event {
+            WindowEvent::CloseRequested => self.close_window(event_loop, id),
+            WindowEvent::Resized(_) => {
+                self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
+                if let Some(w) = win_ref!(self) {
+                    w.window.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(w) = win!(self) {
+                    w.renderer.set_scale(scale_factor as f32);
+                    w.relayout();
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    self.key_win = Some(id);
+                } else {
+                    // The button release may go to another app.
+                    self.drag = None;
+                }
+                if let Some(w) = win!(self) {
+                    w.has_focus = focused;
+                    if let Some(p) = w.panes.get_mut(&w.focused) {
+                        send_focus(p, focused);
+                    }
+                    w.window.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                self.update_hover_link();
+            }
+            WindowEvent::KeyboardInput { event, .. } => self.on_key(event_loop, &event),
+            WindowEvent::CursorMoved { position, .. } => self.on_mouse_move(position),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => {
+                let pressed = state == ElementState::Pressed;
+                if !self.on_other_button(mouse_button::RIGHT, pressed) && pressed {
+                    self.on_right_click();
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Middle,
+                ..
+            } => {
+                self.on_other_button(mouse_button::MIDDLE, state == ElementState::Pressed);
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => match state {
+                ElementState::Pressed => self.on_mouse_press(),
+                ElementState::Released => self.on_mouse_release(),
+            },
+            WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
+            WindowEvent::RedrawRequested => self.draw(),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Keep the Edit menu's check mark in step with the focused pane.
+        if let (Some(bar), Some(w)) = (
+            &self.menu_bar,
+            self.key_win.and_then(|id| self.wins.get(&id)),
+        ) {
+            bar.set_read_only(w.panes.get(&w.focused).is_some_and(|p| p.read_only));
+        }
+        match self.resize_deadline {
+            Some(deadline) if Instant::now() >= deadline => {
+                self.resize_deadline = None;
+                for w in self.wins.values_mut() {
+                    w.relayout();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}
+
+const HELP: &str = "Silk: a terminal for macOS
+
+Usage: silk [command]
+
+Commands:
+  +list-themes   show built-in and your themes
+  +list-fonts    show monospace fonts you can use in font_family
+  +show-config   print the default config.toml with all options
+  +version       print the version
+  --help         this text
+
+Config: ~/.config/silk/ (Cmd+, in Silk creates and opens it)";
+
+/// Handles `silk +something`. Returns true if Silk should exit after it.
+fn run_cli(args: &[String]) -> bool {
+    let Some(cmd) = args.first() else {
+        return false;
+    };
+    match cmd.as_str() {
+        "+list-themes" => {
+            let current = UserLayer::load().config.theme;
+            for name in config::list_themes(&config::config_dir()) {
+                let mark = if name == current { "  (current)" } else { "" };
+                println!("{name}{mark}");
+            }
+        }
+        "+list-fonts" => engine::fonts::list_monospace()
+            .iter()
+            .for_each(|f| println!("{f}")),
+        "+show-config" => print!("{}", config::DEFAULT_CONFIG),
+        "+version" | "--version" | "-V" => println!("silk {}", env!("CARGO_PKG_VERSION")),
+        "--help" | "-h" | "+help" => println!("{HELP}"),
+        other => {
+            eprintln!("silk: unknown command `{other}`\n\n{HELP}");
+            std::process::exit(2);
+        }
+    }
+    true
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if run_cli(&args) {
+        return;
+    }
+
+    // Silk installs its own menu bar (see menu.rs) instead of winit's.
+    let event_loop = match EventLoop::<UserEvent>::with_user_event()
+        .with_default_menu(false)
+        .build()
+    {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("silk: event loop: {e}");
+            std::process::exit(1);
+        }
+    };
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
+        if let Ok(p) = proxy.lock() {
+            let _ = p.send_event(UserEvent::Menu(event.id));
+        }
+    }));
+    let mut app = App::new(event_loop.create_proxy());
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("silk: {e}");
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,585 @@
+//! The user layer: `~/.config/silk/` with `config.toml`, `themes/*.toml`
+//! and `keybinds`. Everything has a built-in default, so all files are
+//! optional and a broken file never stops Silk from starting.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::engine::grid::CursorShape;
+use crate::engine::keybind::Keybinds;
+
+pub const DEFAULT_CONFIG: &str = r##"# Silk config. Every line is optional: delete what you don't change.
+# Reload with Cmd+Shift+, (open this file with Cmd+,).
+
+# --- Font ------------------------------------------------------------
+# Built in: "JetBrains Mono", "Fira Code". Or any installed monospace
+# font ("Menlo", "SF Mono", "Monaco"...), or a path to a .ttf/.otf/.ttc.
+# List them with: silk +list-fonts
+font_family = "JetBrains Mono"
+font_size = 14.0
+
+# --- Look --------------------------------------------------------------
+# Built in: "silk", "silk-light", "ember", "graphite".
+# Your own: ~/.config/silk/themes/<name>.toml. List: silk +list-themes
+theme = "silk"
+# Space around the text in each pane, in points.
+padding = 10
+# "block", "bar" or "underline"
+cursor_style = "block"
+# Bold text in the 8 basic colors uses the bright variant.
+bold_is_bright = false
+# Panes without focus fade toward the background (1.0 = no fading).
+unfocused_split_opacity = 0.85
+# Divider between panes. Empty = from the theme.
+split_divider_color = ""
+
+# Override single theme colors without a theme file:
+# [colors]
+# background = "#000000"
+# cursor = "#ff0000"
+
+# --- Shell ------------------------------------------------------------
+# "zsh", "bash", "fish", "nu", "sh"... or a full path. Empty = $SHELL.
+shell = ""
+# Start the shell as a login shell (reads .zprofile / .bash_profile).
+shell_login = true
+# Where the first shell starts: "home", "inherit" (Silk's own folder)
+# or a path. New splits, tabs and windows open in the folder of the
+# focused pane when these are on.
+working_directory = "home"
+split_inherit_cwd = true
+tab_inherit_cwd = true
+window_inherit_cwd = true
+
+# --- Prompt (zsh and bash) -------------------------------------------
+# "" keeps your shell's own prompt. Presets: "silk", "minimal",
+# "classic", "arrow". Anything else is used as-is in your shell's prompt
+# syntax, e.g. zsh: "%F{red}%~%f > "   bash: "\w > "
+prompt = ""
+# zsh only: text on the right side of the prompt, e.g. "%T".
+right_prompt = ""
+# zsh and bash: mark prompts (Cmd+Up/Down jumps between them), report
+# the current folder and set the tab title. Like Ghostty's shell-integration.
+shell_integration = true
+
+# --- Behavior ---------------------------------------------------------
+scrollback_lines = 10000
+# Option key sends Alt (ESC prefix) instead of typing special characters.
+option_as_alt = false
+# Copy to the clipboard as soon as you select with the mouse.
+copy_on_select = false
+# Hide the mouse pointer while typing.
+mouse_hide_while_typing = false
+# Programs like vim, htop and tmux may use the mouse. Hold Shift to
+# select text anyway.
+mouse_reporting = true
+# Programs may set the clipboard (OSC 52). Reading it is never allowed.
+clipboard_write = true
+# Programs may show notifications (OSC 9 / OSC 777).
+desktop_notifications = true
+# Cmd+click opens links; Cmd+hover underlines them.
+link_url = true
+# Characters that end a word for double-click selection.
+word_separators = " \t'\"│`|:;,()[]{}<>$"
+
+# --- Window -----------------------------------------------------------
+# Size of a new window, in cells.
+columns = 110
+rows = 32
+"##;
+
+pub const DEFAULT_KEYBINDS: &str = r#"# Silk keybinds, Ghostty syntax. Ghostty's default macOS keybinds are
+# already active; lines here override them (later lines win).
+#
+#   keybind = super+k=clear_screen
+#   keybind = ctrl+shift+c=copy_to_clipboard
+#   keybind = super+d=unbind          # remove one default
+#   keybind = clear                   # remove ALL defaults
+#
+# Splits: new_split:right|down|left|up, goto_split:previous|next|up|down|left|right,
+# resize_split:<dir>,<pixels>, equalize_splits, toggle_split_zoom, close_surface.
+# Tabs: new_tab, next_tab, previous_tab, last_tab, goto_tab:<n>, move_tab:<+-n>,
+# close_tab:this|other|right, toggle_tab_overview, move_tab_to_new_window.
+# Windows: new_window, close_window, close_all_windows, goto_window:next|previous,
+# toggle_maximize, toggle_window_float_on_top, toggle_window_decorations,
+# reset_window_size, toggle_visibility, toggle_fullscreen.
+# Search: start_search, search:<text>, search_selection, navigate_search:next|previous,
+# end_search. Prompts: jump_to_prompt:<+-n>. Scrolling: scroll_page_fractional:<f>,
+# scroll_to_row:<n>, scroll_to_selection. Files: write_screen_file|write_scrollback_file|
+# write_selection_file:copy|paste|open. Other: adjust_selection:<dir>, copy_url_to_clipboard,
+# copy_title_to_clipboard, prompt_surface_title, prompt_tab_title, set_tab_title:<t>,
+# toggle_readonly, toggle_secure_input, toggle_mouse_reporting.
+# Modifiers: shift, ctrl, alt (opt), super (cmd). Prefixes: performable:, unconsumed:
+"#;
+
+const THEME_EXAMPLE: &str = r##"# Copy this file to <name>.toml, edit it and set `theme = "<name>"` in config.toml.
+# Any key you leave out comes from the "silk" theme.
+background = "#120d0f"
+foreground = "#e8dcdc"
+cursor = "#e5383b"
+cursor_text = "#120d0f"
+selection_background = "#5c1a1f"
+selection_foreground = "#ffffff"
+split_divider = "#3a2a2e"
+palette = [
+  "#1c1517", "#e5383b", "#8fbf7f", "#e9b872", "#7f9fbf", "#c97fa9", "#7fbfb5", "#d8cccc",
+  "#5a4a4e", "#ff5c5f", "#a8d898", "#ffd28f", "#9fbfe0", "#e5a0c8", "#a0e0d5", "#ffffff",
+]
+"##;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub font_family: String,
+    pub font_size: f32,
+    pub theme: String,
+    pub colors: Option<ThemeFile>,
+    pub padding: f32,
+    pub cursor_style: String,
+    pub bold_is_bright: bool,
+    pub unfocused_split_opacity: f32,
+    pub split_divider_color: String,
+    pub shell: String,
+    pub shell_login: bool,
+    pub working_directory: String,
+    pub split_inherit_cwd: bool,
+    pub tab_inherit_cwd: bool,
+    pub window_inherit_cwd: bool,
+    pub prompt: String,
+    pub right_prompt: String,
+    pub shell_integration: bool,
+    pub mouse_reporting: bool,
+    pub clipboard_write: bool,
+    pub desktop_notifications: bool,
+    pub link_url: bool,
+    pub scrollback_lines: usize,
+    pub option_as_alt: bool,
+    pub copy_on_select: bool,
+    pub mouse_hide_while_typing: bool,
+    pub word_separators: String,
+    pub columns: u16,
+    pub rows: u16,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            font_family: crate::engine::fonts::DEFAULT_FAMILY.into(),
+            font_size: 14.0,
+            theme: "silk".into(),
+            colors: None,
+            padding: 10.0,
+            cursor_style: "block".into(),
+            bold_is_bright: false,
+            unfocused_split_opacity: 0.85,
+            split_divider_color: String::new(),
+            shell: String::new(),
+            shell_login: true,
+            working_directory: "home".into(),
+            split_inherit_cwd: true,
+            tab_inherit_cwd: true,
+            window_inherit_cwd: true,
+            prompt: String::new(),
+            right_prompt: String::new(),
+            shell_integration: true,
+            mouse_reporting: true,
+            clipboard_write: true,
+            desktop_notifications: true,
+            link_url: true,
+            scrollback_lines: 10_000,
+            option_as_alt: false,
+            copy_on_select: false,
+            mouse_hide_while_typing: false,
+            word_separators: " \t'\"│`|:;,()[]{}<>$".into(),
+            columns: 110,
+            rows: 32,
+        }
+    }
+}
+
+impl Config {
+    pub fn cursor_shape(&self) -> CursorShape {
+        match self.cursor_style.as_str() {
+            "bar" => CursorShape::Bar,
+            "underline" => CursorShape::Underline,
+            _ => CursorShape::Block,
+        }
+    }
+
+    /// Folder for the first shell of a window.
+    pub fn start_dir(&self) -> PathBuf {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        match self.working_directory.as_str() {
+            "" | "home" => home,
+            "inherit" => std::env::current_dir().unwrap_or(home),
+            path => {
+                let expanded = match path.strip_prefix("~/") {
+                    Some(rest) => home.join(rest),
+                    None => PathBuf::from(path),
+                };
+                if expanded.is_dir() { expanded } else { home }
+            }
+        }
+    }
+}
+
+/// Colors as 0x00RRGGBB (softbuffer's pixel format).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Theme {
+    pub background: u32,
+    pub foreground: u32,
+    pub cursor: u32,
+    pub cursor_text: u32,
+    pub selection_background: u32,
+    pub selection_foreground: u32,
+    pub split_divider: u32,
+    pub palette: [u32; 16],
+}
+
+/// A theme file (or the `[colors]` table): every key optional.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThemeFile {
+    background: Option<String>,
+    foreground: Option<String>,
+    cursor: Option<String>,
+    cursor_text: Option<String>,
+    selection_background: Option<String>,
+    selection_foreground: Option<String>,
+    split_divider: Option<String>,
+    palette: Option<Vec<String>>,
+}
+
+pub const BUILTIN_THEMES: &[&str] = &["silk", "silk-light", "ember", "graphite"];
+
+impl Theme {
+    /// Silk: red on near-black.
+    pub fn silk() -> Theme {
+        Theme {
+            background: 0x120d0f,
+            foreground: 0xe8dcdc,
+            cursor: 0xe5383b,
+            cursor_text: 0x120d0f,
+            selection_background: 0x5c1a1f,
+            selection_foreground: 0xffffff,
+            split_divider: 0x3a2a2e,
+            palette: [
+                0x1c1517, 0xe5383b, 0x8fbf7f, 0xe9b872, 0x7f9fbf, 0xc97fa9, 0x7fbfb5, 0xd8cccc,
+                0x5a4a4e, 0xff5c5f, 0xa8d898, 0xffd28f, 0x9fbfe0, 0xe5a0c8, 0xa0e0d5, 0xffffff,
+            ],
+        }
+    }
+
+    pub fn builtin(name: &str) -> Option<Theme> {
+        Some(match name {
+            "silk" => Theme::silk(),
+            "silk-light" => Theme {
+                background: 0xfaf6f5,
+                foreground: 0x2a1f22,
+                cursor: 0xd62f33,
+                cursor_text: 0xfaf6f5,
+                selection_background: 0xf3c9cb,
+                selection_foreground: 0x2a1f22,
+                split_divider: 0xe2d6d6,
+                palette: [
+                    0x2a1f22, 0xc8242a, 0x3f7d3a, 0x9a6a00, 0x2f5f9a, 0x8e3f86, 0x2a7a78, 0xd9cfcf,
+                    0x6f6265, 0xe5383b, 0x4f9a48, 0xb98400, 0x3e74b8, 0xa8509f, 0x359a96, 0x8a7d80,
+                ],
+            },
+            "ember" => Theme {
+                background: 0x17110d,
+                foreground: 0xeadbc8,
+                cursor: 0xff7a3d,
+                cursor_text: 0x17110d,
+                selection_background: 0x5a2f18,
+                selection_foreground: 0xfff3e6,
+                split_divider: 0x3b2c22,
+                palette: [
+                    0x2a1f19, 0xe8553d, 0x9cb36b, 0xf0b35a, 0x7f9cb3, 0xc98aa8, 0x80b8a8, 0xd9c8b4,
+                    0x6a564a, 0xff7058, 0xb5cf84, 0xffcb73, 0x9ab8cf, 0xe3a3c2, 0x9ad4c3, 0xfff3e6,
+                ],
+            },
+            "graphite" => Theme {
+                background: 0x16171a,
+                foreground: 0xd7d9de,
+                cursor: 0xe5383b,
+                cursor_text: 0x16171a,
+                selection_background: 0x3a3d44,
+                selection_foreground: 0xffffff,
+                split_divider: 0x30333a,
+                palette: [
+                    0x23252a, 0xe5383b, 0x8fbf7f, 0xe2c08d, 0x86a6d1, 0xc49fd1, 0x7fc1c1, 0xc8cbd2,
+                    0x545862, 0xff5c5f, 0xa8d898, 0xf0d4a8, 0xa5c2e8, 0xdab9e6, 0xa0dcdc, 0xffffff,
+                ],
+            },
+            _ => return None,
+        })
+    }
+
+    /// Applies the keys present in `file` on top of `self`.
+    fn apply(mut self, file: &ThemeFile) -> Result<Theme, String> {
+        let set = |slot: &mut u32, v: &Option<String>| -> Result<(), String> {
+            if let Some(v) = v {
+                *slot = parse_hex(v)?;
+            }
+            Ok(())
+        };
+        set(&mut self.background, &file.background)?;
+        set(&mut self.foreground, &file.foreground)?;
+        set(&mut self.cursor, &file.cursor)?;
+        set(&mut self.cursor_text, &file.cursor_text)?;
+        set(&mut self.selection_background, &file.selection_background)?;
+        set(&mut self.selection_foreground, &file.selection_foreground)?;
+        set(&mut self.split_divider, &file.split_divider)?;
+        if let Some(p) = &file.palette {
+            if p.len() != 16 {
+                return Err(format!("palette needs 16 colors, got {}", p.len()));
+            }
+            for (slot, v) in self.palette.iter_mut().zip(p) {
+                *slot = parse_hex(v)?;
+            }
+        }
+        Ok(self)
+    }
+
+    /// xterm 256-color table: 16 theme colors, 6x6x6 cube, 24 grays.
+    pub fn indexed(&self, i: u8) -> u32 {
+        match i {
+            0..=15 => self.palette[i as usize],
+            16..=231 => {
+                let i = i - 16;
+                let level = |v: u8| if v == 0 { 0 } else { 55 + v as u32 * 40 };
+                (level(i / 36) << 16) | (level((i / 6) % 6) << 8) | level(i % 6)
+            }
+            _ => {
+                let g = 8 + (i as u32 - 232) * 10;
+                (g << 16) | (g << 8) | g
+            }
+        }
+    }
+}
+
+fn parse_hex(s: &str) -> Result<u32, String> {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return Err(format!("bad color `{s}` (want #rrggbb)"));
+    }
+    u32::from_str_radix(hex, 16).map_err(|_| format!("bad color `{s}` (want #rrggbb)"))
+}
+
+/// `~/.config/silk`, or `$SILK_CONFIG_DIR` if set (handy for testing a
+/// config without touching the real one).
+pub fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SILK_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join(".config")
+        .join("silk")
+}
+
+/// Loads a theme by name: built-in or `<dir>/themes/<name>.toml` (user
+/// files win, so a user can shadow a built-in theme).
+pub fn load_theme(dir: &Path, name: &str) -> Result<Theme, String> {
+    let path = dir.join("themes").join(format!("{name}.toml"));
+    if let Ok(text) = fs::read_to_string(&path) {
+        let file: ThemeFile =
+            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Theme::silk()
+            .apply(&file)
+            .map_err(|e| format!("{}: {e}", path.display()));
+    }
+    Theme::builtin(name).ok_or_else(|| format!("unknown theme `{name}` (try `silk +list-themes`)"))
+}
+
+/// Built-in themes plus the user's theme files.
+pub fn list_themes(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = BUILTIN_THEMES.iter().map(|s| s.to_string()).collect();
+    if let Ok(entries) = fs::read_dir(dir.join("themes")) {
+        let mut user: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".toml").map(str::to_string)
+            })
+            .filter(|n| !names.contains(n))
+            .collect();
+        user.sort();
+        names.extend(user);
+    }
+    names
+}
+
+/// Theme `name` with the config's `[colors]` and `split_divider_color`
+/// applied on top. Falls back to "silk" (with a message) on errors.
+pub fn theme_with_overrides(dir: &Path, config: &Config, name: &str) -> Theme {
+    let mut theme = load_theme(dir, name).unwrap_or_else(|e| {
+        eprintln!("silk: theme: {e}");
+        Theme::silk()
+    });
+    if let Some(colors) = &config.colors {
+        match theme.clone().apply(colors) {
+            Ok(t) => theme = t,
+            Err(e) => eprintln!("silk: [colors]: {e}"),
+        }
+    }
+    if !config.split_divider_color.is_empty() {
+        match parse_hex(&config.split_divider_color) {
+            Ok(c) => theme.split_divider = c,
+            Err(e) => eprintln!("silk: split_divider_color: {e}"),
+        }
+    }
+    theme
+}
+
+/// Everything the user layer defines, loaded together.
+pub struct UserLayer {
+    pub config: Config,
+    pub theme: Theme,
+    pub keybinds: Keybinds,
+}
+
+impl UserLayer {
+    pub fn load() -> UserLayer {
+        Self::load_from(&config_dir())
+    }
+
+    /// Loads all files. Problems are printed and the default is used for
+    /// that part only.
+    pub fn load_from(dir: &Path) -> UserLayer {
+        let config = match fs::read_to_string(dir.join("config.toml")) {
+            Ok(text) => toml::from_str::<Config>(&text).unwrap_or_else(|e| {
+                eprintln!("silk: config.toml: {e}");
+                Config::default()
+            }),
+            Err(_) => Config::default(),
+        };
+
+        let theme = theme_with_overrides(dir, &config, &config.theme);
+
+        let mut keybinds = Keybinds::with_defaults();
+        if let Ok(text) = fs::read_to_string(dir.join("keybinds")) {
+            for err in keybinds.apply(&text) {
+                eprintln!("silk: keybinds {err}");
+            }
+        }
+
+        UserLayer {
+            config,
+            theme,
+            keybinds,
+        }
+    }
+}
+
+/// Creates `~/.config/silk/` with commented starter files, without
+/// overwriting anything that already exists.
+pub fn ensure_starter_files() -> std::io::Result<PathBuf> {
+    let dir = config_dir();
+    fs::create_dir_all(dir.join("themes"))?;
+    let starters = [
+        (dir.join("config.toml"), DEFAULT_CONFIG),
+        (dir.join("keybinds"), DEFAULT_KEYBINDS),
+        (dir.join("themes").join("example.toml.txt"), THEME_EXAMPLE),
+    ];
+    for (path, content) in starters {
+        if !path.exists() {
+            fs::write(path, content)?;
+        }
+    }
+    Ok(dir.join("config.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("silk-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("themes")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_config_file_matches_defaults() {
+        let parsed: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        let d = Config::default();
+        assert_eq!(parsed.font_family, d.font_family);
+        assert_eq!(parsed.font_size, d.font_size);
+        assert_eq!(parsed.columns, d.columns);
+        assert_eq!(parsed.theme, d.theme);
+        assert_eq!(parsed.word_separators, d.word_separators);
+        assert_eq!(parsed.unfocused_split_opacity, d.unfocused_split_opacity);
+        assert_eq!(parsed.shell_login, d.shell_login);
+        assert_eq!(parsed.shell_integration, d.shell_integration);
+        assert_eq!(parsed.mouse_reporting, d.mouse_reporting);
+        assert_eq!(parsed.tab_inherit_cwd, d.tab_inherit_cwd);
+        assert_eq!(parsed.link_url, d.link_url);
+    }
+
+    #[test]
+    fn theme_example_parses() {
+        let file: ThemeFile = toml::from_str(THEME_EXAMPLE).unwrap();
+        assert_eq!(Theme::silk().apply(&file).unwrap(), Theme::silk());
+    }
+
+    #[test]
+    fn builtin_themes_exist() {
+        for name in BUILTIN_THEMES {
+            assert!(Theme::builtin(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn color_cube() {
+        let t = Theme::silk();
+        assert_eq!(t.indexed(16), 0x000000);
+        assert_eq!(t.indexed(231), 0xffffff);
+        assert_eq!(t.indexed(232), 0x080808);
+    }
+
+    #[test]
+    fn partial_config() {
+        let c: Config = toml::from_str("font_size = 18").unwrap();
+        assert_eq!(c.font_size, 18.0);
+        assert_eq!(c.theme, "silk");
+    }
+
+    #[test]
+    fn user_theme_colors_override_and_list() {
+        let dir = temp_dir("themes");
+        fs::write(dir.join("themes/mine.toml"), "background = \"#000000\"").unwrap();
+        fs::write(
+            dir.join("config.toml"),
+            "theme = \"mine\"\nsplit_divider_color = \"#010203\"\n[colors]\ncursor = \"#00ff00\"\n",
+        )
+        .unwrap();
+        let user = UserLayer::load_from(&dir);
+        assert_eq!(user.theme.background, 0x000000);
+        assert_eq!(user.theme.cursor, 0x00ff00);
+        assert_eq!(user.theme.split_divider, 0x010203);
+        assert_eq!(user.theme.foreground, Theme::silk().foreground);
+        assert!(list_themes(&dir).contains(&"mine".to_string()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_config_falls_back() {
+        let dir = temp_dir("broken");
+        fs::write(dir.join("config.toml"), "font_size = \"big\"").unwrap();
+        fs::write(dir.join("keybinds"), "keybind = super+k=unbind").unwrap();
+        let user = UserLayer::load_from(&dir);
+        assert_eq!(user.config.font_size, 14.0);
+        assert_eq!(user.theme, Theme::silk());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_theme_is_an_error() {
+        assert!(load_theme(Path::new("/nonexistent"), "nope").is_err());
+    }
+}

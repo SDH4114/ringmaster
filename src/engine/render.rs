@@ -1,0 +1,639 @@
+//! CPU renderer: draws a terminal pane into a 0x00RRGGBB pixel buffer
+//! (softbuffer) using glyphs rasterized by fontdue.
+
+use std::collections::HashMap;
+use std::fs;
+
+use fontdue::{Font, FontSettings, Metrics};
+
+use super::fonts::{self, FontData};
+use super::grid::{Cell, Color, CursorShape, Point, Term, flags};
+use super::layout::Rect;
+use super::search::{self, Span};
+use crate::config::Theme;
+
+/// Tried in order for characters the main font doesn't have.
+const FALLBACK_FONTS: &[&str] = &[
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Apple Symbols.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+];
+
+struct Glyph {
+    metrics: Metrics,
+    bitmap: Vec<u8>,
+}
+
+pub struct Renderer {
+    /// Main font first, then fallbacks.
+    fonts: Vec<Font>,
+    /// The family's real bold face, if it has one.
+    bold: Option<Font>,
+    /// Font size in points (logical pixels), before scaling.
+    font_size: f32,
+    padding: f32,
+    scale: f32,
+    pub cell_w: usize,
+    pub cell_h: usize,
+    baseline: usize,
+    cache: HashMap<(char, bool), Glyph>,
+}
+
+/// The window's pixel buffer.
+pub struct Frame<'a> {
+    pub buf: &'a mut [u32],
+    pub width: usize,
+    pub height: usize,
+}
+
+pub struct DrawOptions<'a> {
+    pub theme: &'a Theme,
+    pub cursor_shape: CursorShape,
+    /// This pane has keyboard focus (and the window is focused).
+    pub focused: bool,
+    /// 1.0 = normal; lower values fade the pane toward the background
+    /// (Ghostty's unfocused-split-opacity).
+    pub opacity: f32,
+    pub bold_is_bright: bool,
+    /// Search matches (sorted) and the selected one.
+    pub matches: &'a [Span],
+    pub current_match: Option<Span>,
+    /// Link under the mouse while Cmd is held: drawn underlined.
+    pub link: Option<Span>,
+}
+
+fn to_font(data: &FontData, what: &str) -> Result<Font, String> {
+    Font::from_bytes(
+        data.bytes.as_slice(),
+        FontSettings {
+            collection_index: data.index,
+            ..FontSettings::default()
+        },
+    )
+    .map_err(|e| format!("{what}: {e}"))
+}
+
+fn load_file(path: &str) -> Option<Font> {
+    let bytes = fs::read(path).ok()?;
+    Font::from_bytes(bytes, FontSettings::default()).ok()
+}
+
+impl Renderer {
+    /// `family` is a font family name ("JetBrains Mono", "Menlo") or a path.
+    pub fn new(family: &str, font_size: f32, padding: f32, scale: f32) -> Result<Renderer, String> {
+        let resolved = fonts::resolve(family).or_else(|e| {
+            eprintln!("silk: font: {e}; using {}", fonts::DEFAULT_FAMILY);
+            fonts::resolve(fonts::DEFAULT_FAMILY)
+        })?;
+        let main = to_font(&resolved.regular, &resolved.name)?;
+        let bold = resolved
+            .bold
+            .as_ref()
+            .and_then(|b| to_font(b, &resolved.name).ok());
+        let mut fonts = vec![main];
+        fonts.extend(FALLBACK_FONTS.iter().filter_map(|p| load_file(p)));
+        let mut r = Renderer {
+            fonts,
+            bold,
+            font_size,
+            padding,
+            scale,
+            cell_w: 1,
+            cell_h: 1,
+            baseline: 1,
+            cache: HashMap::new(),
+        };
+        r.update_metrics();
+        Ok(r)
+    }
+
+    fn px(&self) -> f32 {
+        self.font_size * self.scale
+    }
+
+    fn update_metrics(&mut self) {
+        let px = self.px();
+        let font = &self.fonts[0];
+        self.cell_w = font.metrics('M', px).advance_width.round().max(1.0) as usize;
+        let (ascent, descent, gap) = font
+            .horizontal_line_metrics(px)
+            .map(|m| (m.ascent, m.descent, m.line_gap))
+            .unwrap_or((px * 0.8, -px * 0.2, 0.0));
+        self.cell_h = (ascent - descent + gap).ceil().max(1.0) as usize;
+        self.baseline = (ascent + gap / 2.0).ceil() as usize;
+        self.cache.clear();
+    }
+
+    pub fn font_size(&self) -> f32 {
+        self.font_size
+    }
+
+    pub fn set_font_size(&mut self, size: f32) {
+        self.font_size = size.clamp(6.0, 72.0);
+        self.update_metrics();
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+        self.update_metrics();
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub fn padding_px(&self) -> usize {
+        (self.padding * self.scale).round() as usize
+    }
+
+    /// How many columns and rows fit in an area of this pixel size.
+    pub fn grid_size(&self, width: usize, height: usize) -> (usize, usize) {
+        let pad = self.padding_px() * 2;
+        let cols = width.saturating_sub(pad) / self.cell_w;
+        let rows = height.saturating_sub(pad) / self.cell_h;
+        (cols.max(1), rows.max(1))
+    }
+
+    /// Pixel position relative to the pane -> (column, view row), clamped.
+    pub fn cell_at(&self, x: f64, y: f64, cols: usize, rows: usize) -> (usize, usize) {
+        let pad = self.padding_px() as f64;
+        let col = ((x - pad) / self.cell_w as f64).max(0.0) as usize;
+        let row = ((y - pad) / self.cell_h as f64).max(0.0) as usize;
+        (col.min(cols - 1), row.min(rows - 1))
+    }
+
+    fn glyph(&mut self, c: char, bold: bool) -> &Glyph {
+        let px = self.px();
+        let fonts = &self.fonts;
+        let bold_font = self.bold.as_ref().filter(|f| f.has_glyph(c));
+        self.cache.entry((c, bold)).or_insert_with(|| {
+            if bold && let Some(font) = bold_font {
+                let (metrics, bitmap) = font.rasterize(c, px);
+                return Glyph { metrics, bitmap };
+            }
+            let font = fonts.iter().find(|f| f.has_glyph(c)).unwrap_or(&fonts[0]);
+            let (mut metrics, mut bitmap) = font.rasterize(c, px);
+            if bold && metrics.width > 0 {
+                // No bold face: fake it by smearing the glyph one pixel right.
+                let (w, h) = (metrics.width, metrics.height);
+                let mut wide = vec![0u8; (w + 1) * h];
+                for y in 0..h {
+                    for x in 0..=w {
+                        let a = if x < w { bitmap[y * w + x] } else { 0 };
+                        let b = if x > 0 { bitmap[y * w + x - 1] } else { 0 };
+                        wide[y * (w + 1) + x] = a.max(b);
+                    }
+                }
+                metrics.width = w + 1;
+                bitmap = wide;
+            }
+            Glyph { metrics, bitmap }
+        })
+    }
+
+    /// Draws `term` into `area` of the frame.
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, term: &Term, opts: &DrawOptions) {
+        let theme = opts.theme;
+        let (width, height) = (frame.width, frame.height);
+        let buf = &mut *frame.buf;
+        // Nothing may spill into a neighboring pane.
+        let clip = Rect {
+            w: area.w.min(width.saturating_sub(area.x)),
+            h: area.h.min(height.saturating_sub(area.y)),
+            ..area
+        };
+        let stride = width;
+        fill_rect(
+            buf,
+            stride,
+            clip,
+            area.x,
+            area.y,
+            area.w,
+            area.h,
+            theme.background,
+        );
+
+        let pad = self.padding_px();
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let cursor = term.cursor_on_screen();
+        let shape = term.cursor_shape.unwrap_or(opts.cursor_shape);
+
+        for y in 0..term.rows() {
+            let row = term.view_row(y);
+            let line = term.view_to_line(y);
+            let top = area.y + pad + y * ch;
+            for x in 0..term.cols() {
+                let cell = row.cells.get(x).copied().unwrap_or_default();
+                if cell.flags & flags::WIDE_SPACER != 0 {
+                    continue;
+                }
+                let left = area.x + pad + x * cw;
+                let wide = row
+                    .cells
+                    .get(x + 1)
+                    .is_some_and(|c| c.flags & flags::WIDE_SPACER != 0);
+                let cell_px_w = if wide { cw * 2 } else { cw };
+
+                let (mut fg, mut bg) = resolve_colors(&cell, theme, opts.bold_is_bright);
+                let here = Point { line, col: x };
+                if !opts.matches.is_empty() && search::match_at(opts.matches, here).is_some() {
+                    // Search hits: yellow; the selected one: cursor color.
+                    fg = theme.background;
+                    bg = if opts.current_match.is_some_and(|m| m.contains(here)) {
+                        theme.cursor
+                    } else {
+                        theme.palette[3]
+                    };
+                }
+                if term.is_selected(line, x) {
+                    fg = theme.selection_foreground;
+                    bg = theme.selection_background;
+                }
+                let link = opts.link.is_some_and(|l| l.contains(here));
+                let is_cursor = cursor == Some((x, y));
+                if is_cursor && shape == CursorShape::Block && opts.focused {
+                    fg = theme.cursor_text;
+                    bg = theme.cursor;
+                }
+
+                if bg != theme.background {
+                    fill_rect(buf, stride, clip, left, top, cell_px_w, ch, bg);
+                }
+                let visible = cell.c != ' ' && cell.flags & flags::HIDDEN == 0;
+                let cell_rect = Rect {
+                    x: left,
+                    y: top,
+                    w: cw,
+                    h: ch,
+                };
+                let line_px = self.scale.round().max(1.0) as usize;
+                if visible && !draw_special(buf, stride, clip, cell.c, cell_rect, line_px, fg, bg) {
+                    self.draw_glyph(
+                        buf,
+                        stride,
+                        clip,
+                        cell.c,
+                        cell.flags & flags::BOLD != 0,
+                        left,
+                        top,
+                        fg,
+                    );
+                }
+                if cell.flags & flags::UNDERLINE != 0 || link {
+                    let uy = (top + self.baseline + 1 + self.scale as usize).min(top + ch - 1);
+                    fill_rect(
+                        buf,
+                        stride,
+                        clip,
+                        left,
+                        uy,
+                        cell_px_w,
+                        self.scale.max(1.0) as usize,
+                        fg,
+                    );
+                }
+                if cell.flags & flags::STRIKE != 0 {
+                    let sy = top + ch / 2;
+                    fill_rect(
+                        buf,
+                        stride,
+                        clip,
+                        left,
+                        sy,
+                        cell_px_w,
+                        self.scale.max(1.0) as usize,
+                        fg,
+                    );
+                }
+
+                if is_cursor {
+                    let thick = (2.0 * self.scale).round().max(1.0) as usize;
+                    match (shape, opts.focused) {
+                        (CursorShape::Block, true) => {}
+                        (CursorShape::Bar, _) => {
+                            fill_rect(buf, stride, clip, left, top, thick, ch, theme.cursor)
+                        }
+                        (CursorShape::Underline, _) => fill_rect(
+                            buf,
+                            stride,
+                            clip,
+                            left,
+                            top + ch - thick,
+                            cell_px_w,
+                            thick,
+                            theme.cursor,
+                        ),
+                        (CursorShape::Block, false) => {
+                            // Hollow box when the window is not focused.
+                            let t = self.scale.max(1.0) as usize;
+                            fill_rect(buf, stride, clip, left, top, cell_px_w, t, theme.cursor);
+                            fill_rect(
+                                buf,
+                                stride,
+                                clip,
+                                left,
+                                top + ch - t,
+                                cell_px_w,
+                                t,
+                                theme.cursor,
+                            );
+                            fill_rect(buf, stride, clip, left, top, t, ch, theme.cursor);
+                            fill_rect(
+                                buf,
+                                stride,
+                                clip,
+                                left + cell_px_w - t,
+                                top,
+                                t,
+                                ch,
+                                theme.cursor,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if opts.opacity < 1.0 {
+            let keep = (opts.opacity.clamp(0.0, 1.0) * 255.0) as u8;
+            for y in clip.y..clip.y + clip.h {
+                for px in &mut buf[y * stride + clip.x..y * stride + clip.x + clip.w] {
+                    *px = blend(theme.background, *px, keep);
+                }
+            }
+        }
+    }
+
+    /// A one-line box in the top-right corner of `area` (the search bar).
+    pub fn draw_overlay(&mut self, frame: &mut Frame, area: Rect, text: &str, theme: &Theme) {
+        let (width, height) = (frame.width, frame.height);
+        let buf = &mut *frame.buf;
+        let clip = Rect {
+            w: area.w.min(width.saturating_sub(area.x)),
+            h: area.h.min(height.saturating_sub(area.y)),
+            ..area
+        };
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let pad = self.padding_px().max(cw / 2);
+        let chars: Vec<char> = text.chars().collect();
+        // Room for the text, a cursor and a cell of margin on each side.
+        let max_cells = (area.w.saturating_sub(pad * 2) / cw).max(4);
+        let shown = &chars[chars.len().saturating_sub(max_cells - 3)..];
+        let box_w = (shown.len() + 3) * cw;
+        let box_h = ch + ch / 2;
+        let left = (area.x + area.w).saturating_sub(box_w + pad);
+        let top = area.y + pad / 2;
+        let edge = self.scale.round().max(1.0) as usize;
+        fill_rect(buf, width, clip, left, top, box_w, box_h, theme.cursor);
+        fill_rect(
+            buf,
+            width,
+            clip,
+            left + edge,
+            top + edge,
+            box_w.saturating_sub(edge * 2),
+            box_h.saturating_sub(edge * 2),
+            theme.background,
+        );
+        let ty = top + (box_h - ch) / 2;
+        for (i, c) in shown.iter().enumerate() {
+            let x = left + cw + i * cw;
+            self.draw_glyph(buf, width, clip, *c, false, x, ty, theme.foreground);
+        }
+        let cx = left + cw + shown.len() * cw;
+        fill_rect(buf, width, clip, cx, ty, edge * 2, ch, theme.cursor);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glyph(
+        &mut self,
+        buf: &mut [u32],
+        stride: usize,
+        clip: Rect,
+        c: char,
+        bold: bool,
+        left: usize,
+        top: usize,
+        fg: u32,
+    ) {
+        let baseline = self.baseline as i32;
+        let glyph = self.glyph(c, bold);
+        let m = glyph.metrics;
+        let gx = left as i32 + m.xmin;
+        // fontdue: ymin is the bitmap's bottom edge relative to the baseline.
+        let gy = top as i32 + baseline - m.height as i32 - m.ymin;
+        for row in 0..m.height {
+            let py = gy + row as i32;
+            if py < clip.y as i32 || py >= (clip.y + clip.h) as i32 {
+                continue;
+            }
+            for col in 0..m.width {
+                let px = gx + col as i32;
+                if px < clip.x as i32 || px >= (clip.x + clip.w) as i32 {
+                    continue;
+                }
+                let a = glyph.bitmap[row * m.width + col];
+                if a == 0 {
+                    continue;
+                }
+                let i = py as usize * stride + px as usize;
+                buf[i] = blend(buf[i], fg, a);
+            }
+        }
+    }
+}
+
+/// Line weights (up, down, left, right) for box-drawing characters:
+/// 0 = none, 1 = light, 2 = heavy. Rounded corners are drawn square and
+/// dashed lines solid. Double lines are left to the font.
+fn box_lines(c: char) -> Option<[u8; 4]> {
+    Some(match c {
+        '─' | '┄' | '┈' | '╌' => [0, 0, 1, 1],
+        '━' | '┅' | '┉' | '╍' => [0, 0, 2, 2],
+        '│' | '┆' | '┊' | '╎' => [1, 1, 0, 0],
+        '┃' | '┇' | '┋' | '╏' => [2, 2, 0, 0],
+        '┌' | '╭' => [0, 1, 0, 1],
+        '┐' | '╮' => [0, 1, 1, 0],
+        '└' | '╰' => [1, 0, 0, 1],
+        '┘' | '╯' => [1, 0, 1, 0],
+        '┏' => [0, 2, 0, 2],
+        '┓' => [0, 2, 2, 0],
+        '┗' => [2, 0, 0, 2],
+        '┛' => [2, 0, 2, 0],
+        '├' => [1, 1, 0, 1],
+        '┤' => [1, 1, 1, 0],
+        '┬' => [0, 1, 1, 1],
+        '┴' => [1, 0, 1, 1],
+        '┼' => [1, 1, 1, 1],
+        '┣' => [2, 2, 0, 2],
+        '┫' => [2, 2, 2, 0],
+        '┳' => [0, 2, 2, 2],
+        '┻' => [2, 0, 2, 2],
+        '╋' => [2, 2, 2, 2],
+        '╴' => [0, 0, 1, 0],
+        '╵' => [1, 0, 0, 0],
+        '╶' => [0, 0, 0, 1],
+        '╷' => [0, 1, 0, 0],
+        _ => return None,
+    })
+}
+
+/// Draws box-drawing and block characters edge to edge, so borders in TUIs
+/// connect without gaps (font glyphs don't fill the line height).
+/// Returns false if `c` isn't one of them.
+#[allow(clippy::too_many_arguments)]
+fn draw_special(
+    buf: &mut [u32],
+    stride: usize,
+    clip: Rect,
+    c: char,
+    r: Rect,
+    line_px: usize,
+    fg: u32,
+    bg: u32,
+) -> bool {
+    let mut fill = |x: usize, y: usize, w: usize, h: usize, color: u32| {
+        fill_rect(buf, stride, clip, x, y, w, h, color)
+    };
+    if let Some([up, down, left, right]) = box_lines(c) {
+        let t = |weight: u8| line_px * weight as usize;
+        let thick = t(up.max(down).max(left).max(right));
+        let cx = r.x + r.w / 2 - thick / 2;
+        let cy = r.y + r.h / 2 - thick / 2;
+        if left > 0 {
+            fill(
+                r.x,
+                r.y + r.h / 2 - t(left) / 2,
+                cx - r.x + thick,
+                t(left),
+                fg,
+            );
+        }
+        if right > 0 {
+            fill(
+                cx,
+                r.y + r.h / 2 - t(right) / 2,
+                r.x + r.w - cx,
+                t(right),
+                fg,
+            );
+        }
+        if up > 0 {
+            fill(r.x + r.w / 2 - t(up) / 2, r.y, t(up), cy - r.y + thick, fg);
+        }
+        if down > 0 {
+            fill(r.x + r.w / 2 - t(down) / 2, cy, t(down), r.y + r.h - cy, fg);
+        }
+        return true;
+    }
+    let eighths_h = |n: usize| (r.h * n).div_ceil(8);
+    let eighths_w = |n: usize| (r.w * n).div_ceil(8);
+    match c {
+        '▀' => fill(r.x, r.y, r.w, r.h / 2, fg),
+        '▁'..='█' => {
+            let n = c as usize - '▀' as usize; // 1..=8 eighths from the bottom
+            let h = eighths_h(n);
+            fill(r.x, r.y + r.h - h, r.w, h, fg);
+        }
+        '▉'..='▏' => {
+            let n = 8 - (c as usize - '█' as usize); // 7..=1 eighths from the left
+            fill(r.x, r.y, eighths_w(n), r.h, fg);
+        }
+        '▐' => fill(r.x + r.w / 2, r.y, r.w - r.w / 2, r.h, fg),
+        '░' => fill(r.x, r.y, r.w, r.h, blend(bg, fg, 64)),
+        '▒' => fill(r.x, r.y, r.w, r.h, blend(bg, fg, 128)),
+        '▓' => fill(r.x, r.y, r.w, r.h, blend(bg, fg, 192)),
+        '▔' => fill(r.x, r.y, r.w, eighths_h(1), fg),
+        '▕' => {
+            let w = eighths_w(1);
+            fill(r.x + r.w - w, r.y, w, r.h, fg)
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn resolve(color: Color, default: u32, theme: &Theme) -> u32 {
+    match color {
+        Color::Default => default,
+        Color::Indexed(i) => theme.indexed(i),
+        Color::Rgb(r, g, b) => (r as u32) << 16 | (g as u32) << 8 | b as u32,
+    }
+}
+
+fn resolve_colors(cell: &Cell, theme: &Theme, bold_is_bright: bool) -> (u32, u32) {
+    let fg_color = match cell.fg {
+        Color::Indexed(i) if bold_is_bright && i < 8 && cell.flags & flags::BOLD != 0 => {
+            Color::Indexed(i + 8)
+        }
+        c => c,
+    };
+    let mut fg = resolve(fg_color, theme.foreground, theme);
+    let mut bg = resolve(cell.bg, theme.background, theme);
+    if cell.flags & flags::INVERSE != 0 {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if cell.flags & flags::DIM != 0 {
+        fg = blend(bg, fg, 140);
+    }
+    (fg, bg)
+}
+
+/// Mix `top` over `under` with coverage `a` (0..=255).
+fn blend(under: u32, top: u32, a: u8) -> u32 {
+    let a = a as u32;
+    let mix = |shift: u32| {
+        let u = (under >> shift) & 0xff;
+        let t = (top >> shift) & 0xff;
+        ((t * a + u * (255 - a)) / 255) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
+/// Fills a rectangle, cut to `clip`. `stride` is the buffer's row width.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rect(
+    buf: &mut [u32],
+    stride: usize,
+    clip: Rect,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color: u32,
+) {
+    let x0 = x.max(clip.x);
+    let y0 = y.max(clip.y);
+    let x1 = (x + w).min(clip.x + clip.w);
+    let y1 = (y + h).min(clip.y + clip.h);
+    if x0 >= x1 {
+        return;
+    }
+    for row in y0..y1 {
+        buf[row * stride + x0..row * stride + x1].fill(color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_endpoints() {
+        assert_eq!(blend(0x000000, 0xffffff, 255), 0xffffff);
+        assert_eq!(blend(0x123456, 0xffffff, 0), 0x123456);
+    }
+
+    #[test]
+    fn fill_rect_clips() {
+        let mut buf = vec![0u32; 4 * 3];
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 3,
+        };
+        fill_rect(&mut buf, 4, clip, 2, 1, 10, 10, 7);
+        assert_eq!(buf, [0, 0, 0, 0, 0, 0, 7, 7, 0, 0, 7, 7]);
+    }
+}
