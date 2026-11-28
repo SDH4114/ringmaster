@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use fontdue::{Font, FontSettings, Metrics};
 
+use super::emoji;
 use super::fonts::{self, FontData};
 use super::grid::{Cell, Color, CursorShape, Point, Row, Term, flags};
 use super::layout::Rect;
@@ -95,6 +96,9 @@ pub struct Renderer {
     shape_data: [Option<fonts::FontData>; 4],
     /// Ligature shaping per row content.
     shape_cache: HashMap<u64, Rc<Vec<CellGlyph>>>,
+    /// Color emoji (loaded on first use) and drawn emoji by (char, width).
+    emoji: Option<emoji::Emoji>,
+    emoji_cache: HashMap<(char, usize), Option<emoji::Bitmap>>,
 }
 
 /// The window's pixel buffer.
@@ -175,6 +179,8 @@ impl Renderer {
                 resolved.bold_italic.clone(),
             ],
             shape_cache: HashMap::new(),
+            emoji: None,
+            emoji_cache: HashMap::new(),
         };
         r.update_metrics();
         Ok(r)
@@ -196,6 +202,7 @@ impl Renderer {
         self.baseline = (ascent + gap / 2.0).ceil() as usize;
         self.cache.clear();
         self.id_cache.clear();
+        self.emoji_cache.clear();
     }
 
     pub fn font_size(&self) -> f32 {
@@ -368,7 +375,26 @@ impl Renderer {
                     .as_ref()
                     .and_then(|s| s.get(x).copied())
                     .unwrap_or(CellGlyph::Normal);
-                if visible && !draw_special(buf, stride, clip, cell.c, cell_rect, line_px, fg, bg) {
+                let wide = row
+                    .cells
+                    .get(x + 1)
+                    .is_some_and(|n| n.flags & flags::WIDE_SPACER != 0);
+                if visible
+                    && self.wants_color_emoji(cell.c)
+                    && self.draw_emoji(
+                        buf,
+                        stride,
+                        clip,
+                        cell.c,
+                        left,
+                        top,
+                        if wide { 2 } else { 1 },
+                    )
+                {
+                    // Drawn in color.
+                } else if visible
+                    && !draw_special(buf, stride, clip, cell.c, cell_rect, line_px, fg, bg)
+                {
                     match glyph_kind {
                         CellGlyph::Normal => {
                             self.draw_glyph(buf, stride, clip, cell.c, style, left, top, fg)
@@ -685,6 +711,53 @@ impl Renderer {
         blit(buf, stride, clip, glyph, baseline, left, top, fg);
     }
 
+    /// Emoji from the pictograph blocks are always drawn in color; other
+    /// emoji-capable symbols (☀ ✔) only when no text font has them.
+    fn wants_color_emoji(&self, c: char) -> bool {
+        emoji::is_emoji(c) && (c as u32 >= 0x1F000 || !self.fonts.iter().any(|f| f.has_glyph(c)))
+    }
+
+    /// Draws `c` from Apple Color Emoji over `cells` cells. False if the
+    /// emoji font doesn't have it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_emoji(
+        &mut self,
+        buf: &mut [u32],
+        stride: usize,
+        clip: Rect,
+        c: char,
+        left: usize,
+        top: usize,
+        cells: usize,
+    ) -> bool {
+        let (w, h) = (self.cell_w * cells, self.cell_h);
+        let emoji = self.emoji.get_or_insert_with(emoji::Emoji::new);
+        let bmp = self
+            .emoji_cache
+            .entry((c, cells))
+            .or_insert_with(|| emoji.rasterize(c, w, h));
+        let Some(bmp) = bmp else { return false };
+        for y in 0..bmp.h {
+            let py = top + y;
+            if py < clip.y || py >= clip.y + clip.h {
+                continue;
+            }
+            for x in 0..bmp.w {
+                let px = left + x;
+                if px < clip.x || px >= clip.x + clip.w {
+                    continue;
+                }
+                let src = bmp.pixels[y * bmp.w + x];
+                if src >> 24 == 0 {
+                    continue;
+                }
+                let i = py * stride + px;
+                buf[i] = over_premultiplied(buf[i], src);
+            }
+        }
+        true
+    }
+
     /// The real face for a style, if the family has it (index 0 = regular).
     fn face_for(&self, style: u8) -> Option<&Font> {
         match (style & flags::BOLD != 0, style & flags::ITALIC != 0) {
@@ -935,6 +1008,17 @@ fn resolve_colors(cell: &Cell, theme: &Theme, bold_is_bright: bool) -> (u32, u32
 }
 
 /// Mix `top` over `under` with coverage `a` (0..=255).
+/// Premultiplied 0xAARRGGBB `top` over opaque 0x00RRGGBB `under`.
+fn over_premultiplied(under: u32, top: u32) -> u32 {
+    let a = top >> 24;
+    let mix = |shift: u32| {
+        let u = (under >> shift) & 0xff;
+        let t = (top >> shift) & 0xff;
+        (t + u * (255 - a) / 255).min(255) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
 fn blend(under: u32, top: u32, a: u8) -> u32 {
     let a = a as u32;
     let mix = |shift: u32| {
@@ -991,6 +1075,13 @@ mod tests {
         };
         assert_eq!(col(9), Some(0)); // bottom row stays put
         assert_eq!(col(0), Some(2)); // top row moved right
+    }
+
+    #[test]
+    fn over_premultiplied_endpoints() {
+        assert_eq!(over_premultiplied(0x123456, 0xff_ff0000), 0xff0000);
+        assert_eq!(over_premultiplied(0x123456, 0), 0x123456);
+        assert_eq!(over_premultiplied(0x000000, 0x80_800000), 0x800000);
     }
 
     #[test]
