@@ -4,7 +4,7 @@
 
 A fast terminal for macOS, written in Rust. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
 
-Status: early (0.5). Windows, native tabs and splits in one process.
+Status: 1.0. Windows, native tabs and splits in one process.
 
 ## Requirements
 - macOS 11+
@@ -38,7 +38,14 @@ cp -R target/release/Silk.app /Applications/
 - Quick terminal: a dropdown terminal at the top of the screen (`toggle_quick_terminal`), best bound globally: `keybind = global:ctrl+alt+grave=toggle_quick_terminal`
 - Key sequences (`keybind = ctrl+a>n=new_tab`) and system-wide `global:` keybinds
 - Kitty keyboard protocol (disambiguate, all keys as escapes) for neovim, helix and others
-- Italic (synthetic), blinking cursor, Shift+click extends a selection, Cmd+Shift+V pastes the last mouse selection
+- Key tables: modes like vim's (`keybind = resize/h=resize_split:left,10`, `keybind = ctrl+b=activate_key_table:resize`, `catch_all`); the active table is shown in the corner
+- Real italic and bold italic (JetBrains Mono ships them; slanted fallback for fonts without), programming ligatures (`font_ligatures`), color emoji
+- Images: kitty graphics protocol (PNG, RGB, RGBA; direct, file or temp-file transfer)
+- Transparent background (`background_opacity`, `background_blur`, `toggle_background_opacity`)
+- Asks before closing a split, tab or window where a program is still running (`confirm_close`)
+- Windows, tabs and splits come back after Cmd+Q and relaunch, in the same folders (`window_save_state`)
+- Terminal inspector (`inspector:toggle`, also in the command palette): grid, cursor, modes, recent keys and the bytes they send
+- Blinking cursor, Shift+click extends a selection, Cmd+Shift+V pastes the last mouse selection
 - Save screen/scrollback/selection to a file (Cmd+Shift+J pastes its path, Cmd+Ctrl+Shift+J copies it, Cmd+Alt+Shift+J opens it)
 - Selection: drag, double-click word, triple-click line; Cmd+C/V; optional copy-on-select
 - Fonts: JetBrains Mono and Fira Code built in, plus any installed monospace font by name

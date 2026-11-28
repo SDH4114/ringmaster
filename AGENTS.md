@@ -8,29 +8,33 @@ Haos leads decisions. Claude implements at Haos's request.
 Branding: web/thread motif, red on dark (icon = red silk web + dew drop). **Never use spider names, images or spider logos.**
 
 ## Status
-v0.5.0 (2026-11-28), active. Working: multiple windows in one process + native macOS tabs, command palette, undo/redo close, quick terminal, key sequences, `global:` hotkeys, kitty keyboard protocol, synthetic italic, cursor blink, native menu bar + right-click menu, splits, reflow, Ghostty keybinds and most Ghostty actions, mouse reporting, scrollback search, shell integration (OSC 133 prompt marks, OSC 7 cwd, title), Cmd+click links, OSC 52/9/777, fonts by name, themes, shell by name, prompt (zsh/bash), app bundle with icon. Out of scope for now: browser (`browser.md`), MCP. Ghostty actions still `NotYet`: inspector, key tables, background opacity, set_window_theme (`ideas.md`).
+v1.0.0 (2026-11-28), active. Working: multiple windows in one process + native macOS tabs, command palette, undo/redo close, quick terminal, key sequences, key tables, `global:` hotkeys, kitty keyboard protocol, real italic faces, ligatures, color emoji, kitty graphics (images), background opacity/blur, confirm close of running programs, window/tab/split restore after relaunch, terminal inspector, cursor blink, native menu bar + right-click menu, splits, reflow, Ghostty keybinds and most Ghostty actions, mouse reporting, scrollback search, shell integration (OSC 133 prompt marks, OSC 7 cwd, title), Cmd+click links, OSC 52/9/777, fonts by name, themes, shell by name, prompt (zsh/bash), app bundle with icon. Out of scope for now: browser (`browser.md`), MCP. Ghostty actions still `NotYet`: set_window_theme, check_for_updates and a few GTK/platform ones (`ideas.md`).
 
 ## Stack
-Rust edition 2024 (rustc 1.97 via Homebrew), Cargo. Crates: `winit` 0.30 (`ApplicationHandler`), `softbuffer` 0.4 (CPU framebuffer, 0x00RRGGBB), `fontdue` 0.9 (rasterizing), `ttf-parser` 0.25 (font names; already a fontdue dependency), `libc` (PTY, proc_pidinfo), `serde` + `toml`, `dirs`, `unicode-width`, `muda` 0.21 (native macOS menus, default features off), `objc2` 0.6 + `objc2-app-kit`/`objc2-foundation` 0.3 (native tabs, NSWindow calls winit lacks).
+Rust edition 2024 (rustc 1.97 via Homebrew), Cargo. Crates: `winit` 0.30 (`ApplicationHandler`), `fontdue` 0.9 (rasterizing), `ttf-parser` 0.25 (font names; already a fontdue dependency), `rustybuzz` 0.20 (shaping, for ligatures), `png` 0.18 (kitty images), `libc` (PTY, proc_pidinfo), `serde` + `toml`, `dirs`, `unicode-width`, `muda` 0.21 (native macOS menus, default features off), `objc2` 0.6 + `objc2-app-kit`/`objc2-foundation`/`objc2-core-graphics`/`objc2-quartz-core`/`objc2-core-text` 0.3 (native tabs, NSWindow calls winit lacks, our CALayer presenter, color emoji).
 
 ## Structure
 ```
 src/main.rs          App (all windows) + Win (one window/tab): event loop, panes/layout, Actions, search bar, mouse/keys, CLI
 src/macos.rs         AppKit helpers: NSWindow from winit, native tab group (add/move/overview), zoom, hide/activate app; `hotkeys`: Carbon global hotkeys
 src/palette.rs       command palette entries + fuzzy filter (pure, tested)
+src/present.rs       Presenter: pixel buffer -> CGImage -> CALayer, premultiplied alpha (background_opacity)
+src/session.rs       window_save_state: save windows/tabs/splits/cwds on Quit, restore on launch (session.toml)
 src/menu.rs          menu bar (Silk/File/Edit/View/Window/Help) + right-click menu; Command enum
 src/config.rs        USER LAYER: Config (all options), Theme + built-in themes, UserLayer::load
 src/engine/          CORE, fixed
-  pty.rs             openpty/fork/execve from a SpawnSpec, reader thread, resize, cwd(), SILK_TRACE
+  pty.rs             openpty/fork/execve from a SpawnSpec, reader thread, resize, cwd(), running_program(), SILK_TRACE
   shell.rs           SpawnSpec: shell by name, env, login, prompt integration (zsh ZDOTDIR, bash --rcfile)
-  parser.rs          own VT state machine -> Perform trait
+  parser.rs          own VT state machine -> Perform trait (incl. APC for kitty graphics)
+  graphics.rs        kitty graphics protocol: images (PNG/RGB/RGBA), placements anchored to absolute lines
   grid.rs            Term: screens, scrollback, cursor, SGR, modes (mouse/focus), OSC (7/52/9/777/133/10-12), prompt marks, selection, reflow
   search.rs          scrollback search (smart case, across soft wraps) and URL under a point
   layout.rs          split tree: rects, dividers, neighbor, resize, equalize (pure, tested)
-  render.rs          Renderer: draws a pane into a Rect; box-drawing in code; unfocused dimming
+  render.rs          Renderer: draws a pane into a Rect; box-drawing in code; ligature shaping; images; overlays (search, palette, inspector, key table)
+  emoji.rs           color emoji via CoreText (Apple Color Emoji) into RGBA bitmaps
   fonts.rs           bundled fonts + system font lookup by family name
   action.rs          enum Action (Ghostty action names)
-  keybind.rs         Ghostty keybind syntax + GHOSTTY_DEFAULTS
+  keybind.rs         Ghostty keybind syntax + GHOSTTY_DEFAULTS, sequences, key tables (`name/...`)
   input.rs           key -> trigger, key -> xterm bytes, physical-key fallback, xterm mouse encoding
 assets/icon.png      app icon (from scripts/make_icon.swift)
 assets/fonts/        JetBrains Mono, Fira Code (+ OFL licenses), embedded with include_bytes!
@@ -48,15 +52,15 @@ scripts/bundle.sh    builds target/release/Silk.app
 
 ## Commands (verified)
 - Run: `cargo run --release`
-- Test: `cargo test` (97 tests, incl. real-PTY shell round trip and real zsh/bash prompt integration)
+- Test: `cargo test` (111 tests, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh`; icon: `swift scripts/make_icon.swift assets/icon.png 1024`
 - Debug bytes: `SILK_TRACE=/tmp/silk.trace cargo run` (`<<` from the shell, `>>` to it)
-- Test config without touching ~/.config/silk: `SILK_CONFIG_DIR=/tmp/cfg cargo run`
+- Test config without touching ~/.config/silk: `SILK_CONFIG_DIR=/tmp/cfg cargo run`; saved session: `SILK_STATE_DIR=/tmp/state` (default `~/Library/Application Support/silk/session.toml`)
 - Run something instead of the shell: `SHELL=/path/script cargo run` (with `shell = ""`)
 
 ## Decisions
-- CPU rendering (softbuffer + fontdue). Move to `wgpu` when needed.
+- CPU rendering (fontdue) shown through our own CALayer presenter (`present.rs`). softbuffer was dropped because it has no alpha, which `background_opacity` needs. Only pixels equal to the theme background get the opacity. Move to `wgpu` when needed.
 - Own PTY and parser on top of `libc` (no portable-pty/vte): Haos wants to own the core.
 - Core module is `engine`, not `core` (clashes with Rust's `core` crate).
 - Grid/PTY resizes are debounced (`RESIZE_SETTLE` 60 ms) for window resizes, split resizes and font size changes. Without it, zsh redraws its prompt for a width that's already gone and the leftover lines pile up (the "duplicated prompt" bug).
@@ -67,7 +71,13 @@ scripts/bundle.sh    builds target/release/Silk.app
 - Undo close keeps the real thing alive: a closed window is hidden (`Win.closed_until`), a closed split goes to `App.stash` with the layout before the close; both expire after `undo_timeout`. Shell exits are not undoable. The last open window really closes.
 - Quick terminal = a normal `Win` created borderless/on-top at the top of the key window's screen, own tabbing id `silk-quick`; hides on focus loss.
 - `global:` keybinds use Carbon `RegisterEventHotKey` (no Accessibility permission), re-registered on reload.
-- Key sequences: `App.pending_keys`; a prefix wins over a single-key binding; a key that breaks a sequence is then tried alone; bare modifier presses are ignored.
+- Key sequences: `App.pending_keys` (+ `pending_bytes`, what they'd send); a prefix wins over a single-key binding; a key that breaks a sequence flushes the earlier keys to the program and is then tried alone; bare modifier presses are ignored.
+- Key tables: `App.key_tables` stack (innermost last, `once` flag). Lookup: tables innermost-first, then defaults; every spelling of a key (layout, physical) is tried before any `catch_all`.
+- Confirm close: `Pty::running_program` = `tcgetpgrp` of the PTY != the shell's pid. The dialog is osascript on a thread; "Close" comes back as `UserEvent::ConfirmClose` and runs the action with `App.confirmed` set.
+- Ligatures: rows are shaped with rustybuzz per run of ASCII cells of one style (cached by row content); a ligature glyph is drawn per cell, never under the cursor. Real italic/bold faces come from the family (JetBrains Mono bundles Italic/BoldItalic); synthetic slant/smear only as fallback.
+- Color emoji: pictograph blocks (U+1F000+) always in color; other emoji-capable symbols only if no text font has them.
+- Kitty images live in `Term.graphics`, anchored at absolute lines; scrollback eviction, ED 2/3, alt-screen exit and scroll regions update them. Replies only when the command has `i=`.
+- Window restore: saved only on Quit (Cmd+Q), the session file is removed when read, so closing the last window leaves nothing to restore. `window_save_state` default "always"; "default" follows the macOS "Close windows when quitting an application" setting like Ghostty. Scrollback isn't saved.
 - OSC 52 may write the clipboard (`clipboard_write`), never read it. Search "next" walks toward older output.
 - Config in `~/.config/silk/` (XDG style, like Ghostty).
 - winit's default menu is off (`with_default_menu(false)`); Silk installs its own after launch. Quit is Silk's own Action (clean exit), not NSApp terminate.
@@ -88,4 +98,6 @@ scripts/bundle.sh    builds target/release/Silk.app
 - A new window may get `Focused(false)` before it is ever shown: the quick terminal's autohide checks it really had focus.
 - Mouse reporting: Shift bypasses it; a drag keeps reporting to the pane it started in.
 - To drive Silk in tests from osascript on a Russian layout use `key code`, not `keystroke`; System Events `click at` doesn't reach winit, post CGEvents instead.
-- Not supported yet: real italic faces (italic is a synthetic slant), ligatures, color emoji, combining chars, key tables, background opacity (softbuffer has no alpha), kitty keyboard flags 2/4/16 and kitty graphics, inspector.
+- Not supported yet: combining chars and emoji sequences (ZWJ, flags: a cell holds one char), kitty keyboard flags 2/4/16, kitty graphics shared memory/zlib/animation/placeholders, images below text.
+- An image reply (`ESC _ G ... ;OK`) that the program doesn't read lands in the shell's input (same in kitty); tools use `q=2` or read it.
+- Kitty image placements aren't moved by reflow.
