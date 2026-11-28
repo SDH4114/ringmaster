@@ -380,8 +380,12 @@ struct App {
     opaque_override: bool,
     /// Actions of the registered `global:` hotkeys.
     global_actions: Vec<Action>,
-    /// Keys of a key sequence typed so far (`ctrl+a>n`).
+    /// Keys of a key sequence typed so far (`ctrl+a>n`), and the bytes
+    /// they would have sent.
     pending_keys: Vec<engine::keybind::Trigger>,
+    pending_bytes: Vec<u8>,
+    /// Active key tables, innermost last; true = one-shot.
+    key_tables: Vec<(String, bool)>,
     /// Command palette entries (built once).
     palette_entries: Vec<(&'static str, Action)>,
     /// Last text selected with the mouse (paste_from_selection).
@@ -426,6 +430,8 @@ impl App {
             opaque_override: false,
             confirmed: false,
             pending_keys: Vec::new(),
+            pending_bytes: Vec::new(),
+            key_tables: Vec::new(),
             palette_entries: palette::entries(),
             mouse_held: None,
             last_motion: None,
@@ -1066,6 +1072,9 @@ impl App {
             if let Some(search) = &pane.search {
                 w.renderer
                     .draw_overlay(&mut frame, rect, &search.label(), theme);
+            } else if focused && let Some((table, _)) = self.key_tables.last() {
+                // Which key table is active, like a vim mode indicator.
+                w.renderer.draw_overlay(&mut frame, rect, table, theme);
             }
         }
         if let Some(pal) = &w.palette {
@@ -1318,7 +1327,13 @@ impl App {
             None
         } else {
             match self.match_keys(&candidates) {
-                KeyOutcome::Pending => return,
+                KeyOutcome::Pending => {
+                    // Kept in case the sequence ends up sent to the program.
+                    if let Some(b) = self.encode_key(event, &key_plain, physical, mods) {
+                        self.pending_bytes.extend(b);
+                    }
+                    return;
+                }
                 KeyOutcome::Binding(b) => Some(b),
                 KeyOutcome::Nothing => None,
             }
@@ -1334,22 +1349,12 @@ impl App {
             return;
         }
 
-        let option_as_alt = self.user.config.option_as_alt;
         let hide_mouse = self.user.config.mouse_hide_while_typing;
+        let bytes = self.encode_key(event, &key_plain, physical, mods);
         let Some(w) = win!(self) else { return };
         let Some(p) = w.panes.get_mut(&w.focused) else {
             return;
         };
-        let bytes = input::encode(&KeyInput {
-            key: &event.logical_key,
-            key_plain: &key_plain,
-            text: event.text.as_deref(),
-            physical,
-            mods,
-            app_cursor: p.term.app_cursor,
-            option_as_alt,
-            kitty: p.term.kitty_flags(),
-        });
         if let Some(bytes) = bytes
             && !p.read_only
         {
@@ -1362,18 +1367,70 @@ impl App {
         }
     }
 
+    /// Bytes a key sends to the focused pane's program.
+    fn encode_key(
+        &self,
+        event: &KeyEvent,
+        key_plain: &Key,
+        physical: Option<char>,
+        mods: u8,
+    ) -> Option<Vec<u8>> {
+        let w = win_ref!(self)?;
+        let p = w.panes.get(&w.focused)?;
+        input::encode(&KeyInput {
+            key: &event.logical_key,
+            key_plain,
+            text: event.text.as_deref(),
+            physical,
+            mods,
+            app_cursor: p.term.app_cursor,
+            option_as_alt: self.user.config.option_as_alt,
+            kitty: p.term.kitty_flags(),
+        })
+    }
+
+    /// Sends the keys of an unfinished sequence to the program (when the
+    /// sequence breaks, or on end_key_sequence), like Ghostty.
+    fn flush_pending_keys(&mut self) {
+        self.pending_keys.clear();
+        let bytes = std::mem::take(&mut self.pending_bytes);
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(w) = win!(self)
+            && let Some(p) = w.panes.get_mut(&w.focused)
+            && !p.read_only
+        {
+            p.pty.write(&bytes);
+        }
+    }
+
     /// Feeds a key into keybind matching (with any key sequence in
-    /// progress). A key that breaks a sequence is then tried on its own.
+    /// progress, and the active key tables). A key that breaks a sequence
+    /// flushes the keys so far to the program and is tried on its own.
     fn match_keys(&mut self, candidates: &[engine::keybind::Trigger]) -> KeyOutcome {
         use engine::keybind::SeqMatch;
+        let tables: Vec<String> = self.key_tables.iter().map(|(n, _)| n.clone()).collect();
         for _ in 0..2 {
-            for t in candidates {
+            // Every spelling of the key (layout, then physical) before any
+            // catch_all, so `т` doesn't hide a binding for `n`.
+            let tries = candidates
+                .iter()
+                .map(|t| (t, false))
+                .chain(candidates.iter().map(|t| (t, true)));
+            for (t, catch_all) in tries {
                 let mut typed = self.pending_keys.clone();
                 typed.push(t.clone());
-                match self.user.keybinds.lookup_seq(&typed) {
+                match self.user.keybinds.lookup_in(&tables, &typed, catch_all) {
                     SeqMatch::Done(b) => {
                         let b = b.clone();
                         self.pending_keys.clear();
+                        self.pending_bytes.clear();
+                        // A one-shot table ends with its first binding.
+                        if self.key_tables.last().is_some_and(|(_, once)| *once) {
+                            self.key_tables.pop();
+                            self.redraw_all();
+                        }
                         return KeyOutcome::Binding(b);
                     }
                     SeqMatch::Prefix => {
@@ -1386,9 +1443,15 @@ impl App {
             if self.pending_keys.is_empty() {
                 break;
             }
-            self.pending_keys.clear();
+            self.flush_pending_keys();
         }
         KeyOutcome::Nothing
+    }
+
+    fn redraw_all(&self) {
+        for w in self.wins.values() {
+            w.window.request_redraw();
+        }
     }
 
     /// Typing into the open search bar: text edits the query, Enter /
@@ -1522,6 +1585,32 @@ impl App {
             }
             Action::PromptTitle { window } => {
                 self.ask_title(*window);
+                return true;
+            }
+            Action::ActivateKeyTable(name) | Action::ActivateKeyTableOnce(name) => {
+                let innermost = self.key_tables.last().map(|(n, _)| n.as_str());
+                if !self.user.keybinds.has_table(name) || innermost == Some(name.as_str()) {
+                    return false;
+                }
+                let once = matches!(action, Action::ActivateKeyTableOnce(_));
+                self.key_tables.push((name.clone(), once));
+                self.redraw_all();
+                return true;
+            }
+            Action::DeactivateKeyTable => {
+                let popped = self.key_tables.pop().is_some();
+                self.redraw_all();
+                return popped;
+            }
+            Action::DeactivateAllKeyTables => {
+                let any = !self.key_tables.is_empty();
+                self.key_tables.clear();
+                self.redraw_all();
+                return any;
+            }
+            Action::EndKeySequence => {
+                // The key that triggered this isn't part of what's sent.
+                self.flush_pending_keys();
                 return true;
             }
             Action::ToggleBackgroundOpacity => {
@@ -1874,6 +1963,11 @@ impl App {
             | Action::ToggleMouseReporting
             | Action::CopyUrlToClipboard
             | Action::Undo
+            | Action::ActivateKeyTable(_)
+            | Action::ActivateKeyTableOnce(_)
+            | Action::DeactivateKeyTable
+            | Action::DeactivateAllKeyTables
+            | Action::EndKeySequence
             | Action::ToggleBackgroundOpacity
             | Action::Redo
             | Action::ToggleQuickTerminal => unreachable!("handled above"),

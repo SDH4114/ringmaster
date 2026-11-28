@@ -144,6 +144,13 @@ pub enum Action {
     /// Close again what Undo brought back.
     Redo,
     ToggleCommandPalette,
+    ActivateKeyTable(String),
+    /// Active until the first binding from it runs.
+    ActivateKeyTableOnce(String),
+    DeactivateKeyTable,
+    DeactivateAllKeyTables,
+    /// Send the keys of the sequence so far to the program and stop it.
+    EndKeySequence,
     /// Switch between `background_opacity` and fully opaque.
     ToggleBackgroundOpacity,
     /// Dropdown terminal from the top of the screen.
@@ -165,11 +172,6 @@ const NOT_YET: &[&str] = &[
     "check_for_updates",
     "show_on_screen_keyboard",
     "show_gtk_inspector",
-    "activate_key_table",
-    "activate_key_table_once",
-    "deactivate_key_table",
-    "deactivate_all_key_tables",
-    "end_key_sequence",
     "set_window_theme",
     "crash",
 ];
@@ -341,6 +343,21 @@ impl Action {
             "undo" => Action::Undo,
             "redo" => Action::Redo,
             "toggle_command_palette" => Action::ToggleCommandPalette,
+            "activate_key_table" | "activate_key_table_once" => {
+                let table = param
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a table name"))?
+                    .to_string();
+                if name == "activate_key_table" {
+                    Action::ActivateKeyTable(table)
+                } else {
+                    Action::ActivateKeyTableOnce(table)
+                }
+            }
+            "deactivate_key_table" => Action::DeactivateKeyTable,
+            "deactivate_all_key_tables" => Action::DeactivateAllKeyTables,
+            "end_key_sequence" => Action::EndKeySequence,
             "toggle_background_opacity" => Action::ToggleBackgroundOpacity,
             "toggle_quick_terminal" => Action::ToggleQuickTerminal,
             "text" => Action::Text(unescape(param.unwrap_or(""))?),

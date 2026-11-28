@@ -45,6 +45,8 @@ pub struct Keybinds {
     sequences: HashMap<Vec<Trigger>, Binding>,
     /// `global:` bindings: work even when Silk is in the background.
     globals: Vec<Trigger>,
+    /// Key tables (`name/ctrl+a=...`), active only while activated.
+    tables: HashMap<String, Keybinds>,
 }
 
 /// Result of looking up the keys typed so far.
@@ -182,7 +184,21 @@ impl Keybinds {
             self.map.clear();
             self.sequences.clear();
             self.globals.clear();
+            self.tables.clear();
             return Ok(());
+        }
+        // `name/binding` goes into key table `name`; `name/` (re)defines it
+        // empty. A `/` after a modifier (`super+/`) is the slash key.
+        if let Some((name, rest)) = value.split_once('/')
+            && !name.is_empty()
+            && !name.contains(['=', '+', '>'])
+        {
+            let table = self.tables.entry(name.to_string()).or_default();
+            if rest.trim().is_empty() {
+                *table = Keybinds::default();
+                return Ok(());
+            }
+            return table.apply_one(rest.trim());
         }
         let mut value = value;
         let mut performable = false;
@@ -245,9 +261,35 @@ impl Keybinds {
         self.map.get(trigger)
     }
 
+    pub fn has_table(&self, name: &str) -> bool {
+        self.tables.contains_key(name)
+    }
+
+    /// Like [`Self::lookup_seq`], but first in the active key tables,
+    /// innermost (last) first, then in the default bindings.
+    /// `catch_all`: also try `catch_all` bindings (callers try every
+    /// spelling of a key without it first, then once with it).
+    pub fn lookup_in(&self, active: &[String], typed: &[Trigger], catch_all: bool) -> SeqMatch<'_> {
+        for name in active.iter().rev() {
+            if let Some(table) = self.tables.get(name) {
+                match table.find(typed, catch_all) {
+                    SeqMatch::None => {}
+                    found => return found,
+                }
+            }
+        }
+        self.find(typed, catch_all)
+    }
+
     /// Looks up the keys typed so far (`typed` has at least one key). A
     /// sequence prefix wins over a single-key binding of the same key.
+    /// `catch_all` matches any single key nothing else in this table does.
+    #[cfg(test)]
     pub fn lookup_seq(&self, typed: &[Trigger]) -> SeqMatch<'_> {
+        self.find(typed, true)
+    }
+
+    fn find(&self, typed: &[Trigger], catch_all: bool) -> SeqMatch<'_> {
         if let Some(b) = self.sequences.get(typed) {
             return SeqMatch::Done(b);
         }
@@ -259,7 +301,19 @@ impl Keybinds {
             return SeqMatch::Prefix;
         }
         match typed {
-            [one] => self.map.get(one).map_or(SeqMatch::None, SeqMatch::Done),
+            [one] => self
+                .map
+                .get(one)
+                .or_else(|| {
+                    if !catch_all {
+                        return None;
+                    }
+                    self.map.get(&Trigger {
+                        mods: 0,
+                        key: KeyName::Named("catch_all".into()),
+                    })
+                })
+                .map_or(SeqMatch::None, SeqMatch::Done),
             _ => SeqMatch::None,
         }
     }
@@ -301,6 +355,11 @@ impl Keybinds {
             .chain(self.sequences.iter().map(|(keys, b)| {
                 let names: Vec<String> = keys.iter().map(Trigger::to_string).collect();
                 (names.join(">"), b.text.clone())
+            }))
+            .chain(self.tables.iter().flat_map(|(name, t)| {
+                t.entries()
+                    .into_iter()
+                    .map(move |(k, a)| (format!("{name}/{k}"), a))
             }))
             .collect();
         out.sort();
@@ -409,6 +468,7 @@ fn parse_key(s: &str) -> Result<KeyName, String> {
         n => n,
     };
     const KNOWN: &[&str] = &[
+        "catch_all",
         "enter",
         "tab",
         "backspace",
@@ -583,5 +643,53 @@ mod tests {
         assert!(kb.lookup(&g[0].0).is_some());
         assert!(!kb.apply("keybind = global:a>b=new_tab").is_empty());
         assert!(kb.apply("keybind = all:super+t=new_tab").is_empty());
+    }
+
+    #[test]
+    fn key_tables() {
+        let mut kb = Keybinds::with_defaults();
+        let errs = kb.apply(
+            "keybind = resize/h=resize_split:left,10\n\
+             keybind = resize/escape=deactivate_key_table\n\
+             keybind = resize/catch_all=ignore\n\
+             keybind = super+r=activate_key_table:resize",
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(kb.has_table("resize"));
+        let h = Trigger {
+            mods: 0,
+            key: KeyName::Char('h'),
+        };
+        let x = Trigger {
+            mods: 0,
+            key: KeyName::Char('x'),
+        };
+        let table = vec!["resize".to_string()];
+        assert!(matches!(
+            kb.lookup_in(&table, std::slice::from_ref(&h), true),
+            SeqMatch::Done(b) if b.action == Action::ResizeSplit(crate::engine::layout::Direction::Left, 10)
+        ));
+        // catch_all swallows other keys inside the table...
+        assert!(matches!(
+            kb.lookup_in(&table, std::slice::from_ref(&x), true),
+            SeqMatch::Done(b) if b.action == Action::Ignore
+        ));
+        // ...and outside it, `h` is just a key.
+        assert_eq!(kb.lookup_in(&[], &[h], true), SeqMatch::None);
+        // Default bindings still work while a table is active.
+        let super_k = Trigger {
+            mods: mods::SUPER,
+            key: KeyName::Char('k'),
+        };
+        assert!(matches!(
+            kb.lookup_in(&table, &[super_k], true),
+            SeqMatch::Done(_)
+        ));
+        // `name/` clears it; the slash key still binds normally.
+        assert!(
+            kb.apply("keybind = resize/\nkeybind = super+/=new_tab")
+                .is_empty()
+        );
+        assert_eq!(kb.lookup_in(&table, &[x], true), SeqMatch::None);
     }
 }
