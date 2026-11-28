@@ -4,6 +4,7 @@
 pub mod action;
 pub mod emoji;
 pub mod fonts;
+pub mod graphics;
 pub mod grid;
 pub mod input;
 pub mod keybind;

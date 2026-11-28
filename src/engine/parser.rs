@@ -21,7 +21,12 @@ pub trait Perform {
     fn esc(&mut self, intermediates: &[u8], byte: u8);
     /// `ESC ] <data> BEL|ST`.
     fn osc(&mut self, data: &[u8]);
+    /// `ESC _ <data> ST` (kitty graphics).
+    fn apc(&mut self, _data: &[u8]) {}
 }
+
+/// Longest APC string kept (a big image sent in one piece).
+const MAX_APC: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -31,8 +36,10 @@ enum State {
     /// Malformed CSI: swallow bytes until the final byte.
     CsiIgnore,
     Osc,
-    /// DCS / SOS / PM / APC strings: ignored until ST.
+    /// DCS / SOS / PM strings: ignored until ST.
     StringIgnore,
+    /// APC string, collected into `osc` until ST.
+    Apc,
 }
 
 pub struct Parser {
@@ -110,7 +117,7 @@ impl Parser {
                 self.state = State::Ground;
                 return;
             }
-            0x1B if !matches!(self.state, State::Osc | State::StringIgnore) => {
+            0x1B if !matches!(self.state, State::Osc | State::StringIgnore | State::Apc) => {
                 self.enter_escape();
                 return;
             }
@@ -129,6 +136,28 @@ impl Parser {
                 }
             }
             State::Osc => self.osc(p, b),
+            State::Apc => {
+                if self.string_esc {
+                    self.string_esc = false;
+                    if b == b'\\' {
+                        p.apc(&self.osc);
+                        self.osc.clear();
+                        self.state = State::Ground;
+                    } else {
+                        self.osc.clear();
+                        self.enter_escape();
+                        self.escape(p, b);
+                    }
+                } else if b == 0x1B {
+                    self.string_esc = true;
+                } else if b == 0x07 {
+                    p.apc(&self.osc);
+                    self.osc.clear();
+                    self.state = State::Ground;
+                } else if self.osc.len() < MAX_APC {
+                    self.osc.push(b);
+                }
+            }
             State::StringIgnore => {
                 if self.string_esc {
                     self.string_esc = false;
@@ -192,7 +221,12 @@ impl Parser {
                 self.osc.clear();
                 self.string_esc = false;
             }
-            b'P' | b'X' | b'^' | b'_' if self.intermediate_count == 0 => {
+            b'_' if self.intermediate_count == 0 => {
+                self.state = State::Apc;
+                self.osc.clear();
+                self.string_esc = false;
+            }
+            b'P' | b'X' | b'^' if self.intermediate_count == 0 => {
                 self.state = State::StringIgnore;
                 self.string_esc = false;
             }

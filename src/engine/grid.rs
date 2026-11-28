@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use unicode_width::UnicodeWidthChar;
 
 use super::action::Adjust;
+use super::graphics::{self, Graphics};
 use super::parser::Perform;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -180,6 +181,10 @@ pub struct Term {
     pub title_changed: bool,
     /// Replies for the PTY (device status reports etc.).
     pub responses: Vec<u8>,
+    /// Kitty graphics: images and where they're shown.
+    pub graphics: Graphics,
+    /// Cell size in pixels (for image sizes), set by the window.
+    pub cell_px: (usize, usize),
 }
 
 impl Term {
@@ -224,6 +229,8 @@ impl Term {
             title: String::new(),
             title_changed: false,
             responses: Vec::new(),
+            graphics: Graphics::default(),
+            cell_px: (10, 20),
         }
     }
 
@@ -782,6 +789,7 @@ impl Term {
         }
         if self.scrollback.len() == self.scrollback_limit {
             self.scrollback.pop_front();
+            self.graphics.drop_lines(1);
             // Absolute line indexes shifted by one.
             if let Some(sel) = &mut self.selection {
                 if sel.anchor.line == 0 || sel.head.line == 0 {
@@ -806,8 +814,12 @@ impl Term {
         for _ in 0..n {
             let row = self.screen.remove(top);
             self.screen.insert(bottom, Row::new(self.cols, blank));
-            if top == 0 && !self.alt_active {
+            if top == 0 && !self.alt_active && self.scrollback_limit > 0 {
                 self.push_scrollback(row);
+            } else if !self.graphics.placements.is_empty() {
+                let sb = self.scrollback_len();
+                let alt = self.alt_active;
+                self.graphics.scroll_region(sb + top, sb + bottom, 1, alt);
             }
         }
     }
@@ -890,6 +902,9 @@ impl Term {
         std::mem::swap(&mut self.screen, &mut self.other_screen);
         std::mem::swap(&mut self.saved_cursor, &mut self.saved_cursor_other);
         std::mem::swap(&mut self.kitty_stack, &mut self.kitty_stack_other);
+        if !on {
+            self.graphics.clear_alt();
+        }
         self.alt_active = on;
         self.display_offset = 0;
         self.selection = None;
@@ -1297,9 +1312,17 @@ impl Perform for Term {
                             self.erase_rows(0, y);
                             self.erase_cells(y, 0, x + 1);
                         }
-                        2 => self.erase_rows(0, self.rows),
+                        2 => {
+                            self.erase_rows(0, self.rows);
+                            let alt = self.alt_active;
+                            self.graphics.clear_screen_lines(self.scrollback_len(), alt);
+                        }
                         3 => {
+                            let dropped = self.scrollback.len();
                             self.scrollback.clear();
+                            if !self.alt_active {
+                                self.graphics.drop_lines(dropped);
+                            }
                             self.display_offset = 0;
                             self.selection = None;
                         }
@@ -1448,6 +1471,34 @@ impl Perform for Term {
             ([], b'M') => self.reverse_index(),
             ([], b'c') => self.reset(),
             _ => {} // charsets, keypad modes, DECALN: ignored
+        }
+    }
+
+    fn apc(&mut self, data: &[u8]) {
+        let Some(data) = data.strip_prefix(b"G") else {
+            return;
+        };
+        let at = graphics::Cursor {
+            line: self.scrollback_len() + self.cursor.y,
+            col: self.cursor.x,
+            cell_w: self.cell_px.0,
+            cell_h: self.cell_px.1,
+            alt: self.alt_active,
+        };
+        let effect = self.graphics.command(data, &at);
+        if let Some(reply) = effect.reply {
+            self.responses.extend_from_slice(reply.as_bytes());
+        }
+        if let Some(p) = effect.placed
+            && effect.move_cursor
+        {
+            // Like kitty: the cursor ends on the image's last row, just
+            // after its last column (scrolling if needed).
+            for _ in 1..p.rows {
+                self.linefeed();
+            }
+            self.cursor.x = (p.col + p.cols).min(self.cols - 1);
+            self.cursor.pending_wrap = false;
         }
     }
 

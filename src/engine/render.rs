@@ -99,6 +99,8 @@ pub struct Renderer {
     /// Color emoji (loaded on first use) and drawn emoji by (char, width).
     emoji: Option<emoji::Emoji>,
     emoji_cache: HashMap<(char, usize), Option<emoji::Bitmap>>,
+    /// Kitty images scaled to their placement: (id, serial, w, h).
+    image_cache: HashMap<(u32, u64, usize, usize), Rc<Vec<u32>>>,
 }
 
 /// The window's pixel buffer.
@@ -181,6 +183,7 @@ impl Renderer {
             shape_cache: HashMap::new(),
             emoji: None,
             emoji_cache: HashMap::new(),
+            image_cache: HashMap::new(),
         };
         r.update_metrics();
         Ok(r)
@@ -479,6 +482,7 @@ impl Renderer {
                 }
             }
         }
+        self.draw_images(buf, stride, clip, area, term);
         if opts.opacity < 1.0 {
             let keep = (opts.opacity.clamp(0.0, 1.0) * 255.0) as u8;
             for y in clip.y..clip.y + clip.h {
@@ -709,6 +713,57 @@ impl Renderer {
         }
         let glyph = &self.id_cache[&(id, style)];
         blit(buf, stride, clip, glyph, baseline, left, top, fg);
+    }
+
+    /// Kitty graphics placements in view, scaled to their cells.
+    fn draw_images(&mut self, buf: &mut [u32], stride: usize, clip: Rect, area: Rect, term: &Term) {
+        let g = &term.graphics;
+        if g.placements.is_empty() {
+            return;
+        }
+        let pad = self.padding_px();
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let view_top = term.view_to_line(0) as isize;
+        for p in g.placements.iter().filter(|p| p.alt == term.alt_active()) {
+            let rel = p.line as isize - view_top;
+            if rel + p.rows as isize <= 0 || rel >= term.rows() as isize {
+                continue;
+            }
+            let Some(img) = g.images.get(&p.image) else {
+                continue;
+            };
+            let (w, h) = (p.cols * cw, p.rows * ch);
+            let key = (p.image, img.serial, w, h);
+            let scaled = self
+                .image_cache
+                .entry(key)
+                .or_insert_with(|| Rc::new(scale_image(&img.pixels, img.w, img.h, w, h)))
+                .clone();
+            let left = (area.x + pad + p.col * cw) as isize;
+            let top = (area.y + pad) as isize + rel * ch as isize;
+            for y in 0..h {
+                let py = top + y as isize;
+                if py < clip.y as isize || py >= (clip.y + clip.h) as isize {
+                    continue;
+                }
+                for x in 0..w {
+                    let px = left + x as isize;
+                    if px < clip.x as isize || px >= (clip.x + clip.w) as isize {
+                        continue;
+                    }
+                    let src = scaled[y * w + x];
+                    if src >> 24 == 0 {
+                        continue;
+                    }
+                    let i = py as usize * stride + px as usize;
+                    buf[i] = over_premultiplied(buf[i], src);
+                }
+            }
+        }
+        // Scaled copies of images that are gone or resized.
+        if self.image_cache.len() > 64 {
+            self.image_cache.clear();
+        }
     }
 
     /// Emoji from the pictograph blocks are always drawn in color; other
@@ -1008,6 +1063,37 @@ fn resolve_colors(cell: &Cell, theme: &Theme, bold_is_bright: bool) -> (u32, u32
 }
 
 /// Mix `top` over `under` with coverage `a` (0..=255).
+/// Resizes premultiplied pixels to `w`×`h`: box average when shrinking
+/// (smooth photos), nearest pixel when growing (crisp pixel art).
+fn scale_image(src: &[u32], sw: usize, sh: usize, w: usize, h: usize) -> Vec<u32> {
+    let mut out = vec![0u32; w * h];
+    if sw == 0 || sh == 0 {
+        return out;
+    }
+    for y in 0..h {
+        let y0 = y * sh / h;
+        let y1 = ((y + 1) * sh / h).max(y0 + 1).min(sh);
+        for x in 0..w {
+            let x0 = x * sw / w;
+            let x1 = ((x + 1) * sw / w).max(x0 + 1).min(sw);
+            let mut acc = [0u32; 4];
+            for sy in y0..y1 {
+                for &p in &src[sy * sw + x0..sy * sw + x1] {
+                    for (i, a) in acc.iter_mut().enumerate() {
+                        *a += (p >> (24 - 8 * i)) & 0xff;
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            out[y * w + x] = acc
+                .iter()
+                .enumerate()
+                .fold(0, |v, (i, a)| v | ((a + n / 2) / n) << (24 - 8 * i));
+        }
+    }
+    out
+}
+
 /// Premultiplied 0xAARRGGBB `top` over opaque 0x00RRGGBB `under`.
 fn over_premultiplied(under: u32, top: u32) -> u32 {
     let a = top >> 24;
@@ -1075,6 +1161,16 @@ mod tests {
         };
         assert_eq!(col(9), Some(0)); // bottom row stays put
         assert_eq!(col(0), Some(2)); // top row moved right
+    }
+
+    #[test]
+    fn scale_image_averages_and_repeats() {
+        let src = [0xff_ff0000, 0xff_0000ff];
+        assert_eq!(scale_image(&src, 2, 1, 1, 1), vec![0xff_800080]);
+        assert_eq!(
+            scale_image(&src, 2, 1, 4, 1),
+            vec![0xffff0000, 0xffff0000, 0xff0000ff, 0xff0000ff]
+        );
     }
 
     #[test]

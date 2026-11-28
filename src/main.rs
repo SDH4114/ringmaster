@@ -271,6 +271,10 @@ impl Win {
         self.layout.divider = self.renderer.scale().round().max(1.0) as usize;
         for (id, rect) in self.rects() {
             let (cols, rows) = self.renderer.grid_size(rect.w, rect.h);
+            let cell = (self.renderer.cell_w, self.renderer.cell_h);
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.term.cell_px = cell;
+            }
             if let Some(p) = self.panes.get_mut(&id)
                 && (cols, rows) != (p.term.cols(), p.term.rows())
             {
@@ -1005,7 +1009,9 @@ impl App {
         w.pixels.resize(width * height, 0);
         let rects = w.rects();
         let focused_rect = w.rect_of(w.focused);
+        let cell = (w.renderer.cell_w, w.renderer.cell_h);
         for p in w.panes.values_mut() {
+            p.term.cell_px = cell;
             if let Some(search) = &mut p.search {
                 search.refresh(&mut p.term);
             }
