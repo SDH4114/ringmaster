@@ -231,6 +231,8 @@ struct Win {
     tab_host: Option<WindowId>,
     /// Open command palette.
     palette: Option<palette::Palette>,
+    /// Terminal inspector shown over the focused pane.
+    inspector: bool,
 }
 
 impl Win {
@@ -380,6 +382,8 @@ struct App {
     opaque_override: bool,
     /// Actions of the registered `global:` hotkeys.
     global_actions: Vec<Action>,
+    /// Recent key presses for the inspector.
+    key_log: std::collections::VecDeque<String>,
     /// Keys of a key sequence typed so far (`ctrl+a>n`), and the bytes
     /// they would have sent.
     pending_keys: Vec<engine::keybind::Trigger>,
@@ -430,6 +434,7 @@ impl App {
             opaque_override: false,
             confirmed: false,
             pending_keys: Vec::new(),
+            key_log: std::collections::VecDeque::new(),
             pending_bytes: Vec::new(),
             key_tables: Vec::new(),
             palette_entries: palette::entries(),
@@ -564,6 +569,7 @@ impl App {
             closed_until: None,
             tab_host: None,
             palette: None,
+            inspector: false,
         };
         win.ns_id = macos::ns_id(&win.window);
         if let Some(host) = tab_of.and_then(|h| self.wins.get(&h)) {
@@ -998,6 +1004,7 @@ impl App {
         }
         w.pixels.resize(width * height, 0);
         let rects = w.rects();
+        let focused_rect = w.rect_of(w.focused);
         for p in w.panes.values_mut() {
             if let Some(search) = &mut p.search {
                 search.refresh(&mut p.term);
@@ -1076,6 +1083,29 @@ impl App {
                 // Which key table is active, like a vim mode indicator.
                 w.renderer.draw_overlay(&mut frame, rect, table, theme);
             }
+        }
+        if w.inspector
+            && let Some(rect) = focused_rect
+            && let Some(p) = w.panes.get(&w.focused)
+        {
+            let mut lines = vec![format!(
+                "INSPECTOR  pane {}  pid {}  running {}",
+                w.focused,
+                p.pty.pid(),
+                p.pty.running_program().unwrap_or_else(|| "shell".into())
+            )];
+            lines.push(format!(
+                "font      {} {}pt  cell {}x{}px  scale {}",
+                cfg.font_family,
+                w.renderer.font_size(),
+                w.renderer.cell_w,
+                w.renderer.cell_h,
+                w.renderer.scale()
+            ));
+            lines.extend(p.term.inspect());
+            lines.push("keys (newest last):".into());
+            lines.extend(self.key_log.iter().cloned());
+            w.renderer.draw_panel(&mut frame, rect, &lines, theme);
         }
         if let Some(pal) = &w.palette {
             let hits = palette::filter(&self.palette_entries, &pal.query);
@@ -1303,6 +1333,7 @@ impl App {
             return;
         }
         self.restart_blink();
+        self.log_key(event);
         if self.palette_key(event_loop, event) {
             return;
         }
@@ -1364,6 +1395,31 @@ impl App {
                 w.window.set_cursor_visible(false);
             }
             w.window.request_redraw();
+        }
+    }
+
+    /// Remembers a key press for the inspector (only while it's open).
+    fn log_key(&mut self, event: &KeyEvent) {
+        if !win_ref!(self).is_some_and(|w| w.inspector) {
+            return;
+        }
+        let mods = input::mods_bits(self.modifiers);
+        let key_plain = event.key_without_modifiers();
+        let physical = input::physical_char(event.physical_key);
+        let trigger = input::trigger_for(&key_plain, mods)
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| format!("{:?}", event.logical_key));
+        let bytes = self
+            .encode_key(event, &key_plain, physical, mods)
+            .map(|b| format!("{:?}", String::from_utf8_lossy(&b)))
+            .unwrap_or_else(|| "-".into());
+        let phys = physical.map(|c| format!(" (key {c})")).unwrap_or_default();
+        self.key_log.push_back(format!(
+            "  {trigger}{phys}  text {:?}  sends {bytes}",
+            event.text
+        ));
+        while self.key_log.len() > 8 {
+            self.key_log.pop_front();
         }
     }
 
@@ -1933,6 +1989,11 @@ impl App {
                 let moved = search.navigate(&mut p.term, *next);
                 w.window.request_redraw();
                 moved
+            }
+            Action::Inspector(show) => {
+                w.inspector = show.unwrap_or(!w.inspector);
+                w.window.request_redraw();
+                true
             }
             Action::ToggleCommandPalette => {
                 w.palette = match w.palette {

@@ -144,6 +144,8 @@ pub enum Action {
     /// Close again what Undo brought back.
     Redo,
     ToggleCommandPalette,
+    /// Terminal inspector: Some(true) show, Some(false) hide, None toggle.
+    Inspector(Option<bool>),
     ActivateKeyTable(String),
     /// Active until the first binding from it runs.
     ActivateKeyTableOnce(String),
@@ -168,7 +170,6 @@ pub enum Action {
 
 /// Ghostty actions we know about but haven't built yet.
 const NOT_YET: &[&str] = &[
-    "inspector",
     "check_for_updates",
     "show_on_screen_keyboard",
     "show_gtk_inspector",
@@ -358,6 +359,12 @@ impl Action {
             "deactivate_key_table" => Action::DeactivateKeyTable,
             "deactivate_all_key_tables" => Action::DeactivateAllKeyTables,
             "end_key_sequence" => Action::EndKeySequence,
+            "inspector" => Action::Inspector(match param.map(str::trim) {
+                None | Some("toggle") => None,
+                Some("show") => Some(true),
+                Some("hide") => Some(false),
+                Some(_) => return Err(format!("bad mode in `{s}`")),
+            }),
             "toggle_background_opacity" => Action::ToggleBackgroundOpacity,
             "toggle_quick_terminal" => Action::ToggleQuickTerminal,
             "text" => Action::Text(unescape(param.unwrap_or(""))?),
@@ -474,7 +481,11 @@ mod tests {
         assert_eq!(Action::parse("undo"), Ok(Action::Undo));
         assert_eq!(
             Action::parse("inspector:toggle"),
-            Ok(Action::NotYet("inspector".into()))
+            Ok(Action::Inspector(None))
+        );
+        assert_eq!(
+            Action::parse("check_for_updates"),
+            Ok(Action::NotYet("check_for_updates".into()))
         );
         assert!(Action::parse("goto_tab").is_err());
         assert!(Action::parse("new_split:sideways").is_err());

@@ -247,6 +247,65 @@ impl Term {
         }
     }
 
+    /// Everything the inspector shows about this terminal, as lines.
+    pub fn inspect(&self) -> Vec<String> {
+        let on = |b: bool| if b { "on" } else { "off" };
+        let mut out = vec![
+            format!(
+                "grid      {}x{}  scrollback {}",
+                self.cols,
+                self.rows,
+                self.scrollback.len()
+            ),
+            format!(
+                "cursor    col {} row {}  visible {}  shape {:?}  blink {:?}",
+                self.cursor.x,
+                self.cursor.y,
+                on(self.cursor_visible),
+                self.cursor_shape,
+                self.cursor_blink
+            ),
+            format!(
+                "screen    {}  view offset {}  scroll region {}..{}",
+                if self.alt_active {
+                    "alternate"
+                } else {
+                    "primary"
+                },
+                self.display_offset,
+                self.scroll_top,
+                self.scroll_bottom
+            ),
+            format!(
+                "modes     app-cursor {}  autowrap {}  bracketed-paste {}  focus {}",
+                on(self.app_cursor),
+                on(self.autowrap),
+                on(self.bracketed_paste),
+                on(self.focus_events)
+            ),
+            format!(
+                "mouse     {:?}  sgr {}  kitty-keys {:#04b}",
+                self.mouse_mode,
+                on(self.mouse_sgr),
+                self.kitty_flags()
+            ),
+            format!("prompts   {} marked", self.prompt_lines().len()),
+            format!("title     {}", self.title),
+            format!(
+                "cwd       {}",
+                self.cwd.as_deref().unwrap_or("(not reported)")
+            ),
+        ];
+        if let Some(sel) = self.selection {
+            let (a, b) = sel.ordered();
+            out.push(format!(
+                "selection {}:{} .. {}:{}",
+                a.line, a.col, b.line, b.col
+            ));
+        }
+        out
+    }
+
     /// Cursor position on screen, if it should be drawn in the current view.
     pub fn cursor_on_screen(&self) -> Option<(usize, usize)> {
         if !self.cursor_visible || self.display_offset > 0 {

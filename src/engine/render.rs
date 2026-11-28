@@ -428,6 +428,53 @@ impl Renderer {
         fill_rect(buf, width, clip, cx, ty, edge * 2, ch, theme.cursor);
     }
 
+    /// A box of text lines in the bottom part of `area` (the inspector).
+    pub fn draw_panel(&mut self, frame: &mut Frame, area: Rect, lines: &[String], theme: &Theme) {
+        let (width, height) = (frame.width, frame.height);
+        let buf = &mut *frame.buf;
+        let clip = Rect {
+            w: area.w.min(width.saturating_sub(area.x)),
+            h: area.h.min(height.saturating_sub(area.y)),
+            ..area
+        };
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let pad = self.padding_px().max(cw / 2);
+        let edge = self.scale.round().max(1.0) as usize;
+        let max_rows = (area.h.saturating_sub(pad * 2) / ch).saturating_sub(1);
+        let shown = &lines[..lines.len().min(max_rows)];
+        let box_w = area.w.saturating_sub(pad * 2);
+        let box_h = (shown.len() + 1) * ch;
+        let left = area.x + pad;
+        let top = (area.y + area.h).saturating_sub(box_h + pad);
+        fill_rect(buf, width, clip, left, top, box_w, box_h, theme.cursor);
+        fill_rect(
+            buf,
+            width,
+            clip,
+            left + edge,
+            top + edge,
+            box_w.saturating_sub(edge * 2),
+            box_h.saturating_sub(edge * 2),
+            theme.background,
+        );
+        let cells = (box_w / cw).saturating_sub(2);
+        for (i, line) in shown.iter().enumerate() {
+            let y = top + ch / 2 + i * ch;
+            for (j, c) in line.chars().take(cells).enumerate() {
+                self.draw_glyph(
+                    buf,
+                    width,
+                    clip,
+                    c,
+                    0,
+                    left + cw + j * cw,
+                    y,
+                    theme.foreground,
+                );
+            }
+        }
+    }
+
     /// The command palette: a query line and a list of (title, shortcut)
     /// rows near the top of `area`, `selected` highlighted.
     pub fn draw_palette(

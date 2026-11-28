@@ -136,6 +136,10 @@ impl Pty {
         path.is_dir().then_some(path)
     }
 
+    pub fn pid(&self) -> libc::pid_t {
+        self.child
+    }
+
     /// Name of the program in the foreground if it isn't the shell itself
     /// (vim, a build, ssh...), for "close anyway?" questions.
     pub fn running_program(&self) -> Option<String> {

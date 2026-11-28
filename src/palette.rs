@@ -97,6 +97,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
             "Save Selection to File and Open",
             WriteFile(WriteWhat::Selection, WriteMode::Open),
         ),
+        ("Terminal Inspector", Inspector(None)),
         ("Open Config", OpenConfig),
         ("Reload Config", ReloadConfig),
         ("Quit Silk", Quit),
