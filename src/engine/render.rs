@@ -27,8 +27,10 @@ struct Glyph {
 pub struct Renderer {
     /// Main font first, then fallbacks.
     fonts: Vec<Font>,
-    /// The family's real bold face, if it has one.
+    /// The family's real bold / italic faces, if it has them.
     bold: Option<Font>,
+    italic: Option<Font>,
+    bold_italic: Option<Font>,
     /// Font size in points (logical pixels), before scaling.
     font_size: f32,
     padding: f32,
@@ -89,15 +91,18 @@ impl Renderer {
             fonts::resolve(fonts::DEFAULT_FAMILY)
         })?;
         let main = to_font(&resolved.regular, &resolved.name)?;
-        let bold = resolved
-            .bold
-            .as_ref()
-            .and_then(|b| to_font(b, &resolved.name).ok());
+        let face =
+            |f: &Option<fonts::FontData>| f.as_ref().and_then(|b| to_font(b, &resolved.name).ok());
+        let bold = face(&resolved.bold);
+        let italic = face(&resolved.italic);
+        let bold_italic = face(&resolved.bold_italic);
         let mut fonts = vec![main];
         fonts.extend(FALLBACK_FONTS.iter().filter_map(|p| load_file(p)));
         let mut r = Renderer {
             fonts,
             bold,
+            italic,
+            bold_italic,
             font_size,
             padding,
             scale,
@@ -170,20 +175,26 @@ impl Renderer {
         let fonts = &self.fonts;
         let bold = style & flags::BOLD != 0;
         let italic = style & flags::ITALIC != 0;
-        let bold_font = self.bold.as_ref().filter(|f| f.has_glyph(c));
+        fn has(f: &Option<Font>, c: char) -> Option<&Font> {
+            f.as_ref().filter(|f| f.has_glyph(c))
+        }
+        // The closest real face: (font, is really bold, is really italic).
+        let face = match (bold, italic) {
+            (true, true) => has(&self.bold_italic, c)
+                .map(|f| (f, true, true))
+                .or_else(|| has(&self.italic, c).map(|f| (f, false, true)))
+                .or_else(|| has(&self.bold, c).map(|f| (f, true, false))),
+            (true, false) => has(&self.bold, c).map(|f| (f, true, false)),
+            (false, true) => has(&self.italic, c).map(|f| (f, false, true)),
+            (false, false) => None,
+        };
         self.cache.entry((c, style)).or_insert_with(|| {
-            let (mut metrics, mut bitmap, real_bold) = match bold_font {
-                Some(font) if bold => {
-                    let (m, b) = font.rasterize(c, px);
-                    (m, b, true)
-                }
-                _ => {
-                    let font = fonts.iter().find(|f| f.has_glyph(c)).unwrap_or(&fonts[0]);
-                    let (m, b) = font.rasterize(c, px);
-                    (m, b, false)
-                }
-            };
-            if italic && metrics.width > 0 {
+            let (font, real_bold, real_italic) = face.unwrap_or_else(|| {
+                let f = fonts.iter().find(|f| f.has_glyph(c)).unwrap_or(&fonts[0]);
+                (f, false, false)
+            });
+            let (mut metrics, mut bitmap) = font.rasterize(c, px);
+            if italic && !real_italic && metrics.width > 0 {
                 (metrics, bitmap) = slant(metrics, &bitmap);
             }
             if bold && !real_bold && metrics.width > 0 {
@@ -659,7 +670,7 @@ fn draw_special(
 }
 
 /// Synthetic italic: shears the bitmap so rows above the baseline lean
-/// right (no font Silk ships has an italic face).
+/// right. Used when the family has no italic face (Fira Code, Monaco...).
 fn slant(m: Metrics, bitmap: &[u8]) -> (Metrics, Vec<u8>) {
     const SLANT: f32 = 0.2;
     let (w, h) = (m.width, m.height);

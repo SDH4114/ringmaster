@@ -6,17 +6,35 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_FAMILY: &str = "JetBrains Mono";
 
+/// A bundled family: name, regular, bold, italic, bold italic.
+type Builtin = (
+    &'static str,
+    &'static [u8],
+    &'static [u8],
+    Option<&'static [u8]>,
+    Option<&'static [u8]>,
+);
+
 /// Bundled fonts (SIL Open Font License 1.1, see assets/fonts/*-OFL.txt).
-const BUILTIN: &[(&str, &[u8], &[u8])] = &[
+/// Fira Code has no italic, so its italic is a synthetic slant.
+const BUILTIN: &[Builtin] = &[
     (
         "JetBrains Mono",
         include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
         include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf"),
+        Some(include_bytes!(
+            "../../assets/fonts/JetBrainsMono-Italic.ttf"
+        )),
+        Some(include_bytes!(
+            "../../assets/fonts/JetBrainsMono-BoldItalic.ttf"
+        )),
     ),
     (
         "Fira Code",
         include_bytes!("../../assets/fonts/FiraCode-Regular.ttf"),
         include_bytes!("../../assets/fonts/FiraCode-Bold.ttf"),
+        None,
+        None,
     ),
 ];
 
@@ -41,6 +59,9 @@ pub struct FontFamily {
     pub regular: FontData,
     /// A real bold face, if the family has one (otherwise bold is faked).
     pub bold: Option<FontData>,
+    /// Real italic faces, if any (otherwise italic is a synthetic slant).
+    pub italic: Option<FontData>,
+    pub bold_italic: Option<FontData>,
 }
 
 struct FaceInfo {
@@ -75,21 +96,25 @@ pub fn resolve(family: &str) -> Result<FontFamily, String> {
             name: family.to_string(),
             regular: FontData { bytes, index: 0 },
             bold: None,
+            italic: None,
+            bold_italic: None,
         });
     }
 
     let wanted = normalize(family);
-    if let Some((name, regular, bold)) = BUILTIN.iter().find(|(n, ..)| normalize(n) == wanted) {
+    if let Some((name, regular, bold, italic, bold_italic)) =
+        BUILTIN.iter().find(|(n, ..)| normalize(n) == wanted)
+    {
+        let data = |b: &[u8]| FontData {
+            bytes: b.to_vec(),
+            index: 0,
+        };
         return Ok(FontFamily {
             name: name.to_string(),
-            regular: FontData {
-                bytes: regular.to_vec(),
-                index: 0,
-            },
-            bold: Some(FontData {
-                bytes: bold.to_vec(),
-                index: 0,
-            }),
+            regular: data(regular),
+            bold: Some(data(bold)),
+            italic: italic.map(data),
+            bold_italic: bold_italic.map(data),
         });
     }
 
@@ -133,6 +158,14 @@ fn pick(faces: &[FaceInfo]) -> Option<FontFamily> {
         .filter(upright)
         .filter(|f| f.bold && f.weight >= 600)
         .min_by_key(|f| (f.weight as i32 - 700).abs());
+    let italic = faces
+        .iter()
+        .filter(|f| f.italic && !f.bold)
+        .min_by_key(|f| (f.weight as i32 - 400).abs());
+    let bold_italic = faces
+        .iter()
+        .filter(|f| f.italic && f.bold && f.weight >= 600)
+        .min_by_key(|f| (f.weight as i32 - 700).abs());
     let load = |f: &FaceInfo| {
         fs::read(&f.path).ok().map(|bytes| FontData {
             bytes,
@@ -143,6 +176,8 @@ fn pick(faces: &[FaceInfo]) -> Option<FontFamily> {
         name: display_name(&regular.family),
         regular: load(regular)?,
         bold: bold.and_then(load),
+        italic: italic.and_then(load),
+        bold_italic: bold_italic.and_then(load),
     })
 }
 
@@ -270,6 +305,9 @@ mod tests {
         for name in ["JetBrains Mono", "jetbrainsmono", "Fira Code"] {
             let f = resolve(name).unwrap();
             assert!(f.bold.is_some(), "{name}");
+            if name == "JetBrains Mono" {
+                assert!(f.italic.is_some() && f.bold_italic.is_some());
+            }
             assert!(
                 fontdue::Font::from_bytes(f.regular.bytes.as_slice(), Default::default()).is_ok()
             );
