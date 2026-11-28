@@ -32,6 +32,11 @@ cursor_style = "block"
 cursor_blink = true
 # Bold text in the 8 basic colors uses the bright variant.
 bold_is_bright = false
+# Window background transparency (1.0 = opaque). Only the default
+# background is see-through; colored cells and text stay solid.
+background_opacity = 1.0
+# Blur behind a transparent background, in points (0 = none).
+background_blur = 0
 # Panes without focus fade toward the background (1.0 = no fading).
 unfocused_split_opacity = 0.85
 # Divider between panes. Empty = from the theme.
@@ -153,6 +158,8 @@ pub struct Config {
     pub cursor_blink: bool,
     pub bold_is_bright: bool,
     pub unfocused_split_opacity: f32,
+    pub background_opacity: f32,
+    pub background_blur: u32,
     pub split_divider_color: String,
     pub shell: String,
     pub shell_login: bool,
@@ -190,6 +197,8 @@ impl Default for Config {
             cursor_blink: true,
             bold_is_bright: false,
             unfocused_split_opacity: 0.85,
+            background_opacity: 1.0,
+            background_blur: 0,
             split_divider_color: String::new(),
             shell: String::new(),
             shell_login: true,

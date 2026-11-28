@@ -75,6 +75,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Toggle Full Screen", ToggleFullscreen),
         ("Toggle Maximize", ToggleMaximize),
         ("Float on Top", ToggleWindowFloatOnTop),
+        ("Toggle Background Opacity", ToggleBackgroundOpacity),
         ("Toggle Window Decorations", ToggleWindowDecorations),
         ("Reset Window Size", ResetWindowSize),
         ("Hide or Show Silk", ToggleVisibility),

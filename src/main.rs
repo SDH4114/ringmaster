@@ -6,6 +6,7 @@ mod engine;
 mod macos;
 mod menu;
 mod palette;
+mod present;
 
 /// The window events and actions currently apply to.
 macro_rules! win {
@@ -21,7 +22,6 @@ macro_rules! win_ref {
 
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -208,8 +208,9 @@ impl Pane {
 /// The window and everything in it.
 struct Win {
     window: Rc<Window>,
-    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
-    _context: softbuffer::Context<Rc<Window>>,
+    presenter: present::Presenter,
+    /// The frame being drawn (0x00RRGGBB).
+    pixels: Vec<u32>,
     renderer: Renderer,
     layout: Layout,
     panes: HashMap<PaneId, Pane>,
@@ -371,6 +372,8 @@ struct App {
     stash: HashMap<PaneId, Stashed>,
     /// The quick terminal's window, once created.
     quick: Option<WindowId>,
+    /// toggle_background_opacity: show the window opaque for now.
+    opaque_override: bool,
     /// Actions of the registered `global:` hotkeys.
     global_actions: Vec<Action>,
     /// Keys of a key sequence typed so far (`ctrl+a>n`).
@@ -416,6 +419,7 @@ impl App {
             stash: HashMap::new(),
             quick: None,
             global_actions: Vec::new(),
+            opaque_override: false,
             pending_keys: Vec::new(),
             palette_entries: palette::entries(),
             mouse_held: None,
@@ -517,9 +521,11 @@ impl App {
                 (cfg.rows as usize * renderer.cell_h + pad) as u32,
             ));
         }
-        let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
-        let surface =
-            softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
+        let presenter = present::Presenter::new(&window)?;
+        if cfg.background_opacity < 1.0 {
+            window.set_transparent(true);
+        }
+        macos::set_blur(&window, cfg.background_blur);
 
         let size = window.inner_size();
         let (cols, rows) = renderer.grid_size(size.width as usize, size.height as usize);
@@ -533,8 +539,8 @@ impl App {
 
         let mut win = Win {
             window,
-            surface,
-            _context: context,
+            presenter,
+            pixels: Vec::new(),
             renderer,
             layout: Layout::new(id),
             panes: HashMap::from([(id, pane)]),
@@ -899,14 +905,11 @@ impl App {
     fn draw(&mut self) {
         let Some(w) = win!(self) else { return };
         let size = w.window.inner_size();
-        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
-            return;
-        };
-        if let Err(e) = w.surface.resize(nw, nh) {
-            eprintln!("silk: surface resize: {e}");
+        let (width, height) = (size.width as usize, size.height as usize);
+        if width == 0 || height == 0 {
             return;
         }
+        w.pixels.resize(width * height, 0);
         let rects = w.rects();
         for p in w.panes.values_mut() {
             if let Some(search) = &mut p.search {
@@ -918,19 +921,12 @@ impl App {
         } else {
             w.layout.dividers(w.area())
         };
-        let mut buffer = match w.surface.buffer_mut() {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("silk: buffer: {e}");
-                return;
-            }
-        };
         let theme = &self.user.theme;
         let cfg = &self.user.config;
         let mut frame = Frame {
-            buf: &mut buffer[..],
-            width: nw.get() as usize,
-            height: nh.get() as usize,
+            buf: &mut w.pixels[..],
+            width,
+            height,
         };
         let full = Rect {
             x: 0,
@@ -1010,9 +1006,13 @@ impl App {
             w.renderer
                 .draw_palette(&mut frame, full, &pal.query, &rows, pal.selected, theme);
         }
-        if let Err(e) = buffer.present() {
-            eprintln!("silk: present: {e}");
-        }
+        let opacity = if self.opaque_override {
+            1.0
+        } else {
+            cfg.background_opacity
+        };
+        w.presenter
+            .present(&w.pixels, width, height, theme.background, opacity);
     }
 
     /// The focused window, if its focused pane has a blinking cursor.
@@ -1445,6 +1445,16 @@ impl App {
                 self.ask_title(*window);
                 return true;
             }
+            Action::ToggleBackgroundOpacity => {
+                if self.user.config.background_opacity >= 1.0 {
+                    return false;
+                }
+                self.opaque_override = !self.opaque_override;
+                for w in self.wins.values() {
+                    w.window.request_redraw();
+                }
+                return true;
+            }
             Action::Undo => return self.undo_close(),
             Action::Redo => return self.redo_close(event_loop),
             Action::ToggleQuickTerminal => return self.toggle_quick(event_loop),
@@ -1785,6 +1795,7 @@ impl App {
             | Action::ToggleMouseReporting
             | Action::CopyUrlToClipboard
             | Action::Undo
+            | Action::ToggleBackgroundOpacity
             | Action::Redo
             | Action::ToggleQuickTerminal => unreachable!("handled above"),
         };

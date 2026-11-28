@@ -144,6 +144,8 @@ pub enum Action {
     /// Close again what Undo brought back.
     Redo,
     ToggleCommandPalette,
+    /// Switch between `background_opacity` and fully opaque.
+    ToggleBackgroundOpacity,
     /// Dropdown terminal from the top of the screen.
     ToggleQuickTerminal,
     /// Raw bytes for the PTY (`text:`, `csi:`, `esc:`).
@@ -160,7 +162,6 @@ pub enum Action {
 /// Ghostty actions we know about but haven't built yet.
 const NOT_YET: &[&str] = &[
     "inspector",
-    "toggle_background_opacity",
     "check_for_updates",
     "show_on_screen_keyboard",
     "show_gtk_inspector",
@@ -340,6 +341,7 @@ impl Action {
             "undo" => Action::Undo,
             "redo" => Action::Redo,
             "toggle_command_palette" => Action::ToggleCommandPalette,
+            "toggle_background_opacity" => Action::ToggleBackgroundOpacity,
             "toggle_quick_terminal" => Action::ToggleQuickTerminal,
             "text" => Action::Text(unescape(param.unwrap_or(""))?),
             "csi" => Action::Text([b"\x1b[", param.unwrap_or("").as_bytes()].concat()),

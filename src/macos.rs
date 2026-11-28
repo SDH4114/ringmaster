@@ -381,3 +381,26 @@ pub mod hotkeys {
         failed
     }
 }
+
+/// Blurs what's behind a transparent window (`background_blur`), with the
+/// same private CoreGraphics call Ghostty and other terminals use.
+pub fn set_blur(window: &Window, radius: u32) {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGSMainConnectionID() -> i32;
+        fn CGSSetWindowBackgroundBlurRadius(conn: i32, window: isize, radius: i32) -> i32;
+    }
+    if radius == 0 {
+        return;
+    }
+    if let Some(w) = ns_window(window) {
+        // SAFETY: plain calls with a valid window number.
+        unsafe {
+            CGSSetWindowBackgroundBlurRadius(
+                CGSMainConnectionID(),
+                w.windowNumber(),
+                radius as i32,
+            );
+        }
+    }
+}
