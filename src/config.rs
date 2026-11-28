@@ -94,6 +94,9 @@ word_separators = " \t'\"│`|:;,()[]{}<>$"
 # Seconds a closed split, tab or window can come back with Cmd+Z (its
 # shell keeps running meanwhile). 0 = off. Cmd+Shift+Z closes it again.
 undo_timeout = 5.0
+# Ask before closing a split, tab or window where a program (not just
+# the shell) is running.
+confirm_close = true
 # Quick terminal (toggle_quick_terminal): share of the screen height.
 quick_terminal_height = 0.4
 
@@ -175,6 +178,7 @@ pub struct Config {
     pub desktop_notifications: bool,
     pub link_url: bool,
     pub undo_timeout: f32,
+    pub confirm_close: bool,
     pub quick_terminal_height: f32,
     pub scrollback_lines: usize,
     pub option_as_alt: bool,
@@ -214,6 +218,7 @@ impl Default for Config {
             desktop_notifications: true,
             link_url: true,
             undo_timeout: 5.0,
+            confirm_close: true,
             quick_terminal_height: 0.4,
             scrollback_lines: 10_000,
             option_as_alt: false,

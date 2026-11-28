@@ -67,6 +67,8 @@ enum UserEvent {
     SetTitle(PaneId, bool, Option<String>),
     /// A `global:` hotkey was pressed (index into `App.global_actions`).
     GlobalKey(u32),
+    /// The user said "Close" in the "a program is running" dialog.
+    ConfirmClose(WindowId, Action),
 }
 
 /// One shell: terminal state + parser + process.
@@ -372,6 +374,8 @@ struct App {
     stash: HashMap<PaneId, Stashed>,
     /// The quick terminal's window, once created.
     quick: Option<WindowId>,
+    /// Running the close the user already confirmed (no second question).
+    confirmed: bool,
     /// toggle_background_opacity: show the window opaque for now.
     opaque_override: bool,
     /// Actions of the registered `global:` hotkeys.
@@ -420,6 +424,7 @@ impl App {
             quick: None,
             global_actions: Vec::new(),
             opaque_override: false,
+            confirmed: false,
             pending_keys: Vec::new(),
             palette_entries: palette::entries(),
             mouse_held: None,
@@ -649,6 +654,82 @@ impl App {
         if self.key_win == Some(id) {
             self.key_win = None;
         }
+    }
+
+    /// Tabs `close_tab:<mode>` would close.
+    fn doomed_tabs(&self, mode: CloseTabMode) -> Vec<WindowId> {
+        let Some(active) = self.active else {
+            return Vec::new();
+        };
+        let tabs = self.tabs_of(active);
+        let me = tabs.iter().position(|t| *t == active).unwrap_or(0);
+        match mode {
+            CloseTabMode::This => vec![active],
+            CloseTabMode::Other => tabs.into_iter().filter(|t| *t != active).collect(),
+            CloseTabMode::Right => tabs.into_iter().skip(me + 1).collect(),
+        }
+    }
+
+    /// Programs (other than idle shells) that `action` would close.
+    fn running_for(&self, action: &Action) -> Vec<String> {
+        let windows: Vec<WindowId> = match action {
+            Action::CloseSurface => {
+                let Some(w) = win_ref!(self) else {
+                    return Vec::new();
+                };
+                return w
+                    .panes
+                    .get(&w.focused)
+                    .and_then(|p| p.pty.running_program())
+                    .into_iter()
+                    .collect();
+            }
+            Action::CloseTab(mode) => self.doomed_tabs(*mode),
+            Action::CloseWindow => {
+                let Some(active) = self.active else {
+                    return Vec::new();
+                };
+                let tabs = self.tabs_of(active);
+                if tabs.is_empty() { vec![active] } else { tabs }
+            }
+            Action::CloseAllWindows | Action::Quit => {
+                self.open_windows().map(|(id, _)| *id).collect()
+            }
+            _ => return Vec::new(),
+        };
+        windows
+            .iter()
+            .filter_map(|id| self.wins.get(id))
+            .flat_map(|w| w.panes.values())
+            .filter_map(|p| p.pty.running_program())
+            .collect()
+    }
+
+    /// Asks (off the main thread) whether to close although programs run;
+    /// "Close" comes back as UserEvent::ConfirmClose.
+    fn ask_confirm_close(&self, action: Action, running: &[String]) {
+        let Some(wid) = self.active else { return };
+        let mut names: Vec<&str> = running.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        names.dedup();
+        let what = names.join(", ");
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let script = format!(
+                "display dialog \"{} is still running. Close anyway?\" \
+                 buttons {{\"Cancel\", \"Close\"}} default button \"Close\" \
+                 with title \"Silk\" with icon caution",
+                applescript_escape(&what)
+            );
+            let ok = Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if ok {
+                let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action));
+            }
+        });
     }
 
     /// Shows, focuses or hides the dropdown quick terminal.
@@ -1350,6 +1431,13 @@ impl App {
     /// Runs an Action. Returns false if it had nothing to do (used by
     /// `performable:` bindings).
     fn perform(&mut self, event_loop: &ActiveEventLoop, action: &Action) -> bool {
+        if !self.confirmed && self.user.config.confirm_close {
+            let running = self.running_for(action);
+            if !running.is_empty() {
+                self.ask_confirm_close(action.clone(), &running);
+                return true;
+            }
+        }
         match action {
             Action::NewSplit(dir) => return self.new_split(*dir),
             Action::CloseSurface => {
@@ -1367,16 +1455,7 @@ impl App {
             Action::NewTab => return self.new_window(event_loop, true),
             Action::GotoTab(t) => return self.goto_tab(*t),
             Action::CloseTab(mode) => {
-                let Some(active) = self.active else {
-                    return false;
-                };
-                let tabs = self.tabs_of(active);
-                let me = tabs.iter().position(|t| *t == active).unwrap_or(0);
-                let doomed: Vec<WindowId> = match mode {
-                    CloseTabMode::This => vec![active],
-                    CloseTabMode::Other => tabs.into_iter().filter(|t| *t != active).collect(),
-                    CloseTabMode::Right => tabs.into_iter().skip(me + 1).collect(),
-                };
+                let doomed = self.doomed_tabs(*mode);
                 let any = !doomed.is_empty();
                 for t in doomed {
                     self.close_window_undoable(event_loop, t);
@@ -2428,6 +2507,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.active = self.key_win.or(self.active);
                 self.on_menu(event_loop, &id);
             }
+            UserEvent::ConfirmClose(wid, action) => {
+                if self.wins.contains_key(&wid) {
+                    self.active = Some(wid);
+                    self.confirmed = true;
+                    self.perform(event_loop, &action);
+                    self.confirmed = false;
+                }
+            }
             UserEvent::GlobalKey(i) => {
                 self.active = self.key_win.or(self.active);
                 if let Some(action) = self.global_actions.get(i as usize).cloned() {
@@ -2455,7 +2542,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.active = Some(id);
         match event {
-            WindowEvent::CloseRequested => self.close_window_undoable(event_loop, id),
+            WindowEvent::CloseRequested => {
+                // The red button closes this tab (asking first if needed).
+                self.perform(event_loop, &Action::CloseTab(CloseTabMode::This));
+            }
             WindowEvent::Resized(_) => {
                 self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
                 if let Some(w) = win_ref!(self) {

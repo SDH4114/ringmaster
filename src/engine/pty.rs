@@ -136,6 +136,24 @@ impl Pty {
         path.is_dir().then_some(path)
     }
 
+    /// Name of the program in the foreground if it isn't the shell itself
+    /// (vim, a build, ssh...), for "close anyway?" questions.
+    pub fn running_program(&self) -> Option<String> {
+        // SAFETY: plain syscalls on our own fd / a pid.
+        let fg = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        if fg <= 0 || fg == self.child {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        let n = unsafe { libc::proc_name(fg, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let name = String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned();
+        Some(if name.is_empty() {
+            "a program".into()
+        } else {
+            name
+        })
+    }
+
     /// Spawns a thread that reads shell output and hands every chunk to
     /// `on_data`. `on_exit` runs once when the shell is gone.
     pub fn spawn_reader<F, E>(&self, mut on_data: F, on_exit: E) -> io::Result<()>
@@ -260,5 +278,36 @@ mod tests {
         assert!(lines.iter().any(|l| l == "silk_ok"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "40"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "from_spec"), "{lines:?}");
+    }
+
+    /// The shell at its prompt is not "a running program"; `sleep` started
+    /// from it is.
+    #[test]
+    fn detects_foreground_program() {
+        let spec = SpawnSpec {
+            program: "/bin/zsh".into(),
+            argv: vec!["zsh".into(), "-f".into(), "-i".into()],
+            cwd: "/tmp".into(),
+            env: vec![],
+        };
+        let mut pty = Pty::spawn(&spec, 40, 5).expect("spawn");
+        let (tx, rx) = mpsc::channel();
+        pty.spawn_reader(
+            move |bytes| {
+                let _ = tx.send(bytes);
+            },
+            || {},
+        )
+        .expect("reader");
+        rx.recv_timeout(Duration::from_secs(5)).expect("prompt");
+        assert_eq!(pty.running_program(), None);
+        pty.write(b"sleep 5\n");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut found = None;
+        while found.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            found = pty.running_program();
+        }
+        assert_eq!(found.as_deref(), Some("sleep"));
     }
 }
