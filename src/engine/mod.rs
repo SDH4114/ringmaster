@@ -14,3 +14,4 @@ pub mod pty;
 pub mod render;
 pub mod search;
 pub mod shell;
+pub mod status;

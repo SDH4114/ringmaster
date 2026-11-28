@@ -2,6 +2,7 @@
 //! (winit), the core (`engine`) and the user layer (`config`).
 
 mod config;
+mod daemon;
 mod engine;
 mod macos;
 mod menu;
@@ -1413,6 +1414,8 @@ impl App {
                     p.pty.write(reply.as_bytes());
                 }
             }
+            // Agent status is the core's business (sidebar, badges).
+            Request::Status(_) => {}
         }
     }
 
@@ -3020,6 +3023,9 @@ Commands:
   +version       print the version
   --help         this text
 
+  run, ls, read, send, wait, attach...   terminals that keep running
+                 (silk --help shows them all)
+
 Config: ~/.config/silk/ (Cmd+, in Silk creates and opens it)";
 
 /// Handles `silk +something`. Returns true if Silk should exit after it.
@@ -3040,7 +3046,7 @@ fn run_cli(args: &[String]) -> bool {
             .for_each(|f| println!("{f}")),
         "+show-config" => print!("{}", config::DEFAULT_CONFIG),
         "+version" | "--version" | "-V" => println!("silk {}", env!("CARGO_PKG_VERSION")),
-        "--help" | "-h" | "+help" => println!("{HELP}"),
+        "--help" | "-h" | "+help" => println!("{HELP}\n\n{}", daemon::cli::HELP),
         other => {
             eprintln!("silk: unknown command `{other}`\n\n{HELP}");
             std::process::exit(2);
@@ -3051,6 +3057,9 @@ fn run_cli(args: &[String]) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = daemon::cli::run(&args) {
+        std::process::exit(code);
+    }
     if run_cli(&args) {
         return;
     }

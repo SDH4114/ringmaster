@@ -1,0 +1,36 @@
+# Silk as an agent terminal (Herdr features)
+
+Branch `feat/herdr`. Features taken from Herdr 1 (`~/giti/herdr`), herdr-core
+(`~/giti/herdr-core`) and herdr-app (`~/giti/herdr-app`). Ideas only, own
+code (all three are Apache-2.0).
+
+## Shape
+- **Core** (`silk core`, same binary): a background process that owns the
+  terminals (PTY + parsed screen). It keeps running when windows close or
+  Silk quits. Unix socket, newline-delimited JSON.
+- **Window app**: today's Silk. Its panes show core terminals; closing a
+  window detaches, closing a pane or tab ends its terminal (like herdr-app).
+- **CLI**: `silk run / ls / get / read / send / keys / wait / attach / kill /
+  rm`, for people and for agents (like `hc`).
+
+## Phases
+1. Core + protocol + CLI. Terminals have ids (`t1`), names, labels, parent,
+   exit code. Screen snapshot for new viewers. `attach` in any terminal.
+2. Windows on top of the core: panes attach to core terminals; terminals
+   survive closing the window and quitting; relaunch reattaches.
+3. Agent status: OSC 7501 (`state=idle|working|done|blocked|error`, `app`,
+   `kind`, `progress`, `title`/`msg` base64, `id`, `clear`). Badges on tabs,
+   notification when an agent is blocked or done, `wait` on status.
+4. Sidebar: spaces (a group of tabs, usually one repo), agent list with
+   status across all windows, click to focus, peek over the current tab.
+5. Agents run agents: templates (`~/.config/silk/templates/<name>.md`),
+   `send` with `<silk from=...>` tags, `wait --children`, parent/child
+   lifetime.
+6. Customization: settings for line height, cell width, scroll speed;
+   layouts; mods (Lua).
+7. Machines over SSH (`--on box`), `exec`, remote files.
+
+## Not taken
+- Screen-text guessing of agent status (Herdr 1 manifests): herdr-core
+  dropped it in favor of programs reporting status themselves.
+- GPUI/JavaScript mods: Silk mods will be Lua (see `ideas.md`).

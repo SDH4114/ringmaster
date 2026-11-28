@@ -1,0 +1,79 @@
+//! OSC 7501, the program status protocol used by Herdr: an agent tells the
+//! terminal it is `idle`, `working`, `done`, `blocked` or in `error`.
+//! `ESC ] 7501 ; state=working:app=claude-code:progress=40 ST`; `title`
+//! and `msg` are base64; `id` names a child record; `state=clear` removes
+//! records. Silk stores what the program says and never guesses.
+
+use serde::{Deserialize, Serialize};
+
+use super::grid::base64_decode;
+
+pub const STATES: &[&str] = &["idle", "working", "done", "blocked", "error", "clear"];
+
+/// Reply to `ESC ] 7501 ; ? ST` (does this terminal speak the protocol?).
+pub const QUERY_REPLY: &str = "\x1b]7501;?:states=idle,working,done,blocked,error,clear\x1b\\";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub state: String,
+    /// permission, question or auth (when blocked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub msg: String,
+    /// Child record id (a subagent); empty = the program itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+}
+
+/// Parses the part after `7501;`. None for unknown states or junk.
+pub fn parse(data: &str) -> Option<Report> {
+    let mut r = Report::default();
+    for field in data.split(':') {
+        let (k, v) = field.split_once('=')?;
+        let text = || {
+            base64_decode(v)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        };
+        match k {
+            "state" => r.state = v.to_string(),
+            "kind" => r.kind = Some(v.to_string()).filter(|k| !k.is_empty()),
+            "progress" => r.progress = v.parse::<u8>().ok().map(|p| p.min(100)),
+            "app" => r.app = v.to_string(),
+            "title" => r.title = text(),
+            "msg" => r.msg = text(),
+            "id" => r.id = v.to_string(),
+            _ => {}
+        }
+    }
+    STATES.contains(&r.state.as_str()).then_some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_reports() {
+        let r = parse("state=working:app=claude-code:progress=40").unwrap();
+        assert_eq!(
+            (r.state.as_str(), r.app.as_str(), r.progress),
+            ("working", "claude-code", Some(40))
+        );
+        let r = parse("state=blocked:kind=permission:id=a/b:msg=QXBwbHk/").unwrap();
+        assert_eq!(
+            (r.kind.as_deref(), r.id.as_str(), r.msg.as_str()),
+            (Some("permission"), "a/b", "Apply?")
+        );
+        assert_eq!(parse("state=clear").unwrap().state, "clear");
+        assert!(parse("state=bogus").is_none());
+        assert!(parse("junk").is_none());
+    }
+}

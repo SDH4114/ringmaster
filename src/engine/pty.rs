@@ -6,6 +6,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use super::shell::SpawnSpec;
@@ -13,6 +15,8 @@ use super::shell::SpawnSpec;
 pub struct Pty {
     master: File,
     child: libc::pid_t,
+    /// The child was waited for: its pid may belong to someone else now.
+    reaped: Arc<AtomicBool>,
 }
 
 fn winsize(cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> libc::winsize {
@@ -107,7 +111,11 @@ impl Pty {
             libc::close(slave);
         }
         let master = unsafe { File::from_raw_fd(master) };
-        Ok(Pty { master, child: pid })
+        Ok(Pty {
+            master,
+            child: pid,
+            reaped: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// The shell's current folder (macOS `proc_pidinfo`), for new splits.
@@ -138,6 +146,56 @@ impl Pty {
 
     pub fn pid(&self) -> libc::pid_t {
         self.child
+    }
+
+    /// A function that waits for the child to end and returns its exit
+    /// code (128 + signal for a signal), for a thread to call once the
+    /// PTY closed.
+    pub fn waiter(&self) -> impl FnOnce() -> i32 + Send + 'static {
+        let (pid, reaped) = (self.child, self.reaped.clone());
+        move || {
+            let mut status = 0;
+            let rc = loop {
+                // SAFETY: waiting for our own child.
+                let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+                if rc == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break rc;
+            };
+            reaped.store(true, Ordering::SeqCst);
+            if rc != pid {
+                return -1;
+            }
+            if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else if libc::WIFSIGNALED(status) {
+                128 + libc::WTERMSIG(status)
+            } else {
+                -1
+            }
+        }
+    }
+
+    /// Another handle for writing (from a thread).
+    pub fn writer(&self) -> File {
+        self.master.try_clone().expect("dup pty fd")
+    }
+
+    /// Set once the child was waited for.
+    pub fn reaped_flag(&self) -> Arc<AtomicBool> {
+        self.reaped.clone()
+    }
+
+    /// Sends a signal to the child's process group (the whole job).
+    pub fn signal(&self, sig: libc::c_int) {
+        if !self.reaped.load(Ordering::SeqCst) {
+            // SAFETY: plain signal to a child we haven't reaped.
+            unsafe {
+                libc::kill(-self.child, sig);
+                libc::kill(self.child, sig);
+            }
+        }
     }
 
     /// Name of the program in the foreground if it isn't the shell itself
@@ -225,6 +283,9 @@ fn trace(dir: &str, bytes: &[u8]) {
 
 impl Drop for Pty {
     fn drop(&mut self) {
+        if self.reaped.load(Ordering::SeqCst) {
+            return;
+        }
         unsafe {
             libc::kill(self.child, libc::SIGHUP);
             let mut status = 0;

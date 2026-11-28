@@ -93,6 +93,8 @@ pub enum Request {
     /// OSC 10/11/12 with `?`: report this dynamic color (10 = fg,
     /// 11 = bg, 12 = cursor).
     ColorQuery(u8),
+    /// OSC 7501: the program reports its status.
+    Status(super::status::Report),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -395,6 +397,73 @@ impl Term {
     /// Active kitty keyboard flags (0 = legacy encoding).
     pub fn kitty_flags(&self) -> u8 {
         self.kitty_stack.last().copied().unwrap_or(0)
+    }
+
+    /// The whole terminal as bytes that rebuild it in a fresh `Term` of
+    /// the same size: scrollback, screen(s), colors, cursor, modes, title.
+    /// The core sends this to a window that attaches to a running terminal.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (primary, alt) = if self.alt_active {
+            (&self.other_screen, Some(&self.screen))
+        } else {
+            (&self.screen, None)
+        };
+        let lines: Vec<&Row> = self.scrollback.iter().chain(primary.iter()).collect();
+        write_rows(&mut out, &lines);
+        if let Some(alt) = alt {
+            // The primary screen's cursor is lost; apps redraw anyway.
+            out.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
+            let rows: Vec<&Row> = alt.iter().collect();
+            write_rows(&mut out, &rows);
+        }
+        let on = |b: bool| if b { 'h' } else { 'l' };
+        let mut modes = format!(
+            "\x1b[{};{}r\x1b[?1{}\x1b[?7{}\x1b[?2004{}\x1b[?25{}\x1b[?1004{}\x1b[?1006{}",
+            self.scroll_top + 1,
+            self.scroll_bottom + 1,
+            on(self.app_cursor),
+            on(self.autowrap),
+            on(self.bracketed_paste),
+            on(self.cursor_visible),
+            on(self.focus_events),
+            on(self.mouse_sgr),
+        );
+        let mouse = match self.mouse_mode {
+            MouseMode::Off => None,
+            MouseMode::X10 => Some(9),
+            MouseMode::Normal => Some(1000),
+            MouseMode::Button => Some(1002),
+            MouseMode::Any => Some(1003),
+        };
+        if let Some(m) = mouse {
+            modes.push_str(&format!("\x1b[?{m}h"));
+        }
+        if let Some(shape) = self.cursor_shape {
+            let blink = self.cursor_blink.unwrap_or(false);
+            let n = match shape {
+                CursorShape::Block => 2,
+                CursorShape::Underline => 4,
+                CursorShape::Bar => 6,
+            } - blink as u8;
+            modes.push_str(&format!("\x1b[{n} q"));
+        }
+        for flags in &self.kitty_stack {
+            modes.push_str(&format!("\x1b[>{flags}u"));
+        }
+        if !self.title.is_empty() {
+            modes.push_str(&format!("\x1b]2;{}\x1b\\", self.title));
+        }
+        if let Some(cwd) = &self.cwd {
+            modes.push_str(&format!("\x1b]7;file://localhost{cwd}\x1b\\"));
+        }
+        out.extend_from_slice(modes.as_bytes());
+        // Last: DECSTBM above moved the cursor home.
+        out.extend_from_slice(
+            format!("\x1b[{};{}H", self.cursor.y + 1, self.cursor.x + 1).as_bytes(),
+        );
+        out.extend_from_slice(sgr(&self.cursor.template).as_bytes());
+        out
     }
 
     /// Absolute lines where prompts start.
@@ -1153,6 +1222,76 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `\x1b[0;...m` for a cell's colors and attributes.
+fn sgr(cell: &Cell) -> String {
+    let mut s = String::from("\x1b[0");
+    for (bit, code) in [
+        (flags::BOLD, 1),
+        (flags::DIM, 2),
+        (flags::ITALIC, 3),
+        (flags::UNDERLINE, 4),
+        (flags::INVERSE, 7),
+        (flags::HIDDEN, 8),
+        (flags::STRIKE, 9),
+    ] {
+        if cell.flags & bit != 0 {
+            s.push_str(&format!(";{code}"));
+        }
+    }
+    let color = |s: &mut String, c: Color, base: u8, bright: u8, ext: u8| match c {
+        Color::Default => {}
+        Color::Indexed(n) if n < 8 => s.push_str(&format!(";{}", base + n)),
+        Color::Indexed(n) if n < 16 => s.push_str(&format!(";{}", bright + n - 8)),
+        Color::Indexed(n) => s.push_str(&format!(";{ext};5;{n}")),
+        Color::Rgb(r, g, b) => s.push_str(&format!(";{ext};2;{r};{g};{b}")),
+    };
+    color(&mut s, cell.fg, 30, 90, 38);
+    color(&mut s, cell.bg, 40, 100, 48);
+    s.push('m');
+    s
+}
+
+/// Rows as printable bytes. A soft-wrapped row is printed full so the
+/// next one wraps onto a new row; other rows drop trailing blanks and end
+/// with CR LF (except the last).
+fn write_rows(out: &mut Vec<u8>, rows: &[&Row]) {
+    let mut last = Cell::default();
+    out.extend_from_slice(b"\x1b[0m");
+    for (i, row) in rows.iter().enumerate() {
+        if row.prompt {
+            out.extend_from_slice(b"\x1b]133;A\x1b\\");
+        }
+        let end = if row.wrapped {
+            row.cells.len()
+        } else {
+            row.cells
+                .iter()
+                .rposition(|c| *c != Cell::default())
+                .map_or(0, |p| p + 1)
+        };
+        for cell in &row.cells[..end] {
+            if cell.flags & flags::WIDE_SPACER != 0 {
+                continue;
+            }
+            let attrs = Cell { c: ' ', ..*cell };
+            if attrs != last {
+                out.extend_from_slice(sgr(cell).as_bytes());
+                last = attrs;
+            }
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(cell.c.encode_utf8(&mut buf).as_bytes());
+        }
+        if !row.wrapped && i + 1 < rows.len() {
+            if last != Cell::default() {
+                out.extend_from_slice(b"\x1b[0m");
+                last = Cell::default();
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"\x1b[0m");
+}
+
 /// Standard base64 (OSC 52). None on bad input.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
@@ -1510,6 +1649,15 @@ impl Perform for Term {
                 self.title = rest.to_string();
                 self.title_changed = true;
             }
+            "7501" if rest == "?" => {
+                self.responses
+                    .extend_from_slice(super::status::QUERY_REPLY.as_bytes());
+            }
+            "7501" => {
+                if let Some(report) = super::status::parse(rest) {
+                    self.requests.push(Request::Status(report));
+                }
+            }
             // file://host/path
             "7" => {
                 if let Some(path) = rest.strip_prefix("file://") {
@@ -1846,5 +1994,43 @@ mod tests {
         assert_eq!(t.kitty_flags(), 0);
         Parser::new().advance(&mut t, b"\x1b[?1049l\x1b[<u");
         assert_eq!(t.kitty_flags(), 0);
+    }
+
+    /// A snapshot rebuilds the same text, colors, wraps, cursor and modes
+    /// in a fresh terminal.
+    #[test]
+    fn snapshot_round_trip() {
+        let mut a = Term::new(10, 3, 100);
+        Parser::new().advance(
+            &mut a,
+            b"\x1b]133;A\x1b\\one\r\n\x1b[1;31mred\x1b[0m \x1b[38;2;1;2;3mrgb\x1b[0m\r\n\
+              wrapped-long-line\r\nfour\r\nfive\x1b[?2004h\x1b[?1h\x1b]2;title\x07\x1b[2;3H\x1b[4m",
+        );
+        let mut b = Term::new(10, 3, 100);
+        Parser::new().advance(&mut b, &a.snapshot());
+        assert_eq!(b.lines_text(), a.lines_text());
+        assert_eq!(b.scrollback_len(), a.scrollback_len());
+        for l in 0..a.total_lines() {
+            assert_eq!(b.line(l).cells, a.line(l).cells, "line {l}");
+            assert_eq!(b.line(l).wrapped, a.line(l).wrapped, "line {l}");
+            assert_eq!(b.line(l).prompt, a.line(l).prompt, "line {l}");
+        }
+        assert_eq!((b.cursor.x, b.cursor.y), (a.cursor.x, a.cursor.y));
+        assert_eq!(b.cursor.template, a.cursor.template);
+        assert!(b.bracketed_paste && b.app_cursor);
+        assert_eq!(b.title, "title");
+    }
+
+    #[test]
+    fn snapshot_keeps_alt_screen() {
+        let mut a = Term::new(8, 2, 100);
+        Parser::new().advance(&mut a, b"main\x1b[?1049hvim\x1b[?1000h");
+        let mut b = Term::new(8, 2, 100);
+        Parser::new().advance(&mut b, &a.snapshot());
+        assert!(b.alt_active());
+        assert_eq!(b.screen_text(), a.screen_text());
+        assert_eq!(b.mouse_mode, MouseMode::Normal);
+        Parser::new().advance(&mut b, b"\x1b[?1049l");
+        assert!(b.screen_text().starts_with("main"));
     }
 }

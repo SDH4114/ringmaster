@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SpawnSpec {
     pub program: PathBuf,
     /// argv, including argv[0].
