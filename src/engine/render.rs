@@ -26,6 +26,17 @@ struct Glyph {
     bitmap: Vec<u8>,
 }
 
+/// One line of a side panel.
+pub struct PanelRow<'a> {
+    pub mark: &'a str,
+    pub text: &'a str,
+    pub color: u32,
+    pub mark_color: u32,
+    pub bold: bool,
+    pub indent: usize,
+    pub clickable: bool,
+}
+
 /// What to draw in a cell after ligature shaping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CellGlyph {
@@ -531,6 +542,76 @@ impl Renderer {
         }
         let cx = left + cw + shown.len() * cw;
         fill_rect(buf, width, clip, cx, ty, edge * 2, ch, theme.cursor);
+    }
+
+    /// A side panel of text rows (the sidebar), with a 1px edge on the
+    /// right. Rows are a cell tall, starting after the padding.
+    pub fn draw_side_panel(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        rows: &[PanelRow],
+        hover: Option<usize>,
+        theme: &Theme,
+    ) {
+        let (width, height) = (frame.width, frame.height);
+        let buf = &mut *frame.buf;
+        let clip = Rect {
+            w: area.w.min(width.saturating_sub(area.x)),
+            h: area.h.min(height.saturating_sub(area.y)),
+            ..area
+        };
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let shade = blend(theme.background, theme.foreground, 10);
+        fill_rect(buf, width, clip, area.x, area.y, area.w, area.h, shade);
+        let edge = self.scale.round().max(1.0) as usize;
+        fill_rect(
+            buf,
+            width,
+            clip,
+            (area.x + area.w).saturating_sub(edge),
+            area.y,
+            edge,
+            area.h,
+            theme.split_divider,
+        );
+        let pad = self.padding_px().max(cw / 2);
+        let cells = area.w.saturating_sub(pad + edge) / cw;
+        for (i, row) in rows.iter().enumerate() {
+            let top = area.y + pad + i * ch;
+            if top + ch > area.y + area.h {
+                break;
+            }
+            if hover == Some(i) && row.clickable {
+                let hl = blend(theme.background, theme.foreground, 28);
+                fill_rect(buf, width, clip, area.x, top, area.w - edge, ch, hl);
+            }
+            let style = if row.bold { flags::BOLD } else { 0 };
+            let mut col = row.indent * 2;
+            let mut put = |this: &mut Self, c: char, color: u32, col: &mut usize| {
+                if *col < cells {
+                    let x = area.x + pad / 2 + *col * cw;
+                    this.draw_glyph(buf, width, clip, c, style, x, top, color);
+                }
+                *col += 1;
+            };
+            for c in row.mark.chars() {
+                put(self, c, row.mark_color, &mut col);
+            }
+            if !row.mark.is_empty() {
+                put(self, ' ', row.color, &mut col);
+            }
+            let room = cells.saturating_sub(col);
+            let chars: Vec<char> = row.text.chars().collect();
+            let shown: Vec<char> = if chars.len() > room && room > 1 {
+                chars[..room - 1].iter().copied().chain(['…']).collect()
+            } else {
+                chars
+            };
+            for c in shown {
+                put(self, c, row.color, &mut col);
+            }
+        }
     }
 
     /// A box of text lines in the bottom part of `area` (the inspector).
@@ -1092,6 +1173,11 @@ fn scale_image(src: &[u32], sw: usize, sh: usize, w: usize, h: usize) -> Vec<u32
         }
     }
     out
+}
+
+/// `a` moved toward `b` by `t` (0..1).
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    blend(a, b, (t.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
 /// Premultiplied 0xAARRGGBB `top` over opaque 0x00RRGGBB `under`.

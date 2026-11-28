@@ -155,6 +155,11 @@ pub enum Action {
     EndKeySequence,
     /// Switch between `background_opacity` and fully opaque.
     ToggleBackgroundOpacity,
+    /// Show or hide the sidebar (spaces, agents, background terminals).
+    ToggleSidebar,
+    /// Give the current space (this window's tabs) a name; empty = back to
+    /// its folder name.
+    RenameSpace,
     /// Dropdown terminal from the top of the screen.
     ToggleQuickTerminal,
     /// Raw bytes for the PTY (`text:`, `csi:`, `esc:`).
@@ -366,6 +371,8 @@ impl Action {
                 Some(_) => return Err(format!("bad mode in `{s}`")),
             }),
             "toggle_background_opacity" => Action::ToggleBackgroundOpacity,
+            "toggle_sidebar" => Action::ToggleSidebar,
+            "rename_space" => Action::RenameSpace,
             "toggle_quick_terminal" => Action::ToggleQuickTerminal,
             "text" => Action::Text(unescape(param.unwrap_or(""))?),
             "csi" => Action::Text([b"\x1b[", param.unwrap_or("").as_bytes()].concat()),

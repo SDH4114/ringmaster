@@ -10,6 +10,7 @@ mod menu;
 mod palette;
 mod present;
 mod session;
+mod sidebar;
 
 /// The window events and actions currently apply to.
 macro_rules! win {
@@ -77,6 +78,8 @@ enum UserEvent {
     GlobalKey(u32),
     /// The user said "Close" in the "a program is running" dialog.
     ConfirmClose(WindowId, Action),
+    /// "Rename Space…" finished for the space of this window.
+    SetSpaceName(WindowId, Option<String>),
     /// A lifecycle event from the core (status, title, created...).
     Core(serde_json::Value),
     /// The connection to the core closed.
@@ -98,6 +101,8 @@ struct Pane {
     status: Option<engine::status::Report>,
     /// A `done` the user has looked at (no badge any more).
     status_seen: bool,
+    /// Name or command of a core terminal, for when it sets no title.
+    label: Option<String>,
 }
 
 /// Search in a pane's scrollback (Ghostty's start_search & co).
@@ -214,7 +219,11 @@ fn send_focus(p: &mut Pane, on: bool) {
 impl Pane {
     fn title(&self) -> String {
         let base = self.title_override.as_deref().unwrap_or(&self.term.title);
-        let base = if base.is_empty() { "Silk" } else { base };
+        let base = match (base.is_empty(), &self.label) {
+            (true, Some(label)) => label.as_str(),
+            (true, None) => "Silk",
+            (false, _) => base,
+        };
         if self.read_only {
             format!("{base} (read-only)")
         } else {
@@ -273,17 +282,42 @@ struct Win {
     palette: Option<palette::Palette>,
     /// Terminal inspector shown over the focused pane.
     inspector: bool,
+    /// Sidebar width in columns; 0 = hidden.
+    sidebar_cols: usize,
+    /// Name the user gave this space (its tab group); None = folder name.
+    space_name: Option<String>,
 }
 
 impl Win {
+    /// Where panes go: the window minus the sidebar.
     fn area(&self) -> Rect {
         let size = self.window.inner_size();
+        let side = self.sidebar_px().min(size.width as usize / 2);
         Rect {
-            x: 0,
+            x: side,
             y: 0,
-            w: size.width as usize,
+            w: (size.width as usize).saturating_sub(side),
             h: size.height as usize,
         }
+    }
+
+    fn sidebar_px(&self) -> usize {
+        if self.sidebar_cols == 0 {
+            return 0;
+        }
+        self.sidebar_cols * self.renderer.cell_w
+            + self.renderer.padding_px().max(self.renderer.cell_w / 2)
+    }
+
+    fn sidebar_rect(&self) -> Option<Rect> {
+        let size = self.window.inner_size();
+        let area = self.area();
+        (area.x > 0).then_some(Rect {
+            x: 0,
+            y: 0,
+            w: area.x,
+            h: size.height as usize,
+        })
     }
 
     /// Visible panes and where they are drawn.
@@ -423,6 +457,14 @@ struct App {
     /// Connection to the Silk core (opened on first use).
     core: Option<Arc<daemon::Client>>,
     core_routes: backend::CoreRoutes,
+    /// Every core terminal, for the sidebar (refreshed on core events).
+    core_infos: Vec<daemon::proto::Info>,
+    /// When to ask the core for a fresh list.
+    core_refresh_at: Option<Instant>,
+    /// Sidebar row under the mouse, and what each row of each window's
+    /// sidebar does when clicked.
+    sidebar_hover: Option<usize>,
+    sidebar_clicks: HashMap<WindowId, Vec<Option<sidebar::Click<WindowId, PaneId>>>>,
     /// The core terminal the next `open_window` shows (session restore).
     attach_next: Option<String>,
     user: UserLayer,
@@ -494,6 +536,10 @@ impl App {
             next_id: 1,
             core: None,
             core_routes: Default::default(),
+            core_infos: Vec::new(),
+            core_refresh_at: None,
+            sidebar_hover: None,
+            sidebar_clicks: HashMap::new(),
             attach_next: None,
             modifiers: ModifiersState::empty(),
             mouse: PhysicalPosition::new(0.0, 0.0),
@@ -589,6 +635,7 @@ impl App {
             search: None,
             status: None,
             status_seen: false,
+            label: None,
         };
         Ok((id, pane))
     }
@@ -647,7 +694,10 @@ impl App {
             let _ = proxy.send_event(UserEvent::Core(ev));
         })?;
         let client = Arc::new(client);
+        // Lifecycle events keep the sidebar current.
+        drop(client.request(daemon::proto::Op::Events));
         self.core = Some(client.clone());
+        self.core_refresh_at = Some(Instant::now());
         Ok(client)
     }
 
@@ -756,6 +806,10 @@ impl App {
                 .ok()
                 .flatten(),
             status_seen: false,
+            label: v["info"]["name"]
+                .as_str()
+                .or(v["info"]["command"].as_str())
+                .map(String::from),
         })
     }
 
@@ -842,6 +896,12 @@ impl App {
             tab_host: None,
             palette: None,
             inspector: false,
+            sidebar_cols: if quick.is_none() && cfg.sidebar {
+                cfg.sidebar_width as usize
+            } else {
+                0
+            },
+            space_name: None,
         };
         win.ns_id = macos::ns_id(&win.window);
         if let Some(host) = tab_of.and_then(|h| self.wins.get(&h)) {
@@ -1320,7 +1380,11 @@ impl App {
                 .key_win
                 .and_then(|k| group.iter().position(|g| *g == k))
                 .unwrap_or(0);
+            let space = group
+                .iter()
+                .find_map(|g| self.wins.get(g)?.space_name.clone());
             windows.push(session::SavedWindow {
+                space,
                 x: pos.x,
                 y: pos.y,
                 width: size.width,
@@ -1369,6 +1433,9 @@ impl App {
                 }
                 group.push(wid);
                 any = true;
+                if let Some(w) = self.wins.get_mut(&wid) {
+                    w.space_name = saved.space.clone();
+                }
                 if let Err(e) = self.fill_layout(wid, &tree, tab.focused) {
                     eprintln!("silk: restoring splits: {e}");
                 }
@@ -1446,6 +1513,15 @@ impl App {
     }
 
     fn draw(&mut self) {
+        let Some(wid) = self.active else { return };
+        let side_rows = if self.wins.get(&wid).is_some_and(|w| w.sidebar_cols > 0) {
+            self.sidebar_rows(wid)
+        } else {
+            Vec::new()
+        };
+        self.sidebar_clicks
+            .insert(wid, side_rows.iter().map(|r| r.click.clone()).collect());
+        let hover = self.sidebar_hover;
         let Some(w) = win!(self) else { return };
         let size = w.window.inner_size();
         let (width, height) = (size.width as usize, size.height as usize);
@@ -1455,6 +1531,7 @@ impl App {
         w.pixels.resize(width * height, 0);
         let rects = w.rects();
         let focused_rect = w.rect_of(w.focused);
+        let side_rect = w.sidebar_rect();
         let cell = (w.renderer.cell_w, w.renderer.cell_h);
         for p in w.panes.values_mut() {
             p.term.cell_px = cell;
@@ -1539,6 +1616,36 @@ impl App {
                 w.renderer
                     .draw_overlay(&mut frame, rect, &format!("{symbol} {words}"), theme);
             }
+        }
+        if let Some(side) = side_rect {
+            use sidebar::Tone;
+            let p = &theme.palette;
+            let dim = engine::render::mix(theme.background, theme.foreground, 0.55);
+            let rows: Vec<engine::render::PanelRow> = side_rows
+                .iter()
+                .map(|r| {
+                    let (color, mark_color, bold) = match r.tone {
+                        Tone::Heading => (dim, dim, true),
+                        Tone::Normal => (theme.foreground, theme.foreground, false),
+                        Tone::Dim => (dim, dim, false),
+                        Tone::Current => (theme.foreground, theme.cursor, true),
+                        Tone::Alert => (theme.foreground, p[9], true),
+                        Tone::Working => (theme.foreground, p[11], false),
+                        Tone::Done => (theme.foreground, p[10], false),
+                    };
+                    engine::render::PanelRow {
+                        mark: &r.mark,
+                        text: &r.text,
+                        color,
+                        mark_color,
+                        bold,
+                        indent: r.indent,
+                        clickable: r.click.is_some(),
+                    }
+                })
+                .collect();
+            w.renderer
+                .draw_side_panel(&mut frame, side, &rows, hover, theme);
         }
         if w.inspector
             && let Some(rect) = focused_rect
@@ -1699,8 +1806,157 @@ impl App {
         w.window.request_redraw();
     }
 
-    /// Lifecycle news from the core (statuses for badges and the sidebar).
-    fn on_core_event(&mut self, _ev: &serde_json::Value) {}
+    /// Lifecycle news from the core: refresh the sidebar's list soon
+    /// (events can come in bursts).
+    fn on_core_event(&mut self, _ev: &serde_json::Value) {
+        let soon = Instant::now() + Duration::from_millis(150);
+        if self.core_refresh_at.is_none_or(|t| t > soon) {
+            self.core_refresh_at = Some(soon);
+        }
+    }
+
+    fn refresh_core_infos(&mut self) {
+        let Some(client) = self.core.clone() else {
+            return;
+        };
+        if let Ok(v) = client.call(daemon::proto::Op::Ls { all: false })
+            && let Ok(list) = serde_json::from_value(v)
+        {
+            self.core_infos = list;
+        }
+        for w in self.wins.values().filter(|w| w.sidebar_cols > 0) {
+            w.window.request_redraw();
+        }
+    }
+
+    /// The sidebar's rows as seen from window `current`.
+    fn sidebar_rows(&self, current: WindowId) -> Vec<sidebar::Row<WindowId, PaneId>> {
+        use sidebar::{AgentInfo, BackgroundInfo, Click, SpaceInfo, TabInfo};
+        let mut ids: Vec<(usize, WindowId)> = self
+            .open_windows()
+            .filter(|(id, _)| Some(**id) != self.quick)
+            .map(|(id, w)| (w.ns_id, *id))
+            .collect();
+        ids.sort();
+        let mut seen = std::collections::HashSet::new();
+        let mut spaces = Vec::new();
+        for (_, id) in ids {
+            if seen.contains(&id) {
+                continue;
+            }
+            let mut group = self.tabs_of(id);
+            if group.is_empty() {
+                group = vec![id];
+            }
+            seen.extend(group.iter().copied());
+            let first = &self.wins[&group[0]];
+            let name = group
+                .iter()
+                .filter_map(|g| self.wins.get(g)?.space_name.clone())
+                .next()
+                .unwrap_or_else(|| {
+                    first
+                        .panes
+                        .get(&first.focused)
+                        .and_then(Self::pane_cwd)
+                        .map(|p| sidebar::short_place(&p.to_string_lossy()))
+                        .unwrap_or_else(|| "space".into())
+                });
+            let tabs = group
+                .iter()
+                .filter_map(|g| Some((*g, self.wins.get(g)?)))
+                .map(|(g, w)| TabInfo {
+                    window: g,
+                    title: w.title_override.clone().unwrap_or_else(|| {
+                        w.panes.get(&w.focused).map(Pane::title).unwrap_or_default()
+                    }),
+                    current: g == current,
+                    mark: w
+                        .panes
+                        .values()
+                        .filter_map(Pane::badge)
+                        .max_by_key(|b| b.0)
+                        .map(|b| b.1),
+                })
+                .collect();
+            spaces.push(SpaceInfo { name, tabs });
+        }
+
+        let mut agents = Vec::new();
+        let mut shown = std::collections::HashSet::new();
+        for (wid, w) in self.open_windows() {
+            for (pid, p) in &w.panes {
+                if let Some(t) = p.pty.core_id() {
+                    shown.insert(t.to_string());
+                }
+                let Some(s) = &p.status else { continue };
+                if s.state == "idle" || (s.state == "done" && p.status_seen) {
+                    continue;
+                }
+                agents.push(AgentInfo {
+                    state: s.state.clone(),
+                    app: s.app.clone(),
+                    place: Self::pane_cwd(p)
+                        .map(|c| sidebar::short_place(&c.to_string_lossy()))
+                        .unwrap_or_default(),
+                    progress: s.progress,
+                    at: Click::Pane(*wid, *pid),
+                });
+            }
+        }
+        let mut background = Vec::new();
+        for i in self.core_infos.iter().filter(|i| !shown.contains(&i.id)) {
+            let place = sidebar::short_place(i.where_.as_deref().unwrap_or(&i.cwd));
+            match &i.status {
+                Some(s) if s.state != "idle" => agents.push(AgentInfo {
+                    state: s.state.clone(),
+                    app: s.app.clone(),
+                    place: format!("{place} ({})", i.id),
+                    progress: s.progress,
+                    at: Click::Terminal(i.id.clone()),
+                }),
+                _ => background.push(BackgroundInfo {
+                    id: i.id.clone(),
+                    label: i
+                        .name
+                        .clone()
+                        .or_else(|| i.foreground.clone())
+                        .unwrap_or_else(|| format!("{} · {place}", i.command)),
+                }),
+            }
+        }
+        sidebar::build(&spaces, &agents, &background)
+    }
+
+    /// Runs what a sidebar row does.
+    fn sidebar_click(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        click: sidebar::Click<WindowId, PaneId>,
+    ) {
+        use sidebar::Click;
+        match click {
+            Click::Window(w) => self.focus_window(w),
+            Click::Pane(w, p) => {
+                self.focus_window(w);
+                if let Some(win) = self.wins.get_mut(&w) {
+                    win.set_focus(p);
+                    win.window.request_redraw();
+                }
+            }
+            Click::Terminal(t) => {
+                // Show it as a new tab here.
+                self.attach_next = Some(t);
+                let cwd = self.user.config.start_dir();
+                let host = self.active;
+                if let Err(e) = self.open_window(event_loop, cwd, host, None) {
+                    eprintln!("silk: open terminal: {e}");
+                }
+                self.attach_next = None;
+                self.on_core_event(&serde_json::Value::Null);
+            }
+        }
+    }
 
     /// Something a program in pane `id` asked for (OSC 52, 9, 777, BEL...).
     fn on_term_request(&mut self, id: PaneId, request: Request) {
@@ -2168,6 +2424,28 @@ impl App {
                 self.ask_title(*window);
                 return true;
             }
+            Action::ToggleSidebar => {
+                let show = !self
+                    .open_windows()
+                    .any(|(id, w)| Some(*id) != self.quick && w.sidebar_cols > 0);
+                let cols = self.user.config.sidebar_width.max(10) as usize;
+                let quick = self.quick;
+                for (id, w) in self.wins.iter_mut() {
+                    if Some(*id) != quick {
+                        w.sidebar_cols = if show { cols } else { 0 };
+                        w.relayout();
+                    }
+                }
+                self.sidebar_hover = None;
+                if show {
+                    self.refresh_core_infos();
+                }
+                return true;
+            }
+            Action::RenameSpace => {
+                self.ask_space_name();
+                return true;
+            }
             Action::ActivateKeyTable(name) | Action::ActivateKeyTableOnce(name) => {
                 let innermost = self.key_tables.last().map(|(n, _)| n.as_str());
                 if !self.user.keybinds.has_table(name) || innermost == Some(name.as_str()) {
@@ -2546,6 +2824,8 @@ impl App {
             | Action::GotoWindow(_)
             | Action::ToggleSecureInput
             | Action::PromptTitle { .. }
+            | Action::ToggleSidebar
+            | Action::RenameSpace
             | Action::ToggleMouseReporting
             | Action::CopyUrlToClipboard
             | Action::Undo
@@ -2664,6 +2944,34 @@ impl App {
     /// Asks for a new title in a small dialog (off the main thread, so the
     /// terminal keeps running), then sends it back as UserEvent::SetTitle.
     /// `window`: the tab/window title instead of the pane's.
+    /// Asks for this space's name; the answer comes back as
+    /// `UserEvent::SetSpaceName`.
+    fn ask_space_name(&self) {
+        let Some(id) = self.active else { return };
+        let current = self
+            .tabs_of(id)
+            .iter()
+            .chain([&id])
+            .find_map(|g| self.wins.get(g)?.space_name.clone())
+            .unwrap_or_default();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let script = format!(
+                "text returned of (display dialog \"Space name (empty = its folder):\" \
+                 default answer \"{}\" with title \"Silk\")",
+                applescript_escape(&current)
+            );
+            let Ok(out) = Command::new("osascript").arg("-e").arg(script).output() else {
+                return;
+            };
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let name = (!name.is_empty()).then_some(name);
+                let _ = proxy.send_event(UserEvent::SetSpaceName(id, name));
+            }
+        });
+    }
+
     fn ask_title(&self, window: bool) {
         let Some(w) = win_ref!(self) else { return };
         let id = w.focused;
@@ -2937,10 +3245,40 @@ impl App {
         }
     }
 
+    /// Sidebar row under the mouse (None = not over the sidebar).
+    fn sidebar_row_at(&self) -> Option<Option<usize>> {
+        let w = win_ref!(self)?;
+        let side = w.sidebar_rect()?;
+        if !side.contains(self.mouse.x, self.mouse.y) {
+            return None;
+        }
+        let pad = w.renderer.padding_px().max(w.renderer.cell_w / 2) as f64;
+        let y = self.mouse.y - side.y as f64 - pad;
+        Some((y >= 0.0).then(|| (y / w.renderer.cell_h as f64) as usize))
+    }
+
+    /// For a press over the sidebar: Some(what the row does). None = the
+    /// press isn't over the sidebar.
+    fn sidebar_row_click(&self) -> Option<Option<sidebar::Click<WindowId, PaneId>>> {
+        let row = self.sidebar_row_at()?;
+        let clicks = self.active.and_then(|id| self.sidebar_clicks.get(&id));
+        Some(row.and_then(|r| clicks?.get(r)?.clone()))
+    }
+
     fn on_mouse_move(&mut self, position: PhysicalPosition<f64>) {
         self.mouse = position;
         if let Some(w) = win_ref!(self) {
             w.window.set_cursor_visible(true);
+        }
+        let hover = self.sidebar_row_at().flatten();
+        if hover != self.sidebar_hover {
+            self.sidebar_hover = hover;
+            if let Some(w) = win_ref!(self) {
+                w.window.request_redraw();
+            }
+        }
+        if self.drag.is_none() && self.sidebar_row_at().is_some() {
+            return;
         }
         self.update_hover_link();
         let button = self.mouse_held.unwrap_or(mouse_button::NONE);
@@ -3205,6 +3543,17 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Core(ev) => self.on_core_event(&ev),
+            UserEvent::SetSpaceName(id, name) => {
+                let mut group = self.tabs_of(id);
+                group.push(id);
+                for g in group {
+                    if let Some(w) = self.wins.get_mut(&g) {
+                        w.space_name = name.clone();
+                        w.window.request_redraw();
+                    }
+                }
+                self.redraw_all();
+            }
             UserEvent::CoreResize(id, cols, rows) => {
                 if let Some(st) = self.stash.get_mut(&id) {
                     st.pane.term.resize(cols, rows);
@@ -3319,7 +3668,15 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => match state {
-                ElementState::Pressed => self.on_mouse_press(),
+                ElementState::Pressed => {
+                    if let Some(click) = self.sidebar_row_click() {
+                        if let Some(click) = click {
+                            self.sidebar_click(event_loop, click);
+                        }
+                    } else {
+                        self.on_mouse_press();
+                    }
+                }
                 ElementState::Released => self.on_mouse_release(),
             },
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
@@ -3357,10 +3714,23 @@ impl ApplicationHandler<UserEvent> for App {
             self.blink_off = false;
         }
         let expiry = self.expire_undo(now);
+        // The sidebar's view of the core: on events, and every few seconds
+        // while shown (folders change without events).
+        let sidebar_shown = self.wins.values().any(|w| w.sidebar_cols > 0);
+        if self.core.is_some() && sidebar_shown {
+            if self.core_refresh_at.is_some_and(|t| now >= t) {
+                self.refresh_core_infos();
+                self.core_refresh_at = None;
+            }
+            if self.core_refresh_at.is_none() {
+                self.core_refresh_at = Some(now + Duration::from_secs(3));
+            }
+        }
         let wake = [
             self.resize_deadline,
             blinking.map(|_| self.blink_at),
             expiry,
+            self.core_refresh_at.filter(|_| sidebar_shown),
         ]
         .into_iter()
         .flatten()

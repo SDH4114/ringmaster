@@ -101,6 +101,10 @@ undo_timeout = 5.0
 # or Silk quits (`silk ls` lists them; relaunching reattaches). Off =
 # every shell belongs to its window.
 core = true
+# The sidebar: spaces (a window's tabs), agents with their status from
+# every window, and core terminals no window shows. Cmd+\ toggles it.
+sidebar = true
+sidebar_width = 30
 # Reopen windows, tabs and splits (in the same folders) after quitting
 # with Cmd+Q: "always", "never", or "default" = follow macOS "Close
 # windows when quitting an application" (Desktop & Dock settings).
@@ -191,6 +195,9 @@ pub struct Config {
     pub link_url: bool,
     pub undo_timeout: f32,
     pub core: bool,
+    pub sidebar: bool,
+    /// In columns.
+    pub sidebar_width: u16,
     pub window_save_state: String,
     pub confirm_close: bool,
     pub quick_terminal_height: f32,
@@ -234,6 +241,8 @@ impl Default for Config {
             link_url: true,
             undo_timeout: 5.0,
             core: true,
+            sidebar: true,
+            sidebar_width: 30,
             window_save_state: "always".into(),
             confirm_close: true,
             quick_terminal_height: 0.4,

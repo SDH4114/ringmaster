@@ -26,6 +26,9 @@ pub struct SavedWindow {
     pub tabs: Vec<SavedTab>,
     #[serde(default)]
     pub selected: usize,
+    /// The space's name, if the user gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -203,6 +206,7 @@ mod tests {
                     },
                 ],
                 selected: 1,
+                space: Some("api".into()),
             }],
         };
         let text = toml::to_string(&s).unwrap();
@@ -224,6 +228,7 @@ mod tests {
                 height: 1.0,
                 tabs: vec![],
                 selected: 0,
+                space: None,
             }],
         })
         .unwrap();
