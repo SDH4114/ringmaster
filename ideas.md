@@ -20,5 +20,6 @@ Silk = fixed core + user layer. Users change everything outside the core through
 - Done in v1.0: key tables, confirm close, window restore, real italic, ligatures, color emoji, kitty graphics, background opacity/blur, inspector.
 - Kitty graphics extras: shared memory (`t=s`), zlib (`o=z`), animation, unicode placeholders, images below text (`z<0`).
 - Emoji sequences (ZWJ families, flags, skin tones) and combining characters: needs grapheme clusters in cells.
+- Kitty images and reflow: when a pane gets narrower or wider, image placements stay on their old absolute lines; move them with the text they belong to.
 - GPU rendering with `wgpu`.
 - Shell integration for fish/nu; cursor shape at the prompt; ssh wrapper like Ghostty.
