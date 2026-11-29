@@ -20,6 +20,31 @@ impl Palette {
     }
 }
 
+/// Palette entries plus every plugin's actions and panes.
+pub fn with_plugins() -> Vec<(String, Action)> {
+    let mut all: Vec<(String, Action)> = entries()
+        .into_iter()
+        .map(|(t, a)| (t.to_string(), a))
+        .collect();
+    let (plugins, _) = crate::daemon::plugins::discover();
+    for p in plugins {
+        let m = &p.manifest;
+        for a in &m.actions {
+            all.push((
+                format!("{}: {}", m.name, a.title),
+                Action::Plugin(format!("{}.{}", m.id, a.id)),
+            ));
+        }
+        for e in &m.panes {
+            all.push((
+                format!("{}: {}", m.name, e.title),
+                Action::PluginPane(format!("{}.{}", m.id, e.id)),
+            ));
+        }
+    }
+    all
+}
+
 /// All palette entries: title and the Action it runs.
 pub fn entries() -> Vec<(&'static str, Action)> {
     use Action::*;
@@ -132,11 +157,11 @@ pub fn score(title: &str, query: &str) -> Option<i32> {
 }
 
 /// Indexes into `entries` matching `query`, best first (stable for ties).
-pub fn filter(entries: &[(&str, Action)], query: &str) -> Vec<usize> {
+pub fn filter<T: AsRef<str>>(entries: &[(T, Action)], query: &str) -> Vec<usize> {
     let mut hits: Vec<(i32, usize)> = entries
         .iter()
         .enumerate()
-        .filter_map(|(i, (title, _))| score(title, query).map(|s| (s, i)))
+        .filter_map(|(i, (title, _))| score(title.as_ref(), query).map(|s| (s, i)))
         .collect();
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     hits.into_iter().map(|(_, i)| i).collect()

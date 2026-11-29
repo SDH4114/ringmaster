@@ -115,12 +115,16 @@ impl SavedNode {
 /// `~/Library/Application Support/silk/session.toml`, or under
 /// `$SILK_STATE_DIR` (for tests).
 pub fn path() -> PathBuf {
+    state_dir().join("session.toml")
+}
+
+/// `~/Library/Application Support/silk`, or `$SILK_STATE_DIR`.
+pub fn state_dir() -> PathBuf {
     std::env::var_os("SILK_STATE_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::data_dir().map(|d| d.join("silk")))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("session.toml")
 }
 
 pub fn save(session: &Session) -> Result<(), String> {

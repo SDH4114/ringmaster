@@ -3,7 +3,7 @@
 Silk = fixed core + user layer. Users change everything outside the core through plain files in `~/.config/silk/`.
 
 ## Customization
-- **Mods in Lua** (`mlua`): hook core events (`on_output`, `on_command_finished`, `on_key`) and call Actions. Lua is familiar to Neovim users.
+- **Mods**: done as plugins (feat/herdr, `silk-plugin.toml`). Still open: `on_key`/`on_output` hooks inside the window, which would need an in-process language (Lua via `mlua`).
 - **Theme gallery** + `silk +list-themes`; auto light/dark switch with macOS appearance.
 - **Layouts**: saved tabs/splits per project, opened with one command.
 - **Status bar segments** defined in config: git branch, time, battery, current dir.

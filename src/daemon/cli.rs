@@ -21,6 +21,8 @@ pub const HELP: &str = "Terminals that keep running (the Silk core):
                          start an agent from a template (~/.config/silk/
                          templates/reviewer.md) and send it role + task
   silk templates         list templates
+  silk plugin list | run <id.action> | link <folder> | unlink <id>
+                         plugins in ~/.config/silk/plugins (silk-plugin.toml)
   silk ls [--all]        live terminals (--all: finished ones too)
   silk get <t>           one terminal's state and status
   silk read <t> [--lines N]
@@ -46,6 +48,7 @@ $SILK_TERMINAL_ID is your own id: terminals you start are your children.";
 pub fn run(args: &[String]) -> Option<i32> {
     let (cmd, rest) = args.split_first()?;
     let known = [
+        "plugin",
         "templates",
         "run",
         "ls",
@@ -84,9 +87,94 @@ pub fn run(args: &[String]) -> Option<i32> {
 
 type Res = Result<i32, proto::ErrorBody>;
 
+fn plugin_cmd(rest: &[String]) -> Res {
+    use super::plugins;
+    let arg = rest.get(1).map(String::as_str);
+    match (rest.first().map(String::as_str), arg) {
+        (Some("list") | None, _) => {
+            let (found, broken) = plugins::discover();
+            if found.is_empty() && broken.is_empty() {
+                println!("no plugins in {}", plugins::dir().display());
+            }
+            for p in found {
+                let m = &p.manifest;
+                println!("{} {}  {}", m.id, m.version, m.description);
+                for a in &m.actions {
+                    println!("  action {}.{}  {}", m.id, a.id, a.title);
+                }
+                for e in &m.panes {
+                    println!("  pane   {}.{}  {} ({})", m.id, e.id, e.title, e.placement);
+                }
+                for h in &m.events {
+                    println!("  on     {}", h.on);
+                }
+            }
+            for (root, e) in broken {
+                println!("broken {}: {e}", root.display());
+            }
+            Ok(0)
+        }
+        // In the foreground, with its output here: for trying actions out.
+        (Some("run"), Some(name)) => {
+            let (p, action) = plugins::find_action(name)
+                .ok_or_else(|| not_found(format!("no plugin action {name}")))?;
+            let mut extra = vec![("SILK_PLUGIN_ACTION_ID", name.to_string())];
+            if let Ok(t) = std::env::var("SILK_TERMINAL_ID") {
+                extra.push(("SILK_PLUGIN_TERMINAL", t));
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                extra.push(("SILK_PLUGIN_CWD", cwd.to_string_lossy().into_owned()));
+            }
+            let status = p
+                .command(&action.command, &p.env(&extra))
+                .map_err(bad)?
+                .status()
+                .map_err(|e| bad(format!("{}: {e}", action.command[0])))?;
+            Ok(status.code().unwrap_or(1))
+        }
+        (Some("link"), Some(folder)) => {
+            let folder =
+                std::fs::canonicalize(folder).map_err(|e| bad(format!("{folder}: {e}")))?;
+            let text = std::fs::read_to_string(folder.join(plugins::MANIFEST))
+                .map_err(|e| bad(format!("{}: {e}", plugins::MANIFEST)))?;
+            let m = plugins::parse(&text).map_err(bad)?;
+            let link = plugins::dir().join(&m.id);
+            std::fs::create_dir_all(plugins::dir()).map_err(|e| bad(e.to_string()))?;
+            if link.exists() || link.is_symlink() {
+                return Err(bad(format!("{} exists already", link.display())));
+            }
+            std::os::unix::fs::symlink(&folder, &link).map_err(|e| bad(e.to_string()))?;
+            println!("linked {} -> {}", m.id, folder.display());
+            Ok(0)
+        }
+        (Some("unlink"), Some(id)) => {
+            let link = plugins::dir().join(id);
+            if !link.is_symlink() {
+                return Err(not_found(format!(
+                    "{} is not a linked plugin",
+                    link.display()
+                )));
+            }
+            std::fs::remove_file(&link).map_err(|e| bad(e.to_string()))?;
+            println!("unlinked {id}");
+            Ok(0)
+        }
+        _ => Err(bad(
+            "usage: silk plugin list | run <id.action> | link <folder> | unlink <id>",
+        )),
+    }
+}
+
 fn bad(message: impl Into<String>) -> proto::ErrorBody {
     proto::ErrorBody {
         kind: "bad_request".into(),
+        message: message.into(),
+    }
+}
+
+fn not_found(message: impl Into<String>) -> proto::ErrorBody {
+    proto::ErrorBody {
+        kind: "not_found".into(),
         message: message.into(),
     }
 }
@@ -227,6 +315,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             Ok(0)
         }
         "wait" => wait_cmd(rest),
+        "plugin" => plugin_cmd(rest),
         "templates" => {
             let list = super::templates::list();
             if list.is_empty() {
@@ -316,6 +405,12 @@ fn core_cmd(rest: &[String]) -> Res {
                 Some(stream) => {
                     let c = Client::open(stream, |_| {}).map_err(bad)?;
                     let _ = c.call(Op::Stop);
+                    // The reply comes before the process is gone: wait, so
+                    // the next command doesn't reach a dying core.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while connect_existing().is_some() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
                     println!("core stopped");
                 }
                 None => println!("core isn't running"),

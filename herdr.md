@@ -31,10 +31,18 @@ code (all three are Apache-2.0).
    caller's `SILK_TERMINAL_ID`; an agent parent hears when a child exits,
    gets blocked or reports an error.
 6. Customization: settings for line height, cell width, scroll speed;
-   layouts; mods (Lua).
+   layouts; mods. Done: `adjust_cell_width`, `adjust_cell_height`,
+   `mouse_scroll_multiplier`. Mods are plugins like Herdr's (not Lua):
+   `~/.config/silk/plugins/<x>/silk-plugin.toml` with `[[actions]]`
+   (palette, `plugin:<id>.<action>` keybind, `silk plugin run`),
+   `[[events]]` (`terminal.created|exited`, `agent.<state>`,
+   `agent.status`, run by the core), `[[startup]]`, `[[panes]]`
+   (split or tab). The `silk` CLI is the plugin API. Layouts can be a
+   plugin (startup hook or action that calls `silk run`).
 7. Machines over SSH (`--on box`), `exec`, remote files.
 
 ## Not taken
 - Screen-text guessing of agent status (Herdr 1 manifests): herdr-core
   dropped it in favor of programs reporting status themselves.
-- GPUI/JavaScript mods: Silk mods will be Lua (see `ideas.md`).
+- GPUI/JavaScript mods, and Lua: plugins are plain commands instead,
+  like Herdr's; any language works and the core stays small.

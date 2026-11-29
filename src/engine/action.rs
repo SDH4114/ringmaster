@@ -157,6 +157,10 @@ pub enum Action {
     ToggleBackgroundOpacity,
     /// Show or hide the sidebar (spaces, agents, background terminals).
     ToggleSidebar,
+    /// Run a plugin action (`plugin:<plugin id>.<action id>`).
+    Plugin(String),
+    /// Open a plugin pane (`plugin_pane:<plugin id>.<pane id>`).
+    PluginPane(String),
     /// Give the current space (this window's tabs) a name; empty = back to
     /// its folder name.
     RenameSpace,
@@ -372,6 +376,15 @@ impl Action {
             }),
             "toggle_background_opacity" => Action::ToggleBackgroundOpacity,
             "toggle_sidebar" => Action::ToggleSidebar,
+            "plugin" | "plugin_pane" => {
+                let id = param.map(str::trim).filter(|p| !p.is_empty());
+                let id = id.ok_or(format!("`{s}` needs a plugin id: {name}:<plugin>.<id>"))?;
+                if name == "plugin" {
+                    Action::Plugin(id.to_string())
+                } else {
+                    Action::PluginPane(id.to_string())
+                }
+            }
             "rename_space" => Action::RenameSpace,
             "toggle_quick_terminal" => Action::ToggleQuickTerminal,
             "text" => Action::Text(unescape(param.unwrap_or(""))?),

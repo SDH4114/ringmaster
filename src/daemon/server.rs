@@ -121,6 +121,8 @@ struct Core {
     next_waiter: u64,
     user: UserLayer,
     socket: PathBuf,
+    /// Lifecycle events for plugin hooks (run on their own thread).
+    hooks: Option<Sender<Value>>,
 }
 
 struct Shared {
@@ -175,6 +177,11 @@ impl Core {
 
     /// A lifecycle event for every subscriber (and the terminal's viewers).
     fn event(&self, id: u32, ev: Value) {
+        if let Some(hooks) = &self.hooks
+            && matches!(ev["ev"].as_str(), Some("created" | "exit" | "status"))
+        {
+            let _ = hooks.send(ev.clone());
+        }
         let line = ev.to_string();
         let mut sent = HashSet::new();
         for conn in self.subscribers.iter().copied() {
@@ -220,6 +227,7 @@ pub fn run() -> Result<(), String> {
             next_waiter: 1,
             user: UserLayer::load(),
             socket,
+            hooks: Some(start_plugins()),
         }),
         changed: Condvar::new(),
     });
@@ -234,6 +242,20 @@ pub fn run() -> Result<(), String> {
             .spawn(move || serve(shared, conn, stream));
     }
     Ok(())
+}
+
+/// Runs plugins' startup hooks, then their event hooks as events come.
+fn start_plugins() -> Sender<Value> {
+    let (tx, rx) = mpsc::channel::<Value>();
+    let _ = thread::Builder::new()
+        .name("silk-core-plugins".into())
+        .spawn(move || {
+            super::plugins::startup();
+            for ev in rx {
+                super::plugins::fire(&ev);
+            }
+        });
+    tx
 }
 
 fn serve(shared: Arc<Shared>, conn: ConnId, stream: UnixStream) {
@@ -810,7 +832,7 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
 
 /// The shell (no argv), one shell command (one argument), or a program
 /// with arguments, run through the login shell so PATH is the user's.
-fn default_spec(user: &UserLayer, argv: &[String], cwd: PathBuf) -> SpawnSpec {
+pub fn default_spec(user: &UserLayer, argv: &[String], cwd: PathBuf) -> SpawnSpec {
     let cfg = &user.config;
     if argv.is_empty() {
         return shell::build(

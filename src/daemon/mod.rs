@@ -3,6 +3,7 @@
 //! and the CLI are its clients.
 
 pub mod cli;
+pub mod plugins;
 pub mod proto;
 pub mod server;
 pub mod templates;

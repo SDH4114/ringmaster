@@ -512,7 +512,7 @@ struct App {
     /// Active key tables, innermost last; true = one-shot.
     key_tables: Vec<(String, bool)>,
     /// Command palette entries (built once).
-    palette_entries: Vec<(&'static str, Action)>,
+    palette_entries: Vec<(String, Action)>,
     /// Last text selected with the mouse (paste_from_selection).
     selection_clip: Option<String>,
     /// Link under the mouse while Cmd is held: pane, where, URL.
@@ -565,7 +565,7 @@ impl App {
             key_log: std::collections::VecDeque::new(),
             pending_bytes: Vec::new(),
             key_tables: Vec::new(),
-            palette_entries: palette::entries(),
+            palette_entries: palette::with_plugins(),
             mouse_held: None,
             last_motion: None,
             theme_name: String::new(),
@@ -1923,6 +1923,97 @@ impl App {
         sidebar::build(&spaces, &agents, &background)
     }
 
+    /// What a plugin command learns about where it was started from.
+    fn plugin_context(&self) -> Vec<(&'static str, String)> {
+        let mut extra = Vec::new();
+        let mut ctx = serde_json::Map::new();
+        if let Some(w) = win_ref!(self)
+            && let Some(p) = w.panes.get(&w.focused)
+        {
+            if let Some(t) = p.pty.core_id() {
+                extra.push(("SILK_PLUGIN_TERMINAL", t.to_string()));
+                ctx.insert("terminal".into(), t.into());
+            }
+            if let Some(cwd) = Self::pane_cwd(p) {
+                let cwd = cwd.to_string_lossy().into_owned();
+                extra.push(("SILK_PLUGIN_CWD", cwd.clone()));
+                ctx.insert("cwd".into(), cwd.into());
+            }
+            if let Some(sel) = p.term.selection_text() {
+                ctx.insert("selection".into(), sel.into());
+            }
+            ctx.insert("title".into(), p.title().into());
+            if let Some(s) = &p.status {
+                ctx.insert("status".into(), serde_json::json!(s));
+            }
+        }
+        extra.push((
+            "SILK_PLUGIN_CONTEXT_JSON",
+            serde_json::Value::Object(ctx).to_string(),
+        ));
+        extra
+    }
+
+    fn run_plugin_action(&mut self, name: &str) -> bool {
+        let Some((p, action)) = daemon::plugins::find_action(name) else {
+            eprintln!("silk: no plugin action {name}");
+            return false;
+        };
+        let mut extra = self.plugin_context();
+        extra.push(("SILK_PLUGIN_ACTION_ID", name.to_string()));
+        match p.spawn(&action.command, &p.env(&extra)) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("silk: plugin: {e}");
+                false
+            }
+        }
+    }
+
+    /// Starts a plugin pane's command in the core, then shows it as a
+    /// split or a tab.
+    fn open_plugin_pane(&mut self, event_loop: &ActiveEventLoop, name: &str) -> bool {
+        let Some((p, entry)) = daemon::plugins::find_pane(name) else {
+            eprintln!("silk: no plugin pane {name}");
+            return false;
+        };
+        let mut extra = self.plugin_context();
+        extra.push(("SILK_PLUGIN_ENTRYPOINT_ID", name.to_string()));
+        let mut spec = daemon::server::default_spec(&self.user, &entry.command, p.root.clone());
+        spec.env.extend(p.env(&extra));
+        let started = self.core_client().and_then(|c| {
+            c.call(daemon::proto::Op::Run(daemon::proto::Run {
+                spec: Some(spec),
+                cwd: Some(p.root.to_string_lossy().into_owned()),
+                name: Some(entry.title.clone()),
+                window: true,
+                notify: false,
+                ..Default::default()
+            }))
+            .map_err(|e| e.message)
+        });
+        let t = match started {
+            Ok(v) => v["id"].as_str().unwrap_or_default().to_string(),
+            Err(e) => {
+                eprintln!("silk: plugin pane {name}: {e}");
+                return false;
+            }
+        };
+        if entry.placement == "tab" {
+            self.attach_next = Some(t);
+            let cwd = p.root.clone();
+            let host = self.active;
+            let ok = self.open_window(event_loop, cwd, host, None);
+            self.attach_next = None;
+            if let Err(e) = &ok {
+                eprintln!("silk: plugin pane {name}: {e}");
+            }
+            ok.is_ok()
+        } else {
+            self.new_split_with(engine::layout::Direction::Right, Some(t))
+        }
+    }
+
     /// Runs what a sidebar row does.
     fn sidebar_click(
         &mut self,
@@ -2058,6 +2149,11 @@ impl App {
     }
 
     fn new_split(&mut self, dir: engine::layout::Direction) -> bool {
+        self.new_split_with(dir, None)
+    }
+
+    /// A split with a new shell, or (`existing`) a core terminal.
+    fn new_split_with(&mut self, dir: engine::layout::Direction, existing: Option<String>) -> bool {
         let cwd = self.inherited_cwd(self.user.config.split_inherit_cwd);
         let Some(w) = win_ref!(self) else {
             return false;
@@ -2068,7 +2164,7 @@ impl App {
             .get(&w.focused)
             .map(|p| (p.term.cols(), p.term.rows()))
             .unwrap_or((80, 24));
-        let (id, pane) = match self.spawn_pane(cols, rows, cwd) {
+        let (id, pane) = match self.open_pane(cols, rows, cwd, existing) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("silk: split: {e}");
@@ -2419,6 +2515,8 @@ impl App {
                 self.ask_title(*window);
                 return true;
             }
+            Action::Plugin(name) => return self.run_plugin_action(name),
+            Action::PluginPane(name) => return self.open_plugin_pane(event_loop, name),
             Action::ToggleSidebar => {
                 let show = !self
                     .open_windows()
@@ -2820,6 +2918,8 @@ impl App {
             | Action::ToggleSecureInput
             | Action::PromptTitle { .. }
             | Action::ToggleSidebar
+            | Action::Plugin(_)
+            | Action::PluginPane(_)
             | Action::RenameSpace
             | Action::ToggleMouseReporting
             | Action::CopyUrlToClipboard
@@ -3003,6 +3103,7 @@ impl App {
     }
     fn reload_config(&mut self) {
         self.user = UserLayer::load();
+        self.palette_entries = palette::with_plugins();
         self.theme_name = self.user.config.theme.clone();
         self.install_menu_bar();
         self.register_globals();
