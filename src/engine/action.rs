@@ -192,6 +192,13 @@ pub enum Action {
     RestartCore,
     /// Link `~/.local/bin/silk` to this Silk's binary (for other terminals).
     InstallCli,
+    /// The New Space window: folder, agent, panes; or an empty space.
+    NewSpaceDialog,
+    /// The "+" menu (terminal, agents, spaces, worktrees).
+    NewMenu,
+    /// Connect an agent to Silk (`silk integration install`; asks first):
+    /// `connect_agent:claude`.
+    ConnectAgent(String),
     /// Save the current space (folder, tabs, splits, programs) as a preset.
     SaveSpacePreset,
     /// Turn a preset's `open_on_launch` on/off: `toggle_preset_launch:<name>`.
@@ -447,6 +454,15 @@ impl Action {
             "stop_background" => Action::StopBackground,
             "restart_core" => Action::RestartCore,
             "install_cli" => Action::InstallCli,
+            "new_space_dialog" => Action::NewSpaceDialog,
+            "new_menu" => Action::NewMenu,
+            "connect_agent" => Action::ConnectAgent(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or("claude")
+                    .to_string(),
+            ),
             "save_space_preset" => Action::SaveSpacePreset,
             "toggle_preset_launch" | "delete_space_preset" => {
                 let name = param

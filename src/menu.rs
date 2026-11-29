@@ -212,24 +212,6 @@ impl Builder<'_> {
         MenuItem::with_id(id, text, enabled, accel)
     }
 
-    /// An action item with a program's logo (by `icon` name, see icons.rs).
-    fn action_icon(
-        &mut self,
-        text: &str,
-        action: Action,
-        enabled: bool,
-        icon: &str,
-    ) -> muda::IconMenuItem {
-        let accel = shortcut(self.keybinds, &action);
-        let id = self.id(Command::Action(action));
-        // 32 px = 16 pt on a Retina screen (like system menu icons); mono marks in gray,
-        // readable in light and dark menus.
-        let image = crate::icons::find(icon)
-            .and_then(|i| i.rgba(32, 0x8e8e93))
-            .and_then(|rgba| muda::Icon::from_rgba(rgba, 32, 32).ok());
-        muda::IconMenuItem::with_id(id, text, enabled, image, accel)
-    }
-
     fn command(&mut self, text: &str, command: Command) -> MenuItem {
         let id = self.id(command);
         MenuItem::with_id(id, text, true, None)
@@ -656,55 +638,6 @@ pub fn space_menu(
     items.extend([&s1 as &dyn IsMenuItem, &new_wt, &open_wt, &del_wt, &s2]);
     let s3 = sep();
     items.extend([&up as &dyn IsMenuItem, &down, &s3, &new_space, &close]);
-    let menu = Menu::with_items(&items).expect("menu items are valid");
-    (menu, b.commands)
-}
-
-/// The "+" menu at the top right (like herdr-app's): a terminal, an
-/// agent (`agents`: name, command, installed), a space or a worktree.
-pub fn new_menu(
-    keybinds: &Keybinds,
-    agents: &[(&str, &str, bool)],
-    presets: &[String],
-    repo: bool,
-) -> (Menu, HashMap<MenuId, Command>) {
-    let mut b = Builder {
-        keybinds,
-        commands: HashMap::new(),
-        next: 5000,
-    };
-    let terminal = b.action("Terminal", Action::NewTab);
-    let heading = MenuItem::new("Start an agent", false, None);
-    let agent_items: Vec<muda::IconMenuItem> = agents
-        .iter()
-        .map(|(name, cmd, ok)| {
-            let text = if *ok {
-                (*name).to_string()
-            } else {
-                format!("{name} — not installed")
-            };
-            b.action_icon(&text, Action::StartAgent((*cmd).to_string()), *ok, cmd)
-        })
-        .collect();
-    let preset_items: Vec<MenuItem> = presets
-        .iter()
-        .map(|p| b.action(p, Action::OpenSpace(p.clone())))
-        .collect();
-    let preset_heading = MenuItem::new("Open a space", false, None);
-    let s3 = sep();
-    let space = b.action("New Space", Action::NewSpace);
-    let new_wt = b.action_enabled("New Worktree…", Action::NewWorktree, repo);
-    let open_wt = b.action_enabled("Open Worktree…", Action::OpenWorktree, repo);
-    let (s1, s2) = (sep(), sep());
-    let mut items: Vec<&dyn IsMenuItem> = vec![&terminal, &s1, &heading];
-    items.extend(agent_items.iter().map(|i| i as &dyn IsMenuItem));
-    items.push(&s2);
-    if !preset_items.is_empty() {
-        items.push(&preset_heading);
-        items.extend(preset_items.iter().map(|i| i as &dyn IsMenuItem));
-        items.push(&s3);
-    }
-    items.extend([&space as &dyn IsMenuItem, &new_wt, &open_wt]);
     let menu = Menu::with_items(&items).expect("menu items are valid");
     (menu, b.commands)
 }

@@ -417,6 +417,40 @@ pub fn confirm_sheet(
     alert.beginSheetModalForWindow_completionHandler(&ns, Some(&handler));
 }
 
+/// The system folder picker as a sheet on `window`, starting in `start`.
+/// `on_pick` gets the chosen folder (not called on Cancel).
+pub fn choose_folder(
+    window: &Window,
+    start: &std::path::Path,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
+    use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::{NSString, NSURL};
+    let Some(ns) = ns_window(window) else { return };
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    panel.setCanCreateDirectories(true);
+    panel.setPrompt(Some(&NSString::from_str("Choose")));
+    panel.setMessage(Some(&NSString::from_str("Folder for the new space")));
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&start.to_string_lossy()));
+    panel.setDirectoryURL(Some(&url));
+    let picked = panel.clone();
+    let handler = block2::RcBlock::new(move |response: NSModalResponse| {
+        if response != NSModalResponseOK {
+            return;
+        }
+        if let Some(path) = picked.URL().and_then(|u| u.path()) {
+            on_pick(std::path::PathBuf::from(path.to_string()));
+        }
+    });
+    panel.beginSheetModalForWindow_completionHandler(&ns, &handler);
+}
+
 /// A system notification (UserNotifications). Works only from Silk.app:
 /// without a bundle the framework throws, so unbundled runs skip it.
 /// Returns whether it was handed to the system.

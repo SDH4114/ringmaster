@@ -13,12 +13,14 @@ mod macos;
 mod menu;
 mod palette;
 mod panels;
+mod popup;
 mod present;
 mod presets;
 mod session;
 mod settings;
 mod sidebar;
 mod sound;
+mod spaceform;
 mod tabstatus;
 mod usage;
 mod workspace;
@@ -108,6 +110,8 @@ enum UserEvent {
     DeleteWorktree(WindowId, PathBuf, PathBuf, bool),
     /// New output of the tab row's status command (from runner `0`).
     StatusText(u64, String),
+    /// A folder picked for the New Space window.
+    FolderPicked(WindowId, PathBuf),
     /// New plan limits from the usage poller.
     Usage(Vec<(String, usage::Usage)>),
     /// A lifecycle event from the core (status, title, created...).
@@ -327,6 +331,10 @@ struct Win {
     pane_header: HeaderMode,
     /// The usage bar (plan limits) along the bottom.
     usage_bar: bool,
+    /// The drawn "+" menu, when open.
+    popup: Option<popup::Popup>,
+    /// The New Space window, when open.
+    space_form: Option<spaceform::SpaceForm>,
     /// A terminal shown over the tab without being part of it (herdr's
     /// peek): it has the focus while shown; `peek_prev` gets it back.
     peek: Option<PaneId>,
@@ -374,6 +382,8 @@ struct Toast {
     tone: sidebar::Tone,
     /// Where clicking it goes.
     target: Option<(WindowId, PaneId)>,
+    /// Or what clicking it does.
+    action: Option<Action>,
     until: Instant,
 }
 
@@ -399,6 +409,12 @@ enum Ui {
     /// Stop the peeked terminal's program.
     PeekStop,
     PeekClose,
+    /// A row of the drawn menu (runs it) / beside it (closes it).
+    PopupRow(usize),
+    PopupClose,
+    /// The New Space window.
+    Form(chrome::FormHit),
+    FormClose,
     /// A row of the palette (runs it) / beside the palette (closes it).
     PaletteRow(usize),
     PaletteClose,
@@ -1518,6 +1534,8 @@ impl App {
             panel_scroll: 0,
             panel_cols: cfg.panel_width as usize,
             usage_bar: quick.is_none() && usage_bar_on(&cfg),
+            popup: None,
+            space_form: None,
             pane_header: if quick.is_none() {
                 HeaderMode::parse(&cfg.pane_header)
             } else {
@@ -1843,7 +1861,8 @@ impl App {
     }
 
     /// Keys while the command palette is open. Returns true if used.
-    fn palette_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
+    /// A text-field editing key (macOS and readline), if `event` is one.
+    fn edit_key(&self, event: &KeyEvent) -> Option<palette::Edit> {
         use palette::Edit;
         use winit::keyboard::NamedKey;
         let (cmd, ctrl, alt) = (
@@ -1856,8 +1875,7 @@ impl App {
             Key::Named(n) => Some(*n),
             _ => None,
         };
-        // The text field's editing keys (macOS and readline).
-        let edit = match (named, ch) {
+        match (named, ch) {
             (Some(NamedKey::ArrowLeft), _) if cmd => Some(Edit::Home),
             (Some(NamedKey::ArrowRight), _) if cmd => Some(Edit::End),
             (Some(NamedKey::Backspace), _) if cmd => Some(Edit::KillToStart),
@@ -1890,7 +1908,18 @@ impl App {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    fn palette_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
+        use winit::keyboard::NamedKey;
+        let (cmd, ctrl) = (self.modifiers.super_key(), self.modifiers.control_key());
+        let ch = input::physical_char(event.physical_key);
+        let named = match &event.logical_key {
+            Key::Named(n) => Some(*n),
+            _ => None,
         };
+        let edit = self.edit_key(event);
         let Some(w) = win!(self) else { return false };
         let Some(pal) = &mut w.palette else {
             return false;
@@ -3063,7 +3092,7 @@ impl App {
                             five_hour: u.and_then(|u| u.five_hour),
                             week: u.and_then(|u| u.week),
                             note: if *id == "claude" {
-                                "no data: silk integration install claude"
+                                "click to connect Claude Code"
                             } else {
                                 "no data yet"
                             },
@@ -3078,6 +3107,12 @@ impl App {
                     usage_cfg.3,
                     usage::now(),
                     Ui::Act(Action::Settings),
+                    &|i| {
+                        let (id, _) = names.get(i)?;
+                        let empty = !usage_now.iter().any(|(u, _)| u == id);
+                        (*id == "claude" && empty)
+                            .then(|| Ui::Act(Action::ConnectAgent("claude".into())))
+                    },
                 );
             }
             if let Some(side) = side_rect {
@@ -3190,6 +3225,34 @@ impl App {
                 chrome::toasts(&mut p, pane_area, &views, &|i, close| {
                     Ui::Toast(ids[i], close)
                 });
+            }
+            if let Some(form) = &w.space_form {
+                let whole = Rect {
+                    x: 0,
+                    y: 0,
+                    w: width,
+                    h: height,
+                };
+                chrome::space_form(&mut p, whole, form, &Ui::Form, Ui::FormClose, Ui::None);
+            }
+            if let Some(pop) = &w.popup {
+                let whole = Rect {
+                    x: 0,
+                    y: 0,
+                    w: width,
+                    h: height,
+                };
+                chrome::popup(
+                    &mut p,
+                    whole,
+                    &pop.entries,
+                    pop.anchor,
+                    pop.from_left,
+                    pop.selected,
+                    &Ui::PopupRow,
+                    Ui::PopupClose,
+                    Ui::None,
+                );
             }
             w.hits = p.hits;
         }
@@ -3525,6 +3588,7 @@ impl App {
                 body,
                 tone,
                 target,
+                action: None,
                 until: Instant::now() + Duration::from_secs(secs),
             },
         );
@@ -3533,11 +3597,14 @@ impl App {
         self.redraw_all();
     }
 
-    fn toast_click(&mut self, id: u64, close: bool) {
+    fn toast_click(&mut self, event_loop: &ActiveEventLoop, id: u64, close: bool) {
         let Some(i) = self.toasts.iter().position(|t| t.id == id) else {
             return;
         };
         let toast = self.toasts.remove(i);
+        if !close && let Some(action) = &toast.action {
+            self.perform(event_loop, action);
+        }
         if !close && let Some((w, p)) = toast.target {
             self.focus_window(w);
             if let Some(win) = self.wins.get_mut(&w) {
@@ -4015,7 +4082,8 @@ impl App {
                 self.redraw_all();
             }
             Click::NewSpace => {
-                self.perform(event_loop, &Action::NewSpace);
+                // The New Space window (folder, agent, panes; or empty).
+                self.perform(event_loop, &Action::NewSpaceDialog);
             }
             Click::Folder(path) => self.show_folder_space(PathBuf::from(path)),
             Click::Machine(target) => self.show_machine_space(&target),
@@ -4028,7 +4096,7 @@ impl App {
             Click::AddMachine => {
                 self.perform(event_loop, &Action::AddMachine);
             }
-            Click::NewAgent => self.show_new_menu(),
+            Click::NewAgent => self.show_new_menu(true),
             Click::Terminal(t) => {
                 // Look at it over the tab (peek); with no window, open one.
                 let cwd = self.user.config.start_dir();
@@ -4301,13 +4369,13 @@ impl App {
         {
             self.push_toast(
                 format!("Silk core {version} is still running"),
-                format!(
-                    "This is Silk {}. Restart Core (palette) updates it; its terminals end.",
-                    env!("CARGO_PKG_VERSION")
-                ),
+                format!("This is {}: click to restart it", env!("CARGO_PKG_VERSION")),
                 "blocked",
                 None,
             );
+            if let Some(t) = self.toasts.first_mut() {
+                t.action = Some(Action::RestartCore);
+            }
         }
         self.refresh_core_infos();
         let ours: Vec<String> = self
@@ -4563,6 +4631,12 @@ impl App {
                 return true;
             }
         }
+        self.open_space_from(&preset, Some(name))
+    }
+
+    /// Opens a space as `preset` describes (folder, tabs, splits, what
+    /// runs). `saved`: the preset's name when it is one on disk.
+    fn open_space_from(&mut self, preset: &presets::Preset, saved: Option<&str>) -> bool {
         let folder = preset.folder();
         if !folder.is_dir() {
             self.error_toast(
@@ -4584,8 +4658,8 @@ impl App {
                 if i == 0 {
                     let sid = w.book.current_space();
                     if let Some(s) = w.book.space_mut(sid) {
-                        s.name = Some(preset.name.clone());
-                        s.preset = Some(name.to_string());
+                        s.name = Some(preset.name.clone()).filter(|n| !n.is_empty());
+                        s.preset = saved.map(str::to_string);
                     }
                     first_tab = Some(w.book.current);
                 }
@@ -4622,6 +4696,12 @@ impl App {
         }
         self.restart_blink();
         self.log_key(event);
+        if self.popup_key(event_loop, event) {
+            return;
+        }
+        if self.form_key(event_loop, event) {
+            return;
+        }
         if self.palette_key(event_loop, event) {
             return;
         }
@@ -4891,6 +4971,7 @@ impl App {
                 | Action::OpenSpace(_)
                 | Action::RestartCore
                 | Action::InstallCli
+                | Action::ConnectAgent(_)
                 | Action::Plugin(_) => {}
                 Action::CloseWindow | Action::CloseTab(_) | Action::CloseSurface => {
                     // The red button on an empty window: hide it; the Dock
@@ -5038,6 +5119,46 @@ impl App {
                     }
                     Err(e) => self.error_toast("Couldn't delete the preset", &e),
                 }
+                return true;
+            }
+            Action::ConnectAgent(agent) => {
+                if !self.confirmed {
+                    let Some(w) = win_ref!(self) else {
+                        return false;
+                    };
+                    let (wid, proxy, action) = (w.window.id(), self.proxy.clone(), action.clone());
+                    let dir = daemon::integration::claude_dir();
+                    macos::confirm_sheet(
+                        &w.window,
+                        "Connect Claude Code to Silk?",
+                        &format!(
+                            "Adds Silk's hooks (agent status) and status line (plan limits) to {}. Your own status line keeps working; the file is backed up once.",
+                            dir.join("settings.json").display()
+                        ),
+                        "Connect",
+                        move || {
+                            let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
+                        },
+                    );
+                    return true;
+                }
+                match daemon::integration::install(agent) {
+                    Ok(_) => self.push_toast(
+                        "Claude Code is connected".into(),
+                        "Its limits show after its next answer".into(),
+                        "done",
+                        None,
+                    ),
+                    Err(e) => self.error_toast("Couldn't connect Claude Code", &e),
+                }
+                return true;
+            }
+            Action::NewSpaceDialog => {
+                self.open_space_form();
+                return true;
+            }
+            Action::NewMenu => {
+                self.show_new_menu(false);
                 return true;
             }
             Action::InstallCli => {
@@ -5742,6 +5863,9 @@ impl App {
             | Action::OpenSpace(_)
             | Action::RestartCore
             | Action::InstallCli
+            | Action::NewSpaceDialog
+            | Action::NewMenu
+            | Action::ConnectAgent(_)
             | Action::SaveSpacePreset
             | Action::TogglePresetLaunch(_)
             | Action::DeleteSpacePreset(_)
@@ -5803,33 +5927,327 @@ impl App {
     }
 
     /// Opens the "+" menu (terminal, agents, space, worktrees).
-    fn show_new_menu(&mut self) {
+    /// The "+" menu (drawn by Silk): a terminal, an agent, a space or a
+    /// worktree. Hangs under the mouse (`at_mouse`, a click), else under
+    /// the tab row's "+".
+    fn show_new_menu(&mut self, at_mouse: bool) {
+        use popup::Entry;
         self.drag = None;
         let found = self.agents_found.lock().ok().and_then(|f| f.clone());
-        let agents: Vec<(&str, &str, bool)> = agents::KNOWN
-            .iter()
-            .enumerate()
-            .map(|(i, (name, cmd))| {
-                // Still checking: the usual ones, enabled.
-                let ok = match &found {
-                    Some(f) => f.iter().any(|c| c == cmd),
-                    None => i < agents::ALWAYS_LISTED,
-                };
-                (i, *name, *cmd, ok)
-            })
-            .filter(|(i, _, _, ok)| *ok || *i < agents::ALWAYS_LISTED)
-            .map(|(_, name, cmd, ok)| (name, cmd, ok))
-            .collect();
+        let keys = |a: &Action| {
+            self.user
+                .keybinds
+                .triggers_for(a)
+                .first()
+                .map(menu::trigger_label)
+                .unwrap_or_default()
+        };
+        let item = |label: &str, a: Action| Entry {
+            keys: keys(&a),
+            ..Entry::item(label, a)
+        };
+        let mut entries = vec![
+            item("Terminal", Action::NewTab),
+            Entry::separator(),
+            Entry::heading("Start an agent"),
+        ];
+        for (i, (name, cmd)) in agents::KNOWN.iter().enumerate() {
+            // Still checking: the usual ones, enabled.
+            let ok = match &found {
+                Some(f) => f.iter().any(|c| c == cmd),
+                None => i < agents::ALWAYS_LISTED,
+            };
+            if !ok && i >= agents::ALWAYS_LISTED {
+                continue;
+            }
+            let mut e = Entry::item(
+                if ok {
+                    name.to_string()
+                } else {
+                    format!("{name} — not installed")
+                },
+                Action::StartAgent(cmd.to_string()),
+            );
+            e.enabled = ok;
+            e.icon = icons::find(cmd);
+            entries.push(e);
+        }
+        let presets: Vec<String> = presets::list().0.into_iter().map(|p| p.name).collect();
+        entries.push(Entry::separator());
+        if !presets.is_empty() {
+            entries.push(Entry::heading("Open a space"));
+            for p in presets {
+                entries.push(Entry::item(p.clone(), Action::OpenSpace(p)));
+            }
+            entries.push(Entry::separator());
+        }
         let repo = self
             .space_folder()
             .is_some_and(|d| worktree::toplevel(&d).is_ok());
-        let presets: Vec<String> = presets::list().0.into_iter().map(|p| p.name).collect();
-        let (menu, commands) = menu::new_menu(&self.user.keybinds, &agents, &presets, repo);
-        self.context_commands = commands;
-        if let Some(w) = win_ref!(self) {
-            let window = w.window.clone();
-            menu::show_context_menu(&menu, &window);
+        entries.push(item("New Space…", Action::NewSpaceDialog));
+        entries.push(item("Empty Space", Action::NewSpace));
+        let mut wt = item("New Worktree…", Action::NewWorktree);
+        wt.enabled = repo;
+        entries.push(wt);
+        let mut open = item("Open Worktree…", Action::OpenWorktree);
+        open.enabled = repo;
+        entries.push(open);
+        let (mx, my) = (self.mouse.x as usize, self.mouse.y as usize);
+        let Some(w) = win!(self) else { return };
+        let width = w.window.inner_size().width as usize;
+        let cell = w.renderer.cell_w;
+        let button = w
+            .hits
+            .iter()
+            .find(|(_, u)| matches!(u, Ui::NewMenu))
+            .map(|(r, _)| *r);
+        let mut pop = match button.filter(|_| !at_mouse) {
+            // Under the tab row's "+", right edges lined up.
+            Some(r) => popup::Popup::new(entries, (r.x + r.w, r.y + r.h)),
+            None if at_mouse => {
+                // Under the row that was clicked (tab row or sidebar).
+                let top = my - my % w.renderer.cell_h.max(1) + w.renderer.cell_h * 3 / 2;
+                let mut pop = popup::Popup::new(entries, (mx + cell, top));
+                if mx < width / 2 {
+                    pop.from_left = true;
+                    pop.anchor.0 = mx.saturating_sub(cell);
+                }
+                pop
+            }
+            None => popup::Popup::new(entries, (width.saturating_sub(cell), w.tab_bar_px())),
+        };
+        if !at_mouse {
+            pop.step(1);
         }
+        w.palette = None;
+        w.popup = Some(pop);
+        w.window.request_redraw();
+    }
+
+    /// Opens the New Space window, starting in the current space's folder.
+    fn open_space_form(&mut self) {
+        let found = self.agents_found.lock().ok().and_then(|f| f.clone());
+        let agents: Vec<(String, String)> = agents::KNOWN
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, cmd))| match &found {
+                Some(f) => f.iter().any(|c| c == cmd),
+                None => *i < agents::ALWAYS_LISTED,
+            })
+            .map(|(_, (n, c))| (n.to_string(), c.to_string()))
+            .collect();
+        let home = dirs::home_dir().unwrap_or_default();
+        let folder = self
+            .space_folder()
+            .unwrap_or_else(|| self.user.config.start_dir());
+        let form = spaceform::SpaceForm::new(&spaceform::tilde(&folder, &home), agents);
+        if win_ref!(self).is_none() {
+            return;
+        }
+        let Some(w) = win!(self) else { return };
+        w.palette = None;
+        w.popup = None;
+        w.settings = None;
+        w.space_form = Some(form);
+        w.window.request_redraw();
+    }
+
+    /// A click in the New Space window.
+    fn form_click(&mut self, event_loop: &ActiveEventLoop, h: chrome::FormHit) {
+        use spaceform::Field;
+        let Some(w) = win!(self) else { return };
+        let Some(f) = &mut w.space_form else { return };
+        match h {
+            chrome::FormHit::Focus(field @ (Field::Create | Field::Cancel | Field::Empty)) => {
+                f.focus = field;
+                self.form_run(event_loop, field);
+                return;
+            }
+            chrome::FormHit::Focus(field) => f.focus = field,
+            chrome::FormHit::Step(field, d) => {
+                f.focus = field;
+                f.step(field, d);
+            }
+            chrome::FormHit::Choose => {
+                let start = f.folder_path();
+                let start = if start.is_dir() {
+                    start
+                } else {
+                    dirs::home_dir().unwrap_or_default()
+                };
+                let (wid, proxy) = (w.window.id(), self.proxy.clone());
+                macos::choose_folder(&w.window, &start, move |path| {
+                    let _ = proxy.send_event(UserEvent::FolderPicked(wid, path));
+                });
+            }
+        }
+        w.window.request_redraw();
+    }
+
+    /// The New Space window's buttons: create the space (and save it as a
+    /// preset), an empty space, or cancel.
+    fn form_run(&mut self, event_loop: &ActiveEventLoop, field: spaceform::Field) {
+        use spaceform::Field;
+        let Some(w) = win!(self) else { return };
+        let Some(f) = &w.space_form else { return };
+        match field {
+            Field::Cancel => w.space_form = None,
+            Field::Empty => {
+                w.space_form = None;
+                self.perform(event_loop, &Action::NewSpace);
+            }
+            _ => {
+                let preset = match f.to_preset() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        // The window says what's missing; stay open.
+                        w.window.request_redraw();
+                        return;
+                    }
+                };
+                let save = f.save;
+                w.space_form = None;
+                let saved = if save {
+                    match presets::save(&preset) {
+                        Ok(_) => {
+                            self.palette_entries = palette::with_plugins();
+                            Some(preset.name.clone())
+                        }
+                        Err(e) => {
+                            self.error_toast("Couldn't save the preset", &e);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                self.open_space_from(&preset, saved.as_deref());
+            }
+        }
+        self.redraw_all();
+    }
+
+    /// Keys in the New Space window: Tab/arrows move, ←→ change, Space
+    /// flips, Enter creates, Esc cancels; text fields edit as usual.
+    fn form_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
+        use spaceform::Field;
+        use winit::keyboard::NamedKey;
+        if win_ref!(self).is_none_or(|w| w.space_form.is_none()) {
+            return false;
+        }
+        let edit = self.edit_key(event);
+        let (cmd, ctrl, shift) = (
+            self.modifiers.super_key(),
+            self.modifiers.control_key(),
+            self.modifiers.shift_key(),
+        );
+        let ch = input::physical_char(event.physical_key);
+        let Some(w) = win!(self) else { return false };
+        let Some(f) = &mut w.space_form else {
+            return false;
+        };
+        let named = match &event.logical_key {
+            Key::Named(n) => Some(*n),
+            _ => None,
+        };
+        let on_text = matches!(f.focus, Field::Name | Field::Folder);
+        match named {
+            Some(NamedKey::Escape) => w.space_form = None,
+            Some(NamedKey::Tab) => f.move_focus(if shift { -1 } else { 1 }),
+            Some(NamedKey::ArrowDown) => f.move_focus(1),
+            Some(NamedKey::ArrowUp) => f.move_focus(-1),
+            Some(NamedKey::Enter) => {
+                let field = match f.focus {
+                    b @ (Field::Cancel | Field::Empty) => b,
+                    _ => Field::Create,
+                };
+                self.form_run(event_loop, field);
+                return true;
+            }
+            Some(NamedKey::ArrowLeft | NamedKey::ArrowRight) if !on_text => {
+                let d = if named == Some(NamedKey::ArrowLeft) {
+                    -1
+                } else {
+                    1
+                };
+                let field = f.focus;
+                f.step(field, d);
+            }
+            Some(NamedKey::Space) if !on_text => {
+                let field = f.focus;
+                if matches!(field, Field::Create | Field::Cancel | Field::Empty) {
+                    self.form_run(event_loop, field);
+                    return true;
+                }
+                f.step(field, 1);
+            }
+            _ => {
+                if let Some(text) = f.text_mut() {
+                    if let Some(e) = edit {
+                        text.edit(e);
+                    } else if cmd && ch == Some('v') {
+                        if let Some(t) = pbpaste() {
+                            text.insert(&t.replace(['\n', '\r'], ""));
+                        }
+                    } else if cmd {
+                        return false; // Cmd shortcuts still work.
+                    } else if !ctrl
+                        && let Some(t) = event
+                            .text
+                            .as_deref()
+                            .filter(|t| !t.chars().any(char::is_control))
+                    {
+                        text.insert(t);
+                    }
+                } else if cmd {
+                    return false;
+                }
+            }
+        }
+        w.window.request_redraw();
+        true
+    }
+
+    /// Runs the drawn menu's row `i` (if it can be picked) and closes it.
+    fn popup_pick(&mut self, event_loop: &ActiveEventLoop, action: Option<Action>) {
+        if let Some(w) = win!(self) {
+            w.popup = None;
+            w.window.request_redraw();
+        }
+        if let Some(a) = action {
+            self.perform(event_loop, &a);
+            self.redraw_all();
+        }
+    }
+
+    /// Keys while the drawn menu is open: arrows, Enter, Esc, 1–9.
+    fn popup_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
+        use winit::keyboard::NamedKey;
+        let Some(w) = win!(self) else { return false };
+        let Some(pop) = &mut w.popup else {
+            return false;
+        };
+        let digit = input::physical_char(event.physical_key).filter(|c| c.is_ascii_digit());
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => w.popup = None,
+            Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => pop.step(1),
+            Key::Named(NamedKey::ArrowUp) => pop.step(-1),
+            Key::Named(NamedKey::Enter) => {
+                let a = pop.chosen();
+                self.popup_pick(event_loop, a);
+                return true;
+            }
+            _ => {
+                if let Some(d) = digit
+                    && let Some(a) = pop.by_digit(d)
+                {
+                    self.popup_pick(event_loop, Some(a));
+                    return true;
+                }
+            }
+        }
+        w.window.request_redraw();
+        true
     }
 
     fn on_right_click(&mut self) {
@@ -6826,7 +7244,21 @@ impl App {
                 self.perform(event_loop, &action);
                 self.redraw_all();
             }
-            Ui::NewMenu => self.show_new_menu(),
+            Ui::NewMenu => self.show_new_menu(true),
+            Ui::PopupRow(i) => {
+                let a = win_ref!(self)
+                    .and_then(|w| w.popup.as_ref())
+                    .and_then(|p| p.action_at(i));
+                self.popup_pick(event_loop, a);
+            }
+            Ui::PopupClose => self.popup_pick(event_loop, None),
+            Ui::Form(h) => self.form_click(event_loop, h),
+            Ui::FormClose => {
+                if let Some(w) = win!(self) {
+                    w.space_form = None;
+                    w.window.request_redraw();
+                }
+            }
             Ui::PaneAct(id, action) => {
                 if let Some(w) = win!(self) {
                     w.set_focus(id);
@@ -6840,7 +7272,7 @@ impl App {
                     w.window.request_redraw();
                 }
             }
-            Ui::Toast(id, close) => self.toast_click(id, close),
+            Ui::Toast(id, close) => self.toast_click(event_loop, id, close),
             Ui::PeekKeep => self.keep_peek(),
             Ui::PaletteRow(i) => {
                 if let Some(pal) = win!(self).and_then(|w| w.palette.as_mut()) {
@@ -7453,6 +7885,17 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Core(ev) => self.on_core_event(&ev),
             UserEvent::DeleteWorktree(wid, main, path, force) => {
                 self.delete_worktree(event_loop, wid, main, path, force);
+            }
+            UserEvent::FolderPicked(wid, path) => {
+                if let Some(w) = self.wins.get_mut(&wid)
+                    && let Some(f) = &mut w.space_form
+                {
+                    let home = dirs::home_dir().unwrap_or_default();
+                    f.folder.query = spaceform::tilde(&path, &home);
+                    f.folder.cursor = f.folder.query.len();
+                    f.focus = spaceform::Field::Agent;
+                    w.window.request_redraw();
+                }
             }
             UserEvent::Usage(list) => {
                 self.usage = list;

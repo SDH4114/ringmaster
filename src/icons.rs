@@ -1,5 +1,5 @@
 //! Logos of coding agents (harnesses) and model makers, shown on agent
-//! cards, tabs, pane headers and the "+" menu. The PNGs in assets/agents
+//! cards, tabs, pane headers, toasts, lists and the "+" menu. The PNGs in assets/agents
 //! come from LobeHub icons (MIT; see assets/agents/LICENSE-LobeHub.txt),
 //! made by scripts/make_agent_icons.sh. The brands are their owners'
 //! trademarks; Silk only uses them to name the program that runs.
@@ -105,24 +105,6 @@ impl Icon {
         let all = CACHE.get_or_init(|| ICONS.iter().map(|i| decode(i.png)).collect());
         let i = ICONS.iter().position(|i| i.id == self.id)?;
         all[i].as_ref()
-    }
-
-    /// `size`×`size` RGBA bytes (for menu icons), tinted with `tint` if mono.
-    pub fn rgba(&self, size: usize, tint: u32) -> Option<Vec<u8>> {
-        let px = self.pixels()?;
-        let mut out = Vec::with_capacity(size * size * 4);
-        for y in 0..size {
-            for x in 0..size {
-                let [r, g, b, a] = sample(px, x, y, size);
-                let (r, g, b) = if self.mono {
-                    ((tint >> 16) as u8, (tint >> 8) as u8, tint as u8)
-                } else {
-                    (r, g, b)
-                };
-                out.extend_from_slice(&[r, g, b, a]);
-            }
-        }
-        Some(out)
     }
 }
 
@@ -238,8 +220,6 @@ mod tests {
             "mono uses only the tint"
         );
         assert_eq!(buf[0], 0x101010, "outside untouched");
-        let rgba = by_id("claude-code").unwrap().rgba(16, 0).unwrap();
-        assert_eq!(rgba.len(), 16 * 16 * 4);
     }
 
     #[test]

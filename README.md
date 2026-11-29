@@ -88,7 +88,7 @@ Bundled fonts are under the SIL Open Font License 1.1: JetBrains Mono (`assets/f
 
 The bar at the bottom shows the 5-hour and weekly plan limits of Claude Code and Codex (Settings > Agents picks which and how). `silk usage` prints them.
 
-- Claude Code reports them to its status line: run `silk integration install claude` once (your own status line command, if any, keeps working).
+- Claude Code reports them to its status line: click "connect Claude Code" in the bar, or run `silk integration install claude` once (your own status line command, if any, keeps working).
 - Codex: Silk asks `codex app-server` every 5 minutes, using Codex's own login.
 
 ## Icons

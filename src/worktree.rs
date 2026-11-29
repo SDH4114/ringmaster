@@ -104,6 +104,9 @@ pub fn slug(branch: &str) -> String {
 
 /// `~/...` expanded.
 pub fn expand(dir: &str) -> PathBuf {
+    if dir == "~" {
+        return dirs::home_dir().unwrap_or_default();
+    }
     match dir.strip_prefix("~/") {
         Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
         None => PathBuf::from(dir),
@@ -225,5 +228,14 @@ mod tests {
         let again = add(&repo, "feat/x", &root).unwrap();
         assert!(again.is_dir());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn expands_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand("~"), home);
+        assert_eq!(expand("~/x"), home.join("x"));
+        assert_eq!(expand("/tmp"), PathBuf::from("/tmp"));
+        assert_eq!(expand("~x"), PathBuf::from("~x"));
     }
 }

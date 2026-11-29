@@ -22,8 +22,6 @@ AGENTS.md (Status); this file is what is still open.
 - Mods in JavaScript: not taken on purpose (plugins are plain commands).
 
 ## Interface
-- The "+" menu is a native menu: no 1/2/3 shortcuts like herdr-app's
-  drawn menu. A drawn popup would allow them.
 - Two "+" in the tab row (new tab after the tabs, the menu at the right):
   decide whether the left one stays.
 - Agent templates (`~/.config/silk/templates`) in the "+" menu next to the
@@ -46,8 +44,8 @@ AGENTS.md (Status); this file is what is still open.
 - Usage bar for more agents: only Claude Code (status line) and Codex
   (`account/rateLimits/read`) report plan limits Silk can read today.
   Gemini CLI, OpenCode, Cursor... need a verified source first.
-- A Settings button that runs `silk integration install claude` (today
-  it is a CLI command).
+- The New Space window: more than one tab, recent folders, worktree
+  as the folder.
 
 ## Terminal features
 - Ghostty actions still `NotYet`: `set_window_theme`, `check_for_updates`,

@@ -106,6 +106,17 @@ impl<H: Clone> Painter<'_, '_, H> {
         render::fill(self.frame, clip, r, color);
     }
 
+    /// `color` over what is drawn, `alpha` 0..=255 (clipped to the frame).
+    pub fn fill_alpha(&mut self, r: Rect, color: u32, alpha: u8) {
+        let (w, h) = (self.frame.width, self.frame.height);
+        for y in r.y..(r.y + r.h).min(h) {
+            for x in r.x..(r.x + r.w).min(w) {
+                let i = y * w + x;
+                self.frame.buf[i] = render::blend(self.frame.buf[i], color, alpha);
+            }
+        }
+    }
+
     pub fn outline(&mut self, r: Rect, t: usize, color: u32) {
         let clip = self.whole();
         render::outline(self.frame, clip, r, t, color);
@@ -583,6 +594,7 @@ pub fn usage_bar<H: Clone>(
     resets: bool,
     now: i64,
     click: H,
+    item_hit: &dyn Fn(usize) -> Option<H>,
 ) {
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
@@ -607,7 +619,13 @@ pub fn usage_bar<H: Clone>(
         .find(|&(b, rs)| cells(b, rs) <= room)
         .unwrap_or((false, false));
     let mut x = r.x + cw;
-    for item in items {
+    for (n, item) in items.iter().enumerate() {
+        let start = x;
+        // Its own click area (e.g. "connect"), on top of the bar's.
+        if let Some(h) = item_hit(n) {
+            let w = item_cells(item, bars, resets, meter, now) * cw;
+            p.hit(Rect { x: start, w, ..r }, h);
+        }
         // Drawn whole or not at all.
         if x + item_cells(item, bars, resets, meter, now) * cw > right {
             break;
@@ -666,6 +684,486 @@ pub fn usage_bar<H: Clone>(
         }
         x += cw;
     }
+}
+
+/// A menu Silk draws (the "+" menu): hangs from `anchor` (its top right
+/// corner, kept inside `area`). Rows run `row_hit(i)`; anywhere else
+/// closes it (`outside`).
+#[allow(clippy::too_many_arguments)]
+pub fn popup<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    entries: &[crate::popup::Entry],
+    anchor: (usize, usize),
+    from_left: bool,
+    selected: Option<usize>,
+    row_hit: &dyn Fn(usize) -> H,
+    outside: H,
+    inside: H,
+) {
+    use crate::popup::Kind;
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let item_h = ch + ch / 2;
+    let head_h = ch + ch / 4;
+    let sep_h = ch / 2;
+    let height = |e: &crate::popup::Entry| match e.kind {
+        Kind::Item => item_h,
+        Kind::Heading => head_h,
+        Kind::Separator => sep_h,
+    };
+    let any_icon = entries.iter().any(|e| e.icon.is_some());
+    let cells = entries
+        .iter()
+        .map(|e| {
+            let keys = e.keys.chars().count();
+            usize::from(any_icon) * 3
+                + e.label.chars().count()
+                + if keys > 0 { keys + 4 } else { 0 }
+        })
+        .max()
+        .unwrap_or(0)
+        .max(22)
+        + 4;
+    let w = (cells * cw).min(area.w.saturating_sub(2 * cw));
+    let h = entries.iter().map(height).sum::<usize>() + ch / 2;
+    let left = if from_left {
+        anchor.0
+    } else {
+        anchor.0.saturating_sub(w)
+    };
+    let x = left.clamp(
+        area.x + cw / 2,
+        (area.x + area.w).saturating_sub(w + cw / 2).max(area.x),
+    );
+    let y = anchor
+        .1
+        .min((area.y + area.h).saturating_sub(h + cw / 2))
+        .max(area.y);
+    let r = Rect { x, y, w, h };
+    p.hit(area, outside);
+    let bg = mix(c.chrome, c.fg, 0.05);
+    // A soft shadow under the box.
+    p.fill(
+        Rect {
+            x: r.x + px * 2,
+            y: r.y + px * 3,
+            ..r
+        },
+        mix(c.bg, 0x000000, 0.35),
+    );
+    p.fill(r, bg);
+    p.outline(r, px, mix(bg, c.fg, 0.18));
+    p.hit(r, inside);
+    let mut ry = r.y + ch / 4;
+    for (i, e) in entries.iter().enumerate() {
+        let eh = height(e);
+        let row = Rect {
+            x: r.x + px * 3,
+            y: ry,
+            w: r.w.saturating_sub(px * 6),
+            h: eh,
+        };
+        match e.kind {
+            Kind::Separator => {
+                p.fill(
+                    Rect {
+                        x: row.x + cw / 2,
+                        y: ry + eh / 2,
+                        w: row.w.saturating_sub(cw),
+                        h: px,
+                    },
+                    mix(bg, c.fg, 0.14),
+                );
+            }
+            Kind::Heading => {
+                let ty = ry + eh.saturating_sub(ch);
+                p.text(row.x + cw, ty, &e.label, c.dim, false, cells);
+            }
+            Kind::Item => {
+                let pickable = e.enabled && e.action.is_some();
+                if pickable && (selected == Some(i) || p.hovered(row)) {
+                    p.fill(row, c.selected);
+                    if selected == Some(i) {
+                        p.fill(Rect { w: px * 3, ..row }, c.accent);
+                    }
+                }
+                let ty = ry + eh.saturating_sub(ch) / 2;
+                let color = if pickable { c.fg } else { c.dim };
+                let mut tx = row.x + cw;
+                if let Some(icon) = e.icon {
+                    let s = p.icon_px();
+                    // Not installed: the logo is drawn fainter (dim tint
+                    // for marks; colored ones still show, a bit lighter).
+                    p.icon(tx, ry + eh.saturating_sub(s) / 2, s, icon, color);
+                    if !pickable {
+                        p.fill_alpha(
+                            Rect {
+                                x: tx,
+                                y: ry + eh.saturating_sub(s) / 2,
+                                w: s,
+                                h: s,
+                            },
+                            bg,
+                            150,
+                        );
+                    }
+                }
+                if any_icon {
+                    tx += 3 * cw;
+                }
+                let keys = e.keys.chars().count();
+                p.text(
+                    tx,
+                    ty,
+                    &e.label,
+                    color,
+                    false,
+                    cells.saturating_sub(keys + 6),
+                );
+                if keys > 0 {
+                    p.text_right(row.x + row.w - cw, ty, &e.keys, c.dim, keys);
+                }
+                if pickable {
+                    p.hit(row, row_hit(i));
+                }
+            }
+        }
+        ry += eh;
+    }
+}
+
+/// What a click in the New Space window does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FormHit {
+    Focus(crate::spaceform::Field),
+    Step(crate::spaceform::Field, i32),
+    /// The folder's "Choose…" button.
+    Choose,
+}
+
+/// The New Space window, centered in `area`. Buttons (Empty Space,
+/// Cancel, Create) come back as `FormHit::Focus` of their field; the
+/// window runs a button when it gets a click on it.
+pub fn space_form<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    f: &crate::spaceform::SpaceForm,
+    hit: &dyn Fn(FormHit) -> H,
+    outside: H,
+    inside: H,
+) {
+    use crate::spaceform::{Field, LAYOUTS};
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let row_h = ch * 2;
+    let rows: Vec<Field> = [
+        Field::Name,
+        Field::Folder,
+        Field::Agent,
+        Field::Layout,
+        Field::Every,
+        Field::Save,
+    ]
+    .into_iter()
+    .filter(|r| f.shows(*r))
+    .collect();
+    let cells = 64.min(area.w / cw.max(1)).max(30);
+    let w = cells * cw;
+    let h = ch * 3 + rows.len() * row_h + ch * 2 + ch * 3 + ch;
+    let r = Rect {
+        x: area.x + area.w.saturating_sub(w) / 2,
+        y: area.y + area.h.saturating_sub(h) / 3,
+        w,
+        h,
+    };
+    p.hit(area, outside);
+    p.fill_alpha(area, 0x000000, 90);
+    let bg = mix(c.chrome, c.fg, 0.04);
+    p.fill(r, bg);
+    p.outline(r, px, mix(bg, c.fg, 0.18));
+    p.hit(r, inside);
+    p.text(r.x + 2 * cw, r.y + ch, "New Space", c.fg, true, cells);
+    let label_w = 16 * cw;
+    let cx = r.x + 2 * cw + label_w;
+    let cwide = r.w.saturating_sub(label_w + 4 * cw);
+    let mut y = r.y + ch * 3;
+    // A text field: its box, text and (focused) a cursor.
+    let text_field = |p: &mut Painter<H>,
+                      x: usize,
+                      y: usize,
+                      w: usize,
+                      field: &crate::palette::Palette,
+                      focused: bool,
+                      hint: &str| {
+        let bx = Rect {
+            x,
+            y: y + ch / 4,
+            w,
+            h: ch + ch / 2,
+        };
+        p.fill(bx, mix(c.bg, c.fg, 0.03));
+        let edge = if focused {
+            c.accent
+        } else {
+            mix(bg, c.fg, 0.2)
+        };
+        p.outline(bx, px, edge);
+        let ty = bx.y + (bx.h - ch) / 2;
+        let room = w / cw - 2;
+        let text = &field.query;
+        let n = text.chars().count();
+        // Long text shows its end.
+        let skip = n.saturating_sub(room);
+        let shown: String = text.chars().skip(skip).collect();
+        if shown.is_empty() && !focused {
+            p.text(bx.x + cw, ty, hint, c.dim, false, room);
+        } else {
+            p.text(bx.x + cw, ty, &shown, c.fg, false, room);
+            if shown.is_empty() {
+                p.text(bx.x + cw, ty, hint, mix(bg, c.dim, 0.6), false, room);
+            }
+        }
+        if focused {
+            let at = text[..field.cursor.min(text.len())]
+                .chars()
+                .count()
+                .saturating_sub(skip);
+            p.fill(
+                Rect {
+                    x: bx.x + cw + at * cw,
+                    y: ty,
+                    w: px * 2,
+                    h: ch,
+                },
+                c.accent,
+            );
+        }
+        bx
+    };
+    // ‹ value › with clickable arrows.
+    let choice = |p: &mut Painter<H>,
+                  y: usize,
+                  field: Field,
+                  value: &str,
+                  icon: Option<&'static crate::icons::Icon>,
+                  focused: bool| {
+        let ty = y + (row_h - ch) / 2;
+        let left = Rect {
+            x: cx,
+            y,
+            w: 2 * cw,
+            h: row_h,
+        };
+        let color = if focused { c.fg } else { c.dim };
+        p.text(cx, ty, "‹", color, true, 1);
+        p.hit(left, hit(FormHit::Step(field, -1)));
+        let mut x = cx + 2 * cw;
+        if let Some(icon) = icon {
+            let s = p.icon_px();
+            p.icon(x, y + (row_h - s) / 2, s, icon, c.fg);
+            x += s + cw / 2 + cw / 4;
+        }
+        let n = value.chars().count();
+        p.text(x, ty, value, c.fg, focused, n);
+        x += n * cw + cw;
+        p.text(x, ty, "›", color, true, 1);
+        p.hit(
+            Rect {
+                x,
+                y,
+                w: 2 * cw,
+                h: row_h,
+            },
+            hit(FormHit::Step(field, 1)),
+        );
+        x + 2 * cw
+    };
+    for row in &rows {
+        let focused = f.focus == *row;
+        let ty = y + (row_h - ch) / 2;
+        let line = Rect {
+            x: r.x + px * 3,
+            y,
+            w: r.w.saturating_sub(px * 6),
+            h: row_h,
+        };
+        if focused {
+            p.fill(line, mix(bg, c.fg, 0.04));
+            p.fill(Rect { w: px * 3, ..line }, c.accent);
+        }
+        p.hit(line, hit(FormHit::Focus(*row)));
+        let label = match row {
+            Field::Name => "Name",
+            Field::Folder => "Folder",
+            Field::Agent => "Agent",
+            Field::Layout => "Panes",
+            Field::Every => "Agent runs in",
+            Field::Save => "Save as preset",
+            _ => "",
+        };
+        p.text(
+            r.x + 2 * cw,
+            ty,
+            label,
+            if focused { c.fg } else { c.dim },
+            false,
+            15,
+        );
+        match row {
+            Field::Name => {
+                let hint = format!("{} (folder name)", f.name());
+                text_field(p, cx, y, cwide, &f.name, focused, &hint);
+            }
+            Field::Folder => {
+                let bw = 10 * cw;
+                text_field(
+                    p,
+                    cx,
+                    y,
+                    cwide.saturating_sub(bw + cw),
+                    &f.folder,
+                    focused,
+                    "~/path",
+                );
+                let b = p.button(
+                    cx + cwide - bw,
+                    y + ch / 4,
+                    ch + ch / 2,
+                    "Choose…",
+                    c.fg,
+                    hit(FormHit::Choose),
+                );
+                p.outline(b, px, mix(bg, c.fg, 0.2));
+            }
+            Field::Agent => {
+                let (name, cmd) = &f.agents[f.agent];
+                choice(p, y, *row, name, crate::icons::find(cmd), focused);
+            }
+            Field::Layout => {
+                let (name, n, split) = LAYOUTS[f.layout];
+                let end = choice(p, y, *row, name, None, focused);
+                // A small picture of the panes.
+                let (pw, ph) = (5 * cw, ch);
+                let pr = Rect {
+                    x: end + cw,
+                    y: y + (row_h - ph) / 2,
+                    w: pw,
+                    h: ph,
+                };
+                p.outline(pr, px, c.dim);
+                for i in 1..n {
+                    let line = if split == "down" {
+                        Rect {
+                            y: pr.y + pr.h * i / n,
+                            h: px,
+                            ..pr
+                        }
+                    } else {
+                        Rect {
+                            x: pr.x + pr.w * i / n,
+                            w: px,
+                            ..pr
+                        }
+                    };
+                    p.fill(line, c.dim);
+                }
+            }
+            Field::Every => {
+                let v = if f.every {
+                    "every pane"
+                } else {
+                    "the first pane"
+                };
+                choice(p, y, *row, v, None, focused);
+            }
+            Field::Save => {
+                let sw = Rect {
+                    x: cx,
+                    y: y + ch / 4,
+                    w: 5 * cw,
+                    h: ch + ch / 2,
+                };
+                p.fill(sw, if f.save { c.done } else { mix(bg, c.fg, 0.12) });
+                let knob = Rect {
+                    x: if f.save { sw.x + sw.w - sw.h } else { sw.x },
+                    w: sw.h,
+                    ..sw
+                };
+                p.fill(
+                    knob,
+                    if f.save {
+                        mix(c.fg, bg, 0.1)
+                    } else {
+                        mix(bg, c.fg, 0.4)
+                    },
+                );
+                p.hit(sw, hit(FormHit::Step(Field::Save, 1)));
+                let note = if f.save {
+                    "also in the + menu and open_space:<name>"
+                } else {
+                    ""
+                };
+                p.text(sw.x + sw.w + cw, ty, note, c.dim, false, cwide / cw);
+            }
+            _ => {}
+        }
+        y += row_h;
+    }
+    // What's wrong, if Create can't work.
+    if let Some(problem) = f.problem() {
+        p.text(cx, y + ch / 2, &problem, c.alert, false, cwide / cw);
+    }
+    y += ch * 2;
+    // Buttons: Empty Space at the left; Cancel and Create at the right.
+    let bh = ch + ch;
+    let button = |p: &mut Painter<H>, x: usize, label: &str, field: Field, primary: bool| {
+        let n = label.chars().count() + 4;
+        let b = Rect {
+            x,
+            y,
+            w: n * cw,
+            h: bh,
+        };
+        let fill = if primary {
+            c.accent
+        } else {
+            mix(bg, c.fg, 0.08)
+        };
+        let fill = if p.hovered(b) {
+            mix(fill, c.fg, 0.12)
+        } else {
+            fill
+        };
+        p.fill(b, fill);
+        if f.focus == field {
+            p.outline(b, px * 2, c.fg);
+        }
+        let tc = if primary { c.bg } else { c.fg };
+        p.text(b.x + 2 * cw, y + (bh - ch) / 2, label, tc, primary, n);
+        p.hit(b, hit(FormHit::Focus(field)));
+        b
+    };
+    button(p, r.x + 2 * cw, "Empty Space", Field::Empty, false);
+    let create_w = ("Create".len() + 4) * cw;
+    let cancel_w = ("Cancel".len() + 4) * cw;
+    let right = r.x + r.w - 2 * cw;
+    button(p, right - create_w, "Create", Field::Create, true);
+    button(
+        p,
+        right - create_w - cw - cancel_w,
+        "Cancel",
+        Field::Cancel,
+        false,
+    );
+    p.text(
+        r.x + 2 * cw,
+        y + bh + ch / 2,
+        "Tab next  ←→ change  Enter create  Esc cancel",
+        c.dim,
+        false,
+        cells - 4,
+    );
 }
 
 /// Width of each tab in cells, so `n` tabs plus the "+" fit in `cells`.
@@ -1617,6 +2115,11 @@ pub mod tests {
                 true,
                 0,
                 T::None,
+                &|i| (i == 1).then_some(T::Foot("connect")),
+            );
+            assert!(
+                p.hits.iter().any(|h| h.1 == T::Foot("connect")),
+                "the item's own click area"
             );
             // Codex's logo is blue: it is drawn.
             let blue = buf
@@ -1629,6 +2132,121 @@ pub mod tests {
                 snapshot("usage_bar", &buf, w, h);
             }
         }
+    }
+
+    fn painter_test(
+        cells_w: usize,
+        cells_h: usize,
+        f: impl FnOnce(&mut Painter<T>, Rect),
+    ) -> (Vec<u32>, usize, usize) {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * cells_w, r.cell_h * cells_h);
+        let mut buf = vec![0u32; w * h];
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme()),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+        };
+        f(&mut p, Rect { x: 0, y: 0, w, h });
+        (buf, w, h)
+    }
+
+    #[test]
+    fn popup_rows_logos_and_hits() {
+        use crate::engine::action::Action;
+        use crate::popup::{Entry, Popup};
+        let mut pi = Entry::item("Pi — not installed", Action::StartAgent("pi".into()));
+        pi.enabled = false;
+        pi.icon = crate::icons::find("pi");
+        let pop = Popup::new(
+            vec![
+                Entry::item("Terminal", Action::NewTab),
+                Entry::separator(),
+                Entry::heading("Start an agent"),
+                Entry {
+                    icon: crate::icons::find("codex"),
+                    ..Entry::item("Codex", Action::StartAgent("codex".into()))
+                },
+                pi,
+            ],
+            (0, 0),
+        );
+        let mut hits = Vec::new();
+        let (buf, w, h) = painter_test(60, 20, |p, area| {
+            let anchor = (area.w - 10, 20);
+            popup(
+                p,
+                area,
+                &pop.entries,
+                anchor,
+                false,
+                Some(3),
+                &|i| T::Tab(i, false),
+                T::None,
+                T::Foot("in"),
+            );
+            hits = std::mem::take(&mut p.hits);
+        });
+        assert_eq!(hits[0].1, T::None, "outside first (closes)");
+        let rows: Vec<&T> = hits.iter().map(|h| &h.1).collect();
+        assert!(rows.contains(&&T::Tab(0, false)), "Terminal");
+        assert!(rows.contains(&&T::Tab(3, false)), "Codex");
+        assert!(
+            !rows.contains(&&T::Tab(4, false)),
+            "not installed: no click"
+        );
+        assert!(!rows.contains(&&T::Tab(2, false)), "heading: no click");
+        let blue = buf
+            .iter()
+            .any(|px| (px & 0xff) > 0xc0 && (px >> 16) & 0xff < 0x90);
+        assert!(blue, "codex logo drawn");
+        snapshot("popup", &buf, w, h);
+    }
+
+    #[test]
+    fn space_form_draws_fields_and_buttons() {
+        use crate::spaceform::{Field, SpaceForm};
+        let mut f = SpaceForm::new("/tmp", vec![("Claude Code".into(), "claude".into())]);
+        f.step(Field::Agent, 1);
+        f.step(Field::Layout, 1);
+        let mut hits = Vec::new();
+        let (buf, w, h) = painter_test(90, 36, |p, area| {
+            space_form(
+                p,
+                area,
+                &f,
+                &|h| T::Row(format!("{h:?}")),
+                T::None,
+                T::Foot("in"),
+            );
+            hits = std::mem::take(&mut p.hits);
+        });
+        let names: Vec<String> = hits
+            .iter()
+            .filter_map(|h| match &h.1 {
+                T::Row(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        for want in [
+            "Focus(Create)",
+            "Focus(Cancel)",
+            "Focus(Empty)",
+            "Choose",
+            "Step(Agent, 1)",
+            "Focus(Every)",
+        ] {
+            assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
+        }
+        snapshot("space_form", &buf, w, h);
     }
 
     #[test]
