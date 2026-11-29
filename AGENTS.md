@@ -8,7 +8,7 @@ Haos leads decisions. Claude implements at Haos's request.
 Branding: web/thread motif, red on dark (icon = red silk web + dew drop). **Never use spider names, images or spider logos.**
 
 ## Status
-v1.0.0 (2026-11-28), active. Working: multiple windows in one process + native macOS tabs, command palette, undo/redo close, quick terminal, key sequences, key tables, `global:` hotkeys, kitty keyboard protocol, real italic faces, ligatures, color emoji, kitty graphics (images), background opacity/blur, confirm close of running programs, window/tab/split restore after relaunch, terminal inspector, cursor blink, native menu bar + right-click menu, splits, reflow, Ghostty keybinds and most Ghostty actions, mouse reporting, scrollback search, shell integration (OSC 133 prompt marks, OSC 7 cwd, title), Cmd+click links, OSC 52/9/777, fonts by name, themes, shell by name, prompt (zsh/bash), app bundle with icon. Out of scope for now: browser (`browser.md`), MCP. Ghostty actions still `NotYet`: set_window_theme, check_for_updates and a few GTK/platform ones (`ideas.md`).
+v1.0.0 (2026-11-28), active. Working: multiple windows in one process + native macOS tabs, command palette, undo/redo close, quick terminal, key sequences, key tables, `global:` hotkeys, kitty keyboard protocol, real italic faces, ligatures, color emoji, kitty graphics (images), background opacity/blur, confirm close of running programs, window/tab/split restore after relaunch, terminal inspector, cursor blink, native menu bar + right-click menu, splits, reflow, Ghostty keybinds and most Ghostty actions, mouse reporting, scrollback search, shell integration (OSC 133 prompt marks, OSC 7 cwd, title), Cmd+click links, OSC 52/9/777, fonts by name, themes, shell by name, prompt (zsh/bash), app bundle with icon. Branch `feat/herdr` (plan: `herdr.md`) makes Silk a Herdr-like app: a core daemon that keeps terminals alive (`silk core`), a CLI (`silk run/ls/read/send/wait/attach...`), agent status (OSC 7501) with badges and notifications, a sidebar (spaces, agents, background terminals), agent templates, plugins (`silk-plugin.toml`), cell size/scroll settings. Next there: SSH machines (phase 7). Out of scope for now: browser (`browser.md`), MCP. Ghostty actions still `NotYet`: set_window_theme, check_for_updates and a few GTK/platform ones (`ideas.md`).
 
 ## Stack
 Rust edition 2024 (rustc 1.97 via Homebrew), Cargo. Crates: `winit` 0.30 (`ApplicationHandler`), `fontdue` 0.9 (rasterizing), `ttf-parser` 0.25 (font names; already a fontdue dependency), `rustybuzz` 0.20 (shaping, for ligatures), `png` 0.18 (kitty images), `libc` (PTY, proc_pidinfo), `serde` + `toml`, `dirs`, `unicode-width`, `muda` 0.21 (native macOS menus, default features off), `objc2` 0.6 + `objc2-app-kit`/`objc2-foundation`/`objc2-core-graphics`/`objc2-quartz-core`/`objc2-core-text` 0.3 (native tabs, NSWindow calls winit lacks, our CALayer presenter, color emoji).
@@ -22,9 +22,19 @@ src/present.rs       Presenter: pixel buffer -> CGImage -> CALayer, premultiplie
 src/session.rs       window_save_state: save windows/tabs/splits/cwds on Quit, restore on launch (session.toml)
 src/menu.rs          menu bar (Silk/File/Edit/View/Window/Help) + right-click menu; Command enum
 src/config.rs        USER LAYER: Config (all options), Theme + built-in themes, UserLayer::load
+src/backend.rs       pane backend: Local(Pty) or Core(CoreTerm: a terminal in the core)
+src/sidebar.rs       sidebar rows from spaces/agents/background terminals (pure, tested)
+src/daemon/          the core (feat/herdr)
+  mod.rs             socket path, autostart (`silk core serve`, setsid), Client (calls + events)
+  proto.rs           JSON protocol: Req/Op, Run, Info, ErrorBody
+  server.rs          the core: terminals (Term+Parser+Pty each), attach/snapshot, send, wait, status, kill, plugin hooks
+  cli.rs             `silk run|ls|get|read|send|keys|wait|attach|kill|rm|label|rename|events|templates|plugin|core`
+  templates.rs       agent templates ~/.config/silk/templates/<name>.md
+  plugins.rs         plugins ~/.config/silk/plugins/<x>/silk-plugin.toml: discover, env, spawn, hooks
 src/engine/          CORE, fixed
   pty.rs             openpty/fork/execve from a SpawnSpec, reader thread, resize, cwd(), running_program(), SILK_TRACE
   shell.rs           SpawnSpec: shell by name, env, login, prompt integration (zsh ZDOTDIR, bash --rcfile)
+  status.rs          OSC 7501 agent status reports (parse, states)
   parser.rs          own VT state machine -> Perform trait (incl. APC for kitty graphics)
   graphics.rs        kitty graphics protocol: images (PNG/RGB/RGBA), placements anchored to absolute lines
   grid.rs            Term: screens, scrollback, cursor, SGR, modes (mouse/focus), OSC (7/52/9/777/133/10-12), prompt marks, selection, reflow
@@ -48,14 +58,18 @@ scripts/bundle.sh    builds target/release/Silk.app
 - `Layout` decides pane rects from the window size; `Win::relayout` fits each pane's grid and its shell (TIOCSWINSZ).
 - Key press → binding (layout key, then physical key) → `App::perform(Action)`; unbound → `input::encode` → focused pane's PTY.
 - Menus: muda sends MenuEvent → `UserEvent::Menu(id)` → `menu::Command` (an Action or a UI command: theme, read-only, rename, secure input). Menu shortcuts are built from the current keybinds (`Keybinds::triggers_for`), so rebinding a key changes the menu; the bar is rebuilt on reload.
+- Core (feat/herdr): newline JSON over a Unix socket (`$SILK_SOCKET`, else `~/Library/Caches/silk/core.sock`; log `core.log` beside it). With `core = true` every pane's shell runs in the core; the window attaches (snapshot = `Term::snapshot()` VT bytes, then `data` events) and the core answers terminal queries. The GUI resizes its copy of a core Term only on the core's ordered `resize` event. Quit keeps core terminals (`Backend::keep`); closing a pane removes its terminal. Session stores terminal ids and reattaches.
+- Agents: OSC 7501 → `Request::Status` → core `status` event + pane badge; OSC 133;A clears a status. A child's parent = caller's `SILK_TERMINAL_ID`; an agent parent gets `<silk from="t5 name">…</silk>` lines when a child exits, blocks or errors.
+- Plugins: actions/panes run from the window (palette, `plugin:`/`plugin_pane:` actions), startup/event hooks from the core's plugin thread. The `silk` CLI is the plugin API.
 - The user layer only configures the core or calls Actions. Defaults are compiled in; user files override; `super+shift+,` reloads.
 
 ## Commands (verified)
 - Run: `cargo run --release`
-- Test: `cargo test` (111 tests, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
+- Test: `cargo test` (128 tests, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh`; icon: `swift scripts/make_icon.swift assets/icon.png 1024`
 - Debug bytes: `SILK_TRACE=/tmp/silk.trace cargo run` (`<<` from the shell, `>>` to it)
+- Core in tests: `SILK_SOCKET=/tmp/x/core.sock` (keep the path short: Unix socket paths max ~104 bytes); `silk core stop` waits until it's gone.
 - Test config without touching ~/.config/silk: `SILK_CONFIG_DIR=/tmp/cfg cargo run`; saved session: `SILK_STATE_DIR=/tmp/state` (default `~/Library/Application Support/silk/session.toml`)
 - Run something instead of the shell: `SHELL=/path/script cargo run` (with `shell = ""`)
 
