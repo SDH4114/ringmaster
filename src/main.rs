@@ -14,6 +14,7 @@ mod session;
 mod settings;
 mod sidebar;
 mod sound;
+mod tabstatus;
 mod workspace;
 
 /// The window events and actions currently apply to.
@@ -84,6 +85,8 @@ enum UserEvent {
     ConfirmClose(WindowId, Action),
     /// "Rename Space…" finished for the space of this window.
     SetSpaceName(WindowId, Option<String>),
+    /// New output of the tab row's status command (from runner `0`).
+    StatusText(u64, String),
     /// A lifecycle event from the core (status, title, created...).
     Core(serde_json::Value),
     /// The connection to the core closed.
@@ -884,6 +887,11 @@ struct App {
     /// When the spinners were last asked to move.
     spin_drawn: Option<Instant>,
     dock_badge: usize,
+    /// Last line of `tab_bar_command`, and which runner sends it.
+    status_command: String,
+    status_gen: Arc<std::sync::atomic::AtomicU64>,
+    host: String,
+    clock_at: Option<Instant>,
     /// Monospace fonts and system sounds, for the settings screen.
     pick_lists: std::cell::OnceCell<(Vec<String>, Vec<String>)>,
     /// The quick terminal's window, once created.
@@ -958,6 +966,10 @@ impl App {
             spin_drawn: None,
             dock_badge: 0,
             pick_lists: std::cell::OnceCell::new(),
+            status_command: String::new(),
+            status_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            host: tabstatus::hostname(),
+            clock_at: None,
             quick: None,
             global_actions: Vec::new(),
             opaque_override: false,
@@ -2327,6 +2339,9 @@ impl App {
         };
         let mouse = (self.mouse.x, self.mouse.y);
         let tick = self.tick();
+        let status_items = tabstatus::parse(&self.user.config.tab_bar_status);
+        let status_command = self.status_command.clone();
+        let status_host = self.host.clone();
         // The settings screen's rows: (title, help, value, kind).
         type SetRows = Vec<(&'static str, &'static str, String, settings::Kind)>;
         let settings_view: Option<(Vec<&'static str>, SetRows)> = self
@@ -2382,15 +2397,23 @@ impl App {
         } else {
             Vec::new()
         };
-        let mut bar_right = Vec::new();
-        if bar_rect.is_some() {
-            if w.zoomed {
-                bar_right.push("ZOOM".to_string());
-            }
-            if w.book.spaces.len() > 1 {
-                bar_right.push(w.space_label(w.book.current_space()));
-            }
-        }
+        let bar_right = if bar_rect.is_some() {
+            let space = if w.book.spaces.len() > 1 {
+                w.space_label(w.book.current_space())
+            } else {
+                String::new()
+            };
+            let ctx = tabstatus::Ctx {
+                zoomed: w.zoomed,
+                space: &space,
+                command: &status_command,
+                host: &status_host,
+                now: unix_now(),
+            };
+            tabstatus::texts(&status_items, &ctx)
+        } else {
+            Vec::new()
+        };
         // Pane headers: (pane, rect, title, folder, agent mark/tone/words).
         let head_h = w.header_px();
         let pane_area = w.area();
@@ -4580,8 +4603,32 @@ impl App {
         let _ = self.proxy.send_event(event);
     }
 
+    /// (Re)starts the tab row's status command for the current config.
+    fn start_status_command(&mut self) {
+        use std::sync::atomic::Ordering;
+        let generation = self.status_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.status_command.clear();
+        let cfg = &self.user.config;
+        if cfg.tab_bar_command.trim().is_empty() || !cfg.tab_bar_status.contains("command") {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let current = self.status_gen.clone();
+        tabstatus::spawn_runner(
+            cfg.tab_bar_command.clone(),
+            cfg.tab_bar_command_interval,
+            move |text| {
+                current.load(Ordering::SeqCst) == generation
+                    && proxy
+                        .send_event(UserEvent::StatusText(generation, text))
+                        .is_ok()
+            },
+        );
+    }
+
     fn reload_config(&mut self) {
         self.user = UserLayer::load();
+        self.start_status_command();
         self.palette_entries = palette::with_plugins();
         self.theme_name = self.user.config.theme.clone();
         self.install_menu_bar();
@@ -5350,6 +5397,12 @@ fn open_path(path: &std::path::Path, as_text: bool) {
 }
 
 /// Writes `text` to a cache file and opens it in the default text editor.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 fn show_text_file(name: &str, text: &str) {
     let dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -5441,6 +5494,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.theme_name = self.user.config.theme.clone();
                 self.install_menu_bar();
                 self.register_globals();
+                self.start_status_command();
             }
             Err(e) => {
                 eprintln!("silk: {e}");
@@ -5467,6 +5521,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Core(ev) => self.on_core_event(&ev),
+            UserEvent::StatusText(generation, text) => {
+                let current = self.status_gen.load(std::sync::atomic::Ordering::SeqCst);
+                if generation == current && text != self.status_command {
+                    self.status_command = text;
+                    self.redraw_all();
+                }
+            }
             UserEvent::SetSpaceName(id, name) => {
                 // The space shown when the user was asked.
                 if let Some(w) = self.wins.get_mut(&id) {
@@ -5656,6 +5717,16 @@ impl ApplicationHandler<UserEvent> for App {
             self.redraw_all();
         }
         let toast_wake = self.toasts.iter().map(|t| t.until).min();
+        // A clock in the tab row moves on each minute.
+        let clock_wake = self.user.config.tab_bar_status.contains("time").then(|| {
+            let into = unix_now().rem_euclid(60) as u64;
+            let at = now + Duration::from_secs(60 - into);
+            if self.clock_at.is_some_and(|t| now >= t) {
+                self.redraw_all();
+            }
+            self.clock_at = Some(at);
+            at
+        });
         // The Dock icon counts agents that need you.
         let need = self
             .open_windows()
@@ -5697,6 +5768,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.core_refresh_at.filter(|_| sidebar_shown),
             toast_wake,
             spin_at,
+            clock_wake,
         ]
         .into_iter()
         .flatten()

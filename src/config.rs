@@ -117,6 +117,12 @@ tab_bar = "always"
 # Header above each pane (title, agent state, split/zoom/close buttons):
 # "auto" (when the tab is split), "always" or "never".
 pane_header = "auto"
+# Right end of the tab row: zoom, space, time (or time:<strftime format>),
+# host, command, or any word. `command` shows the last line of
+# tab_bar_command, re-run every tab_bar_command_interval seconds.
+tab_bar_status = "zoom space time"
+tab_bar_command = ""
+tab_bar_command_interval = 5.0
 # When an agent finishes or needs you while you look elsewhere: a toast in
 # the window (Silk in front) or a system notification (Silk behind), and
 # a sound: a macOS sound name (Glass, Ping, Tink...), a file path, or "".
@@ -222,6 +228,9 @@ pub struct Config {
     pub sidebar_width: u16,
     pub tab_bar: String,
     pub pane_header: String,
+    pub tab_bar_status: String,
+    pub tab_bar_command: String,
+    pub tab_bar_command_interval: f64,
     pub agent_toasts: bool,
     pub sound_done: String,
     pub sound_blocked: String,
@@ -275,6 +284,9 @@ impl Default for Config {
             sidebar_width: 30,
             tab_bar: "always".into(),
             pane_header: "auto".into(),
+            tab_bar_status: "zoom space time".into(),
+            tab_bar_command: String::new(),
+            tab_bar_command_interval: 5.0,
             agent_toasts: true,
             sound_done: "Glass".into(),
             sound_blocked: "Ping".into(),
