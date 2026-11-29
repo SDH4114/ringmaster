@@ -16,6 +16,10 @@ pub enum Click<W, P> {
     /// A folder (a worktree checkout) as a space: shown if a space is
     /// already there, else opened.
     Folder(String),
+    /// A space on this SSH machine: shown if there is one, else opened.
+    Machine(String),
+    /// Add an SSH machine.
+    AddMachine,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +112,13 @@ pub struct AgentInfo<W, P> {
     pub at: Click<W, P>,
 }
 
+/// A configured SSH machine.
+pub struct MachineInfo {
+    pub target: String,
+    /// A space of this window is on it.
+    pub open: bool,
+}
+
 pub struct BackgroundInfo {
     pub id: String,
     pub label: String,
@@ -139,6 +150,7 @@ pub fn build<W: Clone, P: Clone>(
     spaces: &[SpaceInfo<W>],
     agents: &[AgentInfo<W, P>],
     background: &[BackgroundInfo],
+    machines: &[MachineInfo],
 ) -> Vec<Row<W, P>> {
     let mut rows = Vec::new();
 
@@ -203,6 +215,20 @@ pub fn build<W: Clone, P: Clone>(
             row.click = Some(a.at.clone());
             rows.push(row);
         }
+    }
+
+    let mut head = Row::new(Kind::Heading, "MACHINES");
+    head.button = Some(("+".into(), Click::AddMachine));
+    rows.push(head);
+    for m in machines {
+        let mut row = Row::new(Kind::Space, crate::machines::label(&m.target));
+        row.mark = "⇄".to_string();
+        row.tone = if m.open { Tone::Normal } else { Tone::Dim };
+        if m.target.contains('@') {
+            row.detail = m.target.split('@').next().unwrap_or("").to_string();
+        }
+        row.click = Some(Click::Machine(m.target.clone()));
+        rows.push(row);
     }
 
     if !background.is_empty() {
@@ -328,7 +354,11 @@ mod tests {
             label: "web".into(),
             place: "~".into(),
         }];
-        let rows = build(&spaces, &agents, &bg);
+        let machines = vec![MachineInfo {
+            target: "me@vps".into(),
+            open: false,
+        }];
+        let rows = build(&spaces, &agents, &bg, &machines);
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts[0], "SPACES");
         assert_eq!(rows[0].button, Some(("+".into(), Click::NewSpace)));
@@ -345,6 +375,11 @@ mod tests {
         assert_eq!(rows[at + 1].state, "needs you");
         assert_eq!(rows[at + 2].state, "working 40%");
         assert_eq!(rows[at + 2].detail, "api");
+        let m = texts.iter().position(|t| *t == "MACHINES").unwrap();
+        assert_eq!(rows[m].button, Some(("+".into(), Click::AddMachine)));
+        assert_eq!(rows[m + 1].text, "vps");
+        assert_eq!(rows[m + 1].detail, "me");
+        assert_eq!(rows[m + 1].click, Some(Click::Machine("me@vps".into())));
         assert_eq!(rows.last().unwrap().kind, Kind::Background);
         assert_eq!(
             rows.last().unwrap().click,

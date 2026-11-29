@@ -620,6 +620,22 @@ pub fn space_menu(
     (menu, b.commands)
 }
 
+/// Right-click menu of an SSH machine in the sidebar.
+pub fn machine_menu(keybinds: &Keybinds, target: &str) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 4000,
+    };
+    let add = b.action("Add SSH Machine…", Action::AddMachine);
+    let remove = b.action(
+        &format!("Remove {target}"),
+        Action::RemoveMachine(target.to_string()),
+    );
+    let menu = Menu::with_items(&[&add, &sep(), &remove]).expect("menu items are valid");
+    (menu, b.commands)
+}
+
 /// Right-click menu of a tab in the tab row.
 pub fn tab_menu(keybinds: &Keybinds, tabs: usize) -> (Menu, HashMap<MenuId, Command>) {
     let mut b = Builder {

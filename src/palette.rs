@@ -19,6 +19,9 @@ pub struct Palette {
     pub places: Option<Vec<Place>>,
     /// Set for the keyboard shortcuts list: (keys, action text, action).
     pub keys: Option<Vec<(String, String, Action)>>,
+    /// Go To list where Enter with no match takes the typed text as an
+    /// SSH machine.
+    pub typed_machine: bool,
 }
 
 /// Editing of the palette's text field (macOS and readline keys).
@@ -83,6 +86,7 @@ impl Palette {
             ask: None,
             places: None,
             keys: None,
+            typed_machine: false,
         }
     }
 
@@ -262,6 +266,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Close Space", CloseSpace),
         ("Show Changes", TogglePanel("changes".into())),
         ("Show Files", TogglePanel("files".into())),
+        ("Add SSH Machine…", AddMachine),
         ("Next Space", GotoSpace(TabTarget::Offset(1))),
         ("Previous Space", GotoSpace(TabTarget::Offset(-1))),
         ("Move Space Up", MoveSpace(-1)),

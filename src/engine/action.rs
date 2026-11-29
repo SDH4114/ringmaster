@@ -175,6 +175,10 @@ pub enum Action {
     CloseSpace,
     /// Show or hide a right-hand panel: `toggle_panel:changes|files`.
     TogglePanel(String),
+    /// Pick or type an SSH machine to add (and open a space on it).
+    AddMachine,
+    /// Forget an SSH machine (`remove_machine:<target>`).
+    RemoveMachine(String),
     /// Show another space of this window (`goto_space:3`, next, previous).
     GotoSpace(TabTarget),
     /// Move the current space up or down in the sidebar.
@@ -413,6 +417,14 @@ impl Action {
             "open_worktree" => Action::OpenWorktree,
             "delete_worktree" => Action::DeleteWorktree,
             "close_space" => Action::CloseSpace,
+            "add_machine" => Action::AddMachine,
+            "remove_machine" => Action::RemoveMachine(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a machine"))?
+                    .to_string(),
+            ),
             "toggle_panel" => match param.map(str::trim) {
                 Some(p @ ("changes" | "files")) => Action::TogglePanel(p.to_string()),
                 _ => return Err(format!("`{s}` needs changes or files")),

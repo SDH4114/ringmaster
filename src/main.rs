@@ -6,6 +6,7 @@ mod chrome;
 mod config;
 mod daemon;
 mod engine;
+mod machines;
 mod macos;
 mod menu;
 mod palette;
@@ -929,6 +930,11 @@ struct App {
     resize_cursor: Option<CursorIcon>,
     /// The core terminal the next `open_window` shows (session restore).
     attach_next: Option<String>,
+    /// The next pane runs on this SSH machine (opening a machine space).
+    machine_next: Option<String>,
+    /// The next pane is local whatever space is current (a new space or
+    /// window being made).
+    local_next: bool,
     /// The next window shows this tab (moved from another window).
     adopt_next: Option<(TabState, Vec<(PaneId, Pane)>)>,
     user: UserLayer,
@@ -1024,6 +1030,8 @@ impl App {
             split_drag: None,
             resize_cursor: None,
             attach_next: None,
+            machine_next: None,
+            local_next: false,
             adopt_next: None,
             modifiers: ModifiersState::empty(),
             mouse: PhysicalPosition::new(0.0, 0.0),
@@ -1088,18 +1096,26 @@ impl App {
         cwd: PathBuf,
         existing: Option<String>,
     ) -> Result<(PaneId, Pane), String> {
+        // A space on an SSH machine runs ssh instead of a local shell.
+        let machine = existing.is_none().then(|| self.spawn_machine()).flatten();
         let cfg = &self.user.config;
-        let spec = shell::build(
-            &ShellOptions {
-                shell: &cfg.shell,
-                login: cfg.shell_login,
-                prompt: &cfg.prompt,
-                right_prompt: &cfg.right_prompt,
-                integration: cfg.shell_integration,
-                cwd,
-            },
-            &shell::integration_dir(),
-        );
+        let spec = match &machine {
+            Some(target) => {
+                let home = dirs::home_dir().unwrap_or(cwd);
+                daemon::server::default_spec(&self.user, &machines::ssh_argv(target), home)
+            }
+            None => shell::build(
+                &ShellOptions {
+                    shell: &cfg.shell,
+                    login: cfg.shell_login,
+                    prompt: &cfg.prompt,
+                    right_prompt: &cfg.right_prompt,
+                    integration: cfg.shell_integration,
+                    cwd,
+                },
+                &shell::integration_dir(),
+            ),
+        };
         let id = self.next_id;
         self.next_id += 1;
         if self.user.config.core || existing.is_some() {
@@ -1135,6 +1151,19 @@ impl App {
             label: None,
         };
         Ok((id, pane))
+    }
+
+    /// The SSH machine a new pane should run on: `machine_next` (set while
+    /// opening a machine space), else the active window's current space's.
+    fn spawn_machine(&self) -> Option<String> {
+        if self.machine_next.is_some() {
+            return self.machine_next.clone();
+        }
+        if self.local_next {
+            return None;
+        }
+        let w = win_ref!(self)?;
+        w.book.space(w.book.current_space())?.machine.clone()
     }
 
     /// Reattaches core terminal `attach` if it still runs, else a new
@@ -1366,7 +1395,10 @@ impl App {
             Some(moved) => moved,
             None => {
                 let attach = self.attach_next.take();
-                let (id, pane) = self.pane_or_shell(cols, rows, cwd, attach)?;
+                self.local_next = true;
+                let made = self.pane_or_shell(cols, rows, cwd, attach);
+                self.local_next = false;
+                let (id, pane) = made?;
                 pane.pty.resize(
                     cols as u16,
                     rows as u16,
@@ -1821,6 +1853,10 @@ impl App {
                 .place_hits()
                 .get(pal.selected)
                 .map(|&i| places[i].to.clone());
+            // Adding a machine: what was typed, when nothing matches.
+            if jump.is_none() && pal.typed_machine && !pal.query.trim().is_empty() {
+                jump = Some(sidebar::Click::Machine(pal.query.trim().to_string()));
+            }
         } else if let Some(keys) = &pal.keys {
             run = pal.key_hits().get(pal.selected).map(|&i| keys[i].2.clone());
         } else {
@@ -1838,6 +1874,8 @@ impl App {
                 sidebar::Click::Terminal(t) => sidebar::Click::Terminal(t),
                 sidebar::Click::NewSpace => sidebar::Click::NewSpace,
                 sidebar::Click::Folder(f) => sidebar::Click::Folder(f),
+                sidebar::Click::Machine(m) => sidebar::Click::Machine(m),
+                sidebar::Click::AddMachine => sidebar::Click::AddMachine,
             };
             self.sidebar_click(event_loop, to);
         }
@@ -1856,7 +1894,10 @@ impl App {
             let area = w.area();
             w.renderer.grid_size(area.w, area.h)
         };
-        let (id, pane) = self.pane_or_shell(cols, rows, cwd, attach)?;
+        self.local_next = new_space;
+        let made = self.pane_or_shell(cols, rows, cwd, attach);
+        self.local_next = false;
+        let (id, pane) = made?;
         self.add_tab(id, pane, new_space);
         Ok(id)
     }
@@ -2195,6 +2236,7 @@ impl App {
                     parent: space
                         .parent
                         .and_then(|p| w.book.spaces.iter().position(|s| s.id == p)),
+                    machine: space.machine.clone(),
                 });
                 for tid in w.book.tabs_of(space.id) {
                     let (layout, focused, title) = if tid == w.book.current {
@@ -2263,6 +2305,10 @@ impl App {
                 let leaves: Vec<(PathBuf, Option<String>)> =
                     tree.leaves().into_iter().cloned().collect();
                 let (cwd, attach) = leaves[0].clone();
+                // Panes of a machine space start ssh again (unless their
+                // core terminal still runs).
+                let machine = saved.spaces.get(tab.space).and_then(|s| s.machine.clone());
+                self.machine_next = machine.clone();
                 match wid {
                     None => {
                         self.attach_next = attach;
@@ -2295,12 +2341,14 @@ impl App {
                     made.insert(tab.space, sid);
                     if let Some(sp) = w.book.space_mut(sid) {
                         sp.name = name_of(tab.space);
+                        sp.machine = machine.clone();
                     }
                 }
                 last_space = Some(tab.space);
                 if let Err(e) = self.fill_layout(id, &tree, tab.focused) {
                     eprintln!("silk: restoring splits: {e}");
                 }
+                self.machine_next = None;
                 if let Some(w) = self.wins.get_mut(&id) {
                     w.title_override = tab.title;
                     w.update_title();
@@ -2325,6 +2373,7 @@ impl App {
                 w.window.focus_window();
             }
         }
+        self.machine_next = None;
         any
     }
 
@@ -3285,11 +3334,14 @@ impl App {
                         })
                         .collect()
                 };
-                let detail = w
-                    .space_cwd(space.id)
-                    .and_then(|d| sidebar::git_branch(&d))
-                    .map(|b| format!("⎇ {b}"))
-                    .unwrap_or_default();
+                let detail = match &space.machine {
+                    Some(m) => format!("⇄ {}", machines::label(m)),
+                    None => w
+                        .space_cwd(space.id)
+                        .and_then(|d| sidebar::git_branch(&d))
+                        .map(|b| format!("⎇ {b}"))
+                        .unwrap_or_default(),
+                };
                 spaces.push(SpaceInfo {
                     detail,
                     child: space.parent.is_some(),
@@ -3361,7 +3413,28 @@ impl App {
                 }),
             }
         }
-        sidebar::build(&spaces, &agents, &background)
+        let on: Vec<String> = self
+            .wins
+            .get(&current)
+            .map(|w| {
+                w.book
+                    .spaces
+                    .iter()
+                    .filter_map(|s| s.machine.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let machines: Vec<sidebar::MachineInfo> = self
+            .user
+            .config
+            .machines
+            .iter()
+            .map(|m| sidebar::MachineInfo {
+                target: m.clone(),
+                open: on.contains(m),
+            })
+            .collect();
+        sidebar::build(&spaces, &agents, &background, &machines)
     }
 
     /// What a plugin command learns about where it was started from.
@@ -3567,6 +3640,10 @@ impl App {
                 self.perform(event_loop, &Action::NewSpace);
             }
             Click::Folder(path) => self.show_folder_space(PathBuf::from(path)),
+            Click::Machine(target) => self.show_machine_space(&target),
+            Click::AddMachine => {
+                self.perform(event_loop, &Action::AddMachine);
+            }
             Click::Terminal(t) => {
                 // Look at it over the tab (peek); with no window, open one.
                 let cwd = self.user.config.start_dir();
@@ -4044,6 +4121,34 @@ impl App {
                 return true;
             }
             Action::OpenWorktree => return self.pick_worktree(),
+            Action::AddMachine => {
+                let places = machines::read_hosts()
+                    .into_iter()
+                    .filter(|h| !self.user.config.machines.contains(h))
+                    .map(|h| palette::Place {
+                        title: format!("⇄ {h}"),
+                        detail: "~/.ssh/config".into(),
+                        to: sidebar::Click::Machine(h),
+                    })
+                    .collect();
+                let Some(w) = win!(self) else { return false };
+                let mut pal = palette::Palette::goto(places);
+                pal.typed_machine = true;
+                w.palette = Some(pal);
+                w.window.request_redraw();
+                return true;
+            }
+            Action::RemoveMachine(target) => {
+                let mut list = self.user.config.machines.clone();
+                list.retain(|m| m != target);
+                if let Err(e) = settings::save("machines", &machines::toml_list(&list)) {
+                    self.error_toast("Couldn't save machines", &e);
+                    return false;
+                }
+                self.reload_config();
+                self.redraw_all();
+                return true;
+            }
             Action::DeleteWorktree => return self.ask_delete_worktree(false),
             Action::CloseSpace => {
                 let Some(wid) = self.active else { return false };
@@ -4619,6 +4724,8 @@ impl App {
             | Action::ToggleTabOverview
             | Action::MoveTabToNewWindow
             | Action::NewWorktree
+            | Action::AddMachine
+            | Action::RemoveMachine(_)
             | Action::OpenWorktree
             | Action::DeleteWorktree
             | Action::CloseSpace
@@ -4694,6 +4801,15 @@ impl App {
                     .is_some_and(|l| l.iter().any(|w| !w.main && Some(&w.path) == top.as_ref()));
                 let (menu, commands) =
                     menu::space_menu(&self.user.keybinds, top.is_some(), worktree);
+                self.context_commands = commands;
+                if let Some(w) = win_ref!(self) {
+                    let window = w.window.clone();
+                    menu::show_context_menu(&menu, &window);
+                }
+                return;
+            }
+            Some(Ui::Side(sidebar::Click::Machine(target))) => {
+                let (menu, commands) = menu::machine_menu(&self.user.keybinds, &target);
                 self.context_commands = commands;
                 if let Some(w) = win_ref!(self) {
                     let window = w.window.clone();
@@ -4853,7 +4969,10 @@ impl App {
             let area = w.area();
             w.renderer.grid_size(area.w, area.h)
         };
-        let (id, pane) = match self.pane_or_shell(cols, rows, path, None) {
+        self.local_next = true;
+        let made = self.pane_or_shell(cols, rows, path, None);
+        self.local_next = false;
+        let (id, pane) = match made {
             Ok(p) => p,
             Err(e) => {
                 self.error_toast("Couldn't open the folder", &e);
@@ -4895,6 +5014,51 @@ impl App {
             .unwrap_or(parent);
         let name = sidebar::git_branch(&path);
         self.open_space_at(path, name, Some(parent));
+    }
+
+    /// Shows the active window's space on SSH machine `target`, or opens
+    /// one (adding the machine to the config if it is new).
+    fn show_machine_space(&mut self, target: &str) {
+        if !machines::valid(target) {
+            self.error_toast(
+                "Not an SSH target",
+                &format!("`{target}`: use user@host or a Host name"),
+            );
+            return;
+        }
+        if !self.user.config.machines.iter().any(|m| m == target) {
+            let mut list = self.user.config.machines.clone();
+            list.push(target.to_string());
+            if let Err(e) = settings::save("machines", &machines::toml_list(&list)) {
+                self.error_toast("Couldn't save machines", &e);
+            }
+            self.reload_config();
+        }
+        let Some(w) = win!(self) else { return };
+        let there = w
+            .book
+            .spaces
+            .iter()
+            .find(|s| s.machine.as_deref() == Some(target))
+            .map(|s| s.id);
+        if let Some(sid) = there {
+            if let Some(t) = w.book.space_tab(sid) {
+                w.show_tab(t);
+            }
+            self.redraw_all();
+            return;
+        }
+        let home = self.user.config.start_dir();
+        self.machine_next = Some(target.to_string());
+        self.open_space_at(home, Some(machines::label(target)), None);
+        self.machine_next = None;
+        if let Some(w) = win!(self) {
+            let sid = w.book.current_space();
+            if let Some(s) = w.book.space_mut(sid) {
+                s.machine = Some(target.to_string());
+            }
+        }
+        self.redraw_all();
     }
 
     /// Makes a worktree of `branch` from the current space's repo and

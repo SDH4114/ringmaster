@@ -43,6 +43,9 @@ pub struct SavedSpace {
     /// Index of the space it is grouped under (a worktree).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<usize>,
+    /// The SSH machine it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -234,6 +237,7 @@ mod tests {
                     SavedSpace {
                         name: Some("api".into()),
                         parent: None,
+                        machine: Some("vps".into()),
                     },
                     SavedSpace::default(),
                 ],

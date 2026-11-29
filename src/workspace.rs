@@ -16,6 +16,8 @@ pub struct Space {
     pub last: TabId,
     /// A worktree space is grouped under the space it was made from.
     pub parent: Option<SpaceId>,
+    /// An SSH target: its tabs and splits run there.
+    pub machine: Option<String>,
 }
 
 #[derive(Debug)]
@@ -45,6 +47,7 @@ impl<T> Book<T> {
                 name: None,
                 last: 2,
                 parent: None,
+                machine: None,
             }],
             tabs: vec![Tab {
                 id: 2,
@@ -164,6 +167,7 @@ impl<T> Book<T> {
                 name,
                 last: 0,
                 parent: None,
+                machine: None,
             },
         );
         let tid = self.insert(sid, state);
@@ -194,6 +198,7 @@ impl<T> Book<T> {
                 name,
                 last: 0,
                 parent: Some(parent),
+                machine: None,
             },
         );
         let tid = self.insert(sid, state);

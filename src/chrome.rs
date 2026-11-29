@@ -1162,7 +1162,7 @@ pub mod tests {
             label: "web server".into(),
             place: "~".into(),
         }];
-        sidebar::build(&spaces, &agents, &bg)
+        sidebar::build(&spaces, &agents, &bg, &[])
     }
 
     fn theme() -> Theme {
