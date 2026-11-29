@@ -1024,6 +1024,7 @@ pub mod tests {
                 current: true,
                 mark: None,
                 tabs: vec![],
+                child: false,
             },
             SpaceInfo {
                 name: "api".into(),
@@ -1032,6 +1033,7 @@ pub mod tests {
                 current: false,
                 mark: Some("●"),
                 tabs: vec![],
+                child: true,
             },
         ];
         let agents = vec![

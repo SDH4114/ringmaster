@@ -1,0 +1,229 @@
+//! Git worktrees as spaces (like Herdr's): make a checkout of a branch in
+//! its own folder, list a repo's checkouts, delete one. Uses the `git`
+//! command; checkouts go to `<worktree_dir>/<repo>/<branch-slug>`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    /// None when detached.
+    pub branch: Option<String>,
+    /// The repo's main checkout (can't be removed).
+    pub main: bool,
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("git {} failed", args.join(" "))
+        } else {
+            err
+        })
+    }
+}
+
+/// The checkout `dir` is in (a worktree's own folder for a worktree).
+pub fn toplevel(dir: &Path) -> Result<PathBuf, String> {
+    git(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
+}
+
+/// The repo's name: its main checkout's folder name.
+pub fn repo_name(dir: &Path) -> Result<String, String> {
+    let common = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = PathBuf::from(common);
+    // `<repo>/.git` normally; a bare repo is its own folder.
+    let repo = if common.file_name().is_some_and(|n| n == ".git") {
+        common.parent().map(Path::to_path_buf).unwrap_or(common)
+    } else {
+        common
+    };
+    Ok(repo
+        .file_name()
+        .map(|n| n.to_string_lossy().trim_end_matches(".git").to_string())
+        .unwrap_or_else(|| "repo".into()))
+}
+
+/// Parses `git worktree list --porcelain`.
+pub fn parse_list(text: &str) -> Vec<Worktree> {
+    let mut out = Vec::new();
+    for block in text.split("\n\n") {
+        let mut path = None;
+        let mut branch = None;
+        for line in block.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p));
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                branch = Some(b.trim_start_matches("refs/heads/").to_string());
+            }
+        }
+        if let Some(path) = path {
+            out.push(Worktree {
+                path,
+                branch,
+                main: out.is_empty(),
+            });
+        }
+    }
+    out
+}
+
+/// The repo's checkouts, main first.
+pub fn list(dir: &Path) -> Result<Vec<Worktree>, String> {
+    git(dir, &["worktree", "list", "--porcelain"]).map(|t| parse_list(&t))
+}
+
+/// A folder name for a branch: `feat/login` -> `feat-login`.
+pub fn slug(branch: &str) -> String {
+    let s: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let s = s.trim_matches(|c| c == '-' || c == '.').to_string();
+    if s.is_empty() { "branch".into() } else { s }
+}
+
+/// `~/...` expanded.
+pub fn expand(dir: &str) -> PathBuf {
+    match dir.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+        None => PathBuf::from(dir),
+    }
+}
+
+/// Makes a checkout of `branch` (made from HEAD if it doesn't exist yet)
+/// under `root/<repo>/<slug>`. Returns its folder.
+pub fn add(dir: &Path, branch: &str, root: &Path) -> Result<PathBuf, String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err("no branch name".into());
+    }
+    git(dir, &["check-ref-format", "--branch", branch])
+        .map_err(|_| format!("`{branch}` is not a valid branch name"))?;
+    let path = root.join(repo_name(dir)?).join(slug(branch));
+    if path.exists() {
+        return Err(format!("{} already exists", path.display()));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let p = path.to_string_lossy().into_owned();
+    let exists = git(
+        dir,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .is_ok();
+    if exists {
+        git(dir, &["worktree", "add", &p, branch])?;
+    } else {
+        git(dir, &["worktree", "add", "-b", branch, &p])?;
+    }
+    Ok(path)
+}
+
+/// Deletes a checkout's folder (`git worktree remove`; the branch stays).
+/// Without `force`, git refuses when it has changes: the error says so.
+pub fn remove(dir: &Path, path: &Path, force: bool) -> Result<(), String> {
+    let p = path.to_string_lossy().into_owned();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&p);
+    git(dir, &args).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_porcelain_list() {
+        let text = "worktree /r\nHEAD abc\nbranch refs/heads/main\n\nworktree /w/r/feat-x\nHEAD def\nbranch refs/heads/feat/x\n\nworktree /w/r/det\nHEAD 123\ndetached\n";
+        let l = parse_list(text);
+        assert_eq!(l.len(), 3);
+        assert!(l[0].main && !l[1].main);
+        assert_eq!(l[1].branch.as_deref(), Some("feat/x"));
+        assert_eq!(l[2].branch, None);
+    }
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("feat/login page"), "feat-login-page");
+        assert_eq!(slug("v1.2_x"), "v1.2_x");
+        assert_eq!(slug("/"), "branch");
+    }
+
+    #[test]
+    fn add_list_remove_with_real_git() {
+        let base = std::env::temp_dir().join(format!("silk-wt-{}", std::process::id()));
+        let repo = base.join("proj");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "first"]);
+        let root = base.join("worktrees");
+        let wt = add(&repo, "feat/x", &root).unwrap();
+        assert_eq!(wt, root.join("proj").join("feat-x"));
+        assert!(wt.join("a.txt").is_file());
+        assert_eq!(
+            repo_name(&wt).unwrap(),
+            "proj",
+            "from inside the worktree too"
+        );
+        let l = list(&repo).unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[1].branch.as_deref(), Some("feat/x"));
+        assert!(add(&repo, "feat/x", &root).is_err(), "already there");
+        assert!(add(&repo, "bad..name", &root).is_err());
+        // A changed checkout needs force.
+        std::fs::write(wt.join("new.txt"), "x").unwrap();
+        assert!(remove(&repo, &wt, false).is_err());
+        remove(&repo, &wt, true).unwrap();
+        assert!(!wt.exists());
+        // The branch stays: adding it again checks it out.
+        let again = add(&repo, "feat/x", &root).unwrap();
+        assert!(again.is_dir());
+        let _ = std::fs::remove_dir_all(base);
+    }
+}

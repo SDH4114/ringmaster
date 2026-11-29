@@ -69,6 +69,8 @@ pub enum Answer {
     },
     /// The name of the current space.
     SpaceName,
+    /// A branch to make a worktree space of.
+    Worktree,
 }
 
 impl Palette {
@@ -254,6 +256,10 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("New Space", NewSpace),
         ("Keyboard Shortcuts", KeybindHelp),
         ("Settings", Settings),
+        ("New Worktree…", NewWorktree),
+        ("Open Worktree…", OpenWorktree),
+        ("Delete Worktree Checkout…", DeleteWorktree),
+        ("Close Space", CloseSpace),
         ("Next Space", GotoSpace(TabTarget::Offset(1))),
         ("Previous Space", GotoSpace(TabTarget::Offset(-1))),
         ("Move Space Up", MoveSpace(-1)),

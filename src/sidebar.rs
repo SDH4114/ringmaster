@@ -13,6 +13,9 @@ pub enum Click<W, P> {
     Terminal(String),
     /// A new space in the current window.
     NewSpace,
+    /// A folder (a worktree checkout) as a space: shown if a space is
+    /// already there, else opened.
+    Folder(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +95,8 @@ pub struct SpaceInfo<W> {
     pub mark: Option<&'static str>,
     /// Listed under it (empty when the window draws a tab row).
     pub tabs: Vec<TabInfo<W>>,
+    /// Grouped under the space above (a worktree).
+    pub child: bool,
 }
 
 /// An agent: a pane (or core terminal) whose program reports status.
@@ -151,6 +156,7 @@ pub fn build<W: Clone, P: Clone>(
             row.tone = Tone::Current;
         }
         row.detail = space.detail.clone();
+        row.indent = usize::from(space.child);
         row.click = Some(Click::Window(space.at.clone()));
         rows.push(row);
         for tab in &space.tabs {
@@ -163,7 +169,7 @@ pub fn build<W: Clone, P: Clone>(
             if tab.current {
                 row.tone = Tone::Current;
             }
-            row.indent = 1;
+            row.indent = 1 + usize::from(space.child);
             row.click = Some(Click::Window(tab.window.clone()));
             rows.push(row);
         }
@@ -285,6 +291,7 @@ mod tests {
             at: 1,
             current: true,
             mark: Some("●"),
+            child: false,
             tabs: vec![
                 TabInfo {
                     window: 1,

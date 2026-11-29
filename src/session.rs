@@ -40,6 +40,9 @@ pub struct SavedWindow {
 pub struct SavedSpace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Index of the space it is grouped under (a worktree).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<usize>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -230,6 +233,7 @@ mod tests {
                 spaces: vec![
                     SavedSpace {
                         name: Some("api".into()),
+                        parent: None,
                     },
                     SavedSpace::default(),
                 ],

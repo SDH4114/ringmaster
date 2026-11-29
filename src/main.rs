@@ -16,6 +16,7 @@ mod sidebar;
 mod sound;
 mod tabstatus;
 mod workspace;
+mod worktree;
 
 /// The window events and actions currently apply to.
 macro_rules! win {
@@ -85,6 +86,9 @@ enum UserEvent {
     ConfirmClose(WindowId, Action),
     /// "Rename Space…" finished for the space of this window.
     SetSpaceName(WindowId, Option<String>),
+    /// "Delete" in the worktree sheet: (window, main checkout, checkout,
+    /// force).
+    DeleteWorktree(WindowId, PathBuf, PathBuf, bool),
     /// New output of the tab row's status command (from runner `0`).
     StatusText(u64, String),
     /// A lifecycle event from the core (status, title, created...).
@@ -1460,6 +1464,12 @@ impl App {
                     .collect();
             }
             Action::CloseTab(mode) => return in_tabs(self.doomed_tabs(*mode)),
+            Action::CloseSpace => {
+                let Some(w) = win_ref!(self) else {
+                    return Vec::new();
+                };
+                return in_tabs(w.book.tabs_of(w.book.current_space()));
+            }
             Action::CloseWindow => self.active.into_iter().collect(),
             Action::CloseAllWindows | Action::Quit => {
                 self.open_windows().map(|(id, _)| *id).collect()
@@ -1741,6 +1751,7 @@ impl App {
                 sidebar::Click::Pane(w, p) => sidebar::Click::Pane((w, 0), p),
                 sidebar::Click::Terminal(t) => sidebar::Click::Terminal(t),
                 sidebar::Click::NewSpace => sidebar::Click::NewSpace,
+                sidebar::Click::Folder(f) => sidebar::Click::Folder(f),
             };
             self.sidebar_click(event_loop, to);
         }
@@ -2095,6 +2106,9 @@ impl App {
             for (si, space) in w.book.spaces.iter().enumerate() {
                 spaces.push(session::SavedSpace {
                     name: space.name.clone(),
+                    parent: space
+                        .parent
+                        .and_then(|p| w.book.spaces.iter().position(|s| s.id == p)),
                 });
                 for tid in w.book.tabs_of(space.id) {
                     let (layout, focused, title) = if tid == w.book.current {
@@ -2153,6 +2167,8 @@ impl App {
             let mut wid: Option<WindowId> = None;
             let mut last_space = None;
             let mut shown = Vec::new();
+            // Saved space index -> the space made for it.
+            let mut made: HashMap<usize, workspace::SpaceId> = HashMap::new();
             for tab in saved.tabs {
                 let tree = tab
                     .layout
@@ -2190,6 +2206,7 @@ impl App {
                     && let Some(w) = self.wins.get_mut(&id)
                 {
                     let sid = w.book.current_space();
+                    made.insert(tab.space, sid);
                     if let Some(sp) = w.book.space_mut(sid) {
                         sp.name = name_of(tab.space);
                     }
@@ -2207,6 +2224,15 @@ impl App {
             if let Some(id) = wid
                 && let Some(w) = self.wins.get_mut(&id)
             {
+                // Worktree spaces back under their parents.
+                for (i, sp) in saved.spaces.iter().enumerate() {
+                    if let (Some(&sid), Some(p)) = (made.get(&i), sp.parent)
+                        && let Some(&psid) = made.get(&p)
+                        && let Some(s) = w.book.space_mut(sid)
+                    {
+                        s.parent = Some(psid);
+                    }
+                }
                 if let Some(t) = shown.get(saved.selected) {
                     w.show_tab(*t);
                 }
@@ -3132,6 +3158,7 @@ impl App {
                     .unwrap_or_default();
                 spaces.push(SpaceInfo {
                     detail,
+                    child: space.parent.is_some(),
                     name: w.space_label(space.id),
                     at: (id, at),
                     current: is_current,
@@ -3405,6 +3432,7 @@ impl App {
             Click::NewSpace => {
                 self.perform(event_loop, &Action::NewSpace);
             }
+            Click::Folder(path) => self.show_folder_space(PathBuf::from(path)),
             Click::Terminal(t) => {
                 // Look at it over the tab (peek); with no window, open one.
                 let cwd = self.user.config.start_dir();
@@ -3871,6 +3899,26 @@ impl App {
                 return true;
             }
             Action::GotoTab(t) => return self.goto_tab(*t),
+            Action::NewWorktree => {
+                let Some(w) = win!(self) else { return false };
+                w.palette = Some(palette::Palette::asking(
+                    "New worktree: branch name (made if it doesn't exist)".into(),
+                    String::new(),
+                    palette::Answer::Worktree,
+                ));
+                w.window.request_redraw();
+                return true;
+            }
+            Action::OpenWorktree => return self.pick_worktree(),
+            Action::DeleteWorktree => return self.ask_delete_worktree(false),
+            Action::CloseSpace => {
+                let Some(wid) = self.active else { return false };
+                let Some(sid) = win_ref!(self).map(|w| w.book.current_space()) else {
+                    return false;
+                };
+                self.close_space(event_loop, wid, sid, true);
+                return true;
+            }
             Action::MoveTabToNewWindow => return self.move_tab_to_new_window(event_loop),
             // The tab overview is the Go To picker.
             Action::ToggleTabOverview => return self.perform(event_loop, &Action::GotoPicker),
@@ -4419,6 +4467,10 @@ impl App {
             | Action::GotoAgent(_)
             | Action::ToggleTabOverview
             | Action::MoveTabToNewWindow
+            | Action::NewWorktree
+            | Action::OpenWorktree
+            | Action::DeleteWorktree
+            | Action::CloseSpace
             | Action::GotoTab(_)
             | Action::CloseTab(_)
             | Action::CloseWindow
@@ -4476,6 +4528,42 @@ impl App {
     fn on_right_click(&mut self) {
         // A menu swallows mouse events; don't let an old drag continue.
         self.drag = None;
+        // On a space or a tab: show it, then its menu.
+        match self.ui_hit().map(|h| h.1) {
+            Some(Ui::Side(sidebar::Click::Window((wid, tab)))) => {
+                if let Some(w) = self.wins.get_mut(&wid) {
+                    w.show_tab(tab);
+                }
+                self.redraw_all();
+                let folder = self.space_folder();
+                let top = folder.as_deref().and_then(|d| worktree::toplevel(d).ok());
+                let worktree = folder
+                    .as_deref()
+                    .and_then(|d| worktree::list(d).ok())
+                    .is_some_and(|l| l.iter().any(|w| !w.main && Some(&w.path) == top.as_ref()));
+                let (menu, commands) =
+                    menu::space_menu(&self.user.keybinds, top.is_some(), worktree);
+                self.context_commands = commands;
+                if let Some(w) = win_ref!(self) {
+                    let window = w.window.clone();
+                    menu::show_context_menu(&menu, &window);
+                }
+                return;
+            }
+            Some(Ui::Tab(TabHit::Show(tab) | TabHit::Close(tab))) => {
+                let Some(w) = win!(self) else { return };
+                w.show_tab(tab);
+                let n = w.book.tabs_of(w.book.current_space()).len();
+                let window = w.window.clone();
+                self.redraw_all();
+                let (menu, commands) = menu::tab_menu(&self.user.keybinds, n);
+                self.context_commands = commands;
+                menu::show_context_menu(&menu, &window);
+                return;
+            }
+            Some(_) => return,
+            None => {}
+        }
         let Some(w) = win!(self) else { return };
         let Some((id, _)) = w.pane_at(self.mouse.x, self.mouse.y) else {
             return;
@@ -4589,6 +4677,239 @@ impl App {
         w.window.request_redraw();
     }
 
+    /// Folder of the active window's current space.
+    fn space_folder(&self) -> Option<PathBuf> {
+        let w = win_ref!(self)?;
+        w.space_cwd(w.book.current_space())
+    }
+
+    /// A toast saying something went wrong.
+    fn error_toast(&mut self, title: &str, err: &str) {
+        let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or(err);
+        self.push_toast(title.to_string(), first.trim().to_string(), "error", None);
+    }
+
+    /// Opens `path` as a new space of the active window (grouped under
+    /// `parent`), named `name`.
+    fn open_space_at(
+        &mut self,
+        path: PathBuf,
+        name: Option<String>,
+        parent: Option<workspace::SpaceId>,
+    ) {
+        let (cols, rows) = {
+            let Some(w) = win_ref!(self) else { return };
+            let area = w.area();
+            w.renderer.grid_size(area.w, area.h)
+        };
+        let (id, pane) = match self.pane_or_shell(cols, rows, path, None) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error_toast("Couldn't open the folder", &e);
+                return;
+            }
+        };
+        let Some(w) = win!(self) else { return };
+        w.panes.insert(id, pane);
+        let tid = match parent.filter(|p| w.book.space(*p).is_some()) {
+            Some(p) => w.book.insert_space_under(p, name, TabState::new(id)).1,
+            None => w.book.insert_space(name, TabState::new(id)).1,
+        };
+        w.show_tab(tid);
+        self.redraw_all();
+    }
+
+    /// Shows the space already in `path` (a worktree), or opens one there
+    /// grouped under the current space.
+    fn show_folder_space(&mut self, path: PathBuf) {
+        let Some(w) = win!(self) else { return };
+        let there = w
+            .book
+            .spaces
+            .iter()
+            .map(|s| s.id)
+            .find(|s| w.space_cwd(*s).is_some_and(|c| c.starts_with(&path)));
+        if let Some(sid) = there {
+            if let Some(t) = w.book.space_tab(sid) {
+                w.show_tab(t);
+            }
+            self.redraw_all();
+            return;
+        }
+        let parent = w.book.current_space();
+        let parent = w
+            .book
+            .space(parent)
+            .and_then(|s| s.parent)
+            .unwrap_or(parent);
+        let name = sidebar::git_branch(&path);
+        self.open_space_at(path, name, Some(parent));
+    }
+
+    /// Makes a worktree of `branch` from the current space's repo and
+    /// opens it as a space grouped under this one.
+    fn new_worktree(&mut self, branch: &str) {
+        let Some(dir) = self.space_folder() else {
+            return;
+        };
+        let root = worktree::expand(&self.user.config.worktree_dir);
+        match worktree::add(&dir, branch, &root) {
+            Ok(path) => {
+                let parent = win_ref!(self).map(|w| {
+                    let cur = w.book.current_space();
+                    w.book.space(cur).and_then(|s| s.parent).unwrap_or(cur)
+                });
+                self.open_space_at(path, Some(branch.trim().to_string()), parent);
+            }
+            Err(e) => self.error_toast("New worktree failed", &e),
+        }
+    }
+
+    /// The repo's worktrees in the Go To list.
+    fn pick_worktree(&mut self) -> bool {
+        let Some(dir) = self.space_folder() else {
+            return false;
+        };
+        let list = match worktree::list(&dir) {
+            Ok(l) => l,
+            Err(e) => {
+                self.error_toast("Not a git repository", &e);
+                return false;
+            }
+        };
+        let places = list
+            .into_iter()
+            .map(|wt| palette::Place {
+                title: format!(
+                    "{} {}",
+                    if wt.main { "◆" } else { "⎇" },
+                    wt.branch.clone().unwrap_or_else(|| "(detached)".into())
+                ),
+                detail: wt.path.to_string_lossy().into_owned(),
+                to: sidebar::Click::Folder(wt.path.to_string_lossy().into_owned()),
+            })
+            .collect();
+        let Some(w) = win!(self) else { return false };
+        w.palette = Some(palette::Palette::goto(places));
+        w.window.request_redraw();
+        true
+    }
+
+    /// Asks, then deletes the current space's worktree checkout and closes
+    /// the space. `force` after git refused because of changes.
+    fn ask_delete_worktree(&mut self, force: bool) -> bool {
+        let Some(dir) = self.space_folder() else {
+            return false;
+        };
+        let (top, list) =
+            match worktree::toplevel(&dir).and_then(|t| Ok((t, worktree::list(&dir)?))) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.error_toast("Not a git repository", &e);
+                    return false;
+                }
+            };
+        let Some(wt) = list.iter().find(|w| w.path == top) else {
+            return false;
+        };
+        if wt.main {
+            self.error_toast(
+                "Can't delete this checkout",
+                "It is the repository's main checkout.",
+            );
+            return false;
+        }
+        let Some(wid) = self.active else { return false };
+        let Some(w) = win_ref!(self) else {
+            return false;
+        };
+        let main = list[0].path.clone();
+        let path = wt.path.clone();
+        let proxy = self.proxy.clone();
+        let (message, info, ok) = if force {
+            (
+                "The checkout has changes.".to_string(),
+                format!(
+                    "{}\nDelete it anyway? Its changes are lost.",
+                    path.display()
+                ),
+                "Delete Anyway",
+            )
+        } else {
+            (
+                format!(
+                    "Delete the checkout of {}?",
+                    wt.branch.as_deref().unwrap_or("this worktree")
+                ),
+                format!(
+                    "{}\nThe folder is removed; the branch stays.",
+                    path.display()
+                ),
+                "Delete",
+            )
+        };
+        macos::confirm_sheet(&w.window, &message, &info, ok, move || {
+            let _ = proxy.send_event(UserEvent::DeleteWorktree(
+                wid,
+                main.clone(),
+                path.clone(),
+                force,
+            ));
+        });
+        true
+    }
+
+    fn delete_worktree(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        wid: WindowId,
+        main: PathBuf,
+        path: PathBuf,
+        force: bool,
+    ) {
+        self.active = Some(wid);
+        match worktree::remove(&main, &path, force) {
+            Ok(()) => {
+                // Its space goes too (its shells were in that folder).
+                let Some(w) = self.wins.get(&wid) else { return };
+                let doomed: Vec<workspace::SpaceId> = w
+                    .book
+                    .spaces
+                    .iter()
+                    .map(|s| s.id)
+                    .filter(|s| w.space_cwd(*s).is_some_and(|c| c.starts_with(&path)))
+                    .collect();
+                for sid in doomed {
+                    self.close_space(event_loop, wid, sid, false);
+                }
+            }
+            Err(_) if !force => {
+                // Git refuses when there are changes: ask again.
+                self.ask_delete_worktree(true);
+            }
+            Err(e) => self.error_toast("Delete worktree failed", &e),
+        }
+    }
+
+    /// Closes every tab of space `sid` in window `wid`.
+    fn close_space(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        wid: WindowId,
+        sid: workspace::SpaceId,
+        undoable: bool,
+    ) {
+        let tabs = self
+            .wins
+            .get(&wid)
+            .map(|w| w.book.tabs_of(sid))
+            .unwrap_or_default();
+        for t in tabs {
+            self.close_tab(event_loop, wid, t, undoable);
+        }
+        self.redraw_all();
+    }
+
     /// The text typed for a palette question.
     fn answer(&mut self, then: palette::Answer, text: String) {
         let text = text.trim().to_string();
@@ -4599,6 +4920,12 @@ impl App {
                 Some(id) => UserEvent::SetSpaceName(id, value),
                 None => return,
             },
+            palette::Answer::Worktree => {
+                if let Some(branch) = value {
+                    self.new_worktree(&branch);
+                }
+                return;
+            }
         };
         let _ = self.proxy.send_event(event);
     }
@@ -5521,6 +5848,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Core(ev) => self.on_core_event(&ev),
+            UserEvent::DeleteWorktree(wid, main, path, force) => {
+                self.delete_worktree(event_loop, wid, main, path, force);
+            }
             UserEvent::StatusText(generation, text) => {
                 let current = self.status_gen.load(std::sync::atomic::Ordering::SeqCst);
                 if generation == current && text != self.status_command {

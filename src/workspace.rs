@@ -14,6 +14,8 @@ pub struct Space {
     pub name: Option<String>,
     /// The tab to show when switching to this space.
     pub last: TabId,
+    /// A worktree space is grouped under the space it was made from.
+    pub parent: Option<SpaceId>,
 }
 
 #[derive(Debug)]
@@ -42,6 +44,7 @@ impl<T> Book<T> {
                 id: 1,
                 name: None,
                 last: 2,
+                parent: None,
             }],
             tabs: vec![Tab {
                 id: 2,
@@ -160,6 +163,37 @@ impl<T> Book<T> {
                 id: sid,
                 name,
                 last: 0,
+                parent: None,
+            },
+        );
+        let tid = self.insert(sid, state);
+        if let Some(s) = self.space_mut(sid) {
+            s.last = tid;
+        }
+        (sid, tid)
+    }
+
+    /// A new space grouped under `parent` (after it and its other
+    /// children), with one tab holding `state` (not shown yet).
+    pub fn insert_space_under(
+        &mut self,
+        parent: SpaceId,
+        name: Option<String>,
+        state: T,
+    ) -> (SpaceId, TabId) {
+        let sid = self.fresh();
+        let at = self
+            .spaces
+            .iter()
+            .rposition(|s| s.id == parent || s.parent == Some(parent))
+            .map_or(self.spaces.len(), |i| i + 1);
+        self.spaces.insert(
+            at,
+            Space {
+                id: sid,
+                name,
+                last: 0,
+                parent: Some(parent),
             },
         );
         let tid = self.insert(sid, state);
@@ -200,7 +234,7 @@ impl<T> Book<T> {
         })?;
         self.tabs.remove(i);
         if self.tabs_of(space).is_empty() {
-            self.spaces.retain(|s| s.id != space);
+            self.drop_space(space);
         }
         let tab = self.tabs.iter_mut().find(|t| t.id == next)?;
         let state = tab.state.take()?;
@@ -221,7 +255,7 @@ impl<T> Book<T> {
         let i = self.tabs.iter().position(|t| t.id == id)?;
         let tab = self.tabs.remove(i);
         if self.tabs_of(tab.space).is_empty() {
-            self.spaces.retain(|s| s.id != tab.space);
+            self.drop_space(tab.space);
         } else if let Some(first) = self.tabs_of(tab.space).first().copied()
             && self.space(tab.space).is_some_and(|s| s.last == id)
             && let Some(s) = self.space_mut(tab.space)
@@ -229,6 +263,16 @@ impl<T> Book<T> {
             s.last = first;
         }
         tab.state
+    }
+
+    /// Forgets an empty space; its grouped spaces stay, ungrouped.
+    fn drop_space(&mut self, id: SpaceId) {
+        self.spaces.retain(|s| s.id != id);
+        for s in &mut self.spaces {
+            if s.parent == Some(id) {
+                s.parent = None;
+            }
+        }
     }
 
     /// Moves the shown tab `delta` places within its space.
@@ -317,6 +361,28 @@ mod tests {
         assert_eq!(b.remove_current().unwrap(), (t1, "t1"));
         assert!(b.remove_current().is_none(), "the last tab");
         assert_eq!(b.switch(999, "x"), Err("x"));
+    }
+
+    #[test]
+    fn worktree_spaces_group_under_their_parent() {
+        let mut b: Book<u8> = Book::new();
+        let s1 = b.current_space();
+        let (s2, _) = b.insert_space(None, 2);
+        let (c1, t1) = b.insert_space_under(s1, Some("feat".into()), 3);
+        let (c2, _) = b.insert_space_under(s1, None, 4);
+        let order: Vec<u64> = b.spaces.iter().map(|s| s.id).collect();
+        assert_eq!(
+            order,
+            vec![s1, c1, c2, s2],
+            "children right after the parent"
+        );
+        assert_eq!(b.space(c1).unwrap().parent, Some(s1));
+        // The parent going away leaves its children as plain spaces.
+        assert_eq!(b.switch(t1, 1), Ok(3));
+        let first = b.tabs_of(s1)[0];
+        assert_eq!(b.remove_parked(first), Some(1));
+        assert!(b.space(s1).is_none());
+        assert_eq!(b.space(c1).unwrap().parent, None);
     }
 
     #[test]

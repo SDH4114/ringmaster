@@ -577,6 +577,91 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
     (menu, b.commands)
 }
 
+/// Right-click menu of a space in the sidebar. `repo`: its folder is in
+/// a git repo; `worktree`: it is a worktree checkout (can be deleted).
+pub fn space_menu(
+    keybinds: &Keybinds,
+    repo: bool,
+    worktree: bool,
+) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 2000,
+    };
+    let rename = b.action("Rename Space…", Action::RenameSpace);
+    let new_tab = b.action("New Tab", Action::NewTab);
+    let new_wt = b.action_enabled("New Worktree…", Action::NewWorktree, repo);
+    let open_wt = b.action_enabled("Open Worktree…", Action::OpenWorktree, repo);
+    let del_wt = b.action_enabled(
+        "Delete Worktree Checkout…",
+        Action::DeleteWorktree,
+        worktree,
+    );
+    let up = b.action("Move Space Up", Action::MoveSpace(-1));
+    let down = b.action("Move Space Down", Action::MoveSpace(1));
+    let new_space = b.action("New Space", Action::NewSpace);
+    let close = b.action("Close Space", Action::CloseSpace);
+    let menu = Menu::with_items(&[
+        &rename,
+        &new_tab,
+        &sep(),
+        &new_wt,
+        &open_wt,
+        &del_wt,
+        &sep(),
+        &up,
+        &down,
+        &sep(),
+        &new_space,
+        &close,
+    ])
+    .expect("menu items are valid");
+    (menu, b.commands)
+}
+
+/// Right-click menu of a tab in the tab row.
+pub fn tab_menu(keybinds: &Keybinds, tabs: usize) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 3000,
+    };
+    let several = tabs > 1;
+    let rename = b.action("Rename Tab…", Action::PromptTitle { window: true });
+    let left = b.action_enabled("Move Tab Left", Action::MoveTab(-1), several);
+    let right = b.action_enabled("Move Tab Right", Action::MoveTab(1), several);
+    let out = b.action_enabled(
+        "Move Tab to New Window",
+        Action::MoveTabToNewWindow,
+        several,
+    );
+    let close = b.action("Close Tab", Action::CloseTab(CloseTabMode::This));
+    let others = b.action_enabled(
+        "Close Other Tabs",
+        Action::CloseTab(CloseTabMode::Other),
+        several,
+    );
+    let to_right = b.action_enabled(
+        "Close Tabs to the Right",
+        Action::CloseTab(CloseTabMode::Right),
+        several,
+    );
+    let menu = Menu::with_items(&[
+        &rename,
+        &sep(),
+        &left,
+        &right,
+        &out,
+        &sep(),
+        &close,
+        &others,
+        &to_right,
+    ])
+    .expect("menu items are valid");
+    (menu, b.commands)
+}
+
 /// Shows `menu` at the mouse pointer over `window`. Blocks until it closes;
 /// the chosen item arrives as a menu event.
 pub fn show_context_menu(menu: &Menu, window: &winit::window::Window) {

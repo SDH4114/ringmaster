@@ -123,6 +123,8 @@ pane_header = "auto"
 tab_bar_status = "zoom space time"
 tab_bar_command = ""
 tab_bar_command_interval = 5.0
+# Where "New Worktree" puts checkouts: <worktree_dir>/<repo>/<branch>.
+worktree_dir = "~/.silk/worktrees"
 # When an agent finishes or needs you while you look elsewhere: a toast in
 # the window (Silk in front) or a system notification (Silk behind), and
 # a sound: a macOS sound name (Glass, Ping, Tink...), a file path, or "".
@@ -231,6 +233,7 @@ pub struct Config {
     pub tab_bar_status: String,
     pub tab_bar_command: String,
     pub tab_bar_command_interval: f64,
+    pub worktree_dir: String,
     pub agent_toasts: bool,
     pub sound_done: String,
     pub sound_blocked: String,
@@ -287,6 +290,7 @@ impl Default for Config {
             tab_bar_status: "zoom space time".into(),
             tab_bar_command: String::new(),
             tab_bar_command_interval: 5.0,
+            worktree_dir: "~/.silk/worktrees".into(),
             agent_toasts: true,
             sound_done: "Glass".into(),
             sound_blocked: "Ping".into(),

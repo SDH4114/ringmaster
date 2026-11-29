@@ -165,6 +165,14 @@ pub enum Action {
     KeybindHelp,
     /// The settings screen.
     Settings,
+    /// A git worktree of a branch as a new space (asks the branch).
+    NewWorktree,
+    /// Pick one of the repo's worktrees to open as a space.
+    OpenWorktree,
+    /// Delete the current space's worktree checkout (the branch stays).
+    DeleteWorktree,
+    /// Close every tab of the current space.
+    CloseSpace,
     /// Show another space of this window (`goto_space:3`, next, previous).
     GotoSpace(TabTarget),
     /// Move the current space up or down in the sidebar.
@@ -399,6 +407,10 @@ impl Action {
             "new_space" => Action::NewSpace,
             "keybind_help" => Action::KeybindHelp,
             "settings" => Action::Settings,
+            "new_worktree" => Action::NewWorktree,
+            "open_worktree" => Action::OpenWorktree,
+            "delete_worktree" => Action::DeleteWorktree,
+            "close_space" => Action::CloseSpace,
             "next_space" => Action::GotoSpace(TabTarget::Offset(1)),
             "previous_space" => Action::GotoSpace(TabTarget::Offset(-1)),
             "goto_space" => {
