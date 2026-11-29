@@ -21,6 +21,9 @@ pub const HELP: &str = "Terminals that keep running (the Silk core):
                          start an agent from a template (~/.config/silk/
                          templates/reviewer.md) and send it role + task
   silk templates         list templates
+  silk status <state> [--app A] [--msg M]   report this terminal's agent status
+  silk integration install|uninstall|status [claude]
+                         Claude Code hooks that report its status to Silk
   silk plugin list | run <id.action> | link <folder> | unlink <id>
                          plugins in ~/.config/silk/plugins (silk-plugin.toml)
   silk ls [--all]        live terminals (--all: finished ones too)
@@ -48,6 +51,8 @@ $SILK_TERMINAL_ID is your own id: terminals you start are your children.";
 pub fn run(args: &[String]) -> Option<i32> {
     let (cmd, rest) = args.split_first()?;
     let known = [
+        "status",
+        "integration",
         "plugin",
         "templates",
         "run",
@@ -316,6 +321,56 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
         }
         "wait" => wait_cmd(rest),
         "plugin" => plugin_cmd(rest),
+        // For agent hooks: quiet, never fails outside Silk, never starts a core.
+        "status" => {
+            let a = Args::parse(rest, &["t", "app", "kind", "msg", "progress", "title"]);
+            let Some(state) = a.pos.first().cloned() else {
+                return Err(bad(
+                    "usage: silk status <idle|working|done|blocked|error|clear> [--app A] [--kind K] [--msg M] [--progress N]",
+                ));
+            };
+            if !crate::engine::status::STATES.contains(&state.as_str()) {
+                return Err(bad(format!("unknown state {state:?}")));
+            }
+            let Some(t) = a.get("t").map(String::from).or_else(me) else {
+                return Ok(0); // not in a Silk terminal
+            };
+            let Some(stream) = connect_existing() else {
+                return Ok(0);
+            };
+            let report = crate::engine::status::Report {
+                state,
+                app: a.get("app").unwrap_or_default().to_string(),
+                kind: a.get("kind").map(String::from),
+                msg: a.get("msg").unwrap_or_default().to_string(),
+                title: a.get("title").unwrap_or_default().to_string(),
+                progress: a.get("progress").and_then(|p| p.parse().ok()),
+                id: String::new(),
+            };
+            let c = Client::open(stream, |_| {}).map_err(bad)?;
+            c.call(Op::Status { t, report })?;
+            Ok(0)
+        }
+        "integration" => {
+            use super::integration;
+            let agent = rest.get(1).map(String::as_str).unwrap_or("claude");
+            let out = match rest.first().map(String::as_str) {
+                Some("install") => integration::install(agent),
+                Some("uninstall") => integration::uninstall(agent),
+                Some("status") | None => {
+                    for (name, on) in integration::status() {
+                        println!(
+                            "{name:<8} {}",
+                            if on { "installed" } else { "not installed" }
+                        );
+                    }
+                    return Ok(0);
+                }
+                Some(other) => Err(format!("unknown: {other} (install | uninstall | status)")),
+            };
+            println!("{}", out.map_err(bad)?);
+            Ok(0)
+        }
         "templates" => {
             let list = super::templates::list();
             if list.is_empty() {

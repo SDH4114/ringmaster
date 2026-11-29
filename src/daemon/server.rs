@@ -510,6 +510,29 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             };
             json!(t.info())
         }),
+        // An agent's hook reporting for it (no terminal escape needed).
+        Op::Status { t, report } => {
+            let (id, was, changed) = match core.term(&t) {
+                Ok(term) => {
+                    let was = term.status.as_ref().map(|s| s.state.clone());
+                    let changed = apply_status(term, report);
+                    if changed {
+                        term.generation += 1;
+                    }
+                    (term.id, was, changed)
+                }
+                Err(e) => return Reply::Now(Err(e)),
+            };
+            if changed {
+                if let Some(term) = core.terms.get(&id) {
+                    let ev = json!({"ev": "status", "t": term.tid(), "status": term.status, "records": term.records});
+                    core.event(id, ev);
+                }
+                note_parent(&mut core, id, was.as_deref());
+                shared.changed.notify_all();
+            }
+            Ok(json!(core.terms.get(&id).map(Terminal::info)))
+        }
         Op::Rename { t, name } => core.term(&t).map(|t| {
             t.name = Some(name).filter(|n| !n.is_empty());
             json!(t.info())
@@ -761,8 +784,13 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         run.argv.join(" ")
     };
     spec.env
-        .retain(|(k, _)| k != "SILK_TERMINAL_ID" && k != "SILK_SOCKET");
+        .retain(|(k, _)| k != "SILK_TERMINAL_ID" && k != "SILK_SOCKET" && k != "SILK_BIN_PATH");
     spec.env.push(("SILK_TERMINAL_ID".into(), format!("t{id}")));
+    // So hooks and scripts reach this Silk even when `silk` isn't on PATH.
+    if let Ok(exe) = std::env::current_exe() {
+        spec.env
+            .push(("SILK_BIN_PATH".into(), exe.to_string_lossy().into_owned()));
+    }
     spec.env.push((
         "SILK_SOCKET".into(),
         core.socket.to_string_lossy().into_owned(),
@@ -884,6 +912,32 @@ pub fn default_spec(user: &UserLayer, argv: &[String], cwd: PathBuf) -> SpawnSpe
 
 /// New output from terminal `id`: update its screen, answer queries, keep
 /// status, and pass the bytes to its viewers.
+/// A child that got stuck can't report itself: tell its agent parent
+/// (when the child's status just became blocked or error).
+fn note_parent(core: &mut Core, id: u32, was: Option<&str>) {
+    let Some(t) = core.terms.get(&id) else { return };
+    let Some(s) = &t.status else { return };
+    if !matches!(s.state.as_str(), "blocked" | "error") || was == Some(s.state.as_str()) {
+        return;
+    }
+    let Some(parent) = t.parent else { return };
+    if !core
+        .terms
+        .get(&parent)
+        .is_some_and(|p| p.live() && p.status.is_some())
+    {
+        return;
+    }
+    let what = match (s.state.as_str(), s.msg.is_empty()) {
+        ("blocked", true) => "is blocked waiting for a person (read its screen)".to_string(),
+        ("blocked", false) => format!("is blocked: {}", s.msg),
+        (_, true) => "reported an error".to_string(),
+        (_, false) => format!("reported an error: {}", s.msg),
+    };
+    let from = t.tid();
+    let _ = send(core, &format!("t{parent}"), &what, false, true, Some(&from));
+}
+
 fn output(shared: &Shared, id: u32, bytes: &[u8]) {
     let mut core = shared.lock();
     let Some(t) = core.terms.get_mut(&id) else {
@@ -961,33 +1015,7 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
     for ev in events {
         core.event(id, ev);
     }
-    // A child that got stuck can't report itself: tell its agent parent.
-    if let Some(t) = core.terms.get(&id)
-        && let Some(s) = &t.status
-        && matches!(s.state.as_str(), "blocked" | "error")
-        && was.as_deref() != Some(s.state.as_str())
-        && let Some(parent) = t.parent
-        && core
-            .terms
-            .get(&parent)
-            .is_some_and(|p| p.live() && p.status.is_some())
-    {
-        let what = match (s.state.as_str(), s.msg.is_empty()) {
-            ("blocked", true) => "is blocked waiting for a person (read its screen)".to_string(),
-            ("blocked", false) => format!("is blocked: {}", s.msg),
-            (_, true) => "reported an error".to_string(),
-            (_, false) => format!("reported an error: {}", s.msg),
-        };
-        let from = t.tid();
-        let _ = send(
-            &mut core,
-            &format!("t{parent}"),
-            &what,
-            false,
-            true,
-            Some(&from),
-        );
-    }
+    note_parent(&mut core, id, was.as_deref());
     drop(core);
     if changed {
         shared.changed.notify_all();

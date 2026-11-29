@@ -113,6 +113,11 @@ pub enum Op {
         #[serde(default)]
         value: Option<String>,
     },
+    /// Sets a terminal's status like OSC 7501 would (for agent hooks).
+    Status {
+        t: Target,
+        report: crate::engine::status::Report,
+    },
     Rename {
         t: Target,
         name: String,

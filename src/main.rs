@@ -1836,7 +1836,22 @@ impl App {
 
     /// Lifecycle news from the core: refresh the sidebar's list soon
     /// (events can come in bursts).
-    fn on_core_event(&mut self, _ev: &serde_json::Value) {
+    fn on_core_event(&mut self, ev: &serde_json::Value) {
+        if ev["ev"] == "status"
+            && let Some(t) = ev["t"].as_str()
+            && let Some(pane) = self.core_routes.lock().ok().and_then(|r| r.get(t).copied())
+            && self.activate_pane_window(pane)
+        {
+            let report =
+                serde_json::from_value::<Option<engine::status::Report>>(ev["status"].clone())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| engine::status::Report {
+                        state: "clear".into(),
+                        ..Default::default()
+                    });
+            self.on_status(pane, report);
+        }
         let soon = Instant::now() + Duration::from_millis(150);
         if self.core_refresh_at.is_none_or(|t| t > soon) {
             self.core_refresh_at = Some(soon);
@@ -2113,6 +2128,9 @@ impl App {
                     p.pty.write(reply.as_bytes());
                 }
             }
+            // Core panes get their status from the core's events (which
+            // also carry statuses set by agent hooks), not twice.
+            Request::Status(_) if w.panes.get(&id).is_some_and(|p| p.pty.core_id().is_some()) => {}
             Request::Status(report) => self.on_status(id, report),
             Request::Prompt => {
                 if let Some(p) = w.panes.get_mut(&id)
