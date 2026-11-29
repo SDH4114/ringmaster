@@ -1,0 +1,425 @@
+//! The settings screen (like herdr-app's Settings): options in sections,
+//! changed with the mouse or keys and written to `config.toml` (only the
+//! changed line; comments and the rest of the file stay as they are).
+
+use crate::config::Config;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Bool,
+    /// One of these values.
+    Choice(Vec<String>),
+    Number {
+        step: f64,
+        min: f64,
+        max: f64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub help: &'static str,
+    pub kind: Kind,
+}
+
+pub struct Section {
+    pub title: &'static str,
+    pub items: Vec<Item>,
+}
+
+fn choice(values: &[&str]) -> Kind {
+    Kind::Choice(values.iter().map(|s| s.to_string()).collect())
+}
+
+fn item(key: &'static str, title: &'static str, help: &'static str, kind: Kind) -> Item {
+    Item {
+        key,
+        title,
+        help,
+        kind,
+    }
+}
+
+/// Every section and option. `themes`, `fonts`, `sounds`: what can be
+/// picked (found on this Mac).
+pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) -> Vec<Section> {
+    let mut sound_choices = vec![String::new()];
+    sound_choices.extend(sounds);
+    let num = |step, min, max| Kind::Number { step, min, max };
+    vec![
+        Section {
+            title: "Look",
+            items: vec![
+                item(
+                    "theme",
+                    "Theme",
+                    "Colors of terminals and the interface",
+                    Kind::Choice(themes),
+                ),
+                item(
+                    "font_family",
+                    "Font",
+                    "Monospace font family",
+                    Kind::Choice(fonts),
+                ),
+                item("font_size", "Font size", "In points", num(1.0, 6.0, 48.0)),
+                item(
+                    "font_ligatures",
+                    "Ligatures",
+                    "Draw -> != === as one glyph",
+                    Kind::Bool,
+                ),
+                item(
+                    "background_opacity",
+                    "Background opacity",
+                    "1 = opaque",
+                    num(0.05, 0.2, 1.0),
+                ),
+                item(
+                    "background_blur",
+                    "Background blur",
+                    "Blur behind see-through windows",
+                    num(5.0, 0.0, 60.0),
+                ),
+                item(
+                    "padding",
+                    "Padding",
+                    "Space around the terminal text, points",
+                    num(2.0, 0.0, 40.0),
+                ),
+                item(
+                    "cursor_style",
+                    "Cursor",
+                    "Shape of the text cursor",
+                    choice(&["block", "bar", "underline"]),
+                ),
+                item("cursor_blink", "Cursor blinks", "", Kind::Bool),
+                item(
+                    "unfocused_split_opacity",
+                    "Unfocused splits",
+                    "How bright other panes are",
+                    num(0.05, 0.3, 1.0),
+                ),
+            ],
+        },
+        Section {
+            title: "Window",
+            items: vec![
+                item(
+                    "sidebar",
+                    "Sidebar",
+                    "Spaces, agents and background terminals",
+                    Kind::Bool,
+                ),
+                item(
+                    "sidebar_width",
+                    "Sidebar width",
+                    "In columns",
+                    num(2.0, 16.0, 80.0),
+                ),
+                item(
+                    "tab_bar",
+                    "Tab row",
+                    "Tabs above the panes",
+                    choice(&["always", "auto", "never"]),
+                ),
+                item(
+                    "pane_header",
+                    "Pane headers",
+                    "Title and buttons above each pane",
+                    choice(&["auto", "always", "never"]),
+                ),
+                item(
+                    "window_save_state",
+                    "Reopen windows",
+                    "After quitting with Cmd+Q",
+                    choice(&["always", "default", "never"]),
+                ),
+                item(
+                    "confirm_close",
+                    "Ask before closing",
+                    "When a program still runs",
+                    Kind::Bool,
+                ),
+                item(
+                    "undo_timeout",
+                    "Undo close for",
+                    "Seconds a closed tab can come back",
+                    num(1.0, 0.0, 60.0),
+                ),
+            ],
+        },
+        Section {
+            title: "Agents",
+            items: vec![
+                item(
+                    "agent_toasts",
+                    "Toasts",
+                    "A notice in the window when an agent finishes or needs you",
+                    Kind::Bool,
+                ),
+                item(
+                    "desktop_notifications",
+                    "System notifications",
+                    "When Silk is in the background",
+                    Kind::Bool,
+                ),
+                item(
+                    "sound_done",
+                    "Sound: finished",
+                    "Played when an agent finishes",
+                    Kind::Choice(sound_choices.clone()),
+                ),
+                item(
+                    "sound_blocked",
+                    "Sound: needs you",
+                    "Played when an agent waits for you",
+                    Kind::Choice(sound_choices),
+                ),
+                item(
+                    "core",
+                    "Keep terminals running",
+                    "Shells live in the Silk core and survive closing windows",
+                    Kind::Bool,
+                ),
+            ],
+        },
+        Section {
+            title: "Terminal",
+            items: vec![
+                item(
+                    "scrollback_lines",
+                    "Scrollback",
+                    "Lines kept per pane",
+                    num(1000.0, 1000.0, 200000.0),
+                ),
+                item(
+                    "mouse_scroll_multiplier",
+                    "Scroll speed",
+                    "",
+                    num(0.25, 0.25, 10.0),
+                ),
+                item("copy_on_select", "Copy on select", "", Kind::Bool),
+                item(
+                    "option_as_alt",
+                    "Option as Alt",
+                    "Option+key sends Esc+key",
+                    Kind::Bool,
+                ),
+                item(
+                    "mouse_reporting",
+                    "Mouse in programs",
+                    "Programs like vim get mouse clicks",
+                    Kind::Bool,
+                ),
+                item(
+                    "clipboard_write",
+                    "Programs may copy",
+                    "OSC 52 writes the clipboard",
+                    Kind::Bool,
+                ),
+                item(
+                    "shell_integration",
+                    "Shell integration",
+                    "Prompt marks, folder and title from the shell",
+                    Kind::Bool,
+                ),
+            ],
+        },
+    ]
+}
+
+/// The option's current value as shown (and as written, minus quotes).
+pub fn current(cfg: &Config, key: &str) -> String {
+    let b = |v: bool| if v { "on" } else { "off" }.to_string();
+    let n = |v: f64| {
+        if v.fract() == 0.0 {
+            format!("{v:.0}")
+        } else {
+            let s = format!("{v:.2}");
+            s.trim_end_matches('0').to_string()
+        }
+    };
+    match key {
+        "theme" => cfg.theme.clone(),
+        "font_family" => cfg.font_family.clone(),
+        "font_size" => n(cfg.font_size as f64),
+        "font_ligatures" => b(cfg.font_ligatures),
+        "background_opacity" => n(cfg.background_opacity as f64),
+        "background_blur" => n(cfg.background_blur as f64),
+        "padding" => n(cfg.padding as f64),
+        "cursor_style" => cfg.cursor_style.clone(),
+        "cursor_blink" => b(cfg.cursor_blink),
+        "unfocused_split_opacity" => n(cfg.unfocused_split_opacity as f64),
+        "sidebar" => b(cfg.sidebar),
+        "sidebar_width" => n(cfg.sidebar_width as f64),
+        "tab_bar" => cfg.tab_bar.clone(),
+        "pane_header" => cfg.pane_header.clone(),
+        "window_save_state" => cfg.window_save_state.clone(),
+        "confirm_close" => b(cfg.confirm_close),
+        "undo_timeout" => n(cfg.undo_timeout as f64),
+        "agent_toasts" => b(cfg.agent_toasts),
+        "desktop_notifications" => b(cfg.desktop_notifications),
+        "sound_done" => cfg.sound_done.clone(),
+        "sound_blocked" => cfg.sound_blocked.clone(),
+        "core" => b(cfg.core),
+        "scrollback_lines" => n(cfg.scrollback_lines as f64),
+        "mouse_scroll_multiplier" => n(cfg.mouse_scroll_multiplier),
+        "copy_on_select" => b(cfg.copy_on_select),
+        "option_as_alt" => b(cfg.option_as_alt),
+        "mouse_reporting" => b(cfg.mouse_reporting),
+        "clipboard_write" => b(cfg.clipboard_write),
+        "shell_integration" => b(cfg.shell_integration),
+        _ => String::new(),
+    }
+}
+
+/// The value `delta` steps from `now` (wraps for choices, clamps for
+/// numbers, flips for switches), as a TOML literal for config.toml.
+pub fn step(kind: &Kind, now: &str, delta: i32) -> String {
+    match kind {
+        Kind::Bool => (now != "on").to_string(),
+        Kind::Choice(values) => {
+            let n = values.len().max(1) as i32;
+            let i = values.iter().position(|v| v == now).map_or(0, |i| i as i32);
+            let next = values
+                .get((i + delta).rem_euclid(n) as usize)
+                .cloned()
+                .unwrap_or_default();
+            toml_string(&next)
+        }
+        Kind::Number { step, min, max } => {
+            let v: f64 = now.parse().unwrap_or(*min);
+            let v = (v + step * delta as f64).clamp(*min, *max);
+            // Round away float noise (0.1 + 0.2).
+            let v = (v * 1000.0).round() / 1000.0;
+            if step.fract() == 0.0 && v.fract() == 0.0 {
+                format!("{v:.0}")
+            } else {
+                format!("{v}")
+            }
+        }
+    }
+}
+
+fn toml_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// `text` (a config.toml) with `key = value`: the existing line is
+/// replaced (the first one not commented out and not inside a table),
+/// else the line is added before the first table.
+pub fn upsert(text: &str, key: &str, value: &str) -> String {
+    let line = format!("{key} = {value}");
+    let mut out: Vec<String> = Vec::new();
+    let mut done = false;
+    let mut in_table = false;
+    for l in text.lines() {
+        let t = l.trim_start();
+        if t.starts_with('[') {
+            if !done {
+                out.push(line.clone());
+                done = true;
+            }
+            in_table = true;
+        }
+        let this_key = t
+            .split_once('=')
+            .map(|(k, _)| k.trim())
+            .filter(|_| !t.starts_with('#') && !in_table);
+        if !done && this_key == Some(key) {
+            out.push(line.clone());
+            done = true;
+            continue;
+        }
+        out.push(l.to_string());
+    }
+    if !done {
+        out.push(line);
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
+/// Writes one option to the user's config.toml (creating the starter
+/// files first if there are none).
+pub fn save(key: &str, value: &str) -> Result<(), String> {
+    let path = crate::config::ensure_starter_files().map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let new = upsert(&text, key, value);
+    // Never write a file that no longer parses.
+    toml::from_str::<toml::Value>(&new).map_err(|e| format!("config.toml: {e}"))?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, new).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_replaces_only_the_option_line() {
+        let text = "# Silk\n# font_size = 10\nfont_size = 14\ntheme = \"silk\"\n\n[colors]\nfont_size = 1\n";
+        let out = upsert(text, "font_size", "16");
+        assert_eq!(
+            out,
+            "# Silk\n# font_size = 10\nfont_size = 16\ntheme = \"silk\"\n\n[colors]\nfont_size = 1\n"
+        );
+        // A missing option goes before the first table.
+        let out = upsert(text, "sidebar", "false");
+        assert!(
+            out.contains("theme = \"silk\"\n\nsidebar = false\n[colors]"),
+            "{out}"
+        );
+        assert_eq!(upsert("", "core", "true"), "core = true\n");
+    }
+
+    #[test]
+    fn steps_values() {
+        assert_eq!(step(&Kind::Bool, "on", 1), "false");
+        assert_eq!(step(&Kind::Bool, "off", -1), "true");
+        let c = choice(&["a", "b", "c"]);
+        assert_eq!(step(&c, "c", 1), "\"a\"");
+        assert_eq!(step(&c, "a", -1), "\"c\"");
+        assert_eq!(step(&c, "zzz", 1), "\"b\"");
+        let n = Kind::Number {
+            step: 0.05,
+            min: 0.2,
+            max: 1.0,
+        };
+        assert_eq!(step(&n, "0.95", 1), "1");
+        assert_eq!(step(&n, "1", 1), "1");
+        assert_eq!(step(&n, "0.3", -1), "0.25");
+        let i = Kind::Number {
+            step: 1.0,
+            min: 6.0,
+            max: 48.0,
+        };
+        assert_eq!(step(&i, "14", 1), "15");
+    }
+
+    #[test]
+    fn every_option_has_a_current_value_and_is_valid_toml() {
+        let cfg = Config::default();
+        for s in sections(
+            vec!["silk".into()],
+            vec!["JetBrains Mono".into()],
+            vec!["Glass".into()],
+        ) {
+            for it in s.items {
+                let now = current(&cfg, it.key);
+                if !matches!(it.kind, Kind::Choice(_)) {
+                    assert!(!now.is_empty(), "{} has no value", it.key);
+                }
+                let v = step(&it.kind, &now, 1);
+                let text = upsert("", it.key, &v);
+                let parsed: Result<Config, _> = toml::from_str(&text);
+                assert!(parsed.is_ok(), "{}: {text} -> {parsed:?}", it.key);
+            }
+        }
+    }
+}

@@ -60,41 +60,6 @@ impl CellAdjust {
     }
 }
 
-/// One line of a side panel.
-pub struct PanelRow<'a> {
-    pub mark: &'a str,
-    pub text: &'a str,
-    pub color: u32,
-    pub mark_color: u32,
-    pub bold: bool,
-    pub indent: usize,
-    pub clickable: bool,
-}
-
-/// One tab of the tab row.
-pub struct TabChip<'a> {
-    pub title: &'a str,
-    /// Agent mark and its color.
-    pub mark: Option<(&'a str, u32)>,
-    pub current: bool,
-}
-
-/// A clickable part of the tab row.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BarHit {
-    Tab(usize),
-    Close(usize),
-    New,
-}
-
-/// Width of each tab in cells, so `n` tabs plus the "+" fit in `cells`.
-pub fn tab_cells(n: usize, cells: usize) -> usize {
-    if n == 0 {
-        return 0;
-    }
-    (cells.saturating_sub(4) / n).clamp(6, 28)
-}
-
 /// What to draw in a cell after ligature shaping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CellGlyph {
@@ -641,187 +606,49 @@ impl Renderer {
         fill_rect(buf, width, clip, cx, ty, edge * 2, ch, theme.cursor);
     }
 
-    /// A side panel of text rows (the sidebar), with a 1px edge on the
-    /// right. Rows are a cell tall, starting after the padding.
-    pub fn draw_side_panel(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        rows: &[PanelRow],
-        hover: Option<usize>,
-        theme: &Theme,
-    ) {
-        let (width, height) = (frame.width, frame.height);
-        let buf = &mut *frame.buf;
-        let clip = Rect {
-            w: area.w.min(width.saturating_sub(area.x)),
-            h: area.h.min(height.saturating_sub(area.y)),
-            ..area
-        };
-        let (cw, ch) = (self.cell_w, self.cell_h);
-        let shade = blend(theme.background, theme.foreground, 10);
-        fill_rect(buf, width, clip, area.x, area.y, area.w, area.h, shade);
-        let edge = self.scale.round().max(1.0) as usize;
-        fill_rect(
-            buf,
-            width,
-            clip,
-            (area.x + area.w).saturating_sub(edge),
-            area.y,
-            edge,
-            area.h,
-            theme.split_divider,
-        );
-        let pad = self.padding_px().max(cw / 2);
-        let cells = area.w.saturating_sub(pad + edge) / cw;
-        for (i, row) in rows.iter().enumerate() {
-            let top = area.y + pad + i * ch;
-            if top + ch > area.y + area.h {
-                break;
-            }
-            if hover == Some(i) && row.clickable {
-                let hl = blend(theme.background, theme.foreground, 28);
-                fill_rect(buf, width, clip, area.x, top, area.w - edge, ch, hl);
-            }
-            let style = if row.bold { flags::BOLD } else { 0 };
-            let mut col = row.indent * 2;
-            let mut put = |this: &mut Self, c: char, color: u32, col: &mut usize| {
-                if *col < cells {
-                    let x = area.x + pad / 2 + *col * cw;
-                    this.draw_glyph(buf, width, clip, c, style, x, top, color);
-                }
-                *col += 1;
-            };
-            for c in row.mark.chars() {
-                put(self, c, row.mark_color, &mut col);
-            }
-            if !row.mark.is_empty() {
-                put(self, ' ', row.color, &mut col);
-            }
-            let room = cells.saturating_sub(col);
-            let chars: Vec<char> = row.text.chars().collect();
-            let shown: Vec<char> = if chars.len() > room && room > 1 {
-                chars[..room - 1].iter().copied().chain(['…']).collect()
-            } else {
-                chars
-            };
-            for c in shown {
-                put(self, c, row.color, &mut col);
-            }
-        }
-    }
-
-    /// The tab row (like herdr-app's): one chip per tab with its agent
-    /// mark, the current one in the terminal background, a close "×" on the
-    /// current or hovered tab, then "+". `right`: text at the right end (the
-    /// space's name). Returns the clickable x ranges.
+    /// Draws `text` with its top-left at (x, y), at most `max_cells` cells
+    /// wide ("…" when cut), clipped to `clip`. Returns the cells used.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_tab_bar(
+    pub fn text(
         &mut self,
         frame: &mut Frame,
-        area: Rect,
-        tabs: &[TabChip],
-        right: &str,
-        hover_x: Option<usize>,
-        theme: &Theme,
-    ) -> Vec<(usize, usize, BarHit)> {
-        let (width, height) = (frame.width, frame.height);
-        let buf = &mut *frame.buf;
-        let clip = Rect {
-            w: area.w.min(width.saturating_sub(area.x)),
-            h: area.h.min(height.saturating_sub(area.y)),
-            ..area
+        clip: Rect,
+        x: usize,
+        y: usize,
+        text: &str,
+        color: u32,
+        bold: bool,
+        max_cells: usize,
+    ) -> usize {
+        let clip = clip_to(clip, frame.width, frame.height);
+        let style = if bold { flags::BOLD } else { 0 };
+        let chars: Vec<char> = text.chars().collect();
+        let shown: Vec<char> = if chars.len() > max_cells {
+            if max_cells == 0 {
+                return 0;
+            }
+            chars[..max_cells - 1]
+                .iter()
+                .copied()
+                .chain(['…'])
+                .collect()
+        } else {
+            chars
         };
-        let (cw, ch) = (self.cell_w, self.cell_h);
-        let shade = blend(theme.background, theme.foreground, 10);
-        let dim = blend(theme.background, theme.foreground, 140);
-        let edge = self.scale.round().max(1.0) as usize;
-        fill_rect(buf, width, clip, area.x, area.y, area.w, area.h, shade);
-        fill_rect(
-            buf,
-            width,
-            clip,
-            area.x,
-            (area.y + area.h).saturating_sub(edge),
-            area.w,
-            edge,
-            theme.split_divider,
-        );
-        let top = area.y + (area.h.saturating_sub(ch)) / 2;
-        let cells = area.w / cw;
-        let tab_w = tab_cells(tabs.len(), cells.saturating_sub(right.chars().count() + 2));
-        let mut hits = Vec::new();
-        let mut x = area.x;
-        for (i, tab) in tabs.iter().enumerate() {
-            let x1 = x + tab_w * cw;
-            let hovered = hover_x.is_some_and(|h| h >= x && h < x1);
-            if tab.current {
-                fill_rect(
-                    buf,
-                    width,
-                    clip,
-                    x,
-                    area.y,
-                    x1 - x,
-                    area.h,
-                    theme.background,
-                );
-            } else if hovered {
-                let hl = blend(theme.background, theme.foreground, 22);
-                fill_rect(buf, width, clip, x, area.y, x1 - x, area.h - edge, hl);
-            }
-            fill_rect(
-                buf,
-                width,
+        let stride = frame.width;
+        for (i, c) in shown.iter().enumerate() {
+            self.draw_glyph(
+                frame.buf,
+                stride,
                 clip,
-                x1 - edge,
-                area.y,
-                edge,
-                area.h,
-                theme.split_divider,
+                *c,
+                style,
+                x + i * self.cell_w,
+                y,
+                color,
             );
-            let color = if tab.current { theme.foreground } else { dim };
-            let style = if tab.current { flags::BOLD } else { 0 };
-            let mut col = 1;
-            if let Some((mark, mark_color)) = tab.mark {
-                for c in mark.chars() {
-                    self.draw_glyph(buf, width, clip, c, 0, x + col * cw, top, mark_color);
-                    col += 1;
-                }
-                col += 1;
-            }
-            // Leave room for " ×".
-            let room = tab_w.saturating_sub(col + 3);
-            let chars: Vec<char> = tab.title.chars().collect();
-            let shown: Vec<char> = if chars.len() > room && room > 1 {
-                chars[..room - 1].iter().copied().chain(['…']).collect()
-            } else {
-                chars.into_iter().take(room).collect()
-            };
-            for c in shown {
-                self.draw_glyph(buf, width, clip, c, style, x + col * cw, top, color);
-                col += 1;
-            }
-            let close_x = x1 - 2 * cw;
-            if tab.current || hovered {
-                self.draw_glyph(buf, width, clip, '×', 0, close_x, top, dim);
-            }
-            hits.push((x, close_x, BarHit::Tab(i)));
-            hits.push((close_x, x1, BarHit::Close(i)));
-            x = x1;
         }
-        let plus = x + cw;
-        self.draw_glyph(buf, width, clip, '+', 0, plus, top, dim);
-        hits.push((x, plus + 2 * cw, BarHit::New));
-        let rlen = right.chars().count();
-        if rlen > 0 && (plus + 3 * cw) + (rlen + 1) * cw <= area.x + area.w {
-            let mut rx = area.x + area.w - (rlen + 1) * cw;
-            for c in right.chars() {
-                self.draw_glyph(buf, width, clip, c, 0, rx, top, dim);
-                rx += cw;
-            }
-        }
-        hits
+        shown.len()
     }
 
     /// A hollow box around cell (col, row) of a pane drawn in `area` (the
@@ -888,98 +715,6 @@ impl Renderer {
                     theme.foreground,
                 );
             }
-        }
-    }
-
-    /// The command palette: a query line and a list of (title, shortcut)
-    /// rows near the top of `area`, `selected` highlighted.
-    pub fn draw_palette(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        query: &str,
-        rows: &[(String, String)],
-        selected: usize,
-        theme: &Theme,
-    ) {
-        let (width, height) = (frame.width, frame.height);
-        let buf = &mut *frame.buf;
-        let clip = Rect {
-            w: area.w.min(width.saturating_sub(area.x)),
-            h: area.h.min(height.saturating_sub(area.y)),
-            ..area
-        };
-        let (cw, ch) = (self.cell_w, self.cell_h);
-        let pad = self.padding_px().max(cw);
-        let edge = self.scale.round().max(1.0) as usize;
-        let cells = (area.w.saturating_sub(pad * 2) / cw).clamp(10, 64);
-        let visible = rows.len().min(12);
-        let box_w = cells * cw;
-        let box_h = (visible + 1) * ch + ch / 2 + edge * 2;
-        let left = area.x + (area.w.saturating_sub(box_w)) / 2;
-        let top = area.y + pad * 2;
-        fill_rect(buf, width, clip, left, top, box_w, box_h, theme.cursor);
-        fill_rect(
-            buf,
-            width,
-            clip,
-            left + edge,
-            top + edge,
-            box_w.saturating_sub(edge * 2),
-            box_h.saturating_sub(edge * 2),
-            theme.background,
-        );
-        let text_cells = cells - 2;
-        let put =
-            |s: &mut Self, buf: &mut [u32], text: &str, x0: usize, y: usize, max: usize, fg| {
-                for (i, c) in text.chars().take(max).enumerate() {
-                    s.draw_glyph(buf, width, clip, c, 0, x0 + i * cw, y, fg);
-                }
-            };
-        // Query line with a bar cursor.
-        let qy = top + edge + ch / 4;
-        let q = format!("> {query}");
-        let shown: String = q
-            .chars()
-            .skip(q.chars().count().saturating_sub(text_cells - 1))
-            .collect();
-        put(
-            self,
-            buf,
-            &shown,
-            left + cw,
-            qy,
-            text_cells,
-            theme.foreground,
-        );
-        let cx = left + cw + shown.chars().count() * cw;
-        fill_rect(buf, width, clip, cx, qy, edge * 2, ch, theme.cursor);
-        // Keep the selected row in the visible window of rows.
-        let first = selected.saturating_sub(visible.saturating_sub(1));
-        for (i, (title, keys)) in rows.iter().skip(first).take(visible).enumerate() {
-            let y = qy + (i + 1) * ch + ch / 4;
-            let is_sel = first + i == selected;
-            if is_sel {
-                fill_rect(
-                    buf,
-                    width,
-                    clip,
-                    left + edge,
-                    y,
-                    box_w.saturating_sub(edge * 2),
-                    ch,
-                    theme.selection_background,
-                );
-            }
-            let fg = if is_sel {
-                theme.selection_foreground
-            } else {
-                theme.foreground
-            };
-            let key_len = keys.chars().count().min(text_cells / 2);
-            put(self, buf, title, left + cw, y, text_cells - key_len - 1, fg);
-            let kx = left + cw + (text_cells - key_len) * cw;
-            put(self, buf, keys, kx, y, key_len, theme.palette[8]);
         }
     }
 
@@ -1421,7 +1156,7 @@ fn over_premultiplied(under: u32, top: u32) -> u32 {
     mix(16) | mix(8) | mix(0)
 }
 
-fn blend(under: u32, top: u32, a: u8) -> u32 {
+pub fn blend(under: u32, top: u32, a: u8) -> u32 {
     let a = a as u32;
     let mix = |shift: u32| {
         let u = (under >> shift) & 0xff;
@@ -1429,6 +1164,51 @@ fn blend(under: u32, top: u32, a: u8) -> u32 {
         ((t * a + u * (255 - a)) / 255) << shift
     };
     mix(16) | mix(8) | mix(0)
+}
+
+fn clip_to(clip: Rect, width: usize, height: usize) -> Rect {
+    let x = clip.x.min(width);
+    let y = clip.y.min(height);
+    Rect {
+        x,
+        y,
+        w: clip.w.min(width - x),
+        h: clip.h.min(height - y),
+    }
+}
+
+/// Fills `r` (clipped to `clip` and the frame).
+pub fn fill(frame: &mut Frame, clip: Rect, r: Rect, color: u32) {
+    let clip = clip_to(clip, frame.width, frame.height);
+    fill_rect(frame.buf, frame.width, clip, r.x, r.y, r.w, r.h, color);
+}
+
+/// A `t`-pixel frame just inside `r`.
+pub fn outline(frame: &mut Frame, clip: Rect, r: Rect, t: usize, color: u32) {
+    let clip = clip_to(clip, frame.width, frame.height);
+    let b = frame.width;
+    fill_rect(frame.buf, b, clip, r.x, r.y, r.w, t, color);
+    fill_rect(
+        frame.buf,
+        b,
+        clip,
+        r.x,
+        (r.y + r.h).saturating_sub(t),
+        r.w,
+        t,
+        color,
+    );
+    fill_rect(frame.buf, b, clip, r.x, r.y, t, r.h, color);
+    fill_rect(
+        frame.buf,
+        b,
+        clip,
+        (r.x + r.w).saturating_sub(t),
+        r.y,
+        t,
+        r.h,
+        color,
+    );
 }
 
 /// Fills a rectangle, cut to `clip`. `stride` is the buffer's row width.

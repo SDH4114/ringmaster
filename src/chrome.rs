@@ -1,0 +1,1373 @@
+//! Silk's own interface around the terminals, like herdr-app's: the
+//! sidebar, the tab row, pane headers, toasts, buttons. Every part draws
+//! into the frame and records what its clickable pieces do
+//! (`Painter::hits`), so everything drawn also works with the mouse.
+
+use crate::config::Theme;
+use crate::engine::layout::Rect;
+use crate::engine::render::{self, Frame, Renderer, mix};
+use crate::sidebar::{Click, Kind, Row, Tone};
+
+/// Braille spinner for working agents.
+pub const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// The interface colors, made from the terminal theme.
+#[derive(Clone, Copy, Debug)]
+pub struct Colors {
+    pub bg: u32,
+    pub fg: u32,
+    /// Secondary text.
+    pub dim: u32,
+    /// Sidebar and tab row background.
+    pub chrome: u32,
+    pub line: u32,
+    pub hover: u32,
+    pub selected: u32,
+    pub accent: u32,
+    pub alert: u32,
+    pub done: u32,
+    pub working: u32,
+}
+
+impl Colors {
+    pub fn of(theme: &Theme) -> Colors {
+        let chrome = mix(theme.background, theme.foreground, 0.05);
+        Colors {
+            bg: theme.background,
+            fg: theme.foreground,
+            dim: mix(theme.background, theme.foreground, 0.55),
+            chrome,
+            line: theme.split_divider,
+            hover: mix(chrome, theme.foreground, 0.08),
+            selected: mix(chrome, theme.foreground, 0.12),
+            // Red means "needs you"; the current place is marked in a
+            // neutral light color.
+            accent: mix(theme.background, theme.foreground, 0.7),
+            alert: theme.palette[9],
+            done: theme.palette[10],
+            working: theme.palette[11],
+        }
+    }
+
+    /// The color that stands for an agent tone.
+    pub fn tone(&self, tone: Tone) -> u32 {
+        match tone {
+            Tone::Alert => self.alert,
+            Tone::Done => self.done,
+            Tone::Working => self.working,
+            Tone::Current => self.accent,
+            Tone::Normal => self.fg,
+            Tone::Dim => self.dim,
+        }
+    }
+}
+
+pub struct Painter<'a, 'b, H> {
+    pub r: &'a mut Renderer,
+    pub frame: &'a mut Frame<'b>,
+    pub c: Colors,
+    /// The mouse, in frame pixels.
+    pub hover: Option<(f64, f64)>,
+    /// Animation frame (spinners).
+    pub tick: usize,
+    /// Clickable parts drawn so far; later entries are on top.
+    pub hits: Vec<(Rect, H)>,
+}
+
+impl<H: Clone> Painter<'_, '_, H> {
+    pub fn cw(&self) -> usize {
+        self.r.cell_w
+    }
+
+    pub fn ch(&self) -> usize {
+        self.r.cell_h
+    }
+
+    /// Thin line width (1 point).
+    pub fn px(&self) -> usize {
+        self.r.scale().round().max(1.0) as usize
+    }
+
+    fn whole(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: self.frame.width,
+            h: self.frame.height,
+        }
+    }
+
+    pub fn hovered(&self, r: Rect) -> bool {
+        self.hover.is_some_and(|(x, y)| r.contains(x, y))
+    }
+
+    pub fn fill(&mut self, r: Rect, color: u32) {
+        let clip = self.whole();
+        render::fill(self.frame, clip, r, color);
+    }
+
+    pub fn outline(&mut self, r: Rect, t: usize, color: u32) {
+        let clip = self.whole();
+        render::outline(self.frame, clip, r, t, color);
+    }
+
+    /// Text at (x, y) within `clip`, at most `max` cells. Returns cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_in(
+        &mut self,
+        clip: Rect,
+        x: usize,
+        y: usize,
+        s: &str,
+        color: u32,
+        bold: bool,
+        max: usize,
+    ) -> usize {
+        self.r.text(self.frame, clip, x, y, s, color, bold, max)
+    }
+
+    pub fn text(
+        &mut self,
+        x: usize,
+        y: usize,
+        s: &str,
+        color: u32,
+        bold: bool,
+        max: usize,
+    ) -> usize {
+        let clip = self.whole();
+        self.text_in(clip, x, y, s, color, bold, max)
+    }
+
+    pub fn hit(&mut self, r: Rect, h: H) {
+        self.hits.push((r, h));
+    }
+
+    /// A small text button at (x, y): the label with a cell of room on
+    /// each side, highlighted under the mouse. Returns its rectangle.
+    pub fn button(
+        &mut self,
+        x: usize,
+        y: usize,
+        h_px: usize,
+        label: &str,
+        color: u32,
+        h: H,
+    ) -> Rect {
+        let cells = label.chars().count() + 2;
+        let r = Rect {
+            x,
+            y,
+            w: cells * self.cw(),
+            h: h_px,
+        };
+        if self.hovered(r) {
+            let c = self.c.hover;
+            self.fill(r, c);
+        }
+        let ty = y + h_px.saturating_sub(self.ch()) / 2;
+        let cw = self.cw();
+        self.text(x + cw, ty, label, color, false, cells);
+        self.hit(r, h);
+        r
+    }
+
+    /// Text right-aligned so it ends at `right`; returns where it starts.
+    pub fn text_right(&mut self, right: usize, y: usize, s: &str, color: u32, max: usize) -> usize {
+        let n = s.chars().count().min(max);
+        let x = right.saturating_sub(n * self.cw());
+        self.text(x, y, s, color, false, n);
+        x
+    }
+
+    /// A pill: `s` on a tinted background of `color`.
+    pub fn pill(&mut self, right: usize, y: usize, s: &str, color: u32, under: u32) -> usize {
+        let cw = self.cw();
+        let n = s.chars().count();
+        let x = right.saturating_sub((n + 1) * cw);
+        let r = Rect {
+            x: x.saturating_sub(cw / 2),
+            y,
+            w: (n + 1) * cw,
+            h: self.ch(),
+        };
+        let tint = mix(under, color, 0.22);
+        self.fill(r, tint);
+        self.text(x, y, s, color, true, n);
+        r.x
+    }
+}
+
+/// The mark drawn for an agent tone: a spinner while working.
+pub fn mark_glyph(mark: &str, tone: Tone, tick: usize) -> String {
+    if tone == Tone::Working {
+        SPINNER[tick % SPINNER.len()].to_string()
+    } else {
+        mark.to_string()
+    }
+}
+
+/// The sidebar: spaces, agent cards, background terminals, and a footer
+/// of buttons. `to_hit` turns a row's click into the caller's hit; `none`
+/// marks the sidebar itself (clicks there do nothing, but stay there).
+pub fn sidebar<W: Clone, P: Clone, H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    rows: &[Row<W, P>],
+    footer: &[(&str, H)],
+    to_hit: &dyn Fn(&Click<W, P>) -> H,
+    none: H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    p.hit(area, none);
+    p.fill(area, c.chrome);
+    p.fill(
+        Rect {
+            x: (area.x + area.w).saturating_sub(px),
+            w: px,
+            ..area
+        },
+        c.line,
+    );
+    let pad = cw;
+    let inner = Rect {
+        x: area.x + pad / 2,
+        y: area.y,
+        w: area.w.saturating_sub(pad + px),
+        h: area.h,
+    };
+    let cells = inner.w / cw;
+    let foot_h = if footer.is_empty() { 0 } else { ch * 2 };
+    let bottom = (area.y + area.h).saturating_sub(foot_h);
+    let mut y = area.y + ch / 2;
+    for (i, row) in rows.iter().enumerate() {
+        let h = match row.kind {
+            Kind::Heading => ch + ch / 2,
+            Kind::Agent => ch * 2 + ch / 2,
+            _ => ch + ch / 3,
+        };
+        if row.kind == Kind::Heading && i > 0 {
+            y += ch / 2;
+        }
+        if y + h > bottom {
+            break;
+        }
+        let r = Rect {
+            x: inner.x,
+            y,
+            w: inner.w,
+            h,
+        };
+        let ty = y + (h.saturating_sub(ch)) / 2;
+        match row.kind {
+            Kind::Heading => {
+                let used = p.text_in(inner, r.x + cw / 2, ty, &row.text, c.dim, true, cells);
+                if !row.detail.is_empty() {
+                    let color = if row.tone == Tone::Alert {
+                        c.alert
+                    } else {
+                        c.dim
+                    };
+                    let x = r.x + cw / 2 + (used + 1) * cw;
+                    p.text_in(
+                        inner,
+                        x,
+                        ty,
+                        &row.detail,
+                        color,
+                        true,
+                        cells.saturating_sub(used + 1),
+                    );
+                }
+                if let Some((label, click)) = &row.button {
+                    let bw = (label.chars().count() + 2) * cw;
+                    let bx = (r.x + r.w).saturating_sub(bw);
+                    p.button(bx, y, h, label, c.dim, to_hit(click));
+                }
+            }
+            Kind::Agent => {
+                let card = Rect {
+                    y: y + ch / 8,
+                    h: h - ch / 4,
+                    ..r
+                };
+                let state_color = c.tone(row.tone);
+                let tint = match row.tone {
+                    Tone::Alert => mix(c.chrome, c.alert, 0.18),
+                    Tone::Working => mix(c.chrome, c.working, 0.07),
+                    Tone::Done => mix(c.chrome, c.done, 0.10),
+                    _ => c.selected,
+                };
+                let tint = if p.hovered(card) {
+                    mix(tint, c.fg, 0.07)
+                } else {
+                    tint
+                };
+                p.fill(card, tint);
+                p.fill(Rect { w: px * 3, ..card }, state_color);
+                let l1 = card.y + ch / 4;
+                let mark = mark_glyph(&row.mark, row.tone, p.tick);
+                let x = card.x + cw;
+                p.text_in(inner, x, l1, &mark, state_color, true, 1);
+                let pill_left = if row.state.is_empty() {
+                    card.x + card.w
+                } else {
+                    p.pill(card.x + card.w - cw / 2, l1, &row.state, state_color, tint)
+                };
+                let room = (pill_left.saturating_sub(x + 2 * cw)) / cw;
+                p.text_in(inner, x + 2 * cw, l1, &row.text, c.fg, true, room);
+                p.text_in(
+                    inner,
+                    x + 2 * cw,
+                    l1 + ch,
+                    &row.detail,
+                    c.dim,
+                    false,
+                    cells.saturating_sub(4),
+                );
+            }
+            Kind::Space | Kind::Tab | Kind::Background => {
+                let current = row.tone == Tone::Current;
+                if current {
+                    p.fill(r, c.selected);
+                    p.fill(Rect { w: px * 3, ..r }, c.accent);
+                } else if row.click.is_some() && p.hovered(r) {
+                    p.fill(r, c.hover);
+                }
+                let mut x = r.x + cw + row.indent * 2 * cw;
+                if !row.mark.trim().is_empty() {
+                    let color = match row.kind {
+                        Kind::Background => c.dim,
+                        _ => c.tone(row.tone),
+                    };
+                    let tone = if row.mark == "◌" {
+                        Tone::Working
+                    } else {
+                        row.tone
+                    };
+                    let mark = mark_glyph(&row.mark, tone, p.tick);
+                    p.text_in(inner, x, ty, &mark, color, true, 1);
+                    x += 2 * cw;
+                } else if row.kind == Kind::Tab {
+                    x += 2 * cw;
+                }
+                let left = (r.x + r.w - x) / cw;
+                let detail = row.detail.chars().count();
+                let (name_room, show_detail) = if detail > 0 && left > detail + 4 {
+                    (left - detail - 2, true)
+                } else {
+                    (left.saturating_sub(1), false)
+                };
+                let color = match row.kind {
+                    Kind::Tab if !current => c.dim,
+                    _ => c.fg,
+                };
+                p.text_in(inner, x, ty, &row.text, color, current, name_room);
+                if show_detail {
+                    p.text_right(r.x + r.w - cw / 2, ty, &row.detail, c.dim, detail);
+                }
+            }
+        }
+        if let Some(click) = &row.click {
+            p.hit(r, to_hit(click));
+        }
+        if let Some((label, click)) = &row.button {
+            // The button is on top of its row.
+            let bw = (label.chars().count() + 2) * cw;
+            let br = Rect {
+                x: (r.x + r.w).saturating_sub(bw),
+                w: bw,
+                ..r
+            };
+            p.hit(br, to_hit(click));
+        }
+        y += h;
+    }
+    if !footer.is_empty() {
+        let fy = (area.y + area.h).saturating_sub(foot_h);
+        p.fill(
+            Rect {
+                x: area.x,
+                y: fy,
+                w: area.w.saturating_sub(px),
+                h: px,
+            },
+            c.line,
+        );
+        let mut x = inner.x;
+        for (label, h) in footer {
+            let r = p.button(x, fy + ch / 2, ch, label, c.dim, h.clone());
+            x += r.w;
+        }
+    }
+}
+
+/// One tab of the tab row.
+pub struct TabChip<'a> {
+    pub title: &'a str,
+    /// The tab's most urgent agent: its mark and tone.
+    pub agent: Option<(&'a str, Tone)>,
+    pub current: bool,
+}
+
+/// Width of each tab in cells, so `n` tabs plus the "+" fit in `cells`.
+pub fn tab_cells(n: usize, cells: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    (cells.saturating_sub(4) / n).clamp(6, 28)
+}
+
+/// The tab row: a chip per tab (agent mark, tinted when an agent needs
+/// you), a close "×" on the current or hovered one, "+", and `right`
+/// (status items) at the right end. `tab_hit(i, close)`.
+#[allow(clippy::too_many_arguments)]
+pub fn tab_bar<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    tabs: &[TabChip],
+    right: &[String],
+    tab_hit: &dyn Fn(usize, bool) -> H,
+    new: H,
+    none: H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    p.hit(area, none);
+    p.fill(area, c.chrome);
+    p.fill(
+        Rect {
+            y: (area.y + area.h).saturating_sub(px),
+            h: px,
+            ..area
+        },
+        c.line,
+    );
+    let ty = area.y + area.h.saturating_sub(ch) / 2;
+    let right_text = right.join("  ·  ");
+    let right_cells = right_text.chars().count();
+    let cells = area.w / cw;
+    let tab_w = tab_cells(tabs.len(), cells.saturating_sub(right_cells + 2));
+    let mut x = area.x;
+    for (i, tab) in tabs.iter().enumerate() {
+        let r = Rect {
+            x,
+            y: area.y,
+            w: tab_w * cw,
+            h: area.h.saturating_sub(px),
+        };
+        let hovered = p.hovered(r);
+        let agent_tint = match tab.agent {
+            Some((_, Tone::Alert)) => Some(c.alert),
+            _ => None,
+        };
+        let bg = match (tab.current, agent_tint) {
+            (true, Some(a)) => mix(c.bg, a, 0.14),
+            (true, None) => c.bg,
+            (false, Some(a)) => mix(c.chrome, a, 0.22),
+            (false, None) if hovered => c.hover,
+            (false, None) => c.chrome,
+        };
+        p.fill(r, bg);
+        if tab.current {
+            p.fill(Rect { h: px * 2, ..r }, c.accent);
+        }
+        p.fill(
+            Rect {
+                x: r.x + r.w - px,
+                w: px,
+                ..r
+            },
+            c.line,
+        );
+        let mut col = 1;
+        if let Some((mark, tone)) = tab.agent {
+            let m = mark_glyph(mark, tone, p.tick);
+            p.text(x + cw, ty, &m, c.tone(tone), true, 1);
+            col += 2;
+        }
+        let room = tab_w.saturating_sub(col + 3);
+        let color = if tab.current { c.fg } else { c.dim };
+        p.text(x + col * cw, ty, tab.title, color, tab.current, room);
+        let close = Rect {
+            x: r.x + r.w - 3 * cw,
+            w: 3 * cw - px,
+            ..r
+        };
+        p.hit(r, tab_hit(i, false));
+        if tab.current || hovered {
+            if p.hovered(close) {
+                let hc = mix(bg, c.fg, 0.12);
+                p.fill(close, hc);
+            }
+            p.text(close.x + cw, ty, "×", c.dim, false, 1);
+            p.hit(close, tab_hit(i, true));
+        }
+        x += r.w;
+    }
+    p.button(x, area.y, area.h.saturating_sub(px), "+", c.dim, new);
+    if right_cells > 0 && x + 4 * cw + right_cells * cw < area.x + area.w {
+        p.text_right(area.x + area.w - cw, ty, &right_text, c.dim, right_cells);
+    }
+}
+
+/// A pane's header: agent mark and state, title, where it runs, then
+/// buttons at the right (split, zoom, close).
+#[allow(clippy::too_many_arguments)]
+pub fn pane_header<H: Clone>(
+    p: &mut Painter<H>,
+    r: Rect,
+    title: &str,
+    detail: &str,
+    agent: Option<(&str, Tone, &str)>,
+    focused: bool,
+    buttons: &[(&str, H)],
+    focus: H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let bg = match agent {
+        Some((_, Tone::Alert, _)) => mix(c.chrome, c.alert, 0.18),
+        _ if focused => c.selected,
+        _ => c.chrome,
+    };
+    p.fill(r, bg);
+    p.fill(
+        Rect {
+            y: (r.y + r.h).saturating_sub(px),
+            h: px,
+            ..r
+        },
+        c.line,
+    );
+    p.hit(r, focus);
+    let ty = r.y + r.h.saturating_sub(ch) / 2;
+    // Buttons first (right to left) so we know the room left for text.
+    let mut right = r.x + r.w;
+    for (label, h) in buttons.iter().rev() {
+        let bw = (label.chars().count() + 2) * cw;
+        right = right.saturating_sub(bw);
+        p.button(right, r.y, r.h.saturating_sub(px), label, c.dim, h.clone());
+    }
+    let mut x = r.x + cw;
+    if let Some((mark, tone, words)) = agent {
+        let color = c.tone(tone);
+        let m = mark_glyph(mark, tone, p.tick);
+        p.text(x, ty, &m, color, true, 1);
+        x += 2 * cw;
+        let n = words.chars().count();
+        if !words.is_empty() && x + (n + 2) * cw < right {
+            p.text(x, ty, words, color, true, n);
+            x += (n + 2) * cw;
+        }
+    }
+    let room = right.saturating_sub(x + cw) / cw;
+    let color = if focused { c.fg } else { c.dim };
+    let used = p.text(x, ty, title, color, focused, room);
+    let left = room.saturating_sub(used + 2);
+    if !detail.is_empty() && left > 3 {
+        p.text(x + (used + 2) * cw, ty, detail, c.dim, false, left);
+    }
+}
+
+/// An in-app notice (agent finished or needs you).
+pub struct Toast<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub tone: Tone,
+}
+
+/// Toasts stacked at the top right of `area`, newest first.
+/// `toast_hit(i, close)`.
+pub fn toasts<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    items: &[Toast],
+    toast_hit: &dyn Fn(usize, bool) -> H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let w = (40 * cw).min(area.w.saturating_sub(2 * cw));
+    let h = ch * 2 + ch;
+    let mut y = area.y + ch / 2;
+    for (i, t) in items.iter().enumerate() {
+        if y + h > area.y + area.h {
+            break;
+        }
+        let r = Rect {
+            x: (area.x + area.w).saturating_sub(w + cw),
+            y,
+            w,
+            h,
+        };
+        let color = c.tone(t.tone);
+        let bg = if p.hovered(r) {
+            mix(c.chrome, c.fg, 0.10)
+        } else {
+            mix(c.chrome, c.fg, 0.04)
+        };
+        p.fill(r, bg);
+        p.outline(r, px, mix(bg, color, 0.6));
+        p.fill(Rect { w: px * 3, ..r }, color);
+        p.hit(r, toast_hit(i, false));
+        let (mark, _) = crate::sidebar::mark_for(match t.tone {
+            Tone::Alert => "blocked",
+            Tone::Done => "done",
+            _ => "working",
+        });
+        let cells = w / cw;
+        p.text(r.x + cw, r.y + ch / 2, mark, color, true, 1);
+        p.text(
+            r.x + 3 * cw,
+            r.y + ch / 2,
+            t.title,
+            c.fg,
+            true,
+            cells.saturating_sub(7),
+        );
+        p.text(
+            r.x + 3 * cw,
+            r.y + ch / 2 + ch,
+            t.body,
+            c.dim,
+            false,
+            cells.saturating_sub(5),
+        );
+        let close = Rect {
+            x: r.x + r.w - 3 * cw,
+            y: r.y,
+            w: 3 * cw,
+            h: ch + ch / 2,
+        };
+        if p.hovered(close) {
+            let hc = mix(bg, c.fg, 0.12);
+            p.fill(close, hc);
+        }
+        p.text(close.x + cw, r.y + ch / 4, "×", c.dim, false, 1);
+        p.hit(close, toast_hit(i, true));
+        y += h + ch / 2;
+    }
+}
+
+/// The palette's box: a text field (with a cursor at byte `cursor`)
+/// over a list of (title, keys or detail) rows. `label`: a question
+/// shown instead of rows. Clicking a row: `row_hit(i)`; beside the box:
+/// `outside`.
+#[allow(clippy::too_many_arguments)]
+pub fn palette<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    query: &str,
+    cursor: usize,
+    label: Option<&str>,
+    rows: &[(String, String)],
+    selected: usize,
+    row_hit: &dyn Fn(usize) -> H,
+    outside: H,
+    inside: H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    p.hit(area, outside);
+    let cells = (area.w / cw).saturating_sub(4).clamp(10, 72);
+    let visible = rows.len().min(14);
+    let row_h = ch + ch / 3;
+    let field_h = ch * 2;
+    let label_h = if label.is_some() { row_h } else { 0 };
+    let box_w = cells * cw;
+    let box_h = field_h + label_h + visible * row_h + if visible > 0 { ch / 2 } else { 0 };
+    let r = Rect {
+        x: area.x + area.w.saturating_sub(box_w) / 2,
+        y: area.y + (area.h / 8).min(ch * 6),
+        w: box_w,
+        h: box_h,
+    };
+    // A soft shadow, then the box.
+    let shadow = mix(c.bg, 0, 0.5);
+    p.fill(
+        Rect {
+            x: r.x + px * 3,
+            y: r.y + px * 4,
+            ..r
+        },
+        shadow,
+    );
+    let bg = mix(c.chrome, c.fg, 0.03);
+    p.fill(r, bg);
+    p.outline(r, px, c.line);
+    p.hit(r, inside);
+    // The field: text scrolled so the cursor shows, and a bar cursor.
+    let text_cells = cells.saturating_sub(4);
+    let before = query[..cursor.min(query.len())].chars().count();
+    let skip = before.saturating_sub(text_cells.saturating_sub(1));
+    let shown: String = query.chars().skip(skip).take(text_cells).collect();
+    let fy = r.y + (field_h - ch) / 2;
+    p.text(r.x + cw, fy, "›", c.dim, true, 1);
+    p.text(r.x + 3 * cw, fy, &shown, c.fg, false, text_cells);
+    let cx = r.x + 3 * cw + (before - skip) * cw;
+    p.fill(
+        Rect {
+            x: cx,
+            y: fy,
+            w: px * 2,
+            h: ch,
+        },
+        c.fg,
+    );
+    p.fill(
+        Rect {
+            x: r.x,
+            y: r.y + field_h - px,
+            w: r.w,
+            h: px,
+        },
+        c.line,
+    );
+    let mut y = r.y + field_h;
+    if let Some(label) = label {
+        p.text(
+            r.x + cw,
+            y + (row_h - ch) / 2,
+            label,
+            c.dim,
+            false,
+            cells - 2,
+        );
+        y += row_h;
+    }
+    let first = selected.saturating_sub(visible.saturating_sub(1));
+    for (i, (title, keys)) in rows.iter().enumerate().skip(first).take(visible) {
+        let row = Rect {
+            x: r.x + px,
+            y,
+            w: r.w.saturating_sub(2 * px),
+            h: row_h,
+        };
+        if i == selected {
+            p.fill(row, c.selected);
+            p.fill(Rect { w: px * 3, ..row }, c.accent);
+        } else if p.hovered(row) {
+            p.fill(row, c.hover);
+        }
+        let ty = y + (row_h - ch) / 2;
+        let key_cells = keys.chars().count().min(cells / 2);
+        let room = cells.saturating_sub(key_cells + 4);
+        p.text(r.x + 2 * cw, ty, title, c.fg, i == selected, room);
+        if key_cells > 0 {
+            p.text_right(r.x + r.w - cw, ty, keys, c.dim, key_cells);
+        }
+        p.hit(row, row_hit(i));
+        y += row_h;
+    }
+}
+
+/// A row of the settings screen.
+pub struct SettingRow<'a> {
+    pub title: &'a str,
+    pub help: &'a str,
+    pub value: &'a str,
+    pub kind: &'a crate::settings::Kind,
+}
+
+/// What a click on the settings screen does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SetHit {
+    Section(usize),
+    /// Select a row.
+    Row(usize),
+    /// Change row `0` by `1` steps.
+    Step(usize, i32),
+}
+
+/// The settings screen: sections on the left, options with their
+/// controls (switch, ‹ choice ›, − number +) on the right, and buttons
+/// at the bottom.
+#[allow(clippy::too_many_arguments)]
+pub fn settings<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    sections: &[&str],
+    section: usize,
+    rows: &[SettingRow],
+    selected: usize,
+    hit: &dyn Fn(SetHit) -> H,
+    footer: &[(&str, H)],
+    outside: H,
+    inside: H,
+) {
+    use crate::settings::Kind as K;
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    p.hit(area, outside);
+    let w = (area.w * 9 / 10).min(cw * 96).max(cw * 40).min(area.w);
+    let h = (area.h * 9 / 10).min(ch * 34).min(area.h);
+    let r = Rect {
+        x: area.x + area.w.saturating_sub(w) / 2,
+        y: area.y + area.h.saturating_sub(h) / 2,
+        w,
+        h,
+    };
+    let shadow = mix(c.bg, 0, 0.5);
+    p.fill(
+        Rect {
+            x: r.x + px * 3,
+            y: r.y + px * 4,
+            ..r
+        },
+        shadow,
+    );
+    let bg = mix(c.chrome, c.fg, 0.02);
+    p.fill(r, bg);
+    p.outline(r, px, c.line);
+    p.hit(r, inside);
+    // Title.
+    p.text(r.x + 2 * cw, r.y + ch / 2, "Settings", c.fg, true, 20);
+    let top = r.y + ch * 2;
+    let foot_h = ch * 2;
+    // Sections.
+    let left_w = 18 * cw;
+    p.fill(
+        Rect {
+            x: r.x + left_w,
+            y: top,
+            w: px,
+            h: r.h.saturating_sub(top - r.y + foot_h),
+        },
+        c.line,
+    );
+    for (i, title) in sections.iter().enumerate() {
+        let row = Rect {
+            x: r.x + px,
+            y: top + i * (ch + ch / 2),
+            w: left_w - px,
+            h: ch + ch / 2,
+        };
+        if i == section {
+            p.fill(row, c.selected);
+            p.fill(Rect { w: px * 3, ..row }, c.accent);
+        } else if p.hovered(row) {
+            p.fill(row, c.hover);
+        }
+        p.text(
+            row.x + 2 * cw,
+            row.y + ch / 4,
+            title,
+            c.fg,
+            i == section,
+            15,
+        );
+        p.hit(row, hit(SetHit::Section(i)));
+    }
+    // Options.
+    let x0 = r.x + left_w + 2 * cw;
+    let right = r.x + r.w - 2 * cw;
+    let row_h = ch * 2 + ch / 2;
+    let list_h = r.h.saturating_sub(top - r.y + foot_h);
+    let visible = (list_h / row_h).max(1);
+    let first = selected.saturating_sub(visible - 1);
+    let mut y = top;
+    for (i, row) in rows.iter().enumerate().skip(first).take(visible) {
+        let rr = Rect {
+            x: x0 - cw,
+            y,
+            w: right + cw - (x0 - cw),
+            h: row_h,
+        };
+        if i == selected {
+            p.fill(rr, c.selected);
+        } else if p.hovered(rr) {
+            p.fill(rr, c.hover);
+        }
+        p.hit(rr, hit(SetHit::Row(i)));
+        // The control, right-aligned.
+        let cy = y + (row_h - ch) / 2;
+        let ctrl_left = match row.kind {
+            K::Bool => {
+                let on = row.value == "on";
+                let sw = Rect {
+                    x: right - 6 * cw,
+                    y: cy,
+                    w: 6 * cw,
+                    h: ch,
+                };
+                let color = if on { c.done } else { c.dim };
+                p.fill(sw, mix(bg, color, 0.25));
+                let knob = Rect {
+                    x: if on { sw.x + 3 * cw } else { sw.x },
+                    w: 3 * cw,
+                    ..sw
+                };
+                p.fill(knob, color);
+                p.text(
+                    if on {
+                        sw.x + cw / 2
+                    } else {
+                        sw.x + 3 * cw + cw / 2
+                    },
+                    cy,
+                    if on { "on" } else { "off" },
+                    c.fg,
+                    true,
+                    3,
+                );
+                p.hit(sw, hit(SetHit::Step(i, 1)));
+                sw.x
+            }
+            K::Choice(_) | K::Number { .. } => {
+                let (minus, plus) = match row.kind {
+                    K::Choice(_) => ("‹", "›"),
+                    _ => ("−", "+"),
+                };
+                let value = if row.value.is_empty() {
+                    "none"
+                } else {
+                    row.value
+                };
+                let vn = value.chars().count().min(22);
+                let total = vn + 6;
+                let x = right - total * cw;
+                let less = Rect {
+                    x,
+                    y: cy - ch / 4,
+                    w: 2 * cw,
+                    h: ch + ch / 2,
+                };
+                let more = Rect {
+                    x: right - 2 * cw,
+                    ..less
+                };
+                for (b, label, d) in [(less, minus, -1), (more, plus, 1)] {
+                    let hb = if p.hovered(b) {
+                        mix(bg, c.fg, 0.15)
+                    } else {
+                        mix(bg, c.fg, 0.07)
+                    };
+                    p.fill(b, hb);
+                    p.text(b.x + cw / 2, cy, label, c.fg, true, 1);
+                    p.hit(b, hit(SetHit::Step(i, d)));
+                }
+                p.text(x + 3 * cw, cy, value, c.fg, false, vn);
+                x
+            }
+        };
+        let room = ctrl_left.saturating_sub(x0 + cw) / cw;
+        p.text(x0, y + ch / 4, row.title, c.fg, true, room);
+        p.text(x0, y + ch / 4 + ch, row.help, c.dim, false, room);
+        y += row_h;
+    }
+    // Footer buttons, right-aligned.
+    let fy = r.y + r.h - foot_h;
+    p.fill(
+        Rect {
+            x: r.x,
+            y: fy,
+            w: r.w,
+            h: px,
+        },
+        c.line,
+    );
+    let mut x = r.x + r.w - cw;
+    for (label, h) in footer.iter().rev() {
+        x -= (label.chars().count() + 2) * cw;
+        p.button(x, fy + ch / 2, ch, label, c.fg, h.clone());
+        x -= cw;
+    }
+    p.text(
+        r.x + 2 * cw,
+        fy + ch / 2,
+        "↑↓ choose  ←→ change  Tab section  Esc close",
+        c.dim,
+        false,
+        (x.saturating_sub(r.x) / cw).saturating_sub(3),
+    );
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::sidebar::{self, AgentInfo, BackgroundInfo, SpaceInfo};
+
+    /// Writes a frame as PNG when SILK_SNAPSHOT_DIR is set, to look at.
+    pub fn snapshot(name: &str, buf: &[u32], w: usize, h: usize) {
+        let Ok(dir) = std::env::var("SILK_SNAPSHOT_DIR") else {
+            return;
+        };
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(file, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        let bytes: Vec<u8> = buf
+            .iter()
+            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+            .collect();
+        writer.write_image_data(&bytes).unwrap();
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum T {
+        None,
+        Row(String),
+        Tab(usize, bool),
+        New,
+        Foot(&'static str),
+    }
+
+    fn rows() -> Vec<sidebar::Row<u8, u8>> {
+        let spaces = vec![
+            SpaceInfo {
+                name: "silk".into(),
+                detail: "feat/herdr".into(),
+                at: 1u8,
+                current: true,
+                mark: None,
+                tabs: vec![],
+            },
+            SpaceInfo {
+                name: "api".into(),
+                detail: "main".into(),
+                at: 2,
+                current: false,
+                mark: Some("●"),
+                tabs: vec![],
+            },
+        ];
+        let agents = vec![
+            AgentInfo {
+                state: "blocked".into(),
+                app: "claude".into(),
+                place: "api · zsh".into(),
+                progress: None,
+                at: Click::Pane(2u8, 7u8),
+            },
+            AgentInfo {
+                state: "working".into(),
+                app: "codex".into(),
+                place: "silk".into(),
+                progress: Some(40),
+                at: Click::Pane(1, 8),
+            },
+            AgentInfo {
+                state: "done".into(),
+                app: "pi".into(),
+                place: "silk".into(),
+                progress: None,
+                at: Click::Pane(1, 9),
+            },
+        ];
+        let bg = vec![BackgroundInfo {
+            id: "t9".into(),
+            label: "web server".into(),
+            place: "~".into(),
+        }];
+        sidebar::build(&spaces, &agents, &bg)
+    }
+
+    fn theme() -> Theme {
+        crate::config::Theme::builtin("silk").unwrap()
+    }
+
+    #[test]
+    fn sidebar_draws_cards_and_records_hits() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * 32, r.cell_h * 30);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let c = Colors::of(&theme);
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let rows = rows();
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c,
+            hover: None,
+            tick: 3,
+            hits: Vec::new(),
+        };
+        let area = Rect { x: 0, y: 0, w, h };
+        let to_hit = |c: &Click<u8, u8>| T::Row(format!("{c:?}"));
+        let footer = [
+            ("+ Space", T::Foot("space")),
+            ("Settings", T::Foot("settings")),
+        ];
+        sidebar(&mut p, area, &rows, &footer, &to_hit, T::None);
+        let hits = std::mem::take(&mut p.hits);
+        assert_eq!(hits[0].1, T::None, "the whole sidebar first");
+        let rows_hit: Vec<&T> = hits.iter().map(|h| &h.1).collect();
+        assert!(rows_hit.contains(&&T::Row("NewSpace".into())), "SPACES +");
+        assert!(
+            rows_hit.contains(&&T::Row("Pane(2, 7)".into())),
+            "agent card"
+        );
+        assert!(rows_hit.contains(&&T::Foot("settings")));
+        // The blocked agent card is tinted red.
+        let card = hits
+            .iter()
+            .find(|h| h.1 == T::Row("Pane(2, 7)".into()))
+            .unwrap()
+            .0;
+        let px = buf[(card.y + card.h / 2) * w + card.x + card.w / 2];
+        let red = (px >> 16) & 0xff;
+        let green = (px >> 8) & 0xff;
+        assert!(red > green + 10, "blocked card is red-tinted: {px:06x}");
+        snapshot("sidebar", &buf, w, h);
+    }
+
+    #[test]
+    fn tab_bar_hits_and_alert_tint() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * 80, r.cell_h * 2);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let tabs = [
+            TabChip {
+                title: "zsh",
+                agent: None,
+                current: true,
+            },
+            TabChip {
+                title: "claude",
+                agent: Some(("●", Tone::Alert)),
+                current: false,
+            },
+        ];
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+        };
+        let area = Rect { x: 0, y: 0, w, h };
+        let right = vec!["12:30".to_string(), "mac".to_string()];
+        tab_bar(
+            &mut p,
+            area,
+            &tabs,
+            &right,
+            &|i, c| T::Tab(i, c),
+            T::New,
+            T::None,
+        );
+        let hits = std::mem::take(&mut p.hits);
+        let kinds: Vec<&T> = hits.iter().map(|h| &h.1).collect();
+        assert!(
+            kinds.contains(&&T::Tab(0, true)),
+            "close on the current tab"
+        );
+        assert!(
+            !kinds.contains(&&T::Tab(1, true)),
+            "no close on others unless hovered"
+        );
+        assert!(kinds.contains(&&T::New));
+        let tab1 = hits.iter().find(|h| h.1 == T::Tab(1, false)).unwrap().0;
+        let px = buf[(tab1.y + 2) * w + tab1.x + 4];
+        assert!(
+            (px >> 16) & 0xff > ((px >> 8) & 0xff) + 10,
+            "blocked tab is red: {px:06x}"
+        );
+        snapshot("tab_bar", &buf, w, h);
+    }
+
+    #[test]
+    fn header_and_toasts() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * 70, r.cell_h * 12);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+        };
+        let ch = p.ch();
+        let head = Rect {
+            x: 0,
+            y: 0,
+            w,
+            h: ch + ch / 2,
+        };
+        pane_header(
+            &mut p,
+            head,
+            "claude",
+            "~/silk",
+            Some(("●", Tone::Alert, "needs you")),
+            true,
+            &[("◫", T::Foot("right")), ("×", T::Foot("close"))],
+            T::None,
+        );
+        let area = Rect {
+            x: 0,
+            y: head.h,
+            w,
+            h: h - head.h,
+        };
+        toasts(
+            &mut p,
+            area,
+            &[Toast {
+                title: "claude needs you",
+                body: "api · zsh",
+                tone: Tone::Alert,
+            }],
+            &|i, c| T::Tab(i, c),
+        );
+        let hits = std::mem::take(&mut p.hits);
+        let kinds: Vec<&T> = hits.iter().map(|h| &h.1).collect();
+        assert!(kinds.contains(&&T::Foot("close")));
+        assert!(kinds.contains(&&T::Tab(0, false)) && kinds.contains(&&T::Tab(0, true)));
+        // The header's close button is at the right end.
+        let close = hits.iter().find(|h| h.1 == T::Foot("close")).unwrap().0;
+        assert_eq!(close.x + close.w, w);
+        snapshot("header_toast", &buf, w, h);
+    }
+
+    #[test]
+    fn palette_rows_are_clickable_and_scroll_to_selection() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * 90, r.cell_h * 30);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+        };
+        let rows: Vec<(String, String)> = (0..20)
+            .map(|i| (format!("Command {i}"), "cmd+k".to_string()))
+            .collect();
+        let area = Rect { x: 0, y: 0, w, h };
+        palette(
+            &mut p,
+            area,
+            "new ta",
+            4,
+            None,
+            &rows,
+            17,
+            &|i| T::Tab(i, false),
+            T::None,
+            T::New,
+        );
+        let hits = std::mem::take(&mut p.hits);
+        assert_eq!(hits[0].1, T::None, "beside the box");
+        assert_eq!(hits[1].1, T::New, "the box itself");
+        let shown: Vec<usize> = hits
+            .iter()
+            .filter_map(|h| match h.1 {
+                T::Tab(i, _) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown.len(), 14);
+        assert_eq!(*shown.last().unwrap(), 17, "the selection is in view");
+        snapshot("palette", &buf, w, h);
+    }
+
+    #[test]
+    fn settings_controls_step_values() {
+        use crate::settings::Kind;
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * 100, r.cell_h * 36);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+        };
+        let b = Kind::Bool;
+        let ch = Kind::Choice(vec!["silk".into(), "ember".into()]);
+        let n = Kind::Number {
+            step: 1.0,
+            min: 6.0,
+            max: 48.0,
+        };
+        let rows = [
+            SettingRow {
+                title: "Sidebar",
+                help: "Spaces and agents",
+                value: "on",
+                kind: &b,
+            },
+            SettingRow {
+                title: "Theme",
+                help: "Colors",
+                value: "silk",
+                kind: &ch,
+            },
+            SettingRow {
+                title: "Font size",
+                help: "In points",
+                value: "14",
+                kind: &n,
+            },
+        ];
+        settings(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &["Look", "Window"],
+            0,
+            &rows,
+            1,
+            &|s| match s {
+                SetHit::Section(i) => T::Tab(i, true),
+                SetHit::Row(i) => T::Tab(i, false),
+                SetHit::Step(i, d) => T::Foot(match (i, d) {
+                    (0, _) => "toggle",
+                    (1, -1) => "prev",
+                    (1, _) => "next",
+                    (_, -1) => "minus",
+                    _ => "plus",
+                }),
+            },
+            &[("Close", T::New)],
+            T::None,
+            T::None,
+        );
+        let kinds: Vec<T> = p.hits.iter().map(|h| h.1.clone()).collect();
+        for want in ["toggle", "prev", "next", "minus", "plus"] {
+            assert!(kinds.contains(&T::Foot(want)), "{want}");
+        }
+        assert!(kinds.contains(&T::Tab(1, true)), "second section");
+        assert!(kinds.contains(&T::New), "Close button");
+        snapshot("settings", &buf, w, h);
+    }
+}

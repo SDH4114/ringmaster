@@ -114,6 +114,15 @@ sidebar_width = 30
 # The tab row above the panes: "always", "auto" (only when the space has
 # more than one tab) or "never".
 tab_bar = "always"
+# Header above each pane (title, agent state, split/zoom/close buttons):
+# "auto" (when the tab is split), "always" or "never".
+pane_header = "auto"
+# When an agent finishes or needs you while you look elsewhere: a toast in
+# the window (Silk in front) or a system notification (Silk behind), and
+# a sound: a macOS sound name (Glass, Ping, Tink...), a file path, or "".
+agent_toasts = true
+sound_done = "Glass"
+sound_blocked = "Ping"
 # Reopen windows, tabs and splits (in the same folders) after quitting
 # with Cmd+Q: "always", "never", or "default" = follow macOS "Close
 # windows when quitting an application" (Desktop & Dock settings).
@@ -212,6 +221,10 @@ pub struct Config {
     /// In columns.
     pub sidebar_width: u16,
     pub tab_bar: String,
+    pub pane_header: String,
+    pub agent_toasts: bool,
+    pub sound_done: String,
+    pub sound_blocked: String,
     pub window_save_state: String,
     pub confirm_close: bool,
     pub quick_terminal_height: f32,
@@ -261,6 +274,10 @@ impl Default for Config {
             sidebar: true,
             sidebar_width: 30,
             tab_bar: "always".into(),
+            pane_header: "auto".into(),
+            agent_toasts: true,
+            sound_done: "Glass".into(),
+            sound_blocked: "Ping".into(),
             window_save_state: "always".into(),
             confirm_close: true,
             quick_terminal_height: 0.4,

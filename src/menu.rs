@@ -129,6 +129,26 @@ fn accelerator(t: &Trigger) -> Option<Accelerator> {
 }
 
 /// A trigger as macOS shows shortcuts: `⌃⌥⇧⌘K`.
+/// A keybind's keys as written (`super+shift+t`, `ctrl+a>n`,
+/// `global:super+grave`) in Mac symbols (`⇧⌘T`, `⌃A N`).
+pub fn trigger_text_label(keys: &str) -> String {
+    let (prefix, keys) = match keys.rsplit_once('/') {
+        Some((table, rest)) => (format!("{table}: "), rest),
+        None => (String::new(), keys),
+    };
+    let parts: Vec<String> = keys
+        .split('>')
+        .map(|k| {
+            let k = k.trim_start_matches("global:").trim_start_matches("all:");
+            match crate::engine::keybind::parse_trigger(k) {
+                Ok(t) => trigger_label(&t),
+                Err(_) => k.to_string(),
+            }
+        })
+        .collect();
+    format!("{prefix}{}", parts.join(" "))
+}
+
 pub fn trigger_label(t: &Trigger) -> String {
     let mut out = String::new();
     for (bit, sym) in [
@@ -238,8 +258,9 @@ impl MenuBar {
                 ..Default::default()
             }),
         );
-        let settings = b.action("Settings…", Action::OpenConfig);
+        let settings = b.action("Settings…", Action::Settings);
         let reload = b.action("Reload Configuration", Action::ReloadConfig);
+        let open_file = b.action("Open Config File", Action::OpenConfig);
         let folder = b.command("Open Config Folder", Command::OpenConfigFolder);
         let secure_input = b.check("Secure Keyboard Entry", Command::ToggleSecureInput, false);
         let quit = b.action("Quit Silk", Action::Quit);
@@ -249,6 +270,7 @@ impl MenuBar {
                 &about,
                 &sep(),
                 &settings,
+                &open_file,
                 &reload,
                 &folder,
                 &sep(),
@@ -528,7 +550,7 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
         state.read_only,
     );
     let rename = b.command("Change Terminal Title…", Command::RenameTerminal);
-    let settings = b.action("Settings…", Action::OpenConfig);
+    let settings = b.action("Settings…", Action::Settings);
     let menu = Menu::with_items(&[
         &copy,
         &paste,

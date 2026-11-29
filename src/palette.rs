@@ -7,12 +7,41 @@ use crate::engine::layout::Direction;
 /// Open palette state of a window.
 pub struct Palette {
     pub query: String,
+    /// Byte index of the text cursor in `query` (on a char boundary).
+    pub cursor: usize,
+    /// Text cut with Ctrl+W/U/K, for Ctrl+Y.
+    pub killed: String,
     /// Index into the filtered list.
     pub selected: usize,
     /// Set when the palette asks for text instead of an action.
     pub ask: Option<Ask>,
     /// Set for the Go To picker: places to jump to instead of actions.
     pub places: Option<Vec<Place>>,
+    /// Set for the keyboard shortcuts list: (keys, action text, action).
+    pub keys: Option<Vec<(String, String, Action)>>,
+}
+
+/// Editing of the palette's text field (macOS and readline keys).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edit {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
+    Backspace,
+    Delete,
+    /// Ctrl+W, Alt+Backspace.
+    DeleteWordBack,
+    /// Alt+D.
+    DeleteWordForward,
+    /// Ctrl+U, Cmd+Backspace.
+    KillToStart,
+    /// Ctrl+K.
+    KillToEnd,
+    /// Ctrl+Y: put back the last cut.
+    Yank,
 }
 
 /// A Go To destination: a pane (agent or shell) or a background terminal.
@@ -46,10 +75,101 @@ impl Palette {
     pub fn new() -> Palette {
         Palette {
             query: String::new(),
+            cursor: 0,
+            killed: String::new(),
             selected: 0,
             ask: None,
             places: None,
+            keys: None,
         }
+    }
+
+    /// The keyboard shortcuts list.
+    pub fn keybinds(list: Vec<(String, String, Action)>) -> Palette {
+        Palette {
+            keys: Some(list),
+            ..Palette::new()
+        }
+    }
+
+    /// Indices of the shortcuts matching the query (keys or action).
+    pub fn key_hits(&self) -> Vec<usize> {
+        let Some(keys) = &self.keys else {
+            return Vec::new();
+        };
+        let texts: Vec<(String, ())> = keys
+            .iter()
+            .map(|(k, a, _)| (format!("{a} {k}"), ()))
+            .collect();
+        filter_by(&texts, &self.query)
+    }
+
+    /// Types `text` at the cursor.
+    pub fn insert(&mut self, text: &str) {
+        self.query.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.selected = 0;
+    }
+
+    /// Applies an editing key. False if nothing changed.
+    pub fn edit(&mut self, e: Edit) -> bool {
+        let q = &self.query;
+        let c = self.cursor;
+        let prev = |i: usize| q[..i].char_indices().last().map_or(0, |(j, _)| j);
+        let next = |i: usize| q[i..].chars().next().map_or(i, |ch| i + ch.len_utf8());
+        let word_left = || {
+            let mut i = c;
+            while i > 0 && !is_word(q[prev(i)..].chars().next().unwrap_or(' ')) {
+                i = prev(i);
+            }
+            while i > 0 && is_word(q[prev(i)..].chars().next().unwrap_or(' ')) {
+                i = prev(i);
+            }
+            i
+        };
+        let word_right = || {
+            let mut i = c;
+            while i < q.len() && !is_word(q[i..].chars().next().unwrap_or(' ')) {
+                i = next(i);
+            }
+            while i < q.len() && is_word(q[i..].chars().next().unwrap_or(' ')) {
+                i = next(i);
+            }
+            i
+        };
+        let (cursor, cut): (usize, Option<(usize, usize)>) = match e {
+            Edit::Left => (prev(c), None),
+            Edit::Right => (next(c), None),
+            Edit::WordLeft => (word_left(), None),
+            Edit::WordRight => (word_right(), None),
+            Edit::Home => (0, None),
+            Edit::End => (q.len(), None),
+            Edit::Backspace => (prev(c), Some((prev(c), c))),
+            Edit::Delete => (c, Some((c, next(c)))),
+            Edit::DeleteWordBack => (word_left(), Some((word_left(), c))),
+            Edit::DeleteWordForward => (c, Some((c, word_right()))),
+            Edit::KillToStart => (0, Some((0, c))),
+            Edit::KillToEnd => (c, Some((c, q.len()))),
+            Edit::Yank => {
+                let text = self.killed.clone();
+                if text.is_empty() {
+                    return false;
+                }
+                self.insert(&text);
+                return true;
+            }
+        };
+        let before = (self.query.clone(), self.cursor);
+        if let Some((a, b)) = cut.filter(|(a, b)| a < b) {
+            let removed: String = self.query.drain(a..b).collect();
+            // Word and line cuts can be put back; single characters not.
+            if !matches!(e, Edit::Backspace | Edit::Delete) {
+                self.killed = removed;
+            }
+            self.selected = 0;
+        }
+        self.cursor = cursor.min(self.query.len());
+        (self.query.clone(), self.cursor) != before
     }
 
     pub fn goto(places: Vec<Place>) -> Palette {
@@ -73,10 +193,10 @@ impl Palette {
 
     pub fn asking(label: String, current: String, then: Answer) -> Palette {
         Palette {
+            cursor: current.len(),
             query: current,
-            selected: 0,
             ask: Some(Ask { label, then }),
-            places: None,
+            ..Palette::new()
         }
     }
 }
@@ -132,6 +252,8 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Move Tab to New Window", MoveTabToNewWindow),
         ("Show All Tabs", ToggleTabOverview),
         ("New Space", NewSpace),
+        ("Keyboard Shortcuts", KeybindHelp),
+        ("Settings", Settings),
         ("Next Space", GotoSpace(TabTarget::Offset(1))),
         ("Previous Space", GotoSpace(TabTarget::Offset(-1))),
         ("Move Space Up", MoveSpace(-1)),
@@ -205,6 +327,10 @@ pub fn entries() -> Vec<(&'static str, Action)> {
     ]
 }
 
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 /// Fuzzy score of `title` for `query`: every query character must appear
 /// in order (case-insensitive). Higher is better; None = no match.
 /// Rewards matches at word starts and runs of consecutive characters.
@@ -249,6 +375,56 @@ pub fn filter_by<T: AsRef<str>, U>(entries: &[(T, U)], query: &str) -> Vec<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn typed(text: &str) -> Palette {
+        let mut p = Palette::new();
+        p.insert(text);
+        p
+    }
+
+    #[test]
+    fn text_field_moves_and_cuts() {
+        let mut p = typed("git worktree add");
+        assert_eq!(p.cursor, p.query.len());
+        assert!(p.edit(Edit::WordLeft));
+        assert_eq!(&p.query[p.cursor..], "add");
+        p.edit(Edit::WordLeft);
+        assert_eq!(&p.query[p.cursor..], "worktree add");
+        p.insert("new ");
+        assert_eq!(p.query, "git new worktree add");
+        p.edit(Edit::DeleteWordBack);
+        assert_eq!(p.query, "git worktree add");
+        assert_eq!(p.killed, "new ");
+        p.edit(Edit::KillToEnd);
+        assert_eq!(p.query, "git ");
+        assert_eq!(p.killed, "worktree add");
+        p.edit(Edit::Yank);
+        assert_eq!(p.query, "git worktree add");
+        p.edit(Edit::Home);
+        assert_eq!(p.cursor, 0);
+        assert!(!p.edit(Edit::Left), "nothing left of the start");
+        assert!(!p.edit(Edit::Backspace));
+        p.edit(Edit::Delete);
+        assert_eq!(p.query, "it worktree add");
+        p.edit(Edit::WordRight);
+        p.edit(Edit::KillToStart);
+        assert_eq!(p.query, " worktree add");
+        p.edit(Edit::End);
+        p.edit(Edit::Backspace);
+        assert_eq!(p.query, " worktree ad");
+    }
+
+    #[test]
+    fn text_field_handles_wide_chars() {
+        let mut p = typed("ключ ✓");
+        p.edit(Edit::Left);
+        p.edit(Edit::Backspace);
+        assert_eq!(p.query, "ключ✓");
+        p.edit(Edit::WordLeft);
+        assert_eq!(p.cursor, 0);
+        p.edit(Edit::DeleteWordForward);
+        assert_eq!(p.query, "✓");
+    }
 
     #[test]
     fn empty_query_lists_everything_in_order() {

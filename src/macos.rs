@@ -31,6 +31,17 @@ pub fn disallow_native_tabs(window: &Window) {
     }
 }
 
+/// The number on Silk's Dock icon (agents that need you); None clears it.
+pub fn set_dock_badge(label: Option<&str>) {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let tile = app.dockTile();
+    let label = label.map(objc2_foundation::NSString::from_str);
+    tile.setBadgeLabel(label.as_deref());
+}
+
 /// Native window zoom (the green button), like Ghostty's toggle_maximize.
 pub fn toggle_zoom(window: &Window) {
     if let Some(w) = ns_window(window) {

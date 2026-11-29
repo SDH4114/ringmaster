@@ -161,6 +161,10 @@ pub enum Action {
     GotoPicker,
     /// A new space (its own tabs) in this window, after the current one.
     NewSpace,
+    /// Every keyboard shortcut in a searchable list (Enter runs one).
+    KeybindHelp,
+    /// The settings screen.
+    Settings,
     /// Show another space of this window (`goto_space:3`, next, previous).
     GotoSpace(TabTarget),
     /// Move the current space up or down in the sidebar.
@@ -393,6 +397,8 @@ impl Action {
             "toggle_sidebar" => Action::ToggleSidebar,
             "goto_picker" => Action::GotoPicker,
             "new_space" => Action::NewSpace,
+            "keybind_help" => Action::KeybindHelp,
+            "settings" => Action::Settings,
             "next_space" => Action::GotoSpace(TabTarget::Offset(1)),
             "previous_space" => Action::GotoSpace(TabTarget::Offset(-1)),
             "goto_space" => {

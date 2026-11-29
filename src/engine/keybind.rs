@@ -62,7 +62,7 @@ pub enum SeqMatch<'a> {
 /// Ghostty's macOS defaults (from `ghostty +list-keybinds --default`).
 pub const GHOSTTY_DEFAULTS: &str = r#"
 keybind = super+shift+,=reload_config
-keybind = super+,=open_config
+keybind = super+,=settings
 keybind = super+c=copy_to_clipboard:mixed
 keybind = super+v=paste_from_clipboard
 keybind = super+==increase_font_size:1
@@ -97,6 +97,7 @@ keybind = super+shift+p=toggle_command_palette
 keybind = super+backslash=toggle_sidebar
 keybind = super+p=goto_picker
 keybind = super+alt+n=new_space
+keybind = super+/=keybind_help
 keybind = super+alt+]=next_space
 keybind = super+alt+[=previous_space
 keybind = super+ctrl+]=next_agent
@@ -437,7 +438,7 @@ fn parse_keys(s: &str) -> Result<Vec<Trigger>, String> {
     parts.iter().map(|p| parse_trigger(p)).collect()
 }
 
-fn parse_trigger(s: &str) -> Result<Trigger, String> {
+pub fn parse_trigger(s: &str) -> Result<Trigger, String> {
     let mut mods = 0u8;
     let mut rest = s;
     // Peel `mod+` prefixes; whatever remains is the key (which may be `+`).
