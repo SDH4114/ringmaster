@@ -125,6 +125,8 @@ tab_bar_command = ""
 tab_bar_command_interval = 5.0
 # Where "New Worktree" puts checkouts: <worktree_dir>/<repo>/<branch>.
 worktree_dir = "~/.silk/worktrees"
+# Width of the Changes / Files panel, in columns.
+panel_width = 34
 # When an agent finishes or needs you while you look elsewhere: a toast in
 # the window (Silk in front) or a system notification (Silk behind), and
 # a sound: a macOS sound name (Glass, Ping, Tink...), a file path, or "".
@@ -234,6 +236,7 @@ pub struct Config {
     pub tab_bar_command: String,
     pub tab_bar_command_interval: f64,
     pub worktree_dir: String,
+    pub panel_width: u16,
     pub agent_toasts: bool,
     pub sound_done: String,
     pub sound_blocked: String,
@@ -291,6 +294,7 @@ impl Default for Config {
             tab_bar_command: String::new(),
             tab_bar_command_interval: 5.0,
             worktree_dir: "~/.silk/worktrees".into(),
+            panel_width: 34,
             agent_toasts: true,
             sound_done: "Glass".into(),
             sound_blocked: "Ping".into(),

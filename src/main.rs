@@ -9,6 +9,7 @@ mod engine;
 mod macos;
 mod menu;
 mod palette;
+mod panels;
 mod present;
 mod session;
 mod settings;
@@ -312,6 +313,16 @@ struct Win {
     peek_prev: PaneId,
     /// The settings screen, when open: (section, selected row).
     settings: Option<(usize, usize)>,
+    /// The right-hand panel (Changes or Files) and what it shows.
+    panel: Option<panels::Kind>,
+    panel_rows: Vec<panels::Row>,
+    /// Its folder (repo top for Changes), or why it shows nothing.
+    panel_root: Option<PathBuf>,
+    panel_note: String,
+    /// Folders expanded in Files.
+    panel_open: std::collections::HashSet<PathBuf>,
+    panel_scroll: usize,
+    panel_cols: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -365,6 +376,8 @@ enum Ui {
     PaletteClose,
     Set(chrome::SetHit),
     SettingsClose,
+    /// A row of the right-hand panel.
+    PanelRow(usize),
 }
 
 /// A tab of a window, as the sidebar points at it (tab 0 = whichever
@@ -403,12 +416,75 @@ impl Win {
         let size = self.window.inner_size();
         let side = self.sidebar_px().min(size.width as usize / 2);
         let top = self.tab_bar_px();
+        let right = self
+            .panel_px()
+            .min((size.width as usize).saturating_sub(side) / 2);
         Rect {
             x: side,
             y: top,
-            w: (size.width as usize).saturating_sub(side),
+            w: (size.width as usize).saturating_sub(side + right),
             h: (size.height as usize).saturating_sub(top),
         }
+    }
+
+    fn panel_px(&self) -> usize {
+        if self.panel.is_none() {
+            return 0;
+        }
+        self.panel_cols * self.renderer.cell_w + self.renderer.cell_w
+    }
+
+    /// The right-hand panel's rectangle, if open.
+    fn panel_rect(&self) -> Option<Rect> {
+        self.panel?;
+        let size = self.window.inner_size();
+        let a = self.area();
+        Some(Rect {
+            x: a.x + a.w,
+            y: a.y,
+            w: (size.width as usize).saturating_sub(a.x + a.w),
+            h: a.h,
+        })
+    }
+
+    /// Reloads the panel's rows from git or the folder.
+    fn refresh_panel(&mut self) {
+        let Some(kind) = self.panel else { return };
+        let Some(dir) = self.space_cwd(self.book.current_space()) else {
+            return;
+        };
+        match kind {
+            panels::Kind::Changes => match panels::changes(&dir) {
+                Ok((top, rows)) => {
+                    self.panel_note = if rows.is_empty() {
+                        "No changes".into()
+                    } else {
+                        String::new()
+                    };
+                    self.panel_root = Some(top);
+                    self.panel_rows = rows;
+                }
+                Err(_) => {
+                    self.panel_note = "Not a git repository".into();
+                    self.panel_root = None;
+                    self.panel_rows.clear();
+                }
+            },
+            panels::Kind::Files => {
+                let root = worktree::toplevel(&dir).unwrap_or(dir);
+                if self.panel_root.as_ref() != Some(&root) {
+                    self.panel_open.clear();
+                    self.panel_scroll = 0;
+                }
+                self.panel_rows = panels::tree(&root, &self.panel_open, 3000);
+                self.panel_note.clear();
+                self.panel_root = Some(root);
+            }
+        }
+        self.panel_scroll = self
+            .panel_scroll
+            .min(self.panel_rows.len().saturating_sub(1));
+        self.window.request_redraw();
     }
 
     /// Height of the tab row drawn above the panes (0 = hidden).
@@ -666,6 +742,7 @@ impl Win {
 
     /// Fits and shows whatever tab is now current.
     fn after_tab_change(&mut self) {
+        self.refresh_panel();
         self.relayout();
         self.update_title();
         if self.has_focus {
@@ -896,6 +973,7 @@ struct App {
     status_gen: Arc<std::sync::atomic::AtomicU64>,
     host: String,
     clock_at: Option<Instant>,
+    panel_at: Option<Instant>,
     /// Monospace fonts and system sounds, for the settings screen.
     pick_lists: std::cell::OnceCell<(Vec<String>, Vec<String>)>,
     /// The quick terminal's window, once created.
@@ -974,6 +1052,7 @@ impl App {
             status_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host: tabstatus::hostname(),
             clock_at: None,
+            panel_at: None,
             quick: None,
             global_actions: Vec::new(),
             opaque_override: false,
@@ -1326,6 +1405,13 @@ impl App {
             peek: None,
             peek_prev: 0,
             settings: None,
+            panel: None,
+            panel_rows: Vec::new(),
+            panel_root: None,
+            panel_note: String::new(),
+            panel_open: std::collections::HashSet::new(),
+            panel_scroll: 0,
+            panel_cols: cfg.panel_width as usize,
             pane_header: if quick.is_none() {
                 HeaderMode::parse(&cfg.pane_header)
             } else {
@@ -2445,6 +2531,8 @@ impl App {
         let pane_area = w.area();
         let peek = w.peek;
         let peek_rect = w.peek_rect();
+        let panel = w.panel;
+        let panel_rect = w.panel_rect();
         // Under a peek, the tab shows through, faded.
         let under: Vec<(PaneId, Rect)> = if peek.is_some() {
             w.layout.rects(pane_area)
@@ -2727,6 +2815,52 @@ impl App {
                         })
                     },
                     Ui::Tab(TabHit::New),
+                    Ui::None,
+                    &[
+                        (
+                            "Changes",
+                            panel == Some(panels::Kind::Changes),
+                            Ui::Act(Action::TogglePanel(panels_kind_name(panels::Kind::Changes))),
+                        ),
+                        (
+                            "Files",
+                            panel == Some(panels::Kind::Files),
+                            Ui::Act(Action::TogglePanel(panels_kind_name(panels::Kind::Files))),
+                        ),
+                    ],
+                );
+            }
+            if let (Some(kind), Some(rect)) = (panel, panel_rect) {
+                let pal = &theme.palette;
+                let rows: Vec<chrome::ListRow> = w
+                    .panel_rows
+                    .iter()
+                    .map(|r| chrome::ListRow {
+                        mark: &r.mark,
+                        mark_color: match r.mark.as_str() {
+                            "M" | "R" => pal[11],
+                            "A" | "??" => pal[10],
+                            "D" => pal[9],
+                            _ => theme.foreground,
+                        },
+                        text: &r.text,
+                        depth: r.depth,
+                        bold: r.dir,
+                    })
+                    .collect();
+                let title = match kind {
+                    panels::Kind::Changes => format!("CHANGES  {}", rows.len()),
+                    panels::Kind::Files => "FILES".to_string(),
+                };
+                chrome::side_list(
+                    &mut p,
+                    rect,
+                    &title,
+                    &w.panel_note,
+                    &rows,
+                    w.panel_scroll,
+                    &Ui::PanelRow,
+                    Ui::Act(Action::TogglePanel(panels_kind_name(kind))),
                     Ui::None,
                 );
             }
@@ -4412,6 +4546,23 @@ impl App {
                 w.window.request_redraw();
                 true
             }
+            Action::TogglePanel(which) => {
+                let kind = if which == "files" {
+                    panels::Kind::Files
+                } else {
+                    panels::Kind::Changes
+                };
+                w.panel = if w.panel == Some(kind) {
+                    None
+                } else {
+                    Some(kind)
+                };
+                w.panel_scroll = 0;
+                w.refresh_panel();
+                w.relayout();
+                w.window.request_redraw();
+                true
+            }
             Action::Settings => {
                 w.settings = match w.settings {
                     Some(_) => None,
@@ -5201,6 +5352,50 @@ impl App {
         self.redraw_all();
     }
 
+    /// A click on a panel row: a folder opens or closes, a file or change
+    /// shows over the tab (its diff, or the file in `less`).
+    fn panel_click(&mut self, i: usize) {
+        let Some(w) = win!(self) else { return };
+        let (Some(kind), Some(row)) = (w.panel, w.panel_rows.get(i).cloned()) else {
+            return;
+        };
+        if row.dir {
+            if !w.panel_open.remove(&row.path) {
+                w.panel_open.insert(row.path.clone());
+            }
+            w.refresh_panel();
+            return;
+        }
+        let cwd = w
+            .panel_root
+            .clone()
+            .unwrap_or_else(|| self.user.config.start_dir());
+        let cmd = panels::preview_command(kind, &row);
+        if let Err(e) = self.peek_command(&cmd, cwd, &row.text) {
+            self.error_toast("Couldn't show it", &e);
+        }
+    }
+
+    /// Runs `cmd` in the core and shows it over the tab (peek); it goes
+    /// away when the command ends.
+    fn peek_command(&mut self, cmd: &str, cwd: PathBuf, name: &str) -> Result<(), String> {
+        let spec = daemon::server::default_spec(&self.user, &[cmd.to_string()], cwd.clone());
+        let started = self.core_client().and_then(|c| {
+            c.call(daemon::proto::Op::Run(daemon::proto::Run {
+                spec: Some(spec),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                name: Some(name.to_string()),
+                window: true,
+                notify: false,
+                rm: true,
+                ..Default::default()
+            }))
+            .map_err(|e| e.message)
+        })?;
+        let t = started["id"].as_str().unwrap_or_default().to_string();
+        self.peek_terminal(&t)
+    }
+
     /// The settings, with what can be picked on this Mac (built when the
     /// screen opens).
     fn settings_sections(&self) -> Vec<settings::Section> {
@@ -5363,6 +5558,7 @@ impl App {
                 self.redraw_all();
             }
             Ui::Set(hit) => self.settings_hit(hit),
+            Ui::PanelRow(i) => self.panel_click(i),
             Ui::SettingsClose => {
                 if let Some(w) = win!(self) {
                     w.settings = None;
@@ -5586,6 +5782,18 @@ impl App {
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
         let Some(w) = win!(self) else { return };
+        if let Some(r) = w.panel_rect()
+            && r.contains(self.mouse.x, self.mouse.y)
+        {
+            let rows = match delta {
+                MouseScrollDelta::LineDelta(_, y) => -(y * 3.0) as isize,
+                MouseScrollDelta::PixelDelta(p) => -(p.y / w.renderer.cell_h as f64) as isize,
+            };
+            let max = w.panel_rows.len().saturating_sub(1) as isize;
+            w.panel_scroll = (w.panel_scroll as isize + rows).clamp(0, max) as usize;
+            w.window.request_redraw();
+            return;
+        }
         let Some((id, _)) = w.pane_at(self.mouse.x, self.mouse.y) else {
             return;
         };
@@ -5724,6 +5932,14 @@ fn open_path(path: &std::path::Path, as_text: bool) {
 }
 
 /// Writes `text` to a cache file and opens it in the default text editor.
+/// The action parameter naming a panel.
+fn panels_kind_name(kind: panels::Kind) -> String {
+    match kind {
+        panels::Kind::Changes => "changes".into(),
+        panels::Kind::Files => "files".into(),
+    }
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6047,6 +6263,16 @@ impl ApplicationHandler<UserEvent> for App {
             self.redraw_all();
         }
         let toast_wake = self.toasts.iter().map(|t| t.until).min();
+        // Open panels follow the files: re-read every 2 seconds.
+        let panel_wake = self.wins.values().any(|w| w.panel.is_some()).then(|| {
+            if self.panel_at.is_none_or(|t| now >= t) {
+                for w in self.wins.values_mut().filter(|w| w.panel.is_some()) {
+                    w.refresh_panel();
+                }
+                self.panel_at = Some(now + Duration::from_secs(2));
+            }
+            self.panel_at.unwrap_or(now)
+        });
         // A clock in the tab row moves on each minute.
         let clock_wake = self.user.config.tab_bar_status.contains("time").then(|| {
             let into = unix_now().rem_euclid(60) as u64;
@@ -6099,6 +6325,7 @@ impl ApplicationHandler<UserEvent> for App {
             toast_wake,
             spin_at,
             clock_wake,
+            panel_wake,
         ]
         .into_iter()
         .flatten()

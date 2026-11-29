@@ -431,6 +431,7 @@ pub fn tab_bar<H: Clone>(
     tab_hit: &dyn Fn(usize, bool) -> H,
     new: H,
     none: H,
+    buttons: &[(&str, bool, H)],
 ) {
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
@@ -507,8 +508,105 @@ pub fn tab_bar<H: Clone>(
         x += r.w;
     }
     p.button(x, area.y, area.h.saturating_sub(px), "+", c.dim, new);
-    if right_cells > 0 && x + 4 * cw + right_cells * cw < area.x + area.w {
-        p.text_right(area.x + area.w - cw, ty, &right_text, c.dim, right_cells);
+    // Toggle buttons at the right end (Changes, Files), then the status.
+    let mut right_edge = area.x + area.w;
+    let bh = area.h.saturating_sub(px);
+    for (label, on, h) in buttons.iter().rev() {
+        let bw = (label.chars().count() + 2) * cw;
+        if right_edge < x + 4 * cw + bw {
+            break;
+        }
+        right_edge -= bw;
+        let r = Rect {
+            x: right_edge,
+            y: area.y,
+            w: bw,
+            h: bh,
+        };
+        if *on {
+            p.fill(r, c.selected);
+            p.fill(Rect { h: px * 2, ..r }, c.accent);
+        }
+        p.button(
+            right_edge,
+            area.y,
+            bh,
+            label,
+            if *on { c.fg } else { c.dim },
+            h.clone(),
+        );
+    }
+    if right_cells > 0 && x + 4 * cw + (right_cells + 1) * cw < right_edge {
+        p.text_right(right_edge - cw, ty, &right_text, c.dim, right_cells);
+    }
+}
+
+/// A row of a side list (Changes, Files).
+pub struct ListRow<'a> {
+    pub mark: &'a str,
+    pub mark_color: u32,
+    pub text: &'a str,
+    pub depth: usize,
+    pub bold: bool,
+}
+
+/// The right-hand panel: a title, an optional note (an error, "no
+/// changes"), and rows from `scroll` on. `row_hit(i)` for row i.
+#[allow(clippy::too_many_arguments)]
+pub fn side_list<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    title: &str,
+    note: &str,
+    rows: &[ListRow],
+    scroll: usize,
+    row_hit: &dyn Fn(usize) -> H,
+    close: H,
+    none: H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    p.hit(area, none);
+    p.fill(area, c.chrome);
+    p.fill(Rect { w: px, ..area }, c.line);
+    let head = ch + ch / 2;
+    p.text(
+        area.x + cw,
+        area.y + ch / 4,
+        title,
+        c.dim,
+        true,
+        (area.w / cw).saturating_sub(5),
+    );
+    p.button(area.x + area.w - 3 * cw, area.y, head, "×", c.dim, close);
+    let mut y = area.y + head;
+    let cells = (area.w / cw).saturating_sub(2);
+    if !note.is_empty() {
+        p.text(area.x + cw, y + ch / 4, note, c.dim, false, cells);
+        y += ch + ch / 2;
+    }
+    let row_h = ch + ch / 4;
+    for (i, row) in rows.iter().enumerate().skip(scroll) {
+        if y + row_h > area.y + area.h {
+            break;
+        }
+        let r = Rect {
+            x: area.x + px,
+            y,
+            w: area.w - px,
+            h: row_h,
+        };
+        if p.hovered(r) {
+            p.fill(r, c.hover);
+        }
+        let x = area.x + cw + row.depth * 2 * cw;
+        let mark_cells = row.mark.chars().count().max(1);
+        p.text(x, y + ch / 8, row.mark, row.mark_color, true, mark_cells);
+        let tx = x + (mark_cells + 1) * cw;
+        let room = (area.x + area.w).saturating_sub(tx + cw) / cw;
+        p.text(tx, y + ch / 8, row.text, c.fg, row.bold, room);
+        p.hit(r, row_hit(i));
+        y += row_h;
     }
 }
 
@@ -1162,9 +1260,11 @@ pub mod tests {
             &|i, c| T::Tab(i, c),
             T::New,
             T::None,
+            &[("Files", true, T::Foot("files"))],
         );
         let hits = std::mem::take(&mut p.hits);
         let kinds: Vec<&T> = hits.iter().map(|h| &h.1).collect();
+        assert!(kinds.contains(&&T::Foot("files")), "toggle button");
         assert!(
             kinds.contains(&&T::Tab(0, true)),
             "close on the current tab"
@@ -1174,6 +1274,7 @@ pub mod tests {
             "no close on others unless hovered"
         );
         assert!(kinds.contains(&&T::New));
+        assert!(kinds.contains(&&T::Foot("files")), "toggle button");
         let tab1 = hits.iter().find(|h| h.1 == T::Tab(1, false)).unwrap().0;
         let px = buf[(tab1.y + 2) * w + tab1.x + 4];
         assert!(
@@ -1371,5 +1472,60 @@ pub mod tests {
         assert!(kinds.contains(&T::Tab(1, true)), "second section");
         assert!(kinds.contains(&T::New), "Close button");
         snapshot("settings", &buf, w, h);
+    }
+
+    #[test]
+    fn side_list_scrolls_and_hits_rows() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * 34, r.cell_h * 10);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+        };
+        let names: Vec<String> = (0..30).map(|i| format!("file{i}.rs")).collect();
+        let rows: Vec<ListRow> = names
+            .iter()
+            .map(|n| ListRow {
+                mark: "M",
+                mark_color: 0xffcc00,
+                text: n,
+                depth: 0,
+                bold: false,
+            })
+            .collect();
+        side_list(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            "CHANGES  30",
+            "",
+            &rows,
+            5,
+            &|i| T::Tab(i, false),
+            T::New,
+            T::None,
+        );
+        let shown: Vec<usize> = p
+            .hits
+            .iter()
+            .filter_map(|h| match h.1 {
+                T::Tab(i, _) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown.first(), Some(&5), "starts at the scroll row");
+        assert!(shown.len() >= 5 && shown.len() < 10, "{shown:?}");
+        assert!(p.hits.iter().any(|h| h.1 == T::New), "close button");
+        snapshot("side_list", &buf, w, h);
     }
 }

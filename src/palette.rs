@@ -260,6 +260,8 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Open Worktree…", OpenWorktree),
         ("Delete Worktree Checkout…", DeleteWorktree),
         ("Close Space", CloseSpace),
+        ("Show Changes", TogglePanel("changes".into())),
+        ("Show Files", TogglePanel("files".into())),
         ("Next Space", GotoSpace(TabTarget::Offset(1))),
         ("Previous Space", GotoSpace(TabTarget::Offset(-1))),
         ("Move Space Up", MoveSpace(-1)),

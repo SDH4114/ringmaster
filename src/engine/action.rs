@@ -173,6 +173,8 @@ pub enum Action {
     DeleteWorktree,
     /// Close every tab of the current space.
     CloseSpace,
+    /// Show or hide a right-hand panel: `toggle_panel:changes|files`.
+    TogglePanel(String),
     /// Show another space of this window (`goto_space:3`, next, previous).
     GotoSpace(TabTarget),
     /// Move the current space up or down in the sidebar.
@@ -411,6 +413,10 @@ impl Action {
             "open_worktree" => Action::OpenWorktree,
             "delete_worktree" => Action::DeleteWorktree,
             "close_space" => Action::CloseSpace,
+            "toggle_panel" => match param.map(str::trim) {
+                Some(p @ ("changes" | "files")) => Action::TogglePanel(p.to_string()),
+                _ => return Err(format!("`{s}` needs changes or files")),
+            },
             "next_space" => Action::GotoSpace(TabTarget::Offset(1)),
             "previous_space" => Action::GotoSpace(TabTarget::Offset(-1)),
             "goto_space" => {

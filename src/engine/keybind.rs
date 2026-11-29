@@ -98,6 +98,8 @@ keybind = super+backslash=toggle_sidebar
 keybind = super+p=goto_picker
 keybind = super+alt+n=new_space
 keybind = super+/=keybind_help
+keybind = super+shift+g=toggle_panel:changes
+keybind = super+shift+e=toggle_panel:files
 keybind = super+alt+]=next_space
 keybind = super+alt+[=previous_space
 keybind = super+ctrl+]=next_agent
