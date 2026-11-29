@@ -159,6 +159,8 @@ pub enum Action {
     ToggleSidebar,
     /// Jump to any agent or terminal, in any window (Herdr's Go To).
     GotoPicker,
+    /// Swap the focused pane with its neighbor (focus follows it).
+    SwapSplit(Direction),
     /// Vi-style cursor over the screen and scrollback to select and copy.
     CopyMode,
     /// Run a plugin action (`plugin:<plugin id>.<action id>`).
@@ -381,6 +383,11 @@ impl Action {
             "toggle_background_opacity" => Action::ToggleBackgroundOpacity,
             "toggle_sidebar" => Action::ToggleSidebar,
             "goto_picker" => Action::GotoPicker,
+            "swap_split" => Action::SwapSplit(
+                param
+                    .and_then(|p| Direction::parse(p.trim()))
+                    .ok_or_else(|| format!("`{s}` needs left, right, up or down"))?,
+            ),
             "copy_mode" => Action::CopyMode,
             "plugin" | "plugin_pane" => {
                 let id = param.map(str::trim).filter(|p| !p.is_empty());

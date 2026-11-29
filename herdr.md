@@ -41,6 +41,13 @@ code (all three are Apache-2.0).
    plugin (startup hook or action that calls `silk run`).
 7. Machines over SSH (`--on box`), `exec`, remote files.
 
+Also taken from Herdr's UI (done): Go To picker (Cmd+P), copy mode
+(Cmd+Shift+C), swap panes (Cmd+Ctrl+Shift+arrows), draggable split borders
+and sidebar edge, Claude Code status via hooks (`silk integration install
+claude`; Herdr reads Claude's screen instead). Still open: text-field
+editing (cursor moves, Ctrl+W...) in palette questions, keybind help
+overlay, git worktree spaces, sidebar row layouts (tokens).
+
 ## Not taken
 - Screen-text guessing of agent status (Herdr 1 manifests): herdr-core
   dropped it in favor of programs reporting status themselves.

@@ -131,6 +131,10 @@ keybind = super+ctrl+arrow_down=resize_split:down,10
 keybind = super+ctrl+arrow_left=resize_split:left,10
 keybind = super+ctrl+arrow_right=resize_split:right,10
 keybind = super+ctrl+==equalize_splits
+keybind = super+ctrl+shift+arrow_up=swap_split:up
+keybind = super+ctrl+shift+arrow_down=swap_split:down
+keybind = super+ctrl+shift+arrow_left=swap_split:left
+keybind = super+ctrl+shift+arrow_right=swap_split:right
 keybind = super+arrow_up=jump_to_prompt:-1
 keybind = super+arrow_down=jump_to_prompt:1
 keybind = super+f=start_search

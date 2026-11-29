@@ -2936,6 +2936,17 @@ impl App {
                     _ => false,
                 }
             }
+            Action::SwapSplit(dir) => {
+                let other = w.layout.neighbor(w.focused, *dir, area);
+                match other {
+                    Some(other) if !w.zoomed && w.layout.swap(w.focused, other) => {
+                        settle = true;
+                        w.window.request_redraw();
+                        true
+                    }
+                    _ => false,
+                }
+            }
             Action::ResizeSplit(dir, px) => {
                 let pixels = (*px as f32 * scale).round() as usize;
                 let changed = !w.zoomed && w.layout.resize(w.focused, *dir, pixels, area);

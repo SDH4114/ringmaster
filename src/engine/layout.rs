@@ -181,6 +181,20 @@ impl Layout {
         resize_in(&mut self.root, pane, dir, pixels as f32, area, self.divider).unwrap_or(false)
     }
 
+    /// Swaps two panes' places (sizes stay where they are).
+    pub fn swap(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b || !contains(&self.root, a) || !contains(&self.root, b) {
+            return false;
+        }
+        const TEMP: PaneId = PaneId::MAX;
+        for (from, to) in [(a, TEMP), (b, a), (TEMP, b)] {
+            if let Some(Node::Leaf(id)) = find_leaf_mut(&mut self.root, from) {
+                *id = to;
+            }
+        }
+        true
+    }
+
     /// The divider under (x, y), within `grab` pixels: its index (splits
     /// in pre-order) and whether it's vertical (moves left/right).
     pub fn divider_at(&self, area: Rect, x: f64, y: f64, grab: f64) -> Option<(usize, bool)> {
@@ -674,5 +688,25 @@ mod tests {
         // Clamped: never a zero-size pane.
         assert!(l.drag_divider(1, area, 0.0, -50.0));
         assert!(l.rects(area)[1].1.h > 0);
+    }
+
+    #[test]
+    fn swaps_panes() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 1002,
+            h: 600,
+        };
+        let mut l = Layout::new(1);
+        l.split(1, 2, Direction::Right);
+        l.split(2, 3, Direction::Down);
+        let before: Vec<Rect> = l.rects(area).iter().map(|r| r.1).collect();
+        assert!(l.swap(1, 3));
+        assert_eq!(l.panes(), vec![3, 2, 1]);
+        let after: Vec<Rect> = l.rects(area).iter().map(|r| r.1).collect();
+        assert_eq!(before, after, "the places keep their sizes");
+        assert!(!l.swap(1, 9));
+        assert!(!l.swap(2, 2));
     }
 }
