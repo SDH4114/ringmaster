@@ -109,6 +109,103 @@ impl Emoji {
     }
 }
 
+/// Any character no bundled font has (⏺ ⏵ ⎿ ...): macOS picks a font for
+/// it (CTFontCreateForString, the system cascade) and CoreText draws it.
+/// Returns an alpha mask `w`×`h` with the glyph on the text baseline
+/// (`baseline` px from the top), shrunk if it's wider than the cell.
+/// None if only the Last Resort font (a box) has it.
+pub fn rasterize_fallback(c: char, w: usize, h: usize, px: f64, baseline: usize) -> Option<Mask> {
+    use objc2_core_foundation::CFRange;
+    if w == 0 || h == 0 || c.is_control() || c.is_whitespace() {
+        return None;
+    }
+    let base_name = CFString::from_static_str("Menlo");
+    // SAFETY: null matrix = identity.
+    let base = unsafe { CTFont::with_name(&base_name, px, std::ptr::null()) };
+    let text = CFString::from_str(&c.to_string());
+    let len = c.len_utf16() as isize;
+    // SAFETY: the range covers the whole one-character string.
+    let font = unsafe { base.for_string(&text, CFRange::new(0, len)) };
+    // SAFETY: plain getter.
+    let family = unsafe { font.family_name() }.to_string();
+    if family.contains("LastResort") || family.contains("Last Resort") {
+        return None;
+    }
+    let mut utf16 = [0u16; 2];
+    c.encode_utf16(&mut utf16);
+    let mut glyphs = [0u16; 2];
+    // SAFETY: both arrays hold `len` (≤ 2) elements.
+    let ok = unsafe {
+        font.glyphs_for_characters(
+            NonNull::from(&mut utf16[0]),
+            NonNull::from(&mut glyphs[0]),
+            len,
+        )
+    };
+    if !ok || glyphs[0] == 0 {
+        return None;
+    }
+    let mut glyph = glyphs[0];
+    let mut rect = CGRect::default();
+    // SAFETY: one glyph, one rect.
+    let advance = unsafe {
+        font.bounding_rects_for_glyphs(
+            CTFontOrientation::Default,
+            NonNull::from(&mut glyph),
+            &mut rect,
+            1,
+        );
+        let mut adv = objc2_core_foundation::CGSize::default();
+        font.advances_for_glyphs(
+            CTFontOrientation::Default,
+            NonNull::from(&mut glyph),
+            &mut adv,
+            1,
+        );
+        adv.width
+    };
+    // Too wide or too tall for the cell: shrink it and center it.
+    let fit = (w as f64 / advance.max(rect.size.width).max(1.0))
+        .min(h as f64 / rect.size.height.max(1.0))
+        .min(1.0);
+    let (font, x, y) = if fit < 1.0 {
+        // SAFETY: a copy of the font at a new size.
+        let small = unsafe { font.copy_with_attributes(px * fit, std::ptr::null(), None) };
+        let (bw, bh) = (rect.size.width * fit, rect.size.height * fit);
+        let x = (w as f64 - bw) / 2.0 - rect.origin.x * fit;
+        let y = (h as f64 - bh) / 2.0 - rect.origin.y * fit;
+        (small, x, y)
+    } else {
+        let x = ((w as f64 - advance) / 2.0).max(0.0);
+        (font, x, (h - baseline.min(h)) as f64)
+    };
+    let space = CGColorSpace::new_device_rgb()?;
+    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+    // SAFETY: null data = CoreGraphics owns the buffer; sizes are ours.
+    let ctx =
+        unsafe { CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, w * 4, Some(&space), info) }?;
+    let mut pos = CGPoint::new(x, y);
+    // SAFETY: one glyph at one position into a live context.
+    unsafe {
+        font.draw_glyphs(NonNull::from(&mut glyph), NonNull::from(&mut pos), 1, &ctx);
+    }
+    let data = CGBitmapContextGetData(Some(&ctx)) as *const u32;
+    if data.is_null() {
+        return None;
+    }
+    // SAFETY: the context's buffer is w*h 32-bit pixels, alive with `ctx`.
+    let pixels = unsafe { std::slice::from_raw_parts(data, w * h) };
+    let alpha: Vec<u8> = pixels.iter().map(|p| (p >> 24) as u8).collect();
+    alpha.iter().any(|&a| a > 0).then_some(Mask { w, h, alpha })
+}
+
+/// Coverage, `w`×`h`, rows top-down.
+pub struct Mask {
+    pub w: usize,
+    pub h: usize,
+    pub alpha: Vec<u8>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +223,17 @@ mod tests {
         assert!(colored);
         assert!(e.rasterize('a', 34, 37).is_none() || !is_emoji('a'));
         assert!(is_emoji('😀') && !is_emoji('a'));
+    }
+
+    #[test]
+    fn system_fallback_draws_symbols_fonts_lack() {
+        // Claude Code's bullet and prompt arrows.
+        for c in ['⏺', '⏵'] {
+            let m = rasterize_fallback(c, 17, 37, 28.0, 28).unwrap_or_else(|| panic!("{c}"));
+            assert_eq!(m.alpha.len(), 17 * 37);
+        }
+        assert!(rasterize_fallback(' ', 17, 37, 28.0, 28).is_none());
+        // Unassigned code point: only Last Resort has it.
+        assert!(rasterize_fallback('\u{0378}', 17, 37, 28.0, 28).is_none());
     }
 }

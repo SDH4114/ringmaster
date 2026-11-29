@@ -322,7 +322,33 @@ impl Renderer {
             (false, true) => has(&self.italic, c).map(|f| (f, false, true)),
             (false, false) => None,
         };
+        let (cell_w, cell_h, baseline) = (self.cell_w, self.cell_h, self.baseline);
         self.cache.entry((c, style)).or_insert_with(|| {
+            // No bundled face has it: ask macOS for a font that does.
+            if face.is_none()
+                && !fonts.iter().any(|f| f.has_glyph(c))
+                && let Some(m) = emoji::rasterize_fallback(
+                    c,
+                    cell_w
+                        * unicode_width::UnicodeWidthChar::width(c)
+                            .unwrap_or(1)
+                            .max(1),
+                    cell_h,
+                    px as f64,
+                    baseline,
+                )
+            {
+                return Glyph {
+                    metrics: Metrics {
+                        xmin: 0,
+                        ymin: baseline as i32 - m.h as i32,
+                        width: m.w,
+                        height: m.h,
+                        ..Metrics::default()
+                    },
+                    bitmap: m.alpha,
+                };
+            }
             let (font, real_bold, real_italic) = face.unwrap_or_else(|| {
                 let f = fonts.iter().find(|f| f.has_glyph(c)).unwrap_or(&fonts[0]);
                 (f, false, false)
