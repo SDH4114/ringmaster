@@ -18,6 +18,8 @@ pub struct Space {
     pub parent: Option<SpaceId>,
     /// An SSH target: its tabs and splits run there.
     pub machine: Option<String>,
+    /// The space preset it was opened from (`open_space:<name>`).
+    pub preset: Option<String>,
 }
 
 #[derive(Debug)]
@@ -48,6 +50,7 @@ impl<T> Book<T> {
                 last: 2,
                 parent: None,
                 machine: None,
+                preset: None,
             }],
             tabs: vec![Tab {
                 id: 2,
@@ -168,6 +171,7 @@ impl<T> Book<T> {
                 last: 0,
                 parent: None,
                 machine: None,
+                preset: None,
             },
         );
         let tid = self.insert(sid, state);
@@ -199,6 +203,7 @@ impl<T> Book<T> {
                 last: 0,
                 parent: Some(parent),
                 machine: None,
+                preset: None,
             },
         );
         let tid = self.insert(sid, state);

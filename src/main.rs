@@ -13,6 +13,7 @@ mod menu;
 mod palette;
 mod panels;
 mod present;
+mod presets;
 mod session;
 mod settings;
 mod sidebar;
@@ -67,6 +68,10 @@ use engine::shell::{self, ShellOptions};
 /// During live resizing (and the full-screen animation) the size changes
 /// many times a second; resizing the shell each time makes it redraw its
 /// prompt for a width that is already gone, which leaves copies behind.
+/// How long a typed-ahead command waits for the shell's first prompt
+/// before it is sent anyway (shells without integration never mark one).
+const TYPE_WAIT: Duration = Duration::from_secs(3);
+
 const RESIZE_SETTLE: Duration = Duration::from_millis(60);
 /// Half a cursor blink period.
 const BLINK: Duration = Duration::from_millis(600);
@@ -943,6 +948,8 @@ struct App {
     attach_next: Option<String>,
     /// The next pane runs on this SSH machine (opening a machine space).
     machine_next: Option<String>,
+    /// Commands to type into new panes once their shell is ready.
+    pending_type: HashMap<PaneId, (String, Instant)>,
     /// Agent commands the user's shell has (None until checked).
     agents_found: Arc<std::sync::Mutex<Option<Vec<String>>>>,
     /// The next pane is local whatever space is current (a new space or
@@ -1044,6 +1051,7 @@ impl App {
             resize_cursor: None,
             attach_next: None,
             machine_next: None,
+            pending_type: HashMap::new(),
             agents_found: Arc::new(std::sync::Mutex::new(None)),
             local_next: false,
             adopt_next: None,
@@ -2320,6 +2328,7 @@ impl App {
                         .parent
                         .and_then(|p| w.book.spaces.iter().position(|s| s.id == p)),
                     machine: space.machine.clone(),
+                    preset: space.preset.clone(),
                 });
                 for tid in w.book.tabs_of(space.id) {
                     let (layout, focused, title) = if tid == w.book.current {
@@ -2425,6 +2434,7 @@ impl App {
                     if let Some(sp) = w.book.space_mut(sid) {
                         sp.name = name_of(tab.space);
                         sp.machine = machine.clone();
+                        sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                     }
                 }
                 last_space = Some(tab.space);
@@ -3222,6 +3232,13 @@ impl App {
                 p.pty.write(&replies);
             }
         }
+        if self.pending_type.contains_key(&id) {
+            self.flush_typed(Instant::now());
+        }
+        let Some(w) = win!(self) else { return };
+        let Some(p) = w.panes.get_mut(&id) else {
+            return;
+        };
         if let Some(search) = &mut p.search {
             search.dirty = true;
         }
@@ -3926,9 +3943,18 @@ impl App {
     /// A split with a new shell, or (`existing`) a core terminal.
     fn new_split_with(&mut self, dir: engine::layout::Direction, existing: Option<String>) -> bool {
         let cwd = self.inherited_cwd(self.user.config.split_inherit_cwd);
-        let Some(w) = win_ref!(self) else {
-            return false;
-        };
+        self.split_at(dir, cwd, existing).is_some()
+    }
+
+    /// Splits the focused pane: a new shell in `cwd` (or core terminal
+    /// `existing`) goes beside it and gets the focus.
+    fn split_at(
+        &mut self,
+        dir: engine::layout::Direction,
+        cwd: PathBuf,
+        existing: Option<String>,
+    ) -> Option<PaneId> {
+        let w = win_ref!(self)?;
         // Start at the current size; relayout fixes it right after.
         let (cols, rows) = w
             .panes
@@ -3939,16 +3965,175 @@ impl App {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("silk: split: {e}");
-                return false;
+                return None;
             }
         };
-        let Some(w) = win!(self) else { return false };
+        let w = win!(self)?;
         w.panes.insert(id, pane);
         w.layout.split(w.focused, id, dir);
         w.set_focus(id);
         w.zoomed = false;
         w.update_title();
         w.relayout();
+        Some(id)
+    }
+
+    /// Types `cmd` and Enter into pane `id`'s shell once it shows its
+    /// first prompt (OSC 133), or after `TYPE_WAIT` without shell
+    /// integration; the pane stays a shell after the program exits.
+    fn type_into(&mut self, id: PaneId, cmd: &str) {
+        if cmd.trim().is_empty() {
+            return;
+        }
+        self.pending_type
+            .insert(id, (format!("{cmd}\r"), Instant::now() + TYPE_WAIT));
+    }
+
+    /// Sends typed-ahead commands to panes that are ready (a prompt), or
+    /// to all that waited long enough (`all_due`); returns the next due.
+    fn flush_typed(&mut self, now: Instant) -> Option<Instant> {
+        let ids: Vec<PaneId> = self.pending_type.keys().copied().collect();
+        for id in ids {
+            let due = self.pending_type[&id].1 <= now;
+            let Some(w) = self.wins.values_mut().find(|w| w.panes.contains_key(&id)) else {
+                // The pane is gone (closed before it got ready).
+                if due {
+                    self.pending_type.remove(&id);
+                }
+                continue;
+            };
+            let Some(p) = w.panes.get_mut(&id) else {
+                continue;
+            };
+            if (due || !p.term.prompt_lines().is_empty())
+                && let Some((text, _)) = self.pending_type.remove(&id)
+            {
+                p.pty.write(text.as_bytes());
+            }
+        }
+        self.pending_type.values().map(|(_, t)| *t).min()
+    }
+
+    /// Opens presets with `open_on_launch` that aren't open yet (a
+    /// restored session may have them). A fresh start's default tab goes
+    /// when a preset took its place; a restored one keeps its current tab.
+    fn open_launch_presets(&mut self, event_loop: &ActiveEventLoop, restored: bool) {
+        let (list, broken) = presets::list();
+        for (path, e) in broken {
+            eprintln!("silk: space preset {}: {e}", path.display());
+        }
+        let launch: Vec<String> = list
+            .into_iter()
+            .filter(|p| p.open_on_launch)
+            .map(|p| p.name)
+            .collect();
+        if launch.is_empty() {
+            return;
+        }
+        let Some(start) = win_ref!(self).map(|w| (w.window.id(), w.book.current)) else {
+            return;
+        };
+        let mut any = false;
+        for name in &launch {
+            let open = win_ref!(self).is_some_and(|w| {
+                w.book
+                    .spaces
+                    .iter()
+                    .any(|s| s.preset.as_deref() == Some(name))
+            });
+            if !open {
+                any |= self.open_preset(event_loop, name);
+            }
+        }
+        if !any {
+            return;
+        }
+        if restored {
+            if let Some(w) = self.wins.get_mut(&start.0) {
+                w.show_tab(start.1);
+            }
+        } else {
+            self.close_tab(event_loop, start.0, start.1, false);
+        }
+        self.redraw_all();
+    }
+
+    /// Shows the active window's space made from preset `name`, or makes
+    /// it: its folder, tabs, splits and programs.
+    fn open_preset(&mut self, event_loop: &ActiveEventLoop, name: &str) -> bool {
+        let Some(preset) = presets::find(name) else {
+            self.error_toast(
+                "No such space preset",
+                &format!("{name}: no {}/{name}.toml", presets::dir().display()),
+            );
+            return false;
+        };
+        if win_ref!(self).is_none() && !self.new_window(event_loop, true) {
+            return false;
+        }
+        if let Some(w) = win!(self) {
+            let there = w
+                .book
+                .spaces
+                .iter()
+                .find(|s| s.preset.as_deref() == Some(name))
+                .map(|s| s.id);
+            if let Some(t) = there.and_then(|sid| w.book.space_tab(sid)) {
+                w.show_tab(t);
+                self.redraw_all();
+                return true;
+            }
+        }
+        let folder = preset.folder();
+        if !folder.is_dir() {
+            self.error_toast(
+                "Space preset",
+                &format!("{} is not a folder", folder.display()),
+            );
+            return false;
+        }
+        let mut first_tab = None;
+        for (i, tab) in preset.tabs.iter().enumerate() {
+            let id = match self.new_tab(folder.clone(), None, i == 0) {
+                Ok(id) => id,
+                Err(e) => {
+                    self.error_toast("Couldn't open the space", &e);
+                    break;
+                }
+            };
+            if let Some(w) = win!(self) {
+                if i == 0 {
+                    let sid = w.book.current_space();
+                    if let Some(s) = w.book.space_mut(sid) {
+                        s.name = Some(preset.name.clone());
+                        s.preset = Some(name.to_string());
+                    }
+                    first_tab = Some(w.book.current);
+                }
+                w.title_override = tab.title.clone();
+            }
+            self.type_into(id, &tab.panes[0]);
+            let dir = if tab.split == "down" {
+                engine::layout::Direction::Down
+            } else {
+                engine::layout::Direction::Right
+            };
+            for cmd in &tab.panes[1..] {
+                if let Some(p) = self.split_at(dir, folder.clone(), None) {
+                    self.type_into(p, cmd);
+                }
+            }
+            if let Some(w) = win!(self) {
+                w.layout.equalize();
+                w.set_focus(id);
+                w.relayout();
+                w.update_title();
+            }
+        }
+        if let (Some(t), Some(w)) = (first_tab, win!(self)) {
+            w.show_tab(t);
+        }
+        self.redraw_all();
         true
     }
 
@@ -4223,6 +4408,7 @@ impl App {
                 | Action::StopTerminal(_)
                 | Action::StopBackground
                 | Action::StartAgent(_)
+                | Action::OpenSpace(_)
                 | Action::Plugin(_) => {}
                 Action::CloseWindow | Action::CloseTab(_) | Action::CloseSurface => {
                     // The red button on an empty window: hide it; the Dock
@@ -4302,6 +4488,7 @@ impl App {
                 self.stop_terminals(std::slice::from_ref(t));
                 return true;
             }
+            Action::OpenSpace(name) => return self.open_preset(event_loop, name),
             Action::StartAgent(cmd) => {
                 let cwd = if win_ref!(self).is_some_and(|w| !w.empty) {
                     self.inherited_cwd(self.user.config.tab_inherit_cwd)
@@ -4312,11 +4499,7 @@ impl App {
                 match self.new_tab(cwd, None, space) {
                     // The shell reads it once it's ready (typed ahead), so
                     // the tab stays a shell after the agent exits.
-                    Ok(id) => {
-                        if let Some(p) = win!(self).and_then(|w| w.panes.get_mut(&id)) {
-                            p.pty.write(format!("{cmd}\r").as_bytes());
-                        }
-                    }
+                    Ok(id) => self.type_into(id, cmd),
                     Err(e) => self.error_toast("Couldn't start it", &e),
                 }
                 self.redraw_all();
@@ -4955,6 +5138,7 @@ impl App {
             | Action::StopTerminal(_)
             | Action::StopBackground
             | Action::StartAgent(_)
+            | Action::OpenSpace(_)
             | Action::OpenWorktree
             | Action::DeleteWorktree
             | Action::CloseSpace
@@ -5027,7 +5211,8 @@ impl App {
         let repo = self
             .space_folder()
             .is_some_and(|d| worktree::toplevel(&d).is_ok());
-        let (menu, commands) = menu::new_menu(&self.user.keybinds, &agents, repo);
+        let presets: Vec<String> = presets::list().0.into_iter().map(|p| p.name).collect();
+        let (menu, commands) = menu::new_menu(&self.user.keybinds, &agents, &presets, repo);
         self.context_commands = commands;
         if let Some(w) = win_ref!(self) {
             let window = w.window.clone();
@@ -6549,6 +6734,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.install_menu_bar();
                 self.register_globals();
                 self.start_status_command();
+                self.open_launch_presets(event_loop, restored);
             }
             Err(e) => {
                 eprintln!("silk: {e}");
@@ -6796,6 +6982,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.redraw_all();
         }
         let toast_wake = self.toasts.iter().map(|t| t.until).min();
+        let typed_wake = self.flush_typed(now);
         // Open panels follow the files: re-read every 2 seconds.
         let panel_wake = self.wins.values().any(|w| w.panel.is_some()).then(|| {
             if self.panel_at.is_none_or(|t| now >= t) {
@@ -6859,6 +7046,7 @@ impl ApplicationHandler<UserEvent> for App {
             spin_at,
             clock_wake,
             panel_wake,
+            typed_wake,
         ]
         .into_iter()
         .flatten()

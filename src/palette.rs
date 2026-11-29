@@ -213,6 +213,9 @@ pub fn with_plugins() -> Vec<(String, Action)> {
         .into_iter()
         .map(|(t, a)| (t.to_string(), a))
         .collect();
+    for p in crate::presets::list().0 {
+        all.push((format!("Open Space: {}", p.name), Action::OpenSpace(p.name)));
+    }
     let (plugins, _) = crate::daemon::plugins::discover();
     for p in plugins {
         let m = &p.manifest;

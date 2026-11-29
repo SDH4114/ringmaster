@@ -183,6 +183,8 @@ pub enum Action {
     StopBackground,
     /// A new tab that starts a program in its shell: `start_agent:claude`.
     StartAgent(String),
+    /// Show or open a space preset (`~/.config/silk/spaces/<name>.toml`).
+    OpenSpace(String),
     /// Forget an SSH machine (`remove_machine:<target>`).
     RemoveMachine(String),
     /// Show another space of this window (`goto_space:3`, next, previous).
@@ -425,6 +427,13 @@ impl Action {
             "close_space" => Action::CloseSpace,
             "add_machine" => Action::AddMachine,
             "stop_background" => Action::StopBackground,
+            "open_space" => Action::OpenSpace(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a preset name"))?
+                    .to_string(),
+            ),
             "start_agent" => Action::StartAgent(
                 param
                     .map(str::trim)

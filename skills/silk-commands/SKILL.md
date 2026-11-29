@@ -1,6 +1,6 @@
 ---
 name: silk-commands
-description: "Use when the user asks to add or change a command, shortcut or keybind in the Silk terminal (macOS), a command palette entry, a reusable agent template (silk run <template>), or the tab row status command."
+description: "Use when the user asks to add or change a command, shortcut or keybind in the Silk terminal (macOS), a space preset (a space that opens in a folder with set tabs and agents), a command palette entry, a reusable agent template (silk run <template>), or the tab row status command."
 ---
 
 # Silk commands, keybinds and agent templates
@@ -54,6 +54,26 @@ The command palette (Cmd+Shift+P) lists Silk's actions and plugin
 actions. A custom command is a plugin action: see the `silk-plugin`
 skill (`[[actions]]` in `silk-plugin.toml`). Bind it with
 `keybind = <keys>=plugin:<id>.<action>`.
+
+## Space presets: `~/.config/silk/spaces/<name>.toml`
+
+A space that opens in a folder with set tabs, splits and programs. Open
+it from the "+" menu, the palette ("Open Space: <name>") or a keybind
+`open_space:<name>`; `open_on_launch = true` opens it when Silk starts.
+
+```toml
+name = "silk"              # optional, else the file name
+dir = "~/giti/spidey"
+open_on_launch = false
+[[tabs]]
+title = "agents"           # optional
+split = "right"            # right or down
+panes = ["claude", "codex"]   # typed into each pane's shell
+[[tabs]]
+panes = [""]               # "" = a plain shell
+```
+
+Unknown keys are an error; `dir` must exist.
 
 ## Agent templates: `~/.config/silk/templates/<name>.md`
 

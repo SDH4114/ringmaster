@@ -310,5 +310,7 @@ mod tests {
         assert_eq!(m.actions.len(), 1);
         assert_eq!(m.events[0].on, "agent.blocked");
         crate::config::check_theme_file(&toml_block("silk-theme")).unwrap();
+        let preset = crate::presets::parse(&toml_block("silk-commands"), "x").unwrap();
+        assert_eq!(preset.tabs[0].panes, ["claude", "codex"]);
     }
 }

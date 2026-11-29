@@ -46,6 +46,9 @@ pub struct SavedSpace {
     /// The SSH machine it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// The space preset it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -238,6 +241,7 @@ mod tests {
                         name: Some("api".into()),
                         parent: None,
                         machine: Some("vps".into()),
+                        preset: Some("work".into()),
                     },
                     SavedSpace::default(),
                 ],

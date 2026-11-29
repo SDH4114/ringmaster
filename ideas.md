@@ -39,24 +39,6 @@ AGENTS.md (Status); this file is what is still open.
   in-process language (Lua via `mlua`).
 - **Theme**: switch light/dark with the macOS appearance; a theme gallery
   with previews in Settings.
-- **Space presets** (config): a named space that opens in a set folder
-  with a set number of tabs/splits and what runs in each (a shell, an
-  agent like `claude` or `codex`, a dev server). Opened from the "+"
-  menu, the palette, a keybind (`open_space:<name>`) or on launch.
-  Possible shape in `~/.config/silk/spaces/<name>.toml`:
-
-  ```toml
-  name = "silk"
-  dir = "~/giti/spidey"
-  [[tabs]]
-  title = "agents"
-  split = "right"            # two panes side by side
-  panes = ["claude", "codex"]
-  [[tabs]]
-  title = "shell"
-  panes = [""]               # "" = plain shell
-  ```
-  Builds on what exists: `start_agent`, worktree spaces, session restore.
 - Skills for more agents than Claude Code (`silk integration install` for
   Codex and others; `silk skills` already prints them for anyone).
 
