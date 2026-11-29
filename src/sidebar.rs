@@ -24,6 +24,8 @@ pub enum Click<W, P> {
     StopTerminal(String),
     /// Stop every background terminal.
     StopBackground,
+    /// Start an agent (the "+" menu's agents).
+    NewAgent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,8 +193,9 @@ pub fn build<W: Clone, P: Clone>(
         }
     }
 
-    if !agents.is_empty() {
+    {
         let mut head = Row::new(Kind::Heading, "AGENTS");
+        head.button = Some(("+".into(), Click::NewAgent));
         let need = agents
             .iter()
             .filter(|a| matches!(a.state.as_str(), "blocked" | "error"))
@@ -202,6 +205,12 @@ pub fn build<W: Clone, P: Clone>(
             head.tone = Tone::Alert;
         }
         rows.push(head);
+        if agents.is_empty() {
+            let mut row = Row::new(Kind::Tab, "none running");
+            row.mark = " ".into();
+            row.tone = Tone::Dim;
+            rows.push(row);
+        }
         // Most urgent first; stable otherwise.
         let mut order: Vec<&AgentInfo<W, P>> = agents.iter().collect();
         order.sort_by_key(|a| std::cmp::Reverse(urgency(&a.state)));

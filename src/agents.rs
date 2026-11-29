@@ -24,6 +24,17 @@ pub const KNOWN: &[(&str, &str)] = &[
 /// the others only when they are.
 pub const ALWAYS_LISTED: usize = 5;
 
+/// Agent programs besides `KNOWN`'s commands (process names).
+const ALSO: &[&str] = &[
+    "agent", "crush", "aider", "kiro-cli", "grok", "qodercli", "hermes", "droid", "auggie", "cline",
+];
+
+/// Whether a program (a process name or path) is a coding agent.
+pub fn is_agent(program: &str) -> bool {
+    let name = program.rsplit('/').next().unwrap_or(program).trim();
+    KNOWN.iter().any(|(_, c)| *c == name) || ALSO.contains(&name)
+}
+
 const MARK: &str = "silk-found:";
 
 /// The shell script that prints `silk-found:<cmd>` for each installed one.
@@ -81,6 +92,16 @@ pub fn installed(shell: &str, timeout: Duration) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_agent_programs() {
+        assert!(is_agent("claude"));
+        assert!(is_agent("/usr/local/bin/codex"));
+        assert!(is_agent("cursor-agent"));
+        assert!(!is_agent("zsh"));
+        assert!(!is_agent("vim"));
+        assert!(!is_agent(""));
+    }
 
     #[test]
     fn parses_only_marked_lines() {

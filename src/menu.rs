@@ -222,11 +222,11 @@ impl Builder<'_> {
     ) -> muda::IconMenuItem {
         let accel = shortcut(self.keybinds, &action);
         let id = self.id(Command::Action(action));
-        // 36 px for an 18 pt item on a Retina screen; mono marks in gray,
+        // 32 px = 16 pt on a Retina screen (like system menu icons); mono marks in gray,
         // readable in light and dark menus.
         let image = crate::icons::find(icon)
-            .and_then(|i| i.rgba(36, 0x8e8e93))
-            .and_then(|rgba| muda::Icon::from_rgba(rgba, 36, 36).ok());
+            .and_then(|i| i.rgba(32, 0x8e8e93))
+            .and_then(|rgba| muda::Icon::from_rgba(rgba, 32, 32).ok());
         muda::IconMenuItem::with_id(id, text, enabled, image, accel)
     }
 

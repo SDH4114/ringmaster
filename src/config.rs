@@ -139,6 +139,15 @@ machines = []
 agent_toasts = true
 sound_done = "Glass"
 sound_blocked = "Ping"
+# Usage bar at the bottom of the window: the 5-hour and weekly plan
+# limits of Claude Code and Codex (`silk usage` prints them).
+# usage_style: "bars" (meters and percents) or "text" (percents only).
+# Claude Code reports its limits after `silk integration install claude`.
+usage_bar = true
+usage_claude = true
+usage_codex = true
+usage_style = "bars"
+usage_resets = true
 # Reopen windows, tabs and splits (in the same folders) after quitting
 # with Cmd+Q: "always", "never", or "default" = follow macOS "Close
 # windows when quitting an application" (Desktop & Dock settings).
@@ -245,6 +254,12 @@ pub struct Config {
     pub panel_width: u16,
     pub machines: Vec<String>,
     pub agent_toasts: bool,
+    pub usage_bar: bool,
+    pub usage_claude: bool,
+    pub usage_codex: bool,
+    pub usage_style: String,
+    /// Show when each window starts over.
+    pub usage_resets: bool,
     pub sound_done: String,
     pub sound_blocked: String,
     pub window_save_state: String,
@@ -304,6 +319,11 @@ impl Default for Config {
             panel_width: 34,
             machines: Vec::new(),
             agent_toasts: true,
+            usage_bar: true,
+            usage_claude: true,
+            usage_codex: true,
+            usage_style: "bars".into(),
+            usage_resets: true,
             sound_done: "Glass".into(),
             sound_blocked: "Ping".into(),
             window_save_state: "always".into(),

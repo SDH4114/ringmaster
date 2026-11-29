@@ -179,6 +179,8 @@ pub enum Action {
     AddMachine,
     /// End a core terminal's program and remove it: `stop_terminal:t5`.
     StopTerminal(String),
+    /// Show a core terminal over the tab (peek): `peek_terminal:t5`.
+    PeekTerminal(String),
     /// Stop every background terminal (asks first).
     StopBackground,
     /// A new tab that starts a program in its shell: `start_agent:claude`.
@@ -470,6 +472,13 @@ impl Action {
                     .map(str::trim)
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| format!("`{s}` needs a command"))?
+                    .to_string(),
+            ),
+            "peek_terminal" => Action::PeekTerminal(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a terminal id"))?
                     .to_string(),
             ),
             "stop_terminal" => Action::StopTerminal(

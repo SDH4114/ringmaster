@@ -328,9 +328,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     Some(icon) => {
                         let s = p.icon_px();
                         let iy = l1 + ch.saturating_sub(s) / 2;
-                        // Half a cell left of the mark's place: room
-                        // before the name.
-                        p.icon(x.saturating_sub(cw / 2), iy, s, icon, c.fg);
+                        p.icon(x, iy, s, icon, c.fg);
                         if row.state.is_empty() {
                             String::new()
                         } else {
@@ -347,11 +345,17 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 } else {
                     p.pill(card.x + card.w - cw / 2, l1, &pill_text, state_color, tint)
                 };
-                let room = (pill_left.saturating_sub(x + 2 * cw)) / cw;
-                p.text_in(inner, x + 2 * cw, l1, &row.text, c.fg, true, room);
+                // A logo gets a little more room than a one-cell mark.
+                let tx = if logo.is_some() {
+                    x + 2 * cw + cw / 2
+                } else {
+                    x + 2 * cw
+                };
+                let room = (pill_left.saturating_sub(tx)) / cw;
+                p.text_in(inner, tx, l1, &row.text, c.fg, true, room);
                 p.text_in(
                     inner,
-                    x + 2 * cw,
+                    tx,
                     l1 + ch,
                     &row.detail,
                     c.dim,
@@ -388,32 +392,37 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     x += 2 * cw;
                 }
                 // A row's own button (stop a background terminal) shows
-                // under the mouse, in place of the detail.
-                if let Some((label, click)) = &row.button
+                // under the mouse, in place of the detail. Its hit is
+                // added below, after the row's own (on top of it).
+                if let Some((label, _)) = &row.button
                     && p.hovered(r)
                 {
                     let bw = (label.chars().count() + 2) * cw;
                     let bx = (r.x + r.w).saturating_sub(bw);
                     let room = bx.saturating_sub(x) / cw;
                     p.text_in(inner, x, ty, &row.text, c.fg, false, room);
-                    p.button(bx, y, h, label, c.dim, to_hit(click));
-                    y += h;
-                    continue;
-                }
-                let left = (r.x + r.w - x) / cw;
-                let detail = row.detail.chars().count();
-                let (name_room, show_detail) = if detail > 0 && left > detail + 4 {
-                    (left - detail - 2, true)
+                    let tc = if p.hovered(Rect { x: bx, w: bw, ..r }) {
+                        c.fg
+                    } else {
+                        c.dim
+                    };
+                    p.text(bx + cw, ty, label, tc, false, label.chars().count());
                 } else {
-                    (left.saturating_sub(1), false)
-                };
-                let color = match row.kind {
-                    Kind::Tab if !current => c.dim,
-                    _ => c.fg,
-                };
-                p.text_in(inner, x, ty, &row.text, color, current, name_room);
-                if show_detail {
-                    p.text_right(r.x + r.w - cw / 2, ty, &row.detail, c.dim, detail);
+                    let left = (r.x + r.w - x) / cw;
+                    let detail = row.detail.chars().count();
+                    let (name_room, show_detail) = if detail > 0 && left > detail + 4 {
+                        (left - detail - 2, true)
+                    } else {
+                        (left.saturating_sub(1), false)
+                    };
+                    let color = match row.kind {
+                        Kind::Tab if !current => c.dim,
+                        _ => c.fg,
+                    };
+                    p.text_in(inner, x, ty, &row.text, color, current, name_room);
+                    if show_detail {
+                        p.text_right(r.x + r.w - cw / 2, ty, &row.detail, c.dim, detail);
+                    }
                 }
             }
         }
@@ -511,6 +520,152 @@ pub struct TabChip<'a> {
     /// The logo of what runs in it (an agent or a known program).
     pub icon: Option<&'static crate::icons::Icon>,
     pub current: bool,
+}
+
+/// One agent in the usage bar.
+pub struct UsageItem<'a> {
+    pub name: &'a str,
+    pub icon: Option<&'static crate::icons::Icon>,
+    pub five_hour: Option<crate::usage::Limit>,
+    pub week: Option<crate::usage::Limit>,
+    /// Shown instead of numbers (no data yet, and why).
+    pub note: &'a str,
+}
+
+/// Color of a used share: calm, then working (70 %), then alert (90 %).
+fn usage_color(c: &Colors, used: f64) -> u32 {
+    if used >= 90.0 {
+        c.alert
+    } else if used >= 70.0 {
+        c.working
+    } else {
+        c.done
+    }
+}
+
+/// Cells one usage item takes (logo or name, then its windows or note).
+fn item_cells(item: &UsageItem, bars: bool, resets: bool, meter: usize, now: i64) -> usize {
+    let window = |l: &Option<crate::usage::Limit>| -> usize {
+        let Some(l) = l.map(|l| l.at(now)) else {
+            return 0;
+        };
+        let mut n = 3 + format!("{:.0}%", l.used).len() + 2;
+        if bars {
+            n += meter + 1;
+        }
+        if resets && let Some(at) = l.resets_at {
+            n += crate::usage::until(at, now).chars().count() + 2;
+        }
+        n
+    };
+    let name = if item.icon.is_some() {
+        3
+    } else {
+        item.name.chars().count() + 1
+    };
+    name + if item.five_hour.is_none() && item.week.is_none() {
+        item.note.chars().count() + 3
+    } else {
+        window(&item.five_hour) + window(&item.week)
+    }
+}
+
+/// The usage bar along the bottom: per agent its logo, then the 5-hour
+/// and weekly limits (a meter when `bars`, the percent, and when it starts
+/// over when `resets`). Items that don't fit are left out. A click
+/// anywhere goes to `click`.
+#[allow(clippy::too_many_arguments)]
+pub fn usage_bar<H: Clone>(
+    p: &mut Painter<H>,
+    r: Rect,
+    items: &[UsageItem],
+    bars: bool,
+    resets: bool,
+    now: i64,
+    click: H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    p.fill(r, c.chrome);
+    p.fill(Rect { h: px, ..r }, c.line);
+    p.hit(r, click);
+    let ty = r.y + r.h.saturating_sub(ch) / 2;
+    let right = r.x + r.w;
+    let meter = 6;
+    // Less detail until every agent fits: reset times go first, then the
+    // meters.
+    let cells = |bars: bool, resets: bool| -> usize {
+        items
+            .iter()
+            .map(|i| item_cells(i, bars, resets, meter, now) + 1)
+            .sum::<usize>()
+            + 1
+    };
+    let room = r.w / cw.max(1);
+    let (bars, resets) = [(bars, resets), (bars, false), (false, false)]
+        .into_iter()
+        .find(|&(b, rs)| cells(b, rs) <= room)
+        .unwrap_or((false, false));
+    let mut x = r.x + cw;
+    for item in items {
+        // Drawn whole or not at all.
+        if x + item_cells(item, bars, resets, meter, now) * cw > right {
+            break;
+        }
+        match item.icon {
+            Some(icon) => {
+                let s = p.icon_px();
+                p.icon(x, r.y + r.h.saturating_sub(s) / 2, s, icon, c.fg);
+                x += 3 * cw;
+            }
+            None => {
+                x += (p.text(x, ty, item.name, c.fg, true, item.name.chars().count()) + 1) * cw;
+            }
+        }
+        if item.five_hour.is_none() && item.week.is_none() {
+            let n = item.note.chars().count();
+            p.text(x, ty, item.note, c.dim, false, n);
+            x += (n + 3) * cw;
+            continue;
+        }
+        for (label, l) in [("5h", item.five_hour), ("wk", item.week)] {
+            let Some(l) = l.map(|l| l.at(now)) else {
+                continue;
+            };
+            let color = usage_color(&c, l.used);
+            p.text(x, ty, label, c.dim, false, 2);
+            x += 3 * cw;
+            if bars {
+                let h = (ch / 3).max(px * 3);
+                let track = Rect {
+                    x,
+                    y: r.y + r.h.saturating_sub(h) / 2,
+                    w: meter * cw,
+                    h,
+                };
+                p.fill(track, mix(c.chrome, c.fg, 0.12));
+                let filled = (track.w as f64 * l.used / 100.0).round() as usize;
+                if filled > 0 {
+                    p.fill(
+                        Rect {
+                            w: filled.min(track.w),
+                            ..track
+                        },
+                        color,
+                    );
+                }
+                x += (meter + 1) * cw;
+            }
+            let pct = format!("{:.0}%", l.used);
+            x += p.text(x, ty, &pct, color, true, pct.len()) * cw;
+            if resets && let Some(at) = l.resets_at {
+                let t = format!("↻{}", crate::usage::until(at, now));
+                x += cw + p.text(x + cw, ty, &t, c.dim, false, t.chars().count()) * cw;
+            }
+            x += 2 * cw;
+        }
+        x += cw;
+    }
 }
 
 /// Width of each tab in cells, so `n` tabs plus the "+" fit in `cells`.
@@ -790,6 +945,8 @@ pub struct Toast<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub tone: Tone,
+    /// The agent's logo, before the title.
+    pub icon: Option<&'static crate::icons::Icon>,
 }
 
 /// Toasts stacked at the top right of `area`, newest first.
@@ -832,13 +989,19 @@ pub fn toasts<H: Clone>(
         });
         let cells = w / cw;
         p.text(r.x + cw, r.y + ch / 2, mark, color, true, 1);
+        let mut tx = r.x + 3 * cw;
+        if let Some(icon) = t.icon {
+            let s = p.icon_px();
+            p.icon(tx, r.y + ch / 2 + ch.saturating_sub(s) / 2, s, icon, c.fg);
+            tx += s + cw / 2 + cw / 4;
+        }
         p.text(
-            r.x + 3 * cw,
+            tx,
             r.y + ch / 2,
             t.title,
             c.fg,
             true,
-            cells.saturating_sub(7),
+            cells.saturating_sub(7 + (tx - r.x - 3 * cw) / cw),
         );
         p.text(
             r.x + 3 * cw,
@@ -875,7 +1038,7 @@ pub fn palette<H: Clone>(
     query: &str,
     cursor: usize,
     label: Option<&str>,
-    rows: &[(String, String)],
+    rows: &[(String, String, Option<&'static crate::icons::Icon>)],
     selected: usize,
     row_hit: &dyn Fn(usize) -> H,
     outside: H,
@@ -951,7 +1114,7 @@ pub fn palette<H: Clone>(
         y += row_h;
     }
     let first = selected.saturating_sub(visible.saturating_sub(1));
-    for (i, (title, keys)) in rows.iter().enumerate().skip(first).take(visible) {
+    for (i, (title, keys, icon)) in rows.iter().enumerate().skip(first).take(visible) {
         let row = Rect {
             x: r.x + px,
             y,
@@ -966,8 +1129,14 @@ pub fn palette<H: Clone>(
         }
         let ty = y + (row_h - ch) / 2;
         let key_cells = keys.chars().count().min(cells / 2);
-        let room = cells.saturating_sub(key_cells + 4);
-        p.text(r.x + 2 * cw, ty, title, c.fg, i == selected, room);
+        let mut tx = r.x + 2 * cw;
+        if let Some(icon) = icon {
+            let s = p.icon_px();
+            p.icon(tx, y + row_h.saturating_sub(s) / 2, s, icon, c.fg);
+            tx += 3 * cw;
+        }
+        let room = cells.saturating_sub(key_cells + 4 + (tx - r.x - 2 * cw) / cw);
+        p.text(tx, ty, title, c.fg, i == selected, room);
         if key_cells > 0 {
             p.text_right(r.x + r.w - cw, ty, keys, c.dim, key_cells);
         }
@@ -1336,6 +1505,133 @@ pub mod tests {
     }
 
     #[test]
+    fn hovered_background_row_stays_clickable() {
+        // The × shows under the mouse; the rest of the row must still
+        // open the terminal (a press is always over a hovered row).
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * 32, r.cell_h * 30);
+        let mut buf = vec![0u32; w * h];
+        let c = Colors::of(&theme());
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let rows = rows();
+        let to_hit = |c: &Click<u8, u8>| T::Row(format!("{c:?}"));
+        let area = Rect { x: 0, y: 0, w, h };
+        // Where the row is: a first pass without hover.
+        let row = {
+            let mut p = Painter {
+                r: &mut r,
+                frame: &mut frame,
+                c,
+                hover: None,
+                tick: 0,
+                hits: Vec::new(),
+            };
+            sidebar(&mut p, area, &rows, &[], &to_hit, T::None);
+            p.hits
+                .iter()
+                .find(|h| h.1 == T::Row("Terminal(\"t9\")".into()))
+                .expect("background row")
+                .0
+        };
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c,
+            hover: Some(((row.x + 4) as f64, (row.y + row.h / 2) as f64)),
+            tick: 0,
+            hits: Vec::new(),
+        };
+        sidebar(&mut p, area, &rows, &[], &to_hit, T::None);
+        let top = |x: usize, y: usize| {
+            p.hits
+                .iter()
+                .rev()
+                .find(|h| h.0.contains(x as f64, y as f64))
+                .map(|h| h.1.clone())
+        };
+        assert_eq!(
+            top(row.x + 4, row.y + row.h / 2),
+            Some(T::Row("Terminal(\"t9\")".into())),
+            "row opens the terminal"
+        );
+        assert_eq!(
+            top(row.x + row.w - 4, row.y + row.h / 2),
+            Some(T::Row("StopTerminal(\"t9\")".into())),
+            "× stops it"
+        );
+    }
+
+    #[test]
+    fn usage_bar_fits_every_agent() {
+        use crate::usage::Limit;
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let items = [
+            UsageItem {
+                name: "Claude",
+                icon: crate::icons::find("claude"),
+                five_hour: Some(Limit {
+                    used: 24.0,
+                    resets_at: Some(10_000),
+                }),
+                week: Some(Limit {
+                    used: 95.0,
+                    resets_at: Some(400_000),
+                }),
+                note: "",
+            },
+            UsageItem {
+                name: "Codex",
+                icon: crate::icons::find("codex"),
+                five_hour: None,
+                week: None,
+                note: "no data yet",
+            },
+        ];
+        // Wide: everything; narrow: reset times and meters drop, both stay.
+        for cells in [120, 46] {
+            let (w, h) = (r.cell_w * cells, r.cell_h * 2);
+            let mut buf = vec![0u32; w * h];
+            let mut frame = Frame {
+                buf: &mut buf,
+                width: w,
+                height: h,
+            };
+            let c = Colors::of(&theme());
+            let mut p = Painter {
+                r: &mut r,
+                frame: &mut frame,
+                c,
+                hover: None,
+                tick: 0,
+                hits: Vec::new(),
+            };
+            usage_bar(
+                &mut p,
+                Rect { x: 0, y: 0, w, h },
+                &items,
+                true,
+                true,
+                0,
+                T::None,
+            );
+            // Codex's logo is blue: it is drawn.
+            let blue = buf
+                .iter()
+                .any(|px| (px & 0xff) > 0xc0 && (px >> 16) & 0xff < 0x90);
+            assert!(blue, "codex shown at {cells} cells");
+            // 95 % is drawn in the alert color.
+            assert!(buf.contains(&c.alert), "alert at {cells} cells");
+            if cells == 120 {
+                snapshot("usage_bar", &buf, w, h);
+            }
+        }
+    }
+
+    #[test]
     fn tab_bar_hits_and_alert_tint() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
         let (w, h) = (r.cell_w * 80, r.cell_h * 2);
@@ -1452,6 +1748,7 @@ pub mod tests {
                 title: "claude needs you",
                 body: "api · zsh",
                 tone: Tone::Alert,
+                icon: crate::icons::find("claude"),
             }],
             &|i, c| T::Tab(i, c),
         );
@@ -1484,8 +1781,12 @@ pub mod tests {
             tick: 0,
             hits: Vec::new(),
         };
-        let rows: Vec<(String, String)> = (0..20)
-            .map(|i| (format!("Command {i}"), "cmd+k".to_string()))
+        let rows: Vec<(String, String, Option<&'static crate::icons::Icon>)> = (0..20)
+            .map(|i| {
+                // One row with a logo.
+                let icon = (i == 16).then(|| crate::icons::find("codex")).flatten();
+                (format!("Command {i}"), "cmd+k".to_string(), icon)
+            })
             .collect();
         let area = Rect { x: 0, y: 0, w, h };
         palette(

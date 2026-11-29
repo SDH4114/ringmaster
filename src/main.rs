@@ -20,6 +20,7 @@ mod settings;
 mod sidebar;
 mod sound;
 mod tabstatus;
+mod usage;
 mod workspace;
 mod worktree;
 
@@ -107,6 +108,8 @@ enum UserEvent {
     DeleteWorktree(WindowId, PathBuf, PathBuf, bool),
     /// New output of the tab row's status command (from runner `0`).
     StatusText(u64, String),
+    /// New plan limits from the usage poller.
+    Usage(Vec<(String, usage::Usage)>),
     /// A lifecycle event from the core (status, title, created...).
     Core(serde_json::Value),
     /// The connection to the core closed.
@@ -322,6 +325,8 @@ struct Win {
     /// What each drawn clickable part does (later entries on top).
     hits: Vec<(Rect, Ui)>,
     pane_header: HeaderMode,
+    /// The usage bar (plan limits) along the bottom.
+    usage_bar: bool,
     /// A terminal shown over the tab without being part of it (herdr's
     /// peek): it has the focus while shown; `peek_prev` gets it back.
     peek: Option<PaneId>,
@@ -435,10 +440,35 @@ impl TabState {
 
 impl Win {
     /// Where panes go: the window minus the sidebar.
+    fn usage_px(&self) -> usize {
+        if self.usage_bar {
+            self.renderer.cell_h * 2
+        } else {
+            0
+        }
+    }
+
+    /// The usage bar: under the panes and panel, right of the sidebar.
+    fn usage_rect(&self) -> Option<Rect> {
+        let h = self.usage_px();
+        if h == 0 {
+            return None;
+        }
+        let size = self.window.inner_size();
+        let side = self.sidebar_px().min(size.width as usize / 2);
+        Some(Rect {
+            x: side,
+            y: (size.height as usize).saturating_sub(h),
+            w: (size.width as usize).saturating_sub(side),
+            h,
+        })
+    }
+
     fn area(&self) -> Rect {
         let size = self.window.inner_size();
         let side = self.sidebar_px().min(size.width as usize / 2);
         let top = self.tab_bar_px();
+        let bottom = self.usage_px();
         let right = self
             .panel_px()
             .min((size.width as usize).saturating_sub(side) / 2);
@@ -446,7 +476,7 @@ impl Win {
             x: side,
             y: top,
             w: (size.width as usize).saturating_sub(side + right),
-            h: (size.height as usize).saturating_sub(top),
+            h: (size.height as usize).saturating_sub(top + bottom),
         }
     }
 
@@ -1004,6 +1034,9 @@ struct App {
     dock_badge: usize,
     /// Last line of `tab_bar_command`, and which runner sends it.
     status_command: String,
+    /// Plan limits per agent (usage bar), and which agents to read.
+    usage: Vec<(String, usage::Usage)>,
+    usage_wanted: Arc<std::sync::Mutex<Vec<String>>>,
     status_gen: Arc<std::sync::atomic::AtomicU64>,
     host: String,
     clock_at: Option<Instant>,
@@ -1088,6 +1121,8 @@ impl App {
             dock_badge: 0,
             pick_lists: std::cell::OnceCell::new(),
             status_command: String::new(),
+            usage: Vec::new(),
+            usage_wanted: Arc::new(std::sync::Mutex::new(Vec::new())),
             status_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             host: tabstatus::hostname(),
             clock_at: None,
@@ -1482,6 +1517,7 @@ impl App {
             panel_open: std::collections::HashSet::new(),
             panel_scroll: 0,
             panel_cols: cfg.panel_width as usize,
+            usage_bar: quick.is_none() && usage_bar_on(&cfg),
             pane_header: if quick.is_none() {
                 HeaderMode::parse(&cfg.pane_header)
             } else {
@@ -1968,6 +2004,7 @@ impl App {
                 sidebar::Click::AddMachine => sidebar::Click::AddMachine,
                 sidebar::Click::StopTerminal(t) => sidebar::Click::StopTerminal(t),
                 sidebar::Click::StopBackground => sidebar::Click::StopBackground,
+                sidebar::Click::NewAgent => sidebar::Click::NewAgent,
             };
             self.sidebar_click(event_loop, to);
         }
@@ -2156,7 +2193,10 @@ impl App {
         w.panes.extend(st.panes);
         let new = w.book.insert(space, st.state);
         w.show_tab(new);
-        w.window.focus_window();
+        w.relayout();
+        if !no_activate() {
+            w.window.focus_window();
+        }
         self.active = Some(wid);
         self.redraw_all();
         Some(new)
@@ -2200,7 +2240,9 @@ impl App {
             return false;
         }
         w.window.set_visible(true);
-        w.window.focus_window();
+        if !no_activate() {
+            w.window.focus_window();
+        }
         self.active = Some(id);
         true
     }
@@ -2236,7 +2278,9 @@ impl App {
         w.zoomed = false;
         w.set_focus(id);
         w.relayout();
-        w.window.focus_window();
+        if !no_activate() {
+            w.window.focus_window();
+        }
         self.active = Some(st.win);
         true
     }
@@ -2626,6 +2670,16 @@ impl App {
         let status_items = tabstatus::parse(&self.user.config.tab_bar_status);
         let status_command = self.status_command.clone();
         let status_host = self.host.clone();
+        let usage_now = self.usage.clone();
+        let usage_cfg = {
+            let c = &self.user.config;
+            (
+                c.usage_style != "text",
+                c.usage_claude,
+                c.usage_codex,
+                c.usage_resets,
+            )
+        };
         // The settings screen's rows: (title, help, value, kind).
         type SetRows = Vec<(&'static str, &'static str, String, settings::Kind)>;
         let settings_view: Option<(Vec<&'static str>, SetRows)> = self
@@ -2649,10 +2703,23 @@ impl App {
                     .unwrap_or_default();
                 (titles, rows)
             });
-        let toast_list: Vec<(u64, String, String, sidebar::Tone)> = self
+        // An agent's toast (it has a pane) shows the agent's logo.
+        type ToastView = (
+            u64,
+            String,
+            String,
+            sidebar::Tone,
+            Option<&'static icons::Icon>,
+        );
+        let toast_list: Vec<ToastView> = self
             .toasts
             .iter()
-            .map(|t| (t.id, t.title.clone(), t.body.clone(), t.tone))
+            .map(|t| {
+                let icon = t
+                    .target
+                    .and_then(|_| icons::find(t.title.split(' ').next().unwrap_or("")));
+                (t.id, t.title.clone(), t.body.clone(), t.tone, icon)
+            })
             .collect();
         let Some(w) = win!(self) else { return };
         let size = w.window.inner_size();
@@ -2664,6 +2731,7 @@ impl App {
         let rects = w.rects();
         let focused_rect = w.rect_of(w.focused);
         let side_rect = w.sidebar_rect();
+        let usage_rect = w.usage_rect();
         let bar_rect = w.tab_bar_rect();
         type BarTab = (
             workspace::TabId,
@@ -2977,6 +3045,41 @@ impl App {
                     Ui::Focus(*id),
                 );
             }
+            if let Some(r) = usage_rect {
+                let names: Vec<(&str, &str)> = [("claude", "Claude"), ("codex", "Codex")]
+                    .into_iter()
+                    .filter(|(id, _)| match *id {
+                        "claude" => usage_cfg.1,
+                        _ => usage_cfg.2,
+                    })
+                    .collect();
+                let items: Vec<chrome::UsageItem> = names
+                    .iter()
+                    .map(|(id, name)| {
+                        let u = usage_now.iter().find(|(i, _)| i == id).map(|(_, u)| u);
+                        chrome::UsageItem {
+                            name,
+                            icon: icons::find(id),
+                            five_hour: u.and_then(|u| u.five_hour),
+                            week: u.and_then(|u| u.week),
+                            note: if *id == "claude" {
+                                "no data: silk integration install claude"
+                            } else {
+                                "no data yet"
+                            },
+                        }
+                    })
+                    .collect();
+                chrome::usage_bar(
+                    &mut p,
+                    r,
+                    &items,
+                    usage_cfg.0,
+                    usage_cfg.3,
+                    usage::now(),
+                    Ui::Act(Action::Settings),
+                );
+            }
             if let Some(side) = side_rect {
                 let footer = [
                     ("Go To", Ui::Act(Action::GotoPicker)),
@@ -3076,10 +3179,11 @@ impl App {
             if w.has_focus && !toast_list.is_empty() {
                 let views: Vec<chrome::Toast> = toast_list
                     .iter()
-                    .map(|(_, title, body, tone)| chrome::Toast {
+                    .map(|(_, title, body, tone, icon)| chrome::Toast {
                         title,
                         body,
                         tone: *tone,
+                        icon: *icon,
                     })
                     .collect();
                 let ids: Vec<u64> = toast_list.iter().map(|t| t.0).collect();
@@ -3114,15 +3218,28 @@ impl App {
         }
         if let Some(pal) = &w.palette {
             // (title, keys or detail) per row, and the question if any.
-            let rows: Vec<(String, String)> = if let Some(places) = &pal.places {
+            type Row = (String, String, Option<&'static icons::Icon>);
+            let rows: Vec<Row> = if let Some(places) = &pal.places {
                 pal.place_hits()
                     .iter()
-                    .map(|&i| (places[i].title.clone(), places[i].detail.clone()))
+                    .map(|&i| {
+                        (
+                            places[i].title.clone(),
+                            places[i].detail.clone(),
+                            places[i].icon,
+                        )
+                    })
                     .collect()
             } else if let Some(keys) = &pal.keys {
                 pal.key_hits()
                     .iter()
-                    .map(|&i| (keys[i].1.clone(), menu::trigger_text_label(&keys[i].0)))
+                    .map(|&i| {
+                        (
+                            keys[i].1.clone(),
+                            menu::trigger_text_label(&keys[i].0),
+                            None,
+                        )
+                    })
                     .collect()
             } else if pal.ask.is_some() {
                 Vec::new()
@@ -3138,7 +3255,11 @@ impl App {
                             .first()
                             .map(menu::trigger_label)
                             .unwrap_or_default();
-                        (title.to_string(), keys)
+                        let icon = match action {
+                            Action::StartAgent(cmd) => icons::find(cmd),
+                            _ => None,
+                        };
+                        (title.to_string(), keys, icon)
                     })
                     .collect()
             };
@@ -3251,9 +3372,16 @@ impl App {
     }
 
     fn on_pty_output(&mut self, id: PaneId, bytes: &[u8]) {
-        if let Some(st) = self.stash.get_mut(&id) {
-            // Closed but kept for Undo: keep its screen up to date.
-            let p = &mut st.pane;
+        // Closed (a pane, or a pane of a closed tab) but kept for Undo:
+        // keep its screen up to date, so Undo brings back what it printed.
+        let stashed = self.stash.get_mut(&id).map(|st| &mut st.pane).or_else(|| {
+            self.tab_stash
+                .values_mut()
+                .flat_map(|t| t.panes.iter_mut())
+                .find(|(pid, _)| *pid == id)
+                .map(|(_, p)| p)
+        });
+        if let Some(p) = stashed {
             p.parser.advance(&mut p.term, bytes);
             let replies = std::mem::take(&mut p.term.responses);
             if p.pty.answers_queries() {
@@ -3479,6 +3607,26 @@ impl App {
     }
 
     /// The sidebar's rows as seen from window `current`.
+    /// Core terminals of closed panes, tabs and windows that Undo can
+    /// still bring back: not background terminals.
+    fn undoable_terminals(&self) -> std::collections::HashSet<String> {
+        let stashed = self.stash.values().map(|s| &s.pane);
+        let tabs = self
+            .tab_stash
+            .values()
+            .flat_map(|t| t.panes.iter().map(|(_, p)| p));
+        let windows = self
+            .wins
+            .values()
+            .filter(|w| w.closed_until.is_some())
+            .flat_map(|w| w.panes.values());
+        stashed
+            .chain(tabs)
+            .chain(windows)
+            .filter_map(|p| p.pty.core_id().map(str::to_string))
+            .collect()
+    }
+
     fn sidebar_rows(&self, current: WindowId) -> Vec<sidebar::Row<Spot, PaneId>> {
         use sidebar::{AgentInfo, BackgroundInfo, Click, SpaceInfo, TabInfo};
         let mut ids: Vec<(usize, WindowId)> = self
@@ -3532,16 +3680,41 @@ impl App {
         }
 
         let mut agents = Vec::new();
-        let mut shown = std::collections::HashSet::new();
+        let mut shown = self.undoable_terminals();
         for (wid, w) in self.open_windows() {
             for (pid, p) in &w.panes {
                 if let Some(t) = p.pty.core_id() {
                     shown.insert(t.to_string());
                 }
-                let Some(s) = &p.status else { continue };
-                if s.state == "idle" || (s.state == "done" && p.status_seen) {
+                if w.peek == Some(*pid) {
                     continue;
                 }
+                // Every pane an agent runs in: one that reports its state,
+                // or whose program in front is a known agent (quiet: no
+                // state). A finished one already looked at is quiet too.
+                let program = pane_program(p, &self.core_infos);
+                let (state, app) = match &p.status {
+                    Some(s) => {
+                        let quiet = s.state == "idle" || (s.state == "done" && p.status_seen);
+                        let app = if s.app.is_empty() {
+                            program.clone().unwrap_or_default()
+                        } else {
+                            s.app.clone()
+                        };
+                        (
+                            if quiet {
+                                String::new()
+                            } else {
+                                s.state.clone()
+                            },
+                            app,
+                        )
+                    }
+                    None => match program.filter(|n| agents::is_agent(n)) {
+                        Some(n) => (String::new(), n),
+                        None => continue,
+                    },
+                };
                 // Where it is: space and tab (a tab title that just says
                 // the app again is left out).
                 let place = match w.tab_of_pane(*pid) {
@@ -3549,7 +3722,7 @@ impl App {
                         let space = w.book.tab(t).map(|t| t.space).unwrap_or(0);
                         let tab = w.tab_title(t);
                         let space = w.space_label(space);
-                        if tab == space || tab.contains(&s.app) || tab.is_empty() {
+                        if tab == space || tab.contains(&app) || tab.is_empty() {
                             space
                         } else {
                             format!("{space} · {tab}")
@@ -3560,10 +3733,14 @@ impl App {
                         .unwrap_or_default(),
                 };
                 agents.push(AgentInfo {
-                    state: s.state.clone(),
-                    app: s.app.clone(),
+                    progress: p
+                        .status
+                        .as_ref()
+                        .filter(|_| !state.is_empty())
+                        .and_then(|s| s.progress),
+                    state,
+                    app,
                     place,
-                    progress: s.progress,
                     at: Click::Pane((*wid, 0), *pid),
                 });
             }
@@ -3571,12 +3748,27 @@ impl App {
         let mut background = Vec::new();
         for i in self.core_infos.iter().filter(|i| !shown.contains(&i.id)) {
             let place = sidebar::short_place(i.where_.as_deref().unwrap_or(&i.cwd));
-            match &i.status {
-                Some(s) if s.state != "idle" => agents.push(AgentInfo {
-                    state: s.state.clone(),
-                    app: s.app.clone(),
+            let program = i
+                .foreground
+                .clone()
+                .or_else(|| i.command.split_whitespace().next().map(str::to_string))
+                .map(|p| p.rsplit('/').next().unwrap_or(&p).to_string());
+            let agent_app = match &i.status {
+                Some(s) if !s.app.is_empty() => Some(s.app.clone()),
+                Some(_) => program.clone(),
+                None => program.clone().filter(|n| agents::is_agent(n)),
+            };
+            match agent_app {
+                Some(app) => agents.push(AgentInfo {
+                    state: i
+                        .status
+                        .as_ref()
+                        .map(|s| s.state.clone())
+                        .filter(|s| s != "idle")
+                        .unwrap_or_default(),
+                    app,
                     place: format!("{place} ({})", i.id),
-                    progress: s.progress,
+                    progress: i.status.as_ref().and_then(|s| s.progress),
                     at: Click::Terminal(i.id.clone()),
                 }),
                 _ => background.push(BackgroundInfo {
@@ -3707,7 +3899,7 @@ impl App {
     fn places(&self) -> Vec<palette::Place> {
         use sidebar::Click;
         let mut out: Vec<(u8, palette::Place)> = Vec::new();
-        let mut shown = std::collections::HashSet::new();
+        let mut shown = self.undoable_terminals();
         for (wid, w) in self.open_windows() {
             if Some(*wid) == self.quick {
                 continue;
@@ -3757,6 +3949,7 @@ impl App {
                             parts.join(" · ")
                         },
                         to: Click::Pane(*wid, id),
+                        icon: pane_icon(p, &self.core_infos),
                     },
                 ));
             }
@@ -3787,6 +3980,14 @@ impl App {
                         sidebar::short_place(i.where_.as_deref().unwrap_or(&i.cwd))
                     ),
                     to: Click::Terminal(i.id.clone()),
+                    icon: i
+                        .status
+                        .as_ref()
+                        .map(|s| s.app.clone())
+                        .filter(|a| !a.is_empty())
+                        .or_else(|| i.foreground.clone())
+                        .or_else(|| i.command.split_whitespace().next().map(str::to_string))
+                        .and_then(|n| icons::find(&n)),
                 },
             ));
         }
@@ -3827,6 +4028,7 @@ impl App {
             Click::AddMachine => {
                 self.perform(event_loop, &Action::AddMachine);
             }
+            Click::NewAgent => self.show_new_menu(),
             Click::Terminal(t) => {
                 // Look at it over the tab (peek); with no window, open one.
                 let cwd = self.user.config.start_dir();
@@ -3836,8 +4038,8 @@ impl App {
                         eprintln!("silk: open terminal: {e}");
                     }
                     self.attach_next = None;
-                } else if let Err(e) = self.peek_terminal(&t) {
-                    eprintln!("silk: peek {t}: {e}");
+                } else {
+                    self.perform(event_loop, &Action::PeekTerminal(t));
                 }
                 self.on_core_event(&serde_json::Value::Null);
             }
@@ -4683,6 +4885,7 @@ impl App {
                 | Action::AddMachine
                 | Action::RemoveMachine(_)
                 | Action::StopTerminal(_)
+                | Action::PeekTerminal(_)
                 | Action::StopBackground
                 | Action::StartAgent(_)
                 | Action::OpenSpace(_)
@@ -4765,6 +4968,13 @@ impl App {
             Action::OpenWorktree => return self.pick_worktree(),
             Action::StopTerminal(t) => {
                 self.stop_terminals(std::slice::from_ref(t));
+                return true;
+            }
+            Action::PeekTerminal(t) => {
+                if let Err(e) = self.peek_terminal(t) {
+                    self.error_toast("Couldn't show the terminal", &e);
+                }
+                self.on_core_event(&serde_json::Value::Null);
                 return true;
             }
             Action::OpenSpace(name) => return self.open_preset(event_loop, name),
@@ -4917,6 +5127,7 @@ impl App {
                         title: format!("⇄ {h}"),
                         detail: "~/.ssh/config".into(),
                         to: sidebar::Click::Machine(h),
+                        icon: None,
                     })
                     .collect();
                 let Some(w) = win!(self) else { return false };
@@ -5485,7 +5696,10 @@ impl App {
                     .into_iter()
                     .filter_map(|(keys, text)| {
                         let action = Action::parse(&text).ok()?;
-                        let title = names.get(&format!("{action:?}")).cloned().unwrap_or(text);
+                        let title = names
+                            .get(&format!("{action:?}"))
+                            .cloned()
+                            .unwrap_or_else(|| palette::readable(&text));
                         Some((keys, title, action))
                     })
                     .collect();
@@ -5522,6 +5736,7 @@ impl App {
             | Action::AddMachine
             | Action::RemoveMachine(_)
             | Action::StopTerminal(_)
+            | Action::PeekTerminal(_)
             | Action::StopBackground
             | Action::StartAgent(_)
             | Action::OpenSpace(_)
@@ -5987,6 +6202,7 @@ impl App {
                 ),
                 detail: wt.path.to_string_lossy().into_owned(),
                 to: sidebar::Click::Folder(wt.path.to_string_lossy().into_owned()),
+                icon: None,
             })
             .collect();
         let Some(w) = win!(self) else { return false };
@@ -6159,8 +6375,26 @@ impl App {
         );
     }
 
+    /// Which agents the usage poller reads (none when the bar is off).
+    fn set_usage_wanted(&self) {
+        let cfg = &self.user.config;
+        let mut ids = Vec::new();
+        if cfg.usage_bar {
+            if cfg.usage_claude {
+                ids.push("claude".to_string());
+            }
+            if cfg.usage_codex {
+                ids.push("codex".to_string());
+            }
+        }
+        if let Ok(mut w) = self.usage_wanted.lock() {
+            *w = ids;
+        }
+    }
+
     fn reload_config(&mut self) {
         self.user = UserLayer::load();
+        self.set_usage_wanted();
         self.start_status_command();
         self.palette_entries = palette::with_plugins();
         self.theme_name = self.user.config.theme.clone();
@@ -6506,6 +6740,7 @@ impl App {
             w.tab_bar = cfg.tab_bar != "never";
             w.tab_bar_auto = cfg.tab_bar == "auto";
             w.pane_header = HeaderMode::parse(&cfg.pane_header);
+            w.usage_bar = usage_bar_on(cfg);
             w.relayout();
         }
     }
@@ -7032,14 +7267,24 @@ fn pane_icon(p: &Pane, infos: &[daemon::proto::Info]) -> Option<&'static icons::
     {
         return Some(i);
     }
-    let program = match &p.pty {
+    pane_program(p, infos).and_then(|name| icons::find(&name))
+}
+
+/// The program in front in a pane (not the shell): a local pane asks its
+/// PTY, a core one uses the core's last report.
+fn pane_program(p: &Pane, infos: &[daemon::proto::Info]) -> Option<String> {
+    match &p.pty {
         backend::Backend::Local(pty) => pty.running_program(),
         backend::Backend::Core(c) => infos
             .iter()
             .find(|i| i.id == c.id)
-            .and_then(|i| i.foreground.clone().or_else(|| Some(i.command.clone()))),
-    };
-    program.and_then(|name| icons::find(&name))
+            .and_then(|i| i.foreground.clone()),
+    }
+}
+
+/// The usage bar shows when on and some agent is picked.
+fn usage_bar_on(cfg: &config::Config) -> bool {
+    cfg.usage_bar && (cfg.usage_claude || cfg.usage_codex)
 }
 
 /// SILK_NO_ACTIVATE=1: windows open without taking the focus.
@@ -7139,6 +7384,13 @@ impl ApplicationHandler<UserEvent> for App {
         {
             sh = PathBuf::from("/bin/zsh");
         }
+        self.set_usage_wanted();
+        let proxy = self.proxy.clone();
+        usage::spawn_poller(
+            self.usage_wanted.clone(),
+            sh.to_string_lossy().into_owned(),
+            move |list| proxy.send_event(UserEvent::Usage(list)).is_ok(),
+        );
         std::thread::spawn(move || {
             let list = agents::installed(&sh.to_string_lossy(), Duration::from_secs(8));
             if let Ok(mut f) = found.lock() {
@@ -7201,6 +7453,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Core(ev) => self.on_core_event(&ev),
             UserEvent::DeleteWorktree(wid, main, path, force) => {
                 self.delete_worktree(event_loop, wid, main, path, force);
+            }
+            UserEvent::Usage(list) => {
+                self.usage = list;
+                self.redraw_all();
             }
             UserEvent::StatusText(generation, text) => {
                 let current = self.status_gen.load(std::sync::atomic::Ordering::SeqCst);

@@ -45,6 +45,75 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
 
 pub const KNOWN: &[&str] = &["claude"];
 
+/// Claude Code's status line runs this script: it hands the status line
+/// input to `silk statusline` (plan limits for the usage bar), which prints
+/// the user's own status line command, kept in `STATUSLINE_ORIGINAL`.
+pub const STATUSLINE_SCRIPT: &str = "silk-statusline.sh";
+pub const STATUSLINE_ORIGINAL: &str = "silk-statusline-original";
+
+fn statusline_body(silk: &Path) -> String {
+    let quoted = format!("'{}'", silk.to_string_lossy().replace('\'', "'\\''"));
+    format!(
+        "#!/bin/sh\n# Installed by `silk integration install claude`: saves Claude Code's plan\n# limits for Silk's usage bar, then prints your status line.\nSILK=\"${{SILK_BIN_PATH:-{quoted}}}\"\n[ -x \"$SILK\" ] || exit 0\nexec \"$SILK\" statusline\n"
+    )
+}
+
+/// The status line command Silk replaced, if any.
+pub fn statusline_original() -> Option<String> {
+    std::fs::read_to_string(claude_dir().join("hooks").join(STATUSLINE_ORIGINAL))
+        .ok()
+        .filter(|c| !c.trim().is_empty())
+}
+
+fn statusline_is_ours(settings: &Value) -> bool {
+    settings["statusLine"]["command"]
+        .as_str()
+        .is_some_and(|c| c.contains(STATUSLINE_SCRIPT))
+}
+
+/// `settings` with Silk's status line, and the user's command it replaces
+/// (None when there was none or it already was Silk's).
+pub fn with_statusline(
+    mut settings: Value,
+    script: &Path,
+) -> Result<(Value, Option<String>), String> {
+    let original = if statusline_is_ours(&settings) {
+        None
+    } else {
+        settings["statusLine"]["command"]
+            .as_str()
+            .map(str::to_string)
+    };
+    let obj = settings
+        .as_object_mut()
+        .ok_or("settings.json is not a JSON object")?;
+    let quoted = format!("'{}'", script.to_string_lossy().replace('\'', "'\\''"));
+    let line = obj.entry("statusLine").or_insert_with(|| json!({}));
+    if !line.is_object() {
+        *line = json!({});
+    }
+    line["type"] = json!("command");
+    line["command"] = json!(quoted);
+    Ok((settings, original))
+}
+
+/// `settings` with Silk's status line taken out: the user's `original`
+/// command back, or no status line.
+pub fn without_statusline(mut settings: Value, original: Option<&str>) -> Value {
+    if !statusline_is_ours(&settings) {
+        return settings;
+    }
+    match original {
+        Some(cmd) => settings["statusLine"]["command"] = json!(cmd),
+        None => {
+            if let Some(obj) = settings.as_object_mut() {
+                obj.remove("statusLine");
+            }
+        }
+    }
+    settings
+}
+
 /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
 pub fn claude_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -214,11 +283,24 @@ pub fn install(agent: &str) -> Result<String, String> {
         let _ = std::fs::copy(&path, &backup);
     }
     let new = with_ours(old, &script)?;
+    // The status line: Silk's script in front of the user's own command.
+    let hooks = script.parent().unwrap_or(&dir).to_path_buf();
+    let line_script = hooks.join(STATUSLINE_SCRIPT);
+    let silk = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::fs::write(&line_script, statusline_body(&silk))
+        .map_err(|e| format!("{}: {e}", line_script.display()))?;
+    std::fs::set_permissions(&line_script, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())?;
+    let (new, original) = with_statusline(new, &line_script)?;
+    if let Some(cmd) = original {
+        let keep = hooks.join(STATUSLINE_ORIGINAL);
+        std::fs::write(&keep, cmd).map_err(|e| format!("{}: {e}", keep.display()))?;
+    }
     let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
     write_atomic(&path, &text)?;
     let skills = write_skills(&dir)?;
     Ok(format!(
-        "installed: {} and hooks in {}\nskills: {}\nNew Claude Code sessions in Silk now show their status and can make Silk themes, plugins and commands.",
+        "installed: {} and hooks in {}\nskills: {}\nNew Claude Code sessions in Silk now show their status and can make Silk themes, plugins and commands; the status line reports plan limits to Silk's usage bar.",
         script.display(),
         path.display(),
         skills
@@ -238,12 +320,19 @@ pub fn uninstall(agent: &str) -> Result<String, String> {
     }
     let dir = claude_dir();
     let path = dir.join("settings.json");
+    let keep = dir.join("hooks").join(STATUSLINE_ORIGINAL);
     if path.exists() {
-        let new = without_ours(read_settings(&path)?);
+        let original = std::fs::read_to_string(&keep).ok();
+        let new = without_statusline(
+            without_ours(read_settings(&path)?),
+            original.as_deref().filter(|c| !c.trim().is_empty()),
+        );
         let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
         write_atomic(&path, &text)?;
     }
     let _ = std::fs::remove_file(dir.join("hooks").join(SCRIPT));
+    let _ = std::fs::remove_file(dir.join("hooks").join(STATUSLINE_SCRIPT));
+    let _ = std::fs::remove_file(&keep);
     remove_skills(&dir);
     Ok(format!(
         "removed Silk's hooks and skills from {}",
@@ -266,6 +355,28 @@ pub fn status() -> Vec<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_line_wraps_and_restores_the_users() {
+        let script = Path::new("/h/hooks/silk-statusline.sh");
+        // None before: Silk's, then none again.
+        let (with, orig) = with_statusline(json!({"model": "opus"}), script).unwrap();
+        assert_eq!(orig, None);
+        assert!(statusline_is_ours(&with));
+        let back = without_statusline(with, None);
+        assert_eq!(back, json!({"model": "opus"}));
+        // The user's own: kept aside (once), other keys stay, put back.
+        let mine = json!({"statusLine": {"type": "command", "command": "~/bar.sh", "padding": 1}});
+        let (with, orig) = with_statusline(mine.clone(), script).unwrap();
+        assert_eq!(orig.as_deref(), Some("~/bar.sh"));
+        assert_eq!(with["statusLine"]["padding"], 1);
+        let (again, orig2) = with_statusline(with.clone(), script).unwrap();
+        assert_eq!(orig2, None, "installing twice doesn't lose the original");
+        assert_eq!(again, with);
+        assert_eq!(without_statusline(with, Some("~/bar.sh")), mine);
+        // Someone else's status line is never removed.
+        assert_eq!(without_statusline(mine.clone(), None), mine);
+    }
 
     #[test]
     fn merges_and_removes_only_our_hooks() {

@@ -53,6 +53,8 @@ pub struct Place {
     /// Where it is and its status, shown on the right.
     pub detail: String,
     pub to: crate::sidebar::Click<winit::window::WindowId, crate::engine::layout::PaneId>,
+    /// Logo of the agent or program there.
+    pub icon: Option<&'static crate::icons::Icon>,
 }
 
 /// A question shown in the palette (Silk's own text input; no system
@@ -210,6 +212,34 @@ impl Palette {
 }
 
 /// Palette entries plus every plugin's actions and panes.
+/// A keybind action as words, for actions the palette has no title for:
+/// `goto_split:down` -> "Go to split: down", `esc:b` -> "Send Esc b",
+/// `text:\x15` -> "Type \x15".
+pub fn readable(action: &str) -> String {
+    let (name, param) = match action.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (action, None),
+    };
+    let sent = match name {
+        "esc" => Some("Send Esc"),
+        "csi" => Some("Send CSI"),
+        "text" => Some("Type"),
+        _ => None,
+    };
+    if let (Some(s), Some(p)) = (sent, param) {
+        return format!("{s} {p}");
+    }
+    let mut words = name.replace('_', " ");
+    if let Some(first) = words.get(0..1) {
+        words = first.to_uppercase() + &words[1..];
+    }
+    let words = words.replace("Goto ", "Go to ");
+    match param {
+        Some(p) if !p.is_empty() => format!("{words}: {}", p.replace(',', ", ")),
+        _ => words,
+    }
+}
+
 pub fn with_plugins() -> Vec<(String, Action)> {
     let mut all: Vec<(String, Action)> = entries()
         .into_iter()
@@ -217,6 +247,12 @@ pub fn with_plugins() -> Vec<(String, Action)> {
         .collect();
     for p in crate::presets::list().0 {
         all.push((format!("Open Space: {}", p.name), Action::OpenSpace(p.name)));
+    }
+    for (name, cmd) in crate::agents::KNOWN {
+        all.push((
+            format!("Start Agent: {name}"),
+            Action::StartAgent(cmd.to_string()),
+        ));
     }
     let (plugins, _) = crate::daemon::plugins::discover();
     for p in plugins {
@@ -477,5 +513,15 @@ mod tests {
         for (title, action) in entries() {
             assert!(!matches!(action, Action::NotYet(_)), "{title}");
         }
+    }
+
+    #[test]
+    fn readable_action_names() {
+        assert_eq!(readable("goto_split:down"), "Go to split: down");
+        assert_eq!(readable("esc:b"), "Send Esc b");
+        assert_eq!(readable("goto_space:1"), "Go to space: 1");
+        assert_eq!(readable("resize_split:up,10"), "Resize split: up, 10");
+        assert_eq!(readable("clear_screen"), "Clear screen");
+        assert_eq!(readable(""), "");
     }
 }

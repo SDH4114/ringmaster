@@ -28,6 +28,7 @@ pub const HELP: &str = "Terminals that keep running (the Silk core):
                          open window, e.g. new_tab, open_space:work,
                          new_split:right, start_agent:claude, goto_space:2
   silk skills [name]     how an agent makes Silk themes, plugins, commands
+  silk usage             5-hour and weekly plan limits of Claude Code and Codex
   silk plugin list | run <id.action> | link <folder> | unlink <id>
                          plugins in ~/.config/silk/plugins (silk-plugin.toml)
   silk ls [--all]        live terminals (--all: finished ones too)
@@ -59,6 +60,8 @@ pub fn run(args: &[String]) -> Option<i32> {
         "integration",
         "plugin",
         "skills",
+        "statusline",
+        "usage",
         "do",
         "templates",
         "run",
@@ -354,6 +357,47 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
                     )));
                 }
                 return Err(e);
+            }
+            Ok(0)
+        }
+        // Claude Code's status line command (set by the integration).
+        "statusline" => {
+            use std::io::Read;
+            let mut input = String::new();
+            let _ = std::io::stdin().read_to_string(&mut input);
+            let original = super::integration::statusline_original();
+            print!("{}", crate::usage::statusline(&input, original.as_deref()));
+            Ok(0)
+        }
+        // Plan limits Silk knows: what the usage bar shows.
+        "usage" => {
+            let ids: Vec<String> = crate::usage::AGENTS
+                .iter()
+                .map(|(i, _)| i.to_string())
+                .collect();
+            let now = crate::usage::now();
+            let all = crate::usage::read(&ids);
+            if all.is_empty() {
+                println!(
+                    "no usage yet (Claude: `silk integration install claude`; Codex: run it once)"
+                );
+            }
+            for (id, u) in all {
+                let show = |l: Option<crate::usage::Limit>| match l.map(|l| l.at(now)) {
+                    Some(l) => match l.resets_at {
+                        Some(r) => {
+                            format!("{:.0}% (resets in {})", l.used, crate::usage::until(r, now))
+                        }
+                        None => format!("{:.0}%", l.used),
+                    },
+                    None => "-".into(),
+                };
+                println!(
+                    "{id:<8} 5h {:<24} week {:<24} reported {} ago",
+                    show(u.five_hour),
+                    show(u.week),
+                    crate::usage::until(now, u.updated)
+                );
             }
             Ok(0)
         }
