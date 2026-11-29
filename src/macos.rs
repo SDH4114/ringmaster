@@ -467,3 +467,60 @@ pub fn notify(title: &str, body: &str) -> bool {
     center.addNotificationRequest_withCompletionHandler(&request, Some(&added));
     true
 }
+
+/// What to do when the Dock icon is clicked (set once).
+static ON_REOPEN: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Calls `f` when the Dock icon is clicked while Silk runs (AppKit's
+/// `applicationShouldHandleReopen:hasVisibleWindows:`, which winit's app
+/// delegate doesn't have: the method is added to its class).
+pub fn on_reopen(f: impl Fn() + Send + Sync + 'static) {
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+    use objc2::sel;
+    if ON_REOPEN.set(Box::new(f)).is_err() {
+        return;
+    }
+    unsafe extern "C-unwind" fn reopen(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _app: *mut AnyObject,
+        _visible: Bool,
+    ) -> Bool {
+        if let Some(f) = ON_REOPEN.get() {
+            f();
+        }
+        Bool::YES
+    }
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let Some(delegate) = app.delegate() else {
+        return;
+    };
+    let object: &AnyObject = delegate.as_ref();
+    let class: *const AnyClass = object.class();
+    // "B" is BOOL on Apple Silicon, "c" on Intel.
+    let types: &std::ffi::CStr = if cfg!(target_arch = "aarch64") {
+        c"B@:@B"
+    } else {
+        c"c@:@c"
+    };
+    // SAFETY: the function matches the selector's signature and encoding;
+    // class_addMethod leaves an existing method alone.
+    let added = unsafe {
+        let imp: Imp = std::mem::transmute(
+            reopen
+                as unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool,
+        );
+        objc2::ffi::class_addMethod(
+            class as *mut AnyClass,
+            sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+            imp,
+            types.as_ptr(),
+        )
+    };
+    if !added.as_bool() {
+        eprintln!("silk: the app delegate already handles reopen; Dock clicks won't reopen");
+    }
+}

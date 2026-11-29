@@ -735,6 +735,14 @@ pub fn list_themes(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Errors in a theme file's text (unknown keys, bad colors), as Silk
+/// would report them when loading it.
+#[cfg(test)]
+pub fn check_theme_file(text: &str) -> Result<Theme, String> {
+    let file: ThemeFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    Theme::silk().apply(&file)
+}
+
 /// Theme `name` with the config's `[colors]` and `split_divider_color`
 /// applied on top. Falls back to "silk" (with a message) on errors.
 pub fn theme_with_overrides(dir: &Path, config: &Config, name: &str) -> Theme {

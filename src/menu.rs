@@ -620,6 +620,42 @@ pub fn space_menu(
     (menu, b.commands)
 }
 
+/// The "+" menu at the top right (like herdr-app's): a terminal, an
+/// agent (`agents`: name, command, installed), a space or a worktree.
+pub fn new_menu(
+    keybinds: &Keybinds,
+    agents: &[(&str, &str, bool)],
+    repo: bool,
+) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 5000,
+    };
+    let terminal = b.action("Terminal", Action::NewTab);
+    let heading = MenuItem::new("Start an agent", false, None);
+    let agent_items: Vec<MenuItem> = agents
+        .iter()
+        .map(|(name, cmd, ok)| {
+            let text = if *ok {
+                (*name).to_string()
+            } else {
+                format!("{name} — not installed")
+            };
+            b.action_enabled(&text, Action::StartAgent((*cmd).to_string()), *ok)
+        })
+        .collect();
+    let space = b.action("New Space", Action::NewSpace);
+    let new_wt = b.action_enabled("New Worktree…", Action::NewWorktree, repo);
+    let open_wt = b.action_enabled("Open Worktree…", Action::OpenWorktree, repo);
+    let (s1, s2) = (sep(), sep());
+    let mut items: Vec<&dyn IsMenuItem> = vec![&terminal, &s1, &heading];
+    items.extend(agent_items.iter().map(|i| i as &dyn IsMenuItem));
+    items.extend([&s2 as &dyn IsMenuItem, &space, &new_wt, &open_wt]);
+    let menu = Menu::with_items(&items).expect("menu items are valid");
+    (menu, b.commands)
+}
+
 /// Right-click menu of an SSH machine in the sidebar.
 pub fn machine_menu(keybinds: &Keybinds, target: &str) -> (Menu, HashMap<MenuId, Command>) {
     let mut b = Builder {

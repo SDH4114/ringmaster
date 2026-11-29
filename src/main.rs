@@ -1,6 +1,7 @@
 //! Silk: a terminal for macOS. This file is the glue between the window
 //! (winit), the core (`engine`) and the user layer (`config`).
 
+mod agents;
 mod backend;
 mod chrome;
 mod config;
@@ -73,6 +74,8 @@ const BLINK: Duration = Duration::from_millis(600);
 const MULTI_CLICK: Duration = Duration::from_millis(400);
 
 enum UserEvent {
+    /// The Dock icon was clicked.
+    Reopen,
     PtyOutput(PaneId, Vec<u8>),
     PtyExited(PaneId),
     /// A core terminal changed size (in order with its output).
@@ -314,6 +317,10 @@ struct Win {
     peek_prev: PaneId,
     /// The settings screen, when open: (section, selected row).
     settings: Option<(usize, usize)>,
+    /// No spaces or terminals left: the window stays open with an empty
+    /// screen (Silk doesn't quit). The book keeps one ghost tab whose
+    /// panes are gone; the next new tab replaces it.
+    empty: bool,
     /// The right-hand panel (Changes or Files) and what it shows.
     panel: Option<panels::Kind>,
     panel_rows: Vec<panels::Row>,
@@ -371,6 +378,8 @@ enum Ui {
     Toast(u64, bool),
     /// Peek: keep it as a tab / stop looking at it.
     PeekKeep,
+    /// The "+" menu at the top right.
+    NewMenu,
     /// Stop the peeked terminal's program.
     PeekStop,
     PeekClose,
@@ -934,6 +943,8 @@ struct App {
     attach_next: Option<String>,
     /// The next pane runs on this SSH machine (opening a machine space).
     machine_next: Option<String>,
+    /// Agent commands the user's shell has (None until checked).
+    agents_found: Arc<std::sync::Mutex<Option<Vec<String>>>>,
     /// The next pane is local whatever space is current (a new space or
     /// window being made).
     local_next: bool,
@@ -1033,6 +1044,7 @@ impl App {
             resize_cursor: None,
             attach_next: None,
             machine_next: None,
+            agents_found: Arc::new(std::sync::Mutex::new(None)),
             local_next: false,
             adopt_next: None,
             modifiers: ModifiersState::empty(),
@@ -1437,6 +1449,7 @@ impl App {
             peek: None,
             peek_prev: 0,
             settings: None,
+            empty: false,
             panel: None,
             panel_rows: Vec::new(),
             panel_root: None,
@@ -1534,6 +1547,44 @@ impl App {
         self.undo.push(Undoable::Window(id));
         self.redo.clear();
         self.forget_window(id);
+    }
+
+    /// The empty window, if there is one (there is at most one: only the
+    /// last regular window becomes empty).
+    fn empty_window_id(&self) -> Option<WindowId> {
+        self.wins.iter().find(|(_, w)| w.empty).map(|(id, _)| *id)
+    }
+
+    /// The Dock icon was clicked: shows the empty window if it was hidden,
+    /// or opens a window if there is none.
+    fn on_reopen(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(id) = self.empty_window_id() {
+            let w = &self.wins[&id];
+            w.window.set_visible(true);
+            w.window.focus_window();
+            self.active = Some(id);
+        } else if self.regular_windows().next().is_none() {
+            self.new_window(event_loop, true);
+        }
+    }
+
+    /// Ends every pane of window `wid` and leaves it open and empty.
+    fn empty_window(&mut self, wid: WindowId) {
+        let Some(w) = self.wins.get_mut(&wid) else {
+            return;
+        };
+        w.end_peek();
+        w.panes.clear();
+        w.layout = Layout::new(w.focused);
+        w.empty = true;
+        w.zoomed = false;
+        w.title_override = None;
+        w.settings = None;
+        w.window.set_title("Silk");
+        if self.drag.is_some() && self.active == Some(wid) {
+            self.drag = None;
+        }
+        self.redraw_all();
     }
 
     /// Drops `id` from the focus bookkeeping.
@@ -1922,6 +1973,10 @@ impl App {
     fn add_tab(&mut self, id: PaneId, pane: Pane, new_space: bool) {
         let Some(w) = win!(self) else { return };
         w.panes.insert(id, pane);
+        // An empty window: the new tab gets a fresh space and the ghost
+        // tab (with its space) goes.
+        let ghost = w.empty.then_some(w.book.current);
+        let new_space = new_space || ghost.is_some();
         let tid = if new_space {
             w.book.insert_space(None, TabState::new(id)).1
         } else {
@@ -1929,6 +1984,12 @@ impl App {
             w.book.insert(space, TabState::new(id))
         };
         w.show_tab(tid);
+        if let Some(g) = ghost {
+            w.book.remove_parked(g);
+            w.empty = false;
+            w.window.set_visible(true);
+        }
+        self.redraw_all();
     }
 
     /// Closes tab `tid` of window `wid` with its panes. `undoable`: by the
@@ -1949,7 +2010,11 @@ impl App {
             return;
         }
         if w.book.tabs.len() == 1 {
-            if undoable {
+            // The last window's last tab: the window stays, empty.
+            let last = Some(wid) != self.quick && self.regular_windows().all(|(id, _)| *id == wid);
+            if last {
+                self.empty_window(wid);
+            } else if undoable {
                 self.close_window_undoable(event_loop, wid);
             } else {
                 self.close_window(event_loop, wid);
@@ -2562,22 +2627,22 @@ impl App {
         let focused_rect = w.rect_of(w.focused);
         let side_rect = w.sidebar_rect();
         let bar_rect = w.tab_bar_rect();
-        let bar_tabs: Vec<(workspace::TabId, String, Option<&'static str>)> = if bar_rect.is_some()
-        {
-            w.book
-                .tabs_of(w.book.current_space())
-                .into_iter()
-                .map(|t| {
-                    (
-                        t,
-                        w.tab_title(t),
-                        w.mark_of(&w.panes_of_tab(t)).map(|b| b.1),
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let bar_tabs: Vec<(workspace::TabId, String, Option<&'static str>)> =
+            if bar_rect.is_some() && !w.empty {
+                w.book
+                    .tabs_of(w.book.current_space())
+                    .into_iter()
+                    .map(|t| {
+                        (
+                            t,
+                            w.tab_title(t),
+                            w.mark_of(&w.panes_of_tab(t)).map(|b| b.1),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let bar_right = if bar_rect.is_some() {
             let space = if w.book.spaces.len() > 1 {
                 w.space_label(w.book.current_space())
@@ -2861,7 +2926,6 @@ impl App {
             }
             if let Some(side) = side_rect {
                 let footer = [
-                    ("+ Space", Ui::Act(Action::NewSpace)),
                     ("Go To", Ui::Act(Action::GotoPicker)),
                     ("Settings", Ui::Act(Action::Settings)),
                 ];
@@ -2899,15 +2963,16 @@ impl App {
                     Ui::Tab(TabHit::New),
                     Ui::None,
                     &[
-                        (
-                            "Changes",
-                            panel == Some(panels::Kind::Changes),
-                            Ui::Act(Action::TogglePanel(panels_kind_name(panels::Kind::Changes))),
-                        ),
+                        ("+", false, Ui::NewMenu),
                         (
                             "Files",
                             panel == Some(panels::Kind::Files),
                             Ui::Act(Action::TogglePanel(panels_kind_name(panels::Kind::Files))),
+                        ),
+                        (
+                            "Changes",
+                            panel == Some(panels::Kind::Changes),
+                            Ui::Act(Action::TogglePanel(panels_kind_name(panels::Kind::Changes))),
                         ),
                     ],
                 );
@@ -2944,6 +3009,14 @@ impl App {
                     &Ui::PanelRow,
                     Ui::Act(Action::TogglePanel(panels_kind_name(kind))),
                     Ui::None,
+                );
+            }
+            if w.empty {
+                chrome::empty_screen(
+                    &mut p,
+                    pane_area,
+                    "No terminals open",
+                    &[("New Terminal", Ui::Act(Action::NewTab))],
                 );
             }
             if w.has_focus && !toast_list.is_empty() {
@@ -3356,6 +3429,9 @@ impl App {
         let mut spaces = Vec::new();
         for (_, id) in ids {
             let w = &self.wins[&id];
+            if w.empty {
+                continue;
+            }
             for space in &w.book.spaces {
                 let tab_ids = w.book.tabs_of(space.id);
                 let all: Vec<PaneId> = tab_ids.iter().flat_map(|t| w.panes_of_tab(*t)).collect();
@@ -4104,6 +4180,61 @@ impl App {
     /// Runs an Action. Returns false if it had nothing to do (used by
     /// `performable:` bindings).
     fn perform(&mut self, event_loop: &ActiveEventLoop, action: &Action) -> bool {
+        // A new window/tab/space while an empty window exists (shown or
+        // hidden by its red button) fills that window instead.
+        if matches!(
+            action,
+            Action::NewWindow | Action::NewTab | Action::NewSpace
+        ) && !win_ref!(self).is_some_and(|w| !w.empty && Some(w.window.id()) != self.quick)
+            && let Some(id) = self.empty_window_id()
+        {
+            self.active = Some(id);
+        }
+        // An empty window has no pane or tab to act on: things that make
+        // one open a terminal (in a new space), window/app things work,
+        // the rest do nothing.
+        if win_ref!(self).is_some_and(|w| w.empty) {
+            match action {
+                Action::NewTab | Action::NewSplit(_) | Action::NewSpace | Action::NewWindow => {
+                    let cwd = self.user.config.start_dir();
+                    if let Err(e) = self.new_tab(cwd, None, true) {
+                        self.error_toast("Couldn't start a terminal", &e);
+                    }
+                    return true;
+                }
+                Action::Quit
+                | Action::CloseAllWindows
+                | Action::ToggleCommandPalette
+                | Action::Settings
+                | Action::KeybindHelp
+                | Action::OpenConfig
+                | Action::ReloadConfig
+                | Action::ToggleSidebar
+                | Action::GotoPicker
+                | Action::ToggleQuickTerminal
+                | Action::ToggleFullscreen
+                | Action::ToggleMaximize
+                | Action::ToggleBackgroundOpacity
+                | Action::IncreaseFontSize(_)
+                | Action::DecreaseFontSize(_)
+                | Action::ResetFontSize
+                | Action::AddMachine
+                | Action::RemoveMachine(_)
+                | Action::StopTerminal(_)
+                | Action::StopBackground
+                | Action::StartAgent(_)
+                | Action::Plugin(_) => {}
+                Action::CloseWindow | Action::CloseTab(_) | Action::CloseSurface => {
+                    // The red button on an empty window: hide it; the Dock
+                    // icon or a new terminal brings it back.
+                    if let Some(w) = win_ref!(self) {
+                        w.window.set_visible(false);
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
         if !self.confirmed && self.user.config.confirm_close {
             let running = self.running_for(action);
             if !running.is_empty() {
@@ -4169,6 +4300,26 @@ impl App {
             Action::OpenWorktree => return self.pick_worktree(),
             Action::StopTerminal(t) => {
                 self.stop_terminals(std::slice::from_ref(t));
+                return true;
+            }
+            Action::StartAgent(cmd) => {
+                let cwd = if win_ref!(self).is_some_and(|w| !w.empty) {
+                    self.inherited_cwd(self.user.config.tab_inherit_cwd)
+                } else {
+                    self.user.config.start_dir()
+                };
+                let space = win_ref!(self).is_none_or(|w| w.empty);
+                match self.new_tab(cwd, None, space) {
+                    // The shell reads it once it's ready (typed ahead), so
+                    // the tab stays a shell after the agent exits.
+                    Ok(id) => {
+                        if let Some(p) = win!(self).and_then(|w| w.panes.get_mut(&id)) {
+                            p.pty.write(format!("{cmd}\r").as_bytes());
+                        }
+                    }
+                    Err(e) => self.error_toast("Couldn't start it", &e),
+                }
+                self.redraw_all();
                 return true;
             }
             Action::StopBackground => {
@@ -4803,6 +4954,7 @@ impl App {
             | Action::RemoveMachine(_)
             | Action::StopTerminal(_)
             | Action::StopBackground
+            | Action::StartAgent(_)
             | Action::OpenWorktree
             | Action::DeleteWorktree
             | Action::CloseSpace
@@ -4858,6 +5010,29 @@ impl App {
         bar.install();
         bar.set_secure_input(self.secure_input);
         self.menu_bar = Some(bar);
+    }
+
+    /// Opens the "+" menu (terminal, agents, space, worktrees).
+    fn show_new_menu(&mut self) {
+        self.drag = None;
+        let found = self.agents_found.lock().ok().and_then(|f| f.clone());
+        let agents: Vec<(&str, &str, bool)> = agents::KNOWN
+            .iter()
+            .map(|(name, cmd)| {
+                // Still checking: everything enabled.
+                let ok = found.as_ref().is_none_or(|f| f.iter().any(|c| c == cmd));
+                (*name, *cmd, ok)
+            })
+            .collect();
+        let repo = self
+            .space_folder()
+            .is_some_and(|d| worktree::toplevel(&d).is_ok());
+        let (menu, commands) = menu::new_menu(&self.user.keybinds, &agents, repo);
+        self.context_commands = commands;
+        if let Some(w) = win_ref!(self) {
+            let window = w.window.clone();
+            menu::show_context_menu(&menu, &window);
+        }
     }
 
     fn on_right_click(&mut self) {
@@ -5817,6 +5992,7 @@ impl App {
                 self.perform(event_loop, &action);
                 self.redraw_all();
             }
+            Ui::NewMenu => self.show_new_menu(),
             Ui::PaneAct(id, action) => {
                 if let Some(w) = win!(self) {
                     w.set_focus(id);
@@ -6335,6 +6511,28 @@ impl ApplicationHandler<UserEvent> for App {
         if !self.wins.is_empty() {
             return;
         }
+        // Which agents are installed, for the "+" menu (in the background:
+        // a login shell takes a moment).
+        let found = self.agents_found.clone();
+        let mut sh = shell::resolve_shell(&self.user.config.shell);
+        if !sh
+            .file_name()
+            .is_some_and(|n| matches!(n.to_str(), Some("zsh" | "bash" | "sh")))
+        {
+            sh = PathBuf::from("/bin/zsh");
+        }
+        std::thread::spawn(move || {
+            let list = agents::installed(&sh.to_string_lossy(), Duration::from_secs(8));
+            if let Ok(mut f) = found.lock() {
+                *f = Some(list);
+            }
+        });
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        macos::on_reopen(move || {
+            if let Ok(p) = proxy.lock() {
+                let _ = p.send_event(UserEvent::Reopen);
+            }
+        });
         let restored = session::enabled(&self.user.config.window_save_state)
             .then(session::take)
             .flatten()
@@ -6363,6 +6561,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::PtyOutput(id, bytes) => self.on_pty_output(id, &bytes),
             UserEvent::PtyExited(id) => self.close_pane(event_loop, id, false),
+            UserEvent::Reopen => self.on_reopen(event_loop),
             UserEvent::Menu(id) => {
                 // Menu commands go to the window the user was typing in.
                 self.active = self.key_win.or(self.active);

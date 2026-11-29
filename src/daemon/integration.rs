@@ -121,6 +121,46 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Skills that teach an agent to make Silk themes, plugins and commands
+/// (`skills/` in the repo), installed as `<dir>/skills/<name>/SKILL.md`.
+pub const SKILLS: &[(&str, &str)] = &[
+    (
+        "silk-theme",
+        include_str!("../../skills/silk-theme/SKILL.md"),
+    ),
+    (
+        "silk-plugin",
+        include_str!("../../skills/silk-plugin/SKILL.md"),
+    ),
+    (
+        "silk-commands",
+        include_str!("../../skills/silk-commands/SKILL.md"),
+    ),
+];
+
+/// Writes Silk's skills under `dir/skills`; returns their folders.
+pub fn write_skills(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for (name, text) in SKILLS {
+        let folder = dir.join("skills").join(name);
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let file = folder.join("SKILL.md");
+        std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
+        out.push(folder);
+    }
+    Ok(out)
+}
+
+/// Removes Silk's skills from `dir/skills` (only their SKILL.md, and the
+/// folder if nothing else is in it).
+pub fn remove_skills(dir: &Path) {
+    for (name, _) in SKILLS {
+        let folder = dir.join("skills").join(name);
+        let _ = std::fs::remove_file(folder.join("SKILL.md"));
+        let _ = std::fs::remove_dir(&folder);
+    }
+}
+
 pub fn install(agent: &str) -> Result<String, String> {
     if agent != "claude" {
         return Err(format!(
@@ -151,10 +191,16 @@ pub fn install(agent: &str) -> Result<String, String> {
     let new = with_ours(old, &script)?;
     let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
     write_atomic(&path, &text)?;
+    let skills = write_skills(&dir)?;
     Ok(format!(
-        "installed: {} and hooks in {}\nNew Claude Code sessions in Silk now show their status.",
+        "installed: {} and hooks in {}\nskills: {}\nNew Claude Code sessions in Silk now show their status and can make Silk themes, plugins and commands.",
         script.display(),
-        path.display()
+        path.display(),
+        skills
+            .iter()
+            .map(|s| s.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     ))
 }
 
@@ -173,7 +219,11 @@ pub fn uninstall(agent: &str) -> Result<String, String> {
         write_atomic(&path, &text)?;
     }
     let _ = std::fs::remove_file(dir.join("hooks").join(SCRIPT));
-    Ok(format!("removed Silk's hooks from {}", path.display()))
+    remove_skills(&dir);
+    Ok(format!(
+        "removed Silk's hooks and skills from {}",
+        path.display()
+    ))
 }
 
 pub fn status() -> Vec<(String, bool)> {
@@ -220,5 +270,45 @@ mod tests {
             json!({})
         );
         assert!(with_ours(json!([]), script).is_err());
+    }
+
+    #[test]
+    fn skills_install_and_remove_only_ours() {
+        let dir = std::env::temp_dir().join(format!("silk-skills-{}", std::process::id()));
+        let theirs = dir.join("skills").join("other");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("SKILL.md"), "x").unwrap();
+        let made = write_skills(&dir).unwrap();
+        assert_eq!(made.len(), SKILLS.len());
+        for (name, text) in SKILLS {
+            let got =
+                std::fs::read_to_string(dir.join("skills").join(name).join("SKILL.md")).unwrap();
+            assert_eq!(&got, text);
+            // Agents find a skill by its frontmatter name.
+            assert!(text.starts_with(&format!("---\nname: {name}\n")), "{name}");
+        }
+        remove_skills(&dir);
+        for (name, _) in SKILLS {
+            assert!(!dir.join("skills").join(name).exists());
+        }
+        assert!(theirs.join("SKILL.md").exists(), "other skills stay");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The first ```toml block of a skill.
+    fn toml_block(skill: &str) -> String {
+        let text = SKILLS.iter().find(|(n, _)| *n == skill).unwrap().1;
+        let start = text.find("```toml\n").unwrap() + 8;
+        let end = start + text[start..].find("```").unwrap();
+        text[start..end].to_string()
+    }
+
+    #[test]
+    fn skill_examples_are_valid() {
+        let m = crate::daemon::plugins::parse(&toml_block("silk-plugin")).unwrap();
+        assert_eq!(m.id, "me.tools");
+        assert_eq!(m.actions.len(), 1);
+        assert_eq!(m.events[0].on, "agent.blocked");
+        crate::config::check_theme_file(&toml_block("silk-theme")).unwrap();
     }
 }

@@ -181,6 +181,8 @@ pub enum Action {
     StopTerminal(String),
     /// Stop every background terminal (asks first).
     StopBackground,
+    /// A new tab that starts a program in its shell: `start_agent:claude`.
+    StartAgent(String),
     /// Forget an SSH machine (`remove_machine:<target>`).
     RemoveMachine(String),
     /// Show another space of this window (`goto_space:3`, next, previous).
@@ -423,6 +425,13 @@ impl Action {
             "close_space" => Action::CloseSpace,
             "add_machine" => Action::AddMachine,
             "stop_background" => Action::StopBackground,
+            "start_agent" => Action::StartAgent(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a command"))?
+                    .to_string(),
+            ),
             "stop_terminal" => Action::StopTerminal(
                 param
                     .map(str::trim)

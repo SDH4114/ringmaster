@@ -24,6 +24,7 @@ pub const HELP: &str = "Terminals that keep running (the Silk core):
   silk status <state> [--app A] [--msg M]   report this terminal's agent status
   silk integration install|uninstall|status [claude]
                          Claude Code hooks that report its status to Silk
+  silk skills [name]     how an agent makes Silk themes, plugins, commands
   silk plugin list | run <id.action> | link <folder> | unlink <id>
                          plugins in ~/.config/silk/plugins (silk-plugin.toml)
   silk ls [--all]        live terminals (--all: finished ones too)
@@ -54,6 +55,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "status",
         "integration",
         "plugin",
+        "skills",
         "templates",
         "run",
         "ls",
@@ -321,6 +323,31 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
         }
         "wait" => wait_cmd(rest),
         "plugin" => plugin_cmd(rest),
+        // For any agent: how to make Silk themes, plugins and commands.
+        "skills" => {
+            use super::integration::SKILLS;
+            match rest.first() {
+                None => {
+                    for (name, text) in SKILLS {
+                        let about = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("description: "))
+                            .unwrap_or("")
+                            .trim_matches('"');
+                        println!("{name:<14} {about}");
+                    }
+                    println!("\nsilk skills <name> prints one.");
+                    Ok(0)
+                }
+                Some(n) => match SKILLS.iter().find(|(name, _)| name == n) {
+                    Some((_, text)) => {
+                        print!("{text}");
+                        Ok(0)
+                    }
+                    None => Err(not_found(format!("no skill {n}"))),
+                },
+            }
+        }
         // For agent hooks: quiet, never fails outside Silk, never starts a core.
         "status" => {
             let a = Args::parse(rest, &["t", "app", "kind", "msg", "progress", "title"]);

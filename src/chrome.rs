@@ -411,11 +411,63 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
             },
             c.line,
         );
+        // Only buttons that fit whole: a narrow sidebar drops the last.
+        let right = inner.x + inner.w;
         let mut x = inner.x;
         for (label, h) in footer {
+            let w = (label.chars().count() + 2) * cw;
+            if x + w > right {
+                break;
+            }
             let r = p.button(x, fy + ch / 2, ch, label, c.dim, h.clone());
             x += r.w;
         }
+    }
+}
+
+/// The screen of a window with nothing open: a line of text and buttons,
+/// centered in `area`.
+pub fn empty_screen<H: Clone>(
+    p: &mut Painter<'_, '_, H>,
+    area: Rect,
+    text: &str,
+    buttons: &[(&str, H)],
+) {
+    let (cw, ch) = (p.cw(), p.ch());
+    let bg = p.c.bg;
+    p.fill(area, bg);
+    let cy = area.y + area.h / 2;
+    let tw = text.chars().count() * cw;
+    let dim = p.c.dim;
+    p.text(
+        area.x + area.w.saturating_sub(tw) / 2,
+        cy.saturating_sub(ch * 2),
+        text,
+        dim,
+        false,
+        text.chars().count(),
+    );
+    let total: usize = buttons
+        .iter()
+        .map(|(l, _)| (l.chars().count() + 2) * cw)
+        .sum::<usize>()
+        + buttons.len().saturating_sub(1) * cw;
+    let mut x = area.x + area.w.saturating_sub(total) / 2;
+    let fg = p.c.fg;
+    let sel = p.c.selected;
+    for (label, h) in buttons {
+        let w = (label.chars().count() + 2) * cw;
+        p.fill(
+            Rect {
+                x,
+                y: cy,
+                w,
+                h: ch * 3 / 2,
+            },
+            sel,
+        );
+        p.button(x, cy, ch * 3 / 2, label, fg, h.clone());
+        x += w + cw;
     }
 }
 
@@ -1543,5 +1595,82 @@ pub mod tests {
         assert!(shown.len() >= 5 && shown.len() < 10, "{shown:?}");
         assert!(p.hits.iter().any(|h| h.1 == T::New), "close button");
         snapshot("side_list", &buf, w, h);
+    }
+
+    #[test]
+    fn narrow_sidebar_footer_keeps_buttons_inside() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        // 14 cells: "Go To" fits, "Settings" after it doesn't.
+        let (w, h) = (r.cell_w * 14, r.cell_h * 10);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+        };
+        let footer = [
+            ("Go To", T::Foot("goto")),
+            ("Settings", T::Foot("settings")),
+        ];
+        let to_hit = |c: &Click<u8, u8>| T::Row(format!("{c:?}"));
+        sidebar(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &[],
+            &footer,
+            &to_hit,
+            T::None,
+        );
+        let foot: Vec<&(Rect, T)> = p
+            .hits
+            .iter()
+            .filter(|h| matches!(h.1, T::Foot(_)))
+            .collect();
+        assert_eq!(foot.len(), 1, "only what fits");
+        assert_eq!(foot[0].1, T::Foot("goto"));
+        assert!(
+            foot.iter().all(|h| h.0.x + h.0.w <= w),
+            "nothing past the edge"
+        );
+    }
+
+    #[test]
+    fn empty_screen_buttons() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * 60, r.cell_h * 20);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame {
+            buf: &mut buf,
+            width: w,
+            height: h,
+        };
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+        };
+        empty_screen(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            "No terminals open",
+            &[("New Terminal", T::New)],
+        );
+        let b = p.hits.iter().find(|h| h.1 == T::New).expect("button").0;
+        let mid = b.x + b.w / 2;
+        assert!(mid.abs_diff(w / 2) <= r.cell_w, "centered");
+        snapshot("empty_screen", &buf, w, h);
     }
 }

@@ -1,0 +1,92 @@
+---
+name: silk-commands
+description: "Use when the user asks to add or change a command, shortcut or keybind in the Silk terminal (macOS), a command palette entry, a reusable agent template (silk run <template>), or the tab row status command."
+---
+
+# Silk commands, keybinds and agent templates
+
+Everything lives in `~/.config/silk/` (or `$SILK_CONFIG_DIR`). After a
+change the user reloads with Cmd+Shift+, (`reload_config`).
+
+## Keybinds: `~/.config/silk/keybinds`
+
+Ghostty syntax, one per line; later lines win; Ghostty's macOS defaults
+are already active.
+
+```
+keybind = super+k=clear_screen
+keybind = ctrl+a>n=new_tab                  # a sequence: Ctrl+A, then N
+keybind = global:ctrl+alt+grave=toggle_quick_terminal   # works in the background
+keybind = super+shift+1=start_agent:claude
+keybind = super+d=unbind                    # remove one default
+```
+
+Modifiers: `shift`, `ctrl`, `alt` (Option), `super` (Cmd). Prefixes:
+`performable:`, `unconsumed:`, `global:`. Keys work on any keyboard
+layout (physical keys are tried too). Write only lines the user asked
+for, append them, and keep the user's existing lines.
+
+## Actions (what a keybind runs)
+
+Silk's own: `new_space`, `close_space`, `rename_space`,
+`next_space` / `previous_space`, `goto_space:N`, `move_space:N`,
+`next_agent` / `previous_agent`, `start_agent:<command>` (new tab that
+runs the command in its shell), `toggle_panel:changes|files`,
+`new_worktree`, `open_worktree`, `delete_worktree`, `add_machine`,
+`remove_machine:<target>`, `stop_terminal:<t>`, `stop_background`,
+`toggle_sidebar`, `goto_picker`, `toggle_command_palette`,
+`keybind_help`, `settings`, `copy_mode`, `swap_split:<dir>`,
+`toggle_quick_terminal`, `inspector`, `undo`, `redo`,
+`plugin:<plugin-id>.<action-id>`, `plugin_pane:<plugin-id>.<pane-id>`.
+
+Most Ghostty actions also work: `new_tab`, `new_window`,
+`new_split:right|down|left|up`, `goto_split:<dir>`,
+`resize_split:<dir>,<pixels>`, `toggle_split_zoom`, `close_surface`,
+`close_tab:this|other|right`, `goto_tab:<n>`, `next_tab`, `clear_screen`,
+`start_search`, `jump_to_prompt:<+-n>`, `text:<string>` (types it),
+`csi:<seq>`, `esc:<seq>`, `copy_to_clipboard`, `paste_from_clipboard`,
+`increase_font_size:<n>`, `toggle_fullscreen`, `reload_config`, `quit`.
+`keybind_help` (Cmd+/) in Silk shows every binding.
+
+## A palette command that runs a script
+
+The command palette (Cmd+Shift+P) lists Silk's actions and plugin
+actions. A custom command is a plugin action: see the `silk-plugin`
+skill (`[[actions]]` in `silk-plugin.toml`). Bind it with
+`keybind = <keys>=plugin:<id>.<action>`.
+
+## Agent templates: `~/.config/silk/templates/<name>.md`
+
+A saved agent: its command and the role it gets first.
+
+```markdown
+---
+description: Read-only code review.
+command: claude
+ready: quiet          (optional: wait for quiet output, not a status report)
+submit: enter         (optional keys that submit a message)
+paste_gap_ms: 100     (optional pause before submitting)
+---
+You are a focused review agent. Read the diff, report problems, change nothing.
+```
+
+Run it: `silk run --bg --name review <name> "the task"` (always `--bg`
+from scripts: without it `run` attaches and blocks). `silk templates`
+lists them and shows broken ones.
+
+## Tab row status command (config.toml)
+
+```toml
+tab_bar_status = "zoom space time command"
+tab_bar_command = "git -C ~/project rev-parse --abbrev-ref HEAD"
+tab_bar_command_interval = 5.0
+```
+
+The last line of the command's output shows at the right of the tab row.
+
+## Rules
+
+- Change one line per setting in `config.toml`; never rewrite the file.
+- Don't bind keys that TUI programs need (bare letters, F-keys) unless
+  asked.
+- Check a keybind line by reloading and opening Cmd+/ to see it listed.
