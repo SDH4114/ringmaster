@@ -687,6 +687,26 @@ impl Renderer {
         }
     }
 
+    /// A hollow box around cell (col, row) of a pane drawn in `area` (the
+    /// copy mode cursor, which must not hide the text under it).
+    pub fn draw_cell_box(&self, frame: &mut Frame, area: Rect, col: usize, row: usize, color: u32) {
+        let (width, height) = (frame.width, frame.height);
+        let buf = &mut *frame.buf;
+        let clip = Rect {
+            w: area.w.min(width.saturating_sub(area.x)),
+            h: area.h.min(height.saturating_sub(area.y)),
+            ..area
+        };
+        let pad = self.padding_px();
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let (x, y) = (area.x + pad + col * cw, area.y + pad + row * ch);
+        let t = self.scale.round().max(1.0) as usize * 2;
+        fill_rect(buf, width, clip, x, y, cw, t, color);
+        fill_rect(buf, width, clip, x, y + ch - t, cw, t, color);
+        fill_rect(buf, width, clip, x, y, t, ch, color);
+        fill_rect(buf, width, clip, x + cw - t, y, t, ch, color);
+    }
+
     /// A box of text lines in the bottom part of `area` (the inspector).
     pub fn draw_panel(&mut self, frame: &mut Frame, area: Rect, lines: &[String], theme: &Theme) {
         let (width, height) = (frame.width, frame.height);

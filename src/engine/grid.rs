@@ -317,6 +317,11 @@ impl Term {
         out
     }
 
+    /// Where the cursor is on the screen (column, row), shown or not.
+    pub fn cursor_point(&self) -> (usize, usize) {
+        (self.cursor.x.min(self.cols - 1), self.cursor.y)
+    }
+
     /// Cursor position on screen, if it should be drawn in the current view.
     pub fn cursor_on_screen(&self) -> Option<(usize, usize)> {
         if !self.cursor_visible || self.display_offset > 0 {

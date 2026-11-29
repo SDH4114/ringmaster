@@ -2,6 +2,7 @@
 //! but never changes it.
 
 pub mod action;
+pub mod copymode;
 pub mod emoji;
 pub mod fonts;
 pub mod graphics;

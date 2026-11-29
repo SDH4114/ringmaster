@@ -103,6 +103,8 @@ struct Pane {
     status_seen: bool,
     /// Name or command of a core terminal, for when it sets no title.
     label: Option<String>,
+    /// Copy mode (vi keys over the scrollback), when on.
+    copy: Option<engine::copymode::CopyMode>,
 }
 
 /// Search in a pane's scrollback (Ghostty's start_search & co).
@@ -643,6 +645,7 @@ impl App {
             search: None,
             status: None,
             status_seen: false,
+            copy: None,
             label: None,
         };
         Ok((id, pane))
@@ -814,6 +817,7 @@ impl App {
                 .ok()
                 .flatten(),
             status_seen: false,
+            copy: None,
             label: v["info"]["name"]
                 .as_str()
                 .or(v["info"]["command"].as_str())
@@ -1109,6 +1113,60 @@ impl App {
             w.window.focus_window();
         }
         macos::activate_app();
+        true
+    }
+
+    /// Keys while the focused pane is in copy mode (Cmd shortcuts still
+    /// work). Returns true if used.
+    fn copy_mode_key(&mut self, event: &KeyEvent) -> bool {
+        use engine::copymode::{Key as K, Outcome};
+        use winit::keyboard::NamedKey;
+        if self.modifiers.super_key() {
+            return false;
+        }
+        let ctrl = self.modifiers.control_key();
+        let Some(w) = win!(self) else { return false };
+        let Some(p) = w.panes.get_mut(&w.focused) else {
+            return false;
+        };
+        let Some(copy) = &mut p.copy else {
+            return false;
+        };
+        let key = match &event.logical_key {
+            Key::Named(NamedKey::ArrowLeft) => K::Left,
+            Key::Named(NamedKey::ArrowRight) => K::Right,
+            Key::Named(NamedKey::ArrowUp) => K::Up,
+            Key::Named(NamedKey::ArrowDown) => K::Down,
+            Key::Named(NamedKey::PageUp) => K::PageUp,
+            Key::Named(NamedKey::PageDown) => K::PageDown,
+            Key::Named(NamedKey::Home) => K::Home,
+            Key::Named(NamedKey::End) => K::End,
+            Key::Named(NamedKey::Enter) => K::Enter,
+            Key::Named(NamedKey::Escape) => K::Escape,
+            Key::Named(NamedKey::Backspace) => K::Backspace,
+            Key::Named(NamedKey::Space) => K::Char(' '),
+            _ if ctrl => match input::physical_char(event.physical_key) {
+                Some(c) => K::Char(c),
+                None => return true,
+            },
+            _ => match event.text.as_deref().and_then(|t| t.chars().next()) {
+                Some(c) if !c.is_control() => K::Char(c),
+                // Shift/Alt alone and other keys: swallow, don't leak to the shell.
+                _ => return true,
+            },
+        };
+        match copy.key(&mut p.term, key, ctrl) {
+            Outcome::Stay => {}
+            Outcome::Exit => p.copy = None,
+            Outcome::Copy(text) => {
+                pbcopy(&text);
+                p.copy = None;
+            }
+        }
+        if p.copy.is_none() {
+            p.term.scroll_to_bottom();
+        }
+        w.window.request_redraw();
         true
     }
 
@@ -1640,7 +1698,17 @@ impl App {
                     .map(|(_, span, _)| *span),
             };
             w.renderer.draw(&mut frame, rect, &pane.term, &opts);
-            if let Some(search) = &pane.search {
+            if let Some(copy) = &pane.copy {
+                let top = pane.term.view_to_line(0);
+                if let Some(row) = copy.cursor.line.checked_sub(top)
+                    && row < pane.term.rows()
+                {
+                    w.renderer
+                        .draw_cell_box(&mut frame, rect, copy.cursor.col, row, theme.cursor);
+                }
+                w.renderer
+                    .draw_overlay(&mut frame, rect, &copy.label(), theme);
+            } else if let Some(search) = &pane.search {
                 w.renderer
                     .draw_overlay(&mut frame, rect, &search.label(), theme);
             } else if focused && let Some((table, _)) = self.key_tables.last() {
@@ -2353,6 +2421,9 @@ impl App {
         if self.palette_key(event_loop, event) {
             return;
         }
+        if self.copy_mode_key(event) {
+            return;
+        }
         let mods = input::mods_bits(self.modifiers);
         let key_plain = event.key_without_modifiers();
         let physical = input::physical_char(event.physical_key);
@@ -2680,6 +2751,22 @@ impl App {
             }
             Action::Plugin(name) => return self.run_plugin_action(name),
             Action::PluginPane(name) => return self.open_plugin_pane(event_loop, name),
+            Action::CopyMode => {
+                let seps = self.user.config.word_separators.clone();
+                let Some(w) = win!(self) else { return false };
+                let Some(p) = w.panes.get_mut(&w.focused) else {
+                    return false;
+                };
+                p.copy = match p.copy.take() {
+                    Some(_) => {
+                        p.term.selection = None;
+                        None
+                    }
+                    None => Some(engine::copymode::CopyMode::new(&p.term, &seps)),
+                };
+                w.window.request_redraw();
+                return true;
+            }
             Action::GotoPicker => {
                 let places = self.places();
                 if let Some(w) = win!(self) {
@@ -3090,6 +3177,7 @@ impl App {
             | Action::PromptTitle { .. }
             | Action::ToggleSidebar
             | Action::GotoPicker
+            | Action::CopyMode
             | Action::Plugin(_)
             | Action::PluginPane(_)
             | Action::RenameSpace

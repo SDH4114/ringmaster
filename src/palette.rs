@@ -164,6 +164,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Toggle Background Opacity", ToggleBackgroundOpacity),
         ("Toggle Sidebar", ToggleSidebar),
         ("Go To Agent or Terminal…", GotoPicker),
+        ("Copy Mode", CopyMode),
         ("Rename Space…", RenameSpace),
         ("Toggle Window Decorations", ToggleWindowDecorations),
         ("Reset Window Size", ResetWindowSize),
