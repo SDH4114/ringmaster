@@ -139,6 +139,18 @@ impl<H: Clone> Painter<'_, '_, H> {
         self.text_in(clip, x, y, s, color, bold, max)
     }
 
+    /// A program's logo, `size` px square at (x, y); mono marks in `tint`.
+    pub fn icon(&mut self, x: usize, y: usize, size: usize, icon: &crate::icons::Icon, tint: u32) {
+        let w = self.frame.width;
+        crate::icons::draw(self.frame.buf, w, x, y, size, icon, tint);
+    }
+
+    /// Logo size for a line of text: a bit under the cell height, and no
+    /// wider than two cells.
+    pub fn icon_px(&self) -> usize {
+        (self.ch() * 85 / 100).min(2 * self.cw() - self.px())
+    }
+
     pub fn hit(&mut self, r: Rect, h: H) {
         self.hits.push((r, h));
     }
@@ -309,11 +321,31 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 let l1 = card.y + ch / 4;
                 let mark = mark_glyph(&row.mark, row.tone, p.tick);
                 let x = card.x + cw;
-                p.text_in(inner, x, l1, &mark, state_color, true, 1);
-                let pill_left = if row.state.is_empty() {
+                // The agent's logo when known; its state mark then moves
+                // into the pill (the spinner while it works).
+                let logo = crate::icons::find(&row.text);
+                let pill_text = match logo {
+                    Some(icon) => {
+                        let s = p.icon_px();
+                        let iy = l1 + ch.saturating_sub(s) / 2;
+                        // Half a cell left of the mark's place: room
+                        // before the name.
+                        p.icon(x.saturating_sub(cw / 2), iy, s, icon, c.fg);
+                        if row.state.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{mark} {}", row.state)
+                        }
+                    }
+                    None => {
+                        p.text_in(inner, x, l1, &mark, state_color, true, 1);
+                        row.state.clone()
+                    }
+                };
+                let pill_left = if pill_text.is_empty() {
                     card.x + card.w
                 } else {
-                    p.pill(card.x + card.w - cw / 2, l1, &row.state, state_color, tint)
+                    p.pill(card.x + card.w - cw / 2, l1, &pill_text, state_color, tint)
                 };
                 let room = (pill_left.saturating_sub(x + 2 * cw)) / cw;
                 p.text_in(inner, x + 2 * cw, l1, &row.text, c.fg, true, room);
@@ -476,6 +508,8 @@ pub struct TabChip<'a> {
     pub title: &'a str,
     /// The tab's most urgent agent: its mark and tone.
     pub agent: Option<(&'a str, Tone)>,
+    /// The logo of what runs in it (an agent or a known program).
+    pub icon: Option<&'static crate::icons::Icon>,
     pub current: bool,
 }
 
@@ -555,6 +589,13 @@ pub fn tab_bar<H: Clone>(
             let m = mark_glyph(mark, tone, p.tick);
             p.text(x + cw, ty, &m, c.tone(tone), true, 1);
             col += 2;
+        }
+        if let Some(icon) = tab.icon {
+            let s = p.icon_px();
+            let iy = r.y + r.h.saturating_sub(s) / 2;
+            let tint = if tab.current { c.fg } else { c.dim };
+            p.icon(x + col * cw, iy, s, icon, tint);
+            col += 3;
         }
         let room = tab_w.saturating_sub(col + 3);
         let color = if tab.current { c.fg } else { c.dim };
@@ -687,6 +728,7 @@ pub fn pane_header<H: Clone>(
     title: &str,
     detail: &str,
     agent: Option<(&str, Tone, &str)>,
+    icon: Option<&crate::icons::Icon>,
     focused: bool,
     buttons: &[(&str, H)],
     focus: H,
@@ -717,6 +759,12 @@ pub fn pane_header<H: Clone>(
         p.button(right, r.y, r.h.saturating_sub(px), label, c.dim, h.clone());
     }
     let mut x = r.x + cw;
+    if let Some(icon) = icon {
+        let s = p.icon_px();
+        let tint = if focused { c.fg } else { c.dim };
+        p.icon(x, r.y + r.h.saturating_sub(s) / 2, s, icon, tint);
+        x += 3 * cw;
+    }
     if let Some((mark, tone, words)) = agent {
         let color = c.tone(tone);
         let m = mark_glyph(mark, tone, p.tick);
@@ -1302,11 +1350,13 @@ pub mod tests {
             TabChip {
                 title: "zsh",
                 agent: None,
+                icon: None,
                 current: true,
             },
             TabChip {
                 title: "claude",
                 agent: Some(("●", Tone::Alert)),
+                icon: crate::icons::find("claude"),
                 current: false,
             },
         ];
@@ -1384,6 +1434,7 @@ pub mod tests {
             "claude",
             "~/silk",
             Some(("●", Tone::Alert, "needs you")),
+            crate::icons::find("claude"),
             true,
             &[("◫", T::Foot("right")), ("×", T::Foot("close"))],
             T::None,

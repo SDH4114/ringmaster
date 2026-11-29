@@ -83,3 +83,7 @@ cargo test
 
 ## Fonts
 Bundled fonts are under the SIL Open Font License 1.1: JetBrains Mono (`assets/fonts/JetBrainsMono-OFL.txt`) and Fira Code (`assets/fonts/FiraCode-OFL.txt`).
+
+## Icons
+
+Agent and model logos in `assets/agents/` come from [LobeHub icons](https://github.com/lobehub/lobe-icons) (MIT, `assets/agents/LICENSE-LobeHub.txt`), rendered to PNG by `scripts/make_agent_icons.sh`. The brands are their owners' trademarks; Silk shows them only to name the program running in a terminal.

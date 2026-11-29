@@ -12,7 +12,17 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("OpenCode", "opencode"),
     ("Pi", "pi"),
     ("Cursor", "cursor-agent"),
+    ("Gemini CLI", "gemini"),
+    ("Copilot", "copilot"),
+    ("Amp", "amp"),
+    ("Goose", "goose"),
+    ("Qwen Code", "qwen"),
+    ("Kimi", "kimi"),
 ];
+
+/// The first this many are listed even when not installed (greyed out);
+/// the others only when they are.
+pub const ALWAYS_LISTED: usize = 5;
 
 const MARK: &str = "silk-found:";
 

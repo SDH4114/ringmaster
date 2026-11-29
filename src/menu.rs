@@ -212,6 +212,24 @@ impl Builder<'_> {
         MenuItem::with_id(id, text, enabled, accel)
     }
 
+    /// An action item with a program's logo (by `icon` name, see icons.rs).
+    fn action_icon(
+        &mut self,
+        text: &str,
+        action: Action,
+        enabled: bool,
+        icon: &str,
+    ) -> muda::IconMenuItem {
+        let accel = shortcut(self.keybinds, &action);
+        let id = self.id(Command::Action(action));
+        // 36 px for an 18 pt item on a Retina screen; mono marks in gray,
+        // readable in light and dark menus.
+        let image = crate::icons::find(icon)
+            .and_then(|i| i.rgba(36, 0x8e8e93))
+            .and_then(|rgba| muda::Icon::from_rgba(rgba, 36, 36).ok());
+        muda::IconMenuItem::with_id(id, text, enabled, image, accel)
+    }
+
     fn command(&mut self, text: &str, command: Command) -> MenuItem {
         let id = self.id(command);
         MenuItem::with_id(id, text, true, None)
@@ -657,7 +675,7 @@ pub fn new_menu(
     };
     let terminal = b.action("Terminal", Action::NewTab);
     let heading = MenuItem::new("Start an agent", false, None);
-    let agent_items: Vec<MenuItem> = agents
+    let agent_items: Vec<muda::IconMenuItem> = agents
         .iter()
         .map(|(name, cmd, ok)| {
             let text = if *ok {
@@ -665,7 +683,7 @@ pub fn new_menu(
             } else {
                 format!("{name} — not installed")
             };
-            b.action_enabled(&text, Action::StartAgent((*cmd).to_string()), *ok)
+            b.action_icon(&text, Action::StartAgent((*cmd).to_string()), *ok, cmd)
         })
         .collect();
     let preset_items: Vec<MenuItem> = presets

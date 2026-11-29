@@ -7,6 +7,7 @@ mod chrome;
 mod config;
 mod daemon;
 mod engine;
+mod icons;
 mod machines;
 mod macos;
 mod menu;
@@ -2604,6 +2605,17 @@ impl App {
 
     fn draw(&mut self) {
         let Some(wid) = self.active else { return };
+        // Logos of what runs in each pane of this window.
+        let pane_icons: HashMap<PaneId, &'static icons::Icon> = self
+            .wins
+            .get(&wid)
+            .map(|w| {
+                w.panes
+                    .iter()
+                    .filter_map(|(id, p)| Some((*id, pane_icon(p, &self.core_infos)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let side_rows = if self.wins.get(&wid).is_some_and(|w| w.sidebar_cols > 0) {
             self.sidebar_rows(wid)
         } else {
@@ -2653,22 +2665,35 @@ impl App {
         let focused_rect = w.rect_of(w.focused);
         let side_rect = w.sidebar_rect();
         let bar_rect = w.tab_bar_rect();
-        let bar_tabs: Vec<(workspace::TabId, String, Option<&'static str>)> =
-            if bar_rect.is_some() && !w.empty {
-                w.book
-                    .tabs_of(w.book.current_space())
-                    .into_iter()
-                    .map(|t| {
-                        (
-                            t,
-                            w.tab_title(t),
-                            w.mark_of(&w.panes_of_tab(t)).map(|b| b.1),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        type BarTab = (
+            workspace::TabId,
+            String,
+            Option<&'static str>,
+            Option<&'static icons::Icon>,
+        );
+        let bar_tabs: Vec<BarTab> = if bar_rect.is_some() && !w.empty {
+            w.book
+                .tabs_of(w.book.current_space())
+                .into_iter()
+                .map(|t| {
+                    let panes = w.panes_of_tab(t);
+                    // The most urgent agent's logo, else the first.
+                    let urgent = panes
+                        .iter()
+                        .filter_map(|id| Some((w.panes.get(id)?.badge()?.0, *id)))
+                        .max_by_key(|(u, _)| *u)
+                        .and_then(|(_, id)| pane_icons.get(&id).copied());
+                    (
+                        t,
+                        w.tab_title(t),
+                        w.mark_of(&panes).map(|b| b.1),
+                        urgent.or_else(|| panes.iter().find_map(|id| pane_icons.get(id).copied())),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let bar_right = if bar_rect.is_some() {
             let space = if w.book.spaces.len() > 1 {
                 w.space_label(w.book.current_space())
@@ -2919,6 +2944,7 @@ impl App {
                         title,
                         folder,
                         agent,
+                        pane_icons.get(id).copied(),
                         true,
                         &buttons,
                         Ui::Focus(*id),
@@ -2945,6 +2971,7 @@ impl App {
                     title,
                     folder,
                     agent,
+                    pane_icons.get(id).copied(),
                     *id == focused && w.has_focus,
                     &buttons,
                     Ui::Focus(*id),
@@ -2967,10 +2994,11 @@ impl App {
             if let Some(bar) = bar_rect {
                 let chips: Vec<chrome::TabChip> = bar_tabs
                     .iter()
-                    .map(|(t, title, mark)| chrome::TabChip {
+                    .map(|(t, title, mark, icon)| chrome::TabChip {
                         title,
                         current: *t == current,
                         agent: mark.map(|m| (m, sidebar::mark_tone(m))),
+                        icon: *icon,
                     })
                     .collect();
                 let ids: Vec<workspace::TabId> = bar_tabs.iter().map(|t| t.0).collect();
@@ -5565,11 +5593,17 @@ impl App {
         let found = self.agents_found.lock().ok().and_then(|f| f.clone());
         let agents: Vec<(&str, &str, bool)> = agents::KNOWN
             .iter()
-            .map(|(name, cmd)| {
-                // Still checking: everything enabled.
-                let ok = found.as_ref().is_none_or(|f| f.iter().any(|c| c == cmd));
-                (*name, *cmd, ok)
+            .enumerate()
+            .map(|(i, (name, cmd))| {
+                // Still checking: the usual ones, enabled.
+                let ok = match &found {
+                    Some(f) => f.iter().any(|c| c == cmd),
+                    None => i < agents::ALWAYS_LISTED,
+                };
+                (i, *name, *cmd, ok)
             })
+            .filter(|(i, _, _, ok)| *ok || *i < agents::ALWAYS_LISTED)
+            .map(|(_, name, cmd, ok)| (name, cmd, ok))
             .collect();
         let repo = self
             .space_folder()
@@ -6987,6 +7021,25 @@ fn set_window_look(window: &Window, cfg: &config::Config, theme: &config::Theme,
             0
         },
     );
+}
+
+/// The logo of what runs in a pane: its agent (status report), else the
+/// program in front (a local pane asks the PTY; a core one uses the core's
+/// last report).
+fn pane_icon(p: &Pane, infos: &[daemon::proto::Info]) -> Option<&'static icons::Icon> {
+    if let Some(s) = &p.status
+        && let Some(i) = icons::find(&s.app)
+    {
+        return Some(i);
+    }
+    let program = match &p.pty {
+        backend::Backend::Local(pty) => pty.running_program(),
+        backend::Backend::Core(c) => infos
+            .iter()
+            .find(|i| i.id == c.id)
+            .and_then(|i| i.foreground.clone().or_else(|| Some(i.command.clone()))),
+    };
+    program.and_then(|name| icons::find(&name))
 }
 
 /// SILK_NO_ACTIVATE=1: windows open without taking the focus.
