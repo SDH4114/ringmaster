@@ -185,6 +185,9 @@ pub enum Action {
     StartAgent(String),
     /// Show or open a space preset (`~/.config/silk/spaces/<name>.toml`).
     OpenSpace(String),
+    /// Stop the core and start the current version (asks first: its
+    /// terminals end).
+    RestartCore,
     /// Forget an SSH machine (`remove_machine:<target>`).
     RemoveMachine(String),
     /// Show another space of this window (`goto_space:3`, next, previous).
@@ -427,6 +430,7 @@ impl Action {
             "close_space" => Action::CloseSpace,
             "add_machine" => Action::AddMachine,
             "stop_background" => Action::StopBackground,
+            "restart_core" => Action::RestartCore,
             "open_space" => Action::OpenSpace(
                 param
                     .map(str::trim)

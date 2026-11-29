@@ -219,6 +219,23 @@ fn gone(message: &str) -> ErrorBody {
 }
 
 /// `{"ev": "data", ...}` → (terminal, bytes).
+/// Terminals left by an earlier window: started for a window, nobody
+/// shows them now, not one of `ours`, and just a shell at its prompt
+/// (no program in front, no agent status). Safe to offer to stop.
+pub fn orphans<'a>(infos: &'a [proto::Info], ours: &[&str]) -> Vec<&'a proto::Info> {
+    infos
+        .iter()
+        .filter(|i| {
+            i.window
+                && i.viewers == 0
+                && i.state == "live"
+                && i.foreground.is_none()
+                && i.status.as_ref().is_none_or(|s| s.state == "idle")
+                && !ours.contains(&i.id.as_str())
+        })
+        .collect()
+}
+
 pub fn data_event(ev: &Value) -> Option<(&str, Vec<u8>)> {
     if ev.get("ev")?.as_str()? != "data" {
         return None;
@@ -231,4 +248,44 @@ pub fn data_event(ev: &Value) -> Option<(&str, Vec<u8>)> {
 /// Pretty JSON for printing.
 pub fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| json!(null).to_string())
+}
+
+#[cfg(test)]
+mod orphan_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn info(
+        id: &str,
+        window: bool,
+        viewers: usize,
+        fg: Option<&str>,
+        status: Option<&str>,
+    ) -> proto::Info {
+        serde_json::from_value(json!({
+            "id": id, "command": "-zsh", "cwd": "/tmp", "pid": 1, "state": "live",
+            "status": status.map(|s| json!({"state": s, "app": "claude", "msg": ""})),
+            "foreground": fg, "cols": 80, "rows": 24, "created": 0,
+            "window": window, "viewers": viewers,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_idle_unshown_window_shells_are_orphans() {
+        let infos = vec![
+            info("t1", true, 0, None, None),            // orphan
+            info("t2", true, 1, None, None),            // shown somewhere
+            info("t3", false, 0, None, None),           // `silk run` background job
+            info("t4", true, 0, Some("vim"), None),     // a program runs
+            info("t5", true, 0, None, Some("working")), // an agent
+            info("t6", true, 0, None, None),            // ours (just attached)
+            info("t7", true, 0, None, Some("idle")),    // idle status: still a shell
+        ];
+        let ids: Vec<&str> = orphans(&infos, &["t6"])
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ids, ["t1", "t7"]);
+    }
 }

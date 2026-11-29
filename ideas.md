@@ -43,11 +43,6 @@ AGENTS.md (Status); this file is what is still open.
   Codex and others; `silk skills` already prints them for anyone).
 
 ## Core and agents
-- Orphan terminals: if the window process is killed (not Quit), its
-  shells stay in the core and show up in BACKGROUND; maybe mark them and
-  offer to reattach or stop them on next launch.
-- After an update the old core keeps running the old version until
-  `silk core stop`: detect a version mismatch and offer a restart.
 - Notifications when a long (non-agent) command finishes.
 
 ## Terminal features

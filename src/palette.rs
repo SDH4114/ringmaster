@@ -271,6 +271,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Show Files", TogglePanel("files".into())),
         ("Add SSH Machine…", AddMachine),
         ("Stop All Background Terminals", StopBackground),
+        ("Restart Core (update it; its terminals end)", RestartCore),
         ("Next Space", GotoSpace(TabTarget::Offset(1))),
         ("Previous Space", GotoSpace(TabTarget::Offset(-1))),
         ("Move Space Up", MoveSpace(-1)),

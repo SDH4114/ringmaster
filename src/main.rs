@@ -81,6 +81,8 @@ const MULTI_CLICK: Duration = Duration::from_millis(400);
 enum UserEvent {
     /// The Dock icon was clicked.
     Reopen,
+    /// Stop these core terminals (the user agreed).
+    StopTerminals(Vec<String>),
     PtyOutput(PaneId, Vec<u8>),
     PtyExited(PaneId),
     /// A core terminal changed size (in order with its output).
@@ -950,6 +952,8 @@ struct App {
     machine_next: Option<String>,
     /// Commands to type into new panes once their shell is ready.
     pending_type: HashMap<PaneId, (String, Instant)>,
+    /// Restart Core is waiting for the old core to go.
+    restart_after_core: bool,
     /// Agent commands the user's shell has (None until checked).
     agents_found: Arc<std::sync::Mutex<Option<Vec<String>>>>,
     /// The next pane is local whatever space is current (a new space or
@@ -1052,6 +1056,7 @@ impl App {
             attach_next: None,
             machine_next: None,
             pending_type: HashMap::new(),
+            restart_after_core: false,
             agents_found: Arc::new(std::sync::Mutex::new(None)),
             local_next: false,
             adopt_next: None,
@@ -4014,6 +4019,109 @@ impl App {
         self.pending_type.values().map(|(_, t)| *t).min()
     }
 
+    /// A core left running by an older Silk with no terminals in it is
+    /// stopped before anything attaches, so the next use starts the
+    /// current version. (Only an already running core: none is started.)
+    fn update_idle_core(&mut self) {
+        let Some(stream) = daemon::connect_existing() else {
+            return;
+        };
+        let Ok(client) = daemon::Client::open(stream, |_| {}) else {
+            return;
+        };
+        let old = client
+            .call(daemon::proto::Op::Hello)
+            .ok()
+            .and_then(|v| v["version"].as_str().map(String::from))
+            .is_some_and(|v| v != env!("CARGO_PKG_VERSION"));
+        let empty = client
+            .call(daemon::proto::Op::Ls { all: true })
+            .ok()
+            .and_then(|v| v.as_array().map(|a| a.is_empty()))
+            .unwrap_or(false);
+        if old && empty {
+            let _ = client.call(daemon::proto::Op::Stop);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while daemon::connect_existing().is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// After launch: says when the core is an older version (Restart Core
+    /// updates it), and offers to stop shells left by earlier windows.
+    fn check_core_after_launch(&mut self) {
+        let Some(client) = self.core.clone() else {
+            return;
+        };
+        if let Ok(v) = client.call(daemon::proto::Op::Hello)
+            && let Some(version) = v["version"].as_str()
+            && version != env!("CARGO_PKG_VERSION")
+        {
+            self.push_toast(
+                format!("Silk core {version} is still running"),
+                format!(
+                    "This is Silk {}. Restart Core (palette) updates it; its terminals end.",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                "blocked",
+                None,
+            );
+        }
+        self.refresh_core_infos();
+        let ours: Vec<String> = self
+            .wins
+            .values()
+            .flat_map(|w| w.panes.values())
+            .filter_map(|p| p.pty.core_id().map(String::from))
+            .collect();
+        let ours: Vec<&str> = ours.iter().map(String::as_str).collect();
+        let left: Vec<(String, String)> = daemon::orphans(&self.core_infos, &ours)
+            .into_iter()
+            .map(|i| {
+                (
+                    i.id.clone(),
+                    sidebar::short_place(i.where_.as_deref().unwrap_or(&i.cwd)),
+                )
+            })
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        if no_activate() {
+            // A sheet would bring Silk to the front.
+            self.push_toast(
+                format!("{} shell(s) left from an earlier window", left.len()),
+                "They are in BACKGROUND; stop them there.".into(),
+                "blocked",
+                None,
+            );
+            return;
+        }
+        let Some(w) = win_ref!(self) else { return };
+        let ids: Vec<String> = left.iter().map(|(id, _)| id.clone()).collect();
+        let what: Vec<String> = left
+            .iter()
+            .map(|(id, place)| format!("{id} ({place})"))
+            .collect();
+        let proxy = self.proxy.clone();
+        macos::confirm_sheet(
+            &w.window,
+            &format!(
+                "{} shell(s) from an earlier Silk window are still running",
+                ids.len()
+            ),
+            &format!(
+                "{}. Nothing runs in them. Stop them, or keep them in BACKGROUND.",
+                what.join(", ")
+            ),
+            "Stop",
+            move || {
+                let _ = proxy.send_event(UserEvent::StopTerminals(ids.clone()));
+            },
+        );
+    }
+
     /// Opens presets with `open_on_launch` that aren't open yet (a
     /// restored session may have them). A fresh start's default tab goes
     /// when a preset took its place; a restored one keeps its current tab.
@@ -4409,6 +4517,7 @@ impl App {
                 | Action::StopBackground
                 | Action::StartAgent(_)
                 | Action::OpenSpace(_)
+                | Action::RestartCore
                 | Action::Plugin(_) => {}
                 Action::CloseWindow | Action::CloseTab(_) | Action::CloseSurface => {
                     // The red button on an empty window: hide it; the Dock
@@ -4489,6 +4598,35 @@ impl App {
                 return true;
             }
             Action::OpenSpace(name) => return self.open_preset(event_loop, name),
+            Action::RestartCore => {
+                if !self.confirmed {
+                    let n = self.core_infos.len();
+                    let Some(w) = win_ref!(self) else {
+                        return false;
+                    };
+                    let (wid, proxy) = (w.window.id(), self.proxy.clone());
+                    macos::confirm_sheet(
+                        &w.window,
+                        "Restart the Silk core?",
+                        &format!(
+                            "Its {n} terminal(s) end, programs in them too. A new terminal opens with the current version."
+                        ),
+                        "Restart",
+                        move || {
+                            let _ =
+                                proxy.send_event(UserEvent::ConfirmClose(wid, Action::RestartCore));
+                        },
+                    );
+                    return true;
+                }
+                let Some(client) = self.core.clone() else {
+                    // No core yet: the next terminal starts the current one.
+                    return false;
+                };
+                self.restart_after_core = true;
+                let _ = client.call(daemon::proto::Op::Stop);
+                return true;
+            }
             Action::StartAgent(cmd) => {
                 let cwd = if win_ref!(self).is_some_and(|w| !w.empty) {
                     self.inherited_cwd(self.user.config.tab_inherit_cwd)
@@ -5139,6 +5277,7 @@ impl App {
             | Action::StopBackground
             | Action::StartAgent(_)
             | Action::OpenSpace(_)
+            | Action::RestartCore
             | Action::OpenWorktree
             | Action::DeleteWorktree
             | Action::CloseSpace
@@ -6718,6 +6857,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = p.send_event(UserEvent::Reopen);
             }
         });
+        self.update_idle_core();
         let restored = session::enabled(&self.user.config.window_save_state)
             .then(session::take)
             .flatten()
@@ -6735,6 +6875,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.register_globals();
                 self.start_status_command();
                 self.open_launch_presets(event_loop, restored);
+                self.check_core_after_launch();
             }
             Err(e) => {
                 eprintln!("silk: {e}");
@@ -6748,6 +6889,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PtyOutput(id, bytes) => self.on_pty_output(id, &bytes),
             UserEvent::PtyExited(id) => self.close_pane(event_loop, id, false),
             UserEvent::Reopen => self.on_reopen(event_loop),
+            UserEvent::StopTerminals(ids) => self.stop_terminals(&ids),
             UserEvent::Menu(id) => {
                 // Menu commands go to the window the user was typing in.
                 self.active = self.key_win.or(self.active);
@@ -6811,7 +6953,15 @@ impl ApplicationHandler<UserEvent> for App {
                 for id in dead {
                     self.close_pane(event_loop, id, false);
                 }
-                if !self.wins.is_empty() {
+                if std::mem::take(&mut self.restart_after_core) {
+                    // Restart Core: wait for the old one to go, then a new
+                    // terminal starts the current version.
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while daemon::connect_existing().is_some() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    self.perform(event_loop, &Action::NewTab);
+                } else if !self.wins.is_empty() {
                     self.error_toast(
                         "Lost the Silk core",
                         "Its terminals ended; new ones start a new core.",
