@@ -55,6 +55,10 @@ struct Terminal {
     watchers: Vec<(u64, String, String)>,
     /// Bumped on every status change or exit (for waits).
     generation: u64,
+    /// When it last printed something.
+    last_output: Option<Instant>,
+    /// Whether a template's first message got through.
+    first_message: Option<Value>,
 }
 
 impl Terminal {
@@ -103,6 +107,7 @@ impl Terminal {
             created: self.created,
             window: self.window,
             viewers: self.viewers.len(),
+            first_message: self.first_message.clone(),
         }
     }
 }
@@ -304,7 +309,27 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
         })),
         Op::Run(run) => {
             drop(core);
-            return Reply::Now(spawn(shared, run).map(|info| json!(info)));
+            let info = match spawn(shared, run.clone()) {
+                Ok(info) => info,
+                Err(e) => return Reply::Now(Err(e)),
+            };
+            if run.task.is_none() {
+                return Reply::Now(Ok(json!(info)));
+            }
+            // An agent with a first message: answer once it's delivered.
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let id = info.id.trim_start_matches('t').parse().unwrap_or(0);
+                let first = deliver_first(&shared, id, &run);
+                let mut core = shared.lock();
+                let mut info = info;
+                if let Some(t) = core.terms.get_mut(&id) {
+                    t.first_message = Some(first.clone());
+                    info = t.info();
+                }
+                core.send_to(conn, json!({"id": req_id, "ok": info}).to_string());
+            });
+            return Reply::Later;
         }
         Op::Ls { all } => Ok(json!(
             core.terms
@@ -518,24 +543,76 @@ fn send(
         Some(s) => format!("<silk from=\"{s}\">{text}</silk>"),
         None => text.to_string(),
     };
+    let submit: &[u8] = if no_enter { b"" } else { b"\r" };
+    type_text(t, &body, submit.to_vec(), 60);
+    Ok(json!(true))
+}
+
+/// Pastes `text` (bracketed if the program asked for it), then after
+/// `gap_ms` (so full-screen apps see the paste end) the `submit` keys.
+fn type_text(t: &mut Terminal, text: &str, submit: Vec<u8>, gap_ms: u64) {
     let mut bytes = Vec::new();
     if t.term.bracketed_paste {
         bytes.extend_from_slice(b"\x1b[200~");
-        bytes.extend_from_slice(body.as_bytes());
+        bytes.extend_from_slice(text.as_bytes());
         bytes.extend_from_slice(b"\x1b[201~");
     } else {
-        bytes.extend_from_slice(body.as_bytes());
+        bytes.extend_from_slice(text.as_bytes());
     }
     t.pty.write(&bytes);
-    if !no_enter {
-        // A pause so full-screen apps see the paste end before Enter.
+    if !submit.is_empty() {
         let mut writer = t.pty.writer();
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
-            let _ = writer.write_all(b"\r");
+            thread::sleep(Duration::from_millis(gap_ms));
+            let _ = writer.write_all(&submit);
         });
     }
-    Ok(json!(true))
+}
+
+/// Waits until a new agent is ready (its first status report, or output
+/// that went quiet), then sends its first message. Returns what happened.
+fn deliver_first(shared: &Shared, id: u32, run: &Run) -> Value {
+    let task = run.task.clone().unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let quiet_for = Duration::from_millis(1500);
+    let mut core = shared.lock();
+    loop {
+        let Some(t) = core.terms.get_mut(&id) else {
+            return json!({"sent": false, "reason": "removed"});
+        };
+        if !t.live() {
+            return json!({"sent": false, "reason": "exited"});
+        }
+        let ready = if run.ready_quiet {
+            t.last_output.is_some_and(|at| at.elapsed() >= quiet_for)
+        } else {
+            t.status.is_some()
+        };
+        if ready {
+            let submit: Vec<u8> = if run.submit.is_empty() {
+                b"\r".to_vec()
+            } else {
+                run.submit.iter().flat_map(|k| key_bytes(k)).collect()
+            };
+            type_text(t, &task, submit, run.paste_gap_ms.unwrap_or(120));
+            return json!({"sent": true});
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let why = if run.ready_quiet {
+                "it kept printing"
+            } else {
+                "no status report (a trust dialog may be waiting: read its screen)"
+            };
+            return json!({"sent": false, "reason": format!("not ready after 60 s: {why}")});
+        }
+        let step = (deadline - now).min(Duration::from_millis(250));
+        core = shared
+            .changed
+            .wait_timeout(core, step)
+            .map(|(g, _)| g)
+            .unwrap_or_else(|e| e.into_inner().0);
+    }
 }
 
 /// `enter`, `tab`, `esc`, arrows, `ctrl-x`, or literal text.
@@ -710,6 +787,8 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         rows,
         watchers: Vec::new(),
         generation: 0,
+        last_output: None,
+        first_message: None,
     };
     let info = terminal.info();
     let wait_exit = terminal.pty.waiter();
@@ -789,12 +868,14 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
         return;
     };
     t.parser.advance(&mut t.term, bytes);
+    t.last_output = Some(Instant::now());
     let responses = std::mem::take(&mut t.term.responses);
     if !responses.is_empty() {
         t.pty.write(&responses);
     }
     let mut events = Vec::new();
     let mut changed = false;
+    let was = t.status.as_ref().map(|s| s.state.clone());
     for request in std::mem::take(&mut t.term.requests) {
         match request {
             Request::ColorQuery(n) => {
@@ -857,6 +938,33 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
     }
     for ev in events {
         core.event(id, ev);
+    }
+    // A child that got stuck can't report itself: tell its agent parent.
+    if let Some(t) = core.terms.get(&id)
+        && let Some(s) = &t.status
+        && matches!(s.state.as_str(), "blocked" | "error")
+        && was.as_deref() != Some(s.state.as_str())
+        && let Some(parent) = t.parent
+        && core
+            .terms
+            .get(&parent)
+            .is_some_and(|p| p.live() && p.status.is_some())
+    {
+        let what = match (s.state.as_str(), s.msg.is_empty()) {
+            ("blocked", true) => "is blocked waiting for a person (read its screen)".to_string(),
+            ("blocked", false) => format!("is blocked: {}", s.msg),
+            (_, true) => "reported an error".to_string(),
+            (_, false) => format!("reported an error: {}", s.msg),
+        };
+        let from = t.tid();
+        let _ = send(
+            &mut core,
+            &format!("t{parent}"),
+            &what,
+            false,
+            true,
+            Some(&from),
+        );
     }
     drop(core);
     if changed {

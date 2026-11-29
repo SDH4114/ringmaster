@@ -167,6 +167,18 @@ pub struct Run {
     /// Started for a window (not by the CLI/an agent).
     #[serde(default)]
     pub window: bool,
+    /// First message for an agent (a template's instructions + task),
+    /// sent once it's ready.
+    #[serde(default)]
+    pub task: Option<String>,
+    /// Ready = output went quiet (default: its first status report).
+    #[serde(default)]
+    pub ready_quiet: bool,
+    /// Keys that submit a message (default Enter).
+    #[serde(default)]
+    pub submit: Vec<String>,
+    #[serde(default)]
+    pub paste_gap_ms: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -211,6 +223,9 @@ pub struct Info {
     /// Windows currently showing it.
     #[serde(default)]
     pub viewers: usize,
+    /// `{sent, reason}` for a template launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_message: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

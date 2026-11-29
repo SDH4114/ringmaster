@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod proto;
 pub mod server;
+pub mod templates;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};

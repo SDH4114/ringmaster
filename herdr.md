@@ -25,7 +25,11 @@ code (all three are Apache-2.0).
    status across all windows, click to focus, peek over the current tab.
 5. Agents run agents: templates (`~/.config/silk/templates/<name>.md`),
    `send` with `<silk from=...>` tags, `wait --children`, parent/child
-   lifetime.
+   lifetime. Done: `silk run --bg reviewer "task"` waits for the agent's
+   first status report (or quiet output with `ready: quiet`) and sends
+   role + task; `silk templates` lists them; a child's parent is the
+   caller's `SILK_TERMINAL_ID`; an agent parent hears when a child exits,
+   gets blocked or reports an error.
 6. Customization: settings for line height, cell width, scroll speed;
    layouts; mods (Lua).
 7. Machines over SSH (`--on box`), `exec`, remote files.

@@ -17,6 +17,10 @@ pub const HELP: &str = "Terminals that keep running (the Silk core):
            [--outlive-parent] [--timeout S] [--] [command...]
                          start a terminal (no command = your shell); without
                          --bg, stream its output and exit with its code
+  silk run --bg --name review reviewer \"task\"
+                         start an agent from a template (~/.config/silk/
+                         templates/reviewer.md) and send it role + task
+  silk templates         list templates
   silk ls [--all]        live terminals (--all: finished ones too)
   silk get <t>           one terminal's state and status
   silk read <t> [--lines N]
@@ -42,6 +46,7 @@ $SILK_TERMINAL_ID is your own id: terminals you start are your children.";
 pub fn run(args: &[String]) -> Option<i32> {
     let (cmd, rest) = args.split_first()?;
     let known = [
+        "templates",
         "run",
         "ls",
         "get",
@@ -222,6 +227,19 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             Ok(0)
         }
         "wait" => wait_cmd(rest),
+        "templates" => {
+            let list = super::templates::list();
+            if list.is_empty() {
+                println!("no templates in {}", super::templates::dir().display());
+            }
+            for (name, t) in list {
+                match t {
+                    Ok(t) => println!("{name:<14} {}  ({})", t.description, t.command),
+                    Err(e) => println!("{name:<14} broken: {e}"),
+                }
+            }
+            Ok(0)
+        }
         "attach" => {
             let a = Args::parse(rest, &[]);
             attach(&a.target()?)
@@ -334,8 +352,28 @@ fn run_cmd(rest: &[String]) -> Res {
             .map(|d| d.to_string_lossy().into_owned())
     });
     let size = tty_size().filter(|_| !a.has("bg"));
+    // `silk run reviewer "task"`: a template's command, role and task.
+    let template = match a.pos.first().map(|n| super::templates::load(n)) {
+        Some(Some(Ok(t))) => Some(t),
+        Some(Some(Err(e))) => return Err(bad(format!("template {}: {e}", a.pos[0]))),
+        _ => None,
+    };
+    let (argv, task) = match &template {
+        Some(t) => (
+            vec![t.command.clone()],
+            Some(super::templates::first_message(t, &a.pos[1..].join(" "))),
+        ),
+        None => (a.pos.clone(), None),
+    };
     let run = Run {
-        argv: a.pos.clone(),
+        argv,
+        task: task.filter(|t| !t.is_empty()),
+        ready_quiet: template.as_ref().is_some_and(|t| t.ready_quiet),
+        submit: template
+            .as_ref()
+            .map(|t| t.submit.clone())
+            .unwrap_or_default(),
+        paste_gap_ms: template.as_ref().and_then(|t| t.paste_gap_ms),
         cwd,
         name: a.get("name").map(String::from),
         cols: size.map(|s| s.0),
@@ -353,6 +391,14 @@ fn run_cmd(rest: &[String]) -> Res {
         } else {
             let info: Info = serde_json::from_value(v).map_err(|e| bad(e.to_string()))?;
             println!("{}", label(&info));
+            if let Some(first) = &info.first_message
+                && first["sent"] == false
+            {
+                eprintln!(
+                    "[silk] first message NOT sent: {}",
+                    first["reason"].as_str().unwrap_or("?")
+                );
+            }
         }
         return Ok(0);
     }
