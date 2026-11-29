@@ -28,7 +28,10 @@ adjust_cell_width = ""
 adjust_cell_height = ""
 
 # --- Look --------------------------------------------------------------
-# Built in: "silk", "silk-light", "ember", "graphite".
+# Built in: "silk", "silk-light", "ember", "graphite", "gruvbox-dark",
+# "gruvbox-light", "catppuccin-mocha", "catppuccin-latte", "tokyonight",
+# "dracula", "nord", "rose-pine", "kanagawa", "everforest", "one-dark",
+# "solarized-dark", "solarized-light".
 # Your own: ~/.config/silk/themes/<name>.toml. List: silk +list-themes
 theme = "silk"
 # Space around the text in each pane, in points.
@@ -41,9 +44,9 @@ cursor_blink = true
 bold_is_bright = false
 # Window background transparency (1.0 = opaque). Only the default
 # background is see-through; colored cells and text stay solid.
-background_opacity = 1.0
+background_opacity = 0.9
 # Blur behind a transparent background, in points (0 = none).
-background_blur = 0
+background_blur = 20
 # Panes without focus fade toward the background (1.0 = no fading).
 unfocused_split_opacity = 0.85
 # Divider between panes. Empty = from the theme.
@@ -272,8 +275,8 @@ impl Default for Config {
             cursor_blink: true,
             bold_is_bright: false,
             unfocused_split_opacity: 0.85,
-            background_opacity: 1.0,
-            background_blur: 0,
+            background_opacity: 0.9,
+            background_blur: 20,
             split_divider_color: String::new(),
             shell: String::new(),
             shell_login: true,
@@ -371,7 +374,25 @@ pub struct ThemeFile {
     palette: Option<Vec<String>>,
 }
 
-pub const BUILTIN_THEMES: &[&str] = &["silk", "silk-light", "ember", "graphite"];
+pub const BUILTIN_THEMES: &[&str] = &[
+    "silk",
+    "silk-light",
+    "ember",
+    "graphite",
+    "gruvbox-dark",
+    "gruvbox-light",
+    "catppuccin-mocha",
+    "catppuccin-latte",
+    "tokyonight",
+    "dracula",
+    "nord",
+    "rose-pine",
+    "kanagawa",
+    "everforest",
+    "one-dark",
+    "solarized-dark",
+    "solarized-light",
+];
 
 impl Theme {
     /// Silk: red on near-black.
@@ -431,6 +452,188 @@ impl Theme {
                 palette: [
                     0x23252a, 0xe5383b, 0x8fbf7f, 0xe2c08d, 0x86a6d1, 0xc49fd1, 0x7fc1c1, 0xc8cbd2,
                     0x545862, 0xff5c5f, 0xa8d898, 0xf0d4a8, 0xa5c2e8, 0xdab9e6, 0xa0dcdc, 0xffffff,
+                ],
+            },
+            // Gruvbox Dark (iTerm2-Color-Schemes, as Ghostty ships it)
+            "gruvbox-dark" => Theme {
+                background: 0x282828,
+                foreground: 0xebdbb2,
+                cursor: 0xebdbb2,
+                cursor_text: 0x282828,
+                selection_background: 0x665c54,
+                selection_foreground: 0xebdbb2,
+                split_divider: 0x4b4841,
+                palette: [
+                    0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
+                    0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
+                ],
+            },
+            // Gruvbox Light (iTerm2-Color-Schemes, as Ghostty ships it)
+            "gruvbox-light" => Theme {
+                background: 0xfbf1c7,
+                foreground: 0x3c3836,
+                cursor: 0x3c3836,
+                cursor_text: 0xfbf1c7,
+                selection_background: 0x3c3836,
+                selection_foreground: 0xfbf1c7,
+                split_divider: 0xd9d0ad,
+                palette: [
+                    0xfbf1c7, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0x7c6f64,
+                    0x928374, 0x9d0006, 0x79740e, 0xb57614, 0x076678, 0x8f3f71, 0x427b58, 0x3c3836,
+                ],
+            },
+            // Catppuccin Mocha (iTerm2-Color-Schemes, as Ghostty ships it)
+            "catppuccin-mocha" => Theme {
+                background: 0x1e1e2e,
+                foreground: 0xcdd6f4,
+                cursor: 0xf5e0dc,
+                cursor_text: 0x1e1e2e,
+                selection_background: 0xf5e0dc,
+                selection_foreground: 0x1e1e2e,
+                split_divider: 0x3e3f52,
+                palette: [
+                    0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
+                    0x585b70, 0xf7aec2, 0xc2ecbf, 0xfcd682, 0xaeccfc, 0xf398da, 0xb1eae1, 0xa6adc8,
+                ],
+            },
+            // Catppuccin Latte (iTerm2-Color-Schemes, as Ghostty ships it)
+            "catppuccin-latte" => Theme {
+                background: 0xeff1f5,
+                foreground: 0x4c4f69,
+                cursor: 0xdc8a78,
+                cursor_text: 0xeff1f5,
+                selection_background: 0xdc8a78,
+                selection_foreground: 0xeff1f5,
+                split_divider: 0xd2d4dc,
+                palette: [
+                    0xbcc0cc, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0x5c5f77,
+                    0xacb0be, 0xe7103f, 0x46b02f, 0xe49931, 0x3878f6, 0xef95d7, 0x19a1a8, 0x6c6f85,
+                ],
+            },
+            // TokyoNight (iTerm2-Color-Schemes, as Ghostty ships it)
+            "tokyonight" => Theme {
+                background: 0x1a1b26,
+                foreground: 0xc0caf5,
+                cursor: 0xc0caf5,
+                cursor_text: 0x15161e,
+                selection_background: 0x33467c,
+                selection_foreground: 0xc0caf5,
+                split_divider: 0x383a4b,
+                palette: [
+                    0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
+                    0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
+                ],
+            },
+            // Dracula (iTerm2-Color-Schemes, as Ghostty ships it)
+            "dracula" => Theme {
+                background: 0x282a36,
+                foreground: 0xf8f8f2,
+                cursor: 0xf8f8f2,
+                cursor_text: 0x282a36,
+                selection_background: 0x44475a,
+                selection_foreground: 0xffffff,
+                split_divider: 0x4d4f58,
+                palette: [
+                    0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2,
+                    0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff,
+                ],
+            },
+            // Nord (iTerm2-Color-Schemes, as Ghostty ships it)
+            "nord" => Theme {
+                background: 0x2e3440,
+                foreground: 0xd8dee9,
+                cursor: 0xeceff4,
+                cursor_text: 0x282828,
+                selection_background: 0xeceff4,
+                selection_foreground: 0x4c566a,
+                split_divider: 0x4d535e,
+                palette: [
+                    0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
+                    0x596377, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
+                ],
+            },
+            // Rose Pine (iTerm2-Color-Schemes, as Ghostty ships it)
+            "rose-pine" => Theme {
+                background: 0x191724,
+                foreground: 0xe0def4,
+                cursor: 0xe0def4,
+                cursor_text: 0x191724,
+                selection_background: 0x403d52,
+                selection_foreground: 0xe0def4,
+                split_divider: 0x3d3b49,
+                palette: [
+                    0x26233a, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4,
+                    0x6e6a86, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4,
+                ],
+            },
+            // Kanagawa Wave (iTerm2-Color-Schemes, as Ghostty ships it)
+            "kanagawa" => Theme {
+                background: 0x1f1f28,
+                foreground: 0xdcd7ba,
+                cursor: 0xdcd7ba,
+                cursor_text: 0x1f1f28,
+                selection_background: 0xdcd7ba,
+                selection_foreground: 0x1f1f28,
+                split_divider: 0x414042,
+                palette: [
+                    0x090618, 0xc34043, 0x76946a, 0xc0a36e, 0x7e9cd8, 0x957fb8, 0x6a9589, 0xc8c093,
+                    0x727169, 0xe82424, 0x98bb6c, 0xe6c384, 0x7fb4ca, 0x938aa9, 0x7aa89f, 0xdcd7ba,
+                ],
+            },
+            // Everforest Dark Hard (iTerm2-Color-Schemes, as Ghostty ships it)
+            "everforest" => Theme {
+                background: 0x1e2326,
+                foreground: 0xd3c6aa,
+                cursor: 0xe69875,
+                cursor_text: 0x4c3743,
+                selection_background: 0x4c3743,
+                selection_foreground: 0xd3c6aa,
+                split_divider: 0x3f403e,
+                palette: [
+                    0x7a8478, 0xe67e80, 0xa7c080, 0xdbbc7f, 0x7fbbb3, 0xd699b6, 0x83c092, 0xf2efdf,
+                    0xa6b0a0, 0xf85552, 0x8da101, 0xdfa000, 0x3a94c5, 0xdf69ba, 0x35a77c, 0xfffbef,
+                ],
+            },
+            // Atom One Dark (iTerm2-Color-Schemes, as Ghostty ships it)
+            "one-dark" => Theme {
+                background: 0x21252b,
+                foreground: 0xabb2bf,
+                cursor: 0xabb2bf,
+                cursor_text: 0x21252b,
+                selection_background: 0x323844,
+                selection_foreground: 0xabb2bf,
+                split_divider: 0x3a3e46,
+                palette: [
+                    0x21252b, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
+                    0x767676, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
+                ],
+            },
+            // iTerm2 Solarized Dark (iTerm2-Color-Schemes, as Ghostty ships it)
+            "solarized-dark" => Theme {
+                background: 0x002b36,
+                foreground: 0x839496,
+                cursor: 0x839496,
+                cursor_text: 0x073642,
+                selection_background: 0x073642,
+                selection_foreground: 0x93a1a1,
+                split_divider: 0x183e47,
+                palette: [
+                    0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5,
+                    0x335e69, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
+                ],
+            },
+            // iTerm2 Solarized Light (iTerm2-Color-Schemes, as Ghostty ships it)
+            "solarized-light" => Theme {
+                background: 0xfdf6e3,
+                foreground: 0x657b83,
+                cursor: 0x657b83,
+                cursor_text: 0xeee8d5,
+                selection_background: 0xeee8d5,
+                selection_foreground: 0x586e75,
+                split_divider: 0xe2e0d2,
+                palette: [
+                    0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xbbb5a2,
+                    0x002b36, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
                 ],
             },
             _ => return None,

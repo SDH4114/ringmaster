@@ -371,6 +371,8 @@ enum Ui {
     Toast(u64, bool),
     /// Peek: keep it as a tab / stop looking at it.
     PeekKeep,
+    /// Stop the peeked terminal's program.
+    PeekStop,
     PeekClose,
     /// A row of the palette (runs it) / beside the palette (closes it).
     PaletteRow(usize),
@@ -1384,10 +1386,7 @@ impl App {
             ));
         }
         let presenter = present::Presenter::new(&window)?;
-        if cfg.background_opacity < 1.0 {
-            window.set_transparent(true);
-        }
-        macos::set_blur(&window, cfg.background_blur);
+        set_window_look(&window, &cfg, &self.user.theme, self.opaque_override);
 
         let size = window.inner_size();
         let (cols, rows) = renderer.grid_size(size.width as usize, size.height as usize);
@@ -1505,6 +1504,13 @@ impl App {
         self.wins.iter().filter(|(_, w)| w.closed_until.is_none())
     }
 
+    /// Open windows that keep Silk running: the quick terminal doesn't
+    /// (it hides itself, so Silk would live on with nothing to show).
+    fn regular_windows(&self) -> impl Iterator<Item = (&WindowId, &Win)> {
+        self.open_windows()
+            .filter(|(id, _)| Some(**id) != self.quick)
+    }
+
     /// How long closed things stay restorable; None = undo is off.
     fn undo_deadline(&self) -> Option<Instant> {
         let secs = self.user.config.undo_timeout;
@@ -1515,7 +1521,7 @@ impl App {
     /// `undo_timeout` (its shells keep running), then dropped. The last
     /// open window really closes (and Silk quits).
     fn close_window_undoable(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
-        let others = self.open_windows().filter(|(w, _)| **w != id).count();
+        let others = self.regular_windows().filter(|(w, _)| **w != id).count();
         let Some(until) = self.undo_deadline().filter(|_| others > 0) else {
             self.close_window(event_loop, id);
             return;
@@ -1613,15 +1619,22 @@ impl App {
         names.dedup();
         let what = names.join(", ");
         let proxy = self.proxy.clone();
-        macos::confirm_sheet(
-            &w.window,
-            &format!("{what} is still running."),
-            "Closing will end it.",
-            "Close",
-            move || {
-                let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
-            },
-        );
+        let (title, info, button) = if matches!(action, Action::StopBackground) {
+            (
+                format!("Stop {} background terminal(s)?", names.len()),
+                format!("{what}: their programs will end."),
+                "Stop All",
+            )
+        } else {
+            (
+                format!("{what} is still running."),
+                "Closing will end it.".to_string(),
+                "Close",
+            )
+        };
+        macos::confirm_sheet(&w.window, &title, &info, button, move || {
+            let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
+        });
     }
 
     /// Shows, focuses or hides the dropdown quick terminal.
@@ -1877,6 +1890,8 @@ impl App {
                 sidebar::Click::Folder(f) => sidebar::Click::Folder(f),
                 sidebar::Click::Machine(m) => sidebar::Click::Machine(m),
                 sidebar::Click::AddMachine => sidebar::Click::AddMachine,
+                sidebar::Click::StopTerminal(t) => sidebar::Click::StopTerminal(t),
+                sidebar::Click::StopBackground => sidebar::Click::StopBackground,
             };
             self.sidebar_click(event_loop, to);
         }
@@ -2172,7 +2187,9 @@ impl App {
         if self.key_win == Some(id) {
             self.key_win = None;
         }
-        if self.open_windows().next().is_none() {
+        // The last window closed: Silk quits (the quick terminal goes too).
+        if self.regular_windows().next().is_none() {
+            self.wins.clear();
             event_loop.exit();
         }
     }
@@ -2799,7 +2816,11 @@ impl App {
             }
             for (id, r, title, folder, agent) in &heads {
                 if peek == Some(*id) {
-                    let buttons = [("Keep as tab", Ui::PeekKeep), ("Close", Ui::PeekClose)];
+                    let buttons = [
+                        ("Keep as tab", Ui::PeekKeep),
+                        ("Stop", Ui::PeekStop),
+                        ("Close", Ui::PeekClose),
+                    ];
                     let agent = agent.as_ref().map(|(m, t, words)| (*m, *t, words.as_str()));
                     chrome::pane_header(
                         &mut p,
@@ -3062,8 +3083,15 @@ impl App {
         } else {
             cfg.background_opacity
         };
-        w.presenter
-            .present(&w.pixels, width, height, theme.background, opacity);
+        // The sidebar and tab row are see-through like the terminal.
+        let chrome_bg = chrome::Colors::of(theme).chrome;
+        w.presenter.present(
+            &w.pixels,
+            width,
+            height,
+            &[theme.background, chrome_bg],
+            opacity,
+        );
     }
 
     /// The focused window, if its focused pane has a blinking cursor.
@@ -3653,6 +3681,12 @@ impl App {
             }
             Click::Folder(path) => self.show_folder_space(PathBuf::from(path)),
             Click::Machine(target) => self.show_machine_space(&target),
+            Click::StopTerminal(t) => {
+                self.perform(event_loop, &Action::StopTerminal(t));
+            }
+            Click::StopBackground => {
+                self.perform(event_loop, &Action::StopBackground);
+            }
             Click::AddMachine => {
                 self.perform(event_loop, &Action::AddMachine);
             }
@@ -4133,6 +4167,28 @@ impl App {
                 return true;
             }
             Action::OpenWorktree => return self.pick_worktree(),
+            Action::StopTerminal(t) => {
+                self.stop_terminals(std::slice::from_ref(t));
+                return true;
+            }
+            Action::StopBackground => {
+                let all: Vec<String> = self.background_ids();
+                if all.is_empty() {
+                    return false;
+                }
+                if !self.confirmed {
+                    let names: Vec<String> = self
+                        .core_infos
+                        .iter()
+                        .filter(|i| all.contains(&i.id))
+                        .map(|i| format!("{} {}", i.id, i.command))
+                        .collect();
+                    self.ask_confirm_close(Action::StopBackground, &names);
+                    return true;
+                }
+                self.stop_terminals(&all);
+                return true;
+            }
             Action::AddMachine => {
                 let places = machines::read_hosts()
                     .into_iter()
@@ -4199,9 +4255,12 @@ impl App {
                 return true;
             }
             Action::CloseAllWindows | Action::Quit => {
-                if matches!(action, Action::Quit) {
+                let saving = matches!(action, Action::Quit)
+                    && session::enabled(&self.user.config.window_save_state);
+                if saving {
                     // Quitting leaves core terminals running; relaunching
-                    // reattaches them.
+                    // reattaches them. Without a saved session nothing
+                    // would, so they end with the window like local shells.
                     for w in self.wins.values() {
                         w.panes.values().for_each(|p| p.pty.keep());
                     }
@@ -4209,9 +4268,7 @@ impl App {
                         st.pane.pty.keep();
                     }
                 }
-                if matches!(action, Action::Quit)
-                    && session::enabled(&self.user.config.window_save_state)
-                {
+                if saving {
                     if let Err(e) = session::save(&self.session()) {
                         eprintln!("silk: saving windows: {e}");
                     }
@@ -4332,6 +4389,12 @@ impl App {
                 }
                 self.opaque_override = !self.opaque_override;
                 for w in self.wins.values() {
+                    set_window_look(
+                        &w.window,
+                        &self.user.config,
+                        &self.user.theme,
+                        self.opaque_override,
+                    );
                     w.window.request_redraw();
                 }
                 return true;
@@ -4738,6 +4801,8 @@ impl App {
             | Action::NewWorktree
             | Action::AddMachine
             | Action::RemoveMachine(_)
+            | Action::StopTerminal(_)
+            | Action::StopBackground
             | Action::OpenWorktree
             | Action::DeleteWorktree
             | Action::CloseSpace
@@ -4885,6 +4950,12 @@ impl App {
                     bar.set_theme(&self.theme_name);
                 }
                 for w in self.wins.values() {
+                    set_window_look(
+                        &w.window,
+                        &self.user.config,
+                        &self.user.theme,
+                        self.opaque_override,
+                    );
                     w.window.request_redraw();
                 }
             }
@@ -5026,6 +5097,40 @@ impl App {
             .unwrap_or(parent);
         let name = sidebar::git_branch(&path);
         self.open_space_at(path, name, Some(parent));
+    }
+
+    /// Core terminals in the BACKGROUND list: in no window, not agents.
+    fn background_ids(&self) -> Vec<String> {
+        let shown: std::collections::HashSet<&str> = self
+            .open_windows()
+            .flat_map(|(_, w)| w.panes.values())
+            .filter_map(|p| p.pty.core_id())
+            .collect();
+        self.core_infos
+            .iter()
+            .filter(|i| !shown.contains(i.id.as_str()))
+            .filter(|i| i.status.as_ref().is_none_or(|s| s.state == "idle"))
+            .map(|i| i.id.clone())
+            .collect()
+    }
+
+    /// Ends these core terminals' programs and removes them.
+    fn stop_terminals(&mut self, ids: &[String]) {
+        let client = match self.core_client() {
+            Ok(c) => c,
+            Err(e) => {
+                self.error_toast("Couldn't reach the core", &e);
+                return;
+            }
+        };
+        for t in ids {
+            if let Err(e) = client.call(daemon::proto::Op::Rm { t: t.clone() }) {
+                self.error_toast(&format!("Couldn't stop {t}"), &e.message);
+            }
+        }
+        self.core_infos.retain(|i| !ids.contains(&i.id));
+        self.on_core_event(&serde_json::Value::Null);
+        self.redraw_all();
     }
 
     /// Shows the active window's space on SSH machine `target`, or opens
@@ -5289,6 +5394,7 @@ impl App {
         self.register_globals();
         let cfg = &self.user.config;
         for w in self.wins.values_mut() {
+            set_window_look(&w.window, cfg, &self.user.theme, self.opaque_override);
             match make_renderer(cfg, w.window.scale_factor() as f32) {
                 Ok(r) => w.renderer = r,
                 Err(e) => eprintln!("silk: reload font: {e}"),
@@ -5752,6 +5858,16 @@ impl App {
                     w.close_peek();
                 }
             }
+            Ui::PeekStop => {
+                // Ends the peeked program; its exit closes the peek.
+                let t = win_ref!(self)
+                    .and_then(|w| w.panes.get(&w.peek?))
+                    .and_then(|p| p.pty.core_id())
+                    .map(String::from);
+                if let Some(t) = t {
+                    self.stop_terminals(&[t]);
+                }
+            }
         }
     }
 
@@ -6116,6 +6232,22 @@ fn panels_kind_name(kind: panels::Kind) -> String {
     }
 }
 
+/// The window's transparency, background color and blur from the config
+/// (`opaque`: background_opacity is toggled off for now).
+fn set_window_look(window: &Window, cfg: &config::Config, theme: &config::Theme, opaque: bool) {
+    let opacity = if opaque { 1.0 } else { cfg.background_opacity };
+    window.set_transparent(opacity < 1.0);
+    macos::set_titlebar_background(window, theme.background, opacity);
+    macos::set_blur(
+        window,
+        if opacity < 1.0 {
+            cfg.background_blur
+        } else {
+            0
+        },
+    );
+}
+
 /// SILK_NO_ACTIVATE=1: windows open without taking the focus.
 fn no_activate() -> bool {
     std::env::var_os("SILK_NO_ACTIVATE").is_some()
@@ -6279,6 +6411,27 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::CoreGone => {
                 eprintln!("silk: lost the connection to the core");
                 self.core = None;
+                // Its terminals are gone with it: close their panes like
+                // exited shells instead of leaving frozen screens.
+                let dead: Vec<PaneId> = self
+                    .wins
+                    .values()
+                    .flat_map(|w| w.panes.iter())
+                    .filter(|(_, p)| p.pty.core_id().is_some())
+                    .map(|(id, _)| *id)
+                    .collect();
+                self.stash.retain(|_, st| st.pane.pty.core_id().is_none());
+                self.tab_stash
+                    .retain(|_, st| st.panes.iter().all(|(_, p)| p.pty.core_id().is_none()));
+                for id in dead {
+                    self.close_pane(event_loop, id, false);
+                }
+                if !self.wins.is_empty() {
+                    self.error_toast(
+                        "Lost the Silk core",
+                        "Its terminals ended; new ones start a new core.",
+                    );
+                }
             }
             UserEvent::GlobalKey(i) => {
                 self.active = self.key_win.or(self.active);

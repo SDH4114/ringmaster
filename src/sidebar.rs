@@ -20,6 +20,10 @@ pub enum Click<W, P> {
     Machine(String),
     /// Add an SSH machine.
     AddMachine,
+    /// Stop a background terminal (its program ends, it is removed).
+    StopTerminal(String),
+    /// Stop every background terminal.
+    StopBackground,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,12 +236,15 @@ pub fn build<W: Clone, P: Clone>(
     }
 
     if !background.is_empty() {
-        rows.push(Row::new(Kind::Heading, "BACKGROUND"));
+        let mut head = Row::new(Kind::Heading, "BACKGROUND");
+        head.button = Some(("stop all".into(), Click::StopBackground));
+        rows.push(head);
         for b in background {
             let mut row = Row::new(Kind::Background, format!("{} {}", b.id, b.label));
             row.mark = "▸".to_string();
             row.detail = b.place.clone();
             row.click = Some(Click::Terminal(b.id.clone()));
+            row.button = Some(("×".into(), Click::StopTerminal(b.id.clone())));
             rows.push(row);
         }
     }
@@ -381,6 +388,17 @@ mod tests {
         assert_eq!(rows[m + 1].detail, "me");
         assert_eq!(rows[m + 1].click, Some(Click::Machine("me@vps".into())));
         assert_eq!(rows.last().unwrap().kind, Kind::Background);
+        let last = rows.last().unwrap();
+        let t = match &last.click {
+            Some(Click::Terminal(t)) => t.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(last.button, Some(("×".into(), Click::StopTerminal(t))));
+        let head = rows.iter().find(|r| r.text == "BACKGROUND").unwrap();
+        assert_eq!(
+            head.button,
+            Some(("stop all".into(), Click::StopBackground))
+        );
         assert_eq!(
             rows.last().unwrap().click,
             Some(Click::Terminal("t9".into()))

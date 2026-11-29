@@ -177,6 +177,10 @@ pub enum Action {
     TogglePanel(String),
     /// Pick or type an SSH machine to add (and open a space on it).
     AddMachine,
+    /// End a core terminal's program and remove it: `stop_terminal:t5`.
+    StopTerminal(String),
+    /// Stop every background terminal (asks first).
+    StopBackground,
     /// Forget an SSH machine (`remove_machine:<target>`).
     RemoveMachine(String),
     /// Show another space of this window (`goto_space:3`, next, previous).
@@ -418,6 +422,14 @@ impl Action {
             "delete_worktree" => Action::DeleteWorktree,
             "close_space" => Action::CloseSpace,
             "add_machine" => Action::AddMachine,
+            "stop_background" => Action::StopBackground,
+            "stop_terminal" => Action::StopTerminal(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a terminal id"))?
+                    .to_string(),
+            ),
             "remove_machine" => Action::RemoveMachine(
                 param
                     .map(str::trim)

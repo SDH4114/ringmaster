@@ -355,6 +355,19 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 } else if row.kind == Kind::Tab {
                     x += 2 * cw;
                 }
+                // A row's own button (stop a background terminal) shows
+                // under the mouse, in place of the detail.
+                if let Some((label, click)) = &row.button
+                    && p.hovered(r)
+                {
+                    let bw = (label.chars().count() + 2) * cw;
+                    let bx = (r.x + r.w).saturating_sub(bw);
+                    let room = bx.saturating_sub(x) / cw;
+                    p.text_in(inner, x, ty, &row.text, c.fg, false, room);
+                    p.button(bx, y, h, label, c.dim, to_hit(click));
+                    y += h;
+                    continue;
+                }
                 let left = (r.x + r.w - x) / cw;
                 let detail = row.detail.chars().count();
                 let (name_room, show_detail) = if detail > 0 && left > detail + 4 {

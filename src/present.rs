@@ -56,19 +56,23 @@ impl Presenter {
     }
 
     /// Shows `buf` (0x00RRGGBB, `width`×`height` pixels). Pixels exactly
-    /// equal to `background` get `opacity`; everything else is opaque.
-    pub fn present(&self, buf: &[u32], width: usize, height: usize, background: u32, opacity: f32) {
+    /// equal to one of `backgrounds` (the terminal's and the interface's
+    /// background) get `opacity`; everything else is opaque.
+    pub fn present(
+        &self,
+        buf: &[u32],
+        width: usize,
+        height: usize,
+        backgrounds: &[u32],
+        opacity: f32,
+    ) {
         if width == 0 || height == 0 || buf.len() < width * height {
             return;
         }
         let pixels: Box<[u32]> = if opacity >= 1.0 {
             buf[..width * height].into()
         } else {
-            let bg = premultiply(background, opacity);
-            buf[..width * height]
-                .iter()
-                .map(|&p| if p == background { bg } else { p | 0xff00_0000 })
-                .collect()
+            see_through(&buf[..width * height], backgrounds, opacity)
         };
 
         unsafe extern "C-unwind" fn release(_: *mut c_void, data: NonNull<c_void>, size: usize) {
@@ -118,6 +122,22 @@ impl Presenter {
     }
 }
 
+/// The pixels with `backgrounds` at `opacity`, the rest opaque.
+fn see_through(buf: &[u32], backgrounds: &[u32], opacity: f32) -> Box<[u32]> {
+    let clear: Vec<(u32, u32)> = backgrounds
+        .iter()
+        .map(|&b| (b, premultiply(b, opacity)))
+        .collect();
+    buf.iter()
+        .map(|&p| {
+            clear
+                .iter()
+                .find(|(b, _)| *b == p)
+                .map_or(p | 0xff00_0000, |(_, c)| *c)
+        })
+        .collect()
+}
+
 /// 0x00RRGGBB at `opacity` → premultiplied 0xAARRGGBB.
 fn premultiply(rgb: u32, opacity: f32) -> u32 {
     let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -127,7 +147,15 @@ fn premultiply(rgb: u32, opacity: f32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::premultiply;
+    use super::{premultiply, see_through};
+
+    #[test]
+    fn only_backgrounds_are_see_through() {
+        let px = see_through(&[0x111111, 0x222222, 0xff0000], &[0x111111, 0x222222], 0.5);
+        assert_eq!(px[0] >> 24, 0x80);
+        assert_eq!(px[1] >> 24, 0x80);
+        assert_eq!(px[2], 0xffff0000, "text and colored cells stay solid");
+    }
 
     #[test]
     fn premultiplies() {

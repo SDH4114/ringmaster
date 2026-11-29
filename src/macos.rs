@@ -336,16 +336,45 @@ pub mod hotkeys {
     }
 }
 
+/// In a see-through window (`opacity` < 1) the title bar gets the theme
+/// background at that opacity (like Ghostty) instead of being fully clear.
+/// Only the title bar: a window background color would lie under the
+/// content too and make it nearly opaque (0.9 over 0.9 = 0.99).
+pub fn set_titlebar_background(window: &Window, rgb: u32, opacity: f32) {
+    use objc2_app_kit::NSWindowButton;
+    use objc2_core_graphics::CGColor;
+    use objc2_quartz_core::CALayer;
+    let Some(w) = ns_window(window) else { return };
+    // The close button sits in the title bar view, inside its container.
+    // SAFETY: walking up the view tree of a live window on the main thread.
+    let bar = w
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .and_then(|b| unsafe { b.superview() })
+        .and_then(|v| unsafe { v.superview() });
+    let Some(bar) = bar else {
+        return;
+    };
+    bar.setWantsLayer(true);
+    // SAFETY: -[NSView layer] on a layer-backed view, on the main thread.
+    let layer: Option<objc2::rc::Retained<CALayer>> = unsafe { objc2::msg_send![&*bar, layer] };
+    let Some(layer) = layer else { return };
+    if opacity >= 1.0 {
+        layer.setBackgroundColor(None);
+        return;
+    }
+    let ch = |shift: u32| f64::from((rgb >> shift) & 0xff) / 255.0;
+    let color = CGColor::new_srgb(ch(16), ch(8), ch(0), f64::from(opacity.clamp(0.0, 1.0)));
+    layer.setBackgroundColor(Some(&color));
+}
+
 /// Blurs what's behind a transparent window (`background_blur`), with the
-/// same private CoreGraphics call Ghostty and other terminals use.
+/// same private CoreGraphics call Ghostty and other terminals use; 0 turns
+/// it off.
 pub fn set_blur(window: &Window, radius: u32) {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGSMainConnectionID() -> i32;
         fn CGSSetWindowBackgroundBlurRadius(conn: i32, window: isize, radius: i32) -> i32;
-    }
-    if radius == 0 {
-        return;
     }
     if let Some(w) = ns_window(window) {
         // SAFETY: plain calls with a valid window number.
