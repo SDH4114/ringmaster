@@ -20,6 +20,9 @@ pub struct Space {
     pub machine: Option<String>,
     /// The space preset it was opened from (`open_space:<name>`).
     pub preset: Option<String>,
+    /// Its folder, remembered for when no terminal is open in it (a space
+    /// is a project folder and stays until closed).
+    pub dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug)]
@@ -51,6 +54,7 @@ impl<T> Book<T> {
                 parent: None,
                 machine: None,
                 preset: None,
+                dir: None,
             }],
             tabs: vec![Tab {
                 id: 2,
@@ -172,6 +176,7 @@ impl<T> Book<T> {
                 parent: None,
                 machine: None,
                 preset: None,
+                dir: None,
             },
         );
         let tid = self.insert(sid, state);
@@ -204,6 +209,7 @@ impl<T> Book<T> {
                 parent: Some(parent),
                 machine: None,
                 preset: None,
+                dir: None,
             },
         );
         let tid = self.insert(sid, state);

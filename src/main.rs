@@ -871,13 +871,53 @@ impl Win {
 
     /// Folder of space `sid`: its shown tab's focused pane's.
     fn space_cwd(&self, sid: workspace::SpaceId) -> Option<PathBuf> {
-        let tab = self.book.space_tab(sid)?;
+        let remembered = || self.book.space(sid).and_then(|s| s.dir.clone());
+        let Some(tab) = self.book.space_tab(sid) else {
+            return remembered();
+        };
         let focused = if tab == self.book.current {
             self.focused
         } else {
-            self.book.parked().find(|(t, _)| *t == tab)?.1.focused
+            match self.book.parked().find(|(t, _)| *t == tab) {
+                Some((_, t)) => t.focused,
+                None => return remembered(),
+            }
         };
-        App::pane_cwd(self.panes.get(&focused)?)
+        self.panes
+            .get(&focused)
+            .and_then(App::pane_cwd)
+            .or_else(remembered)
+    }
+
+    /// A space's placeholder tab: no terminal in it (the space has none).
+    fn is_ghost(&self, tid: workspace::TabId) -> bool {
+        let layout = if tid == self.book.current {
+            &self.layout
+        } else {
+            match self.book.parked().find(|(t, _)| *t == tid) {
+                Some((_, t)) => &t.layout,
+                None => return false,
+            }
+        };
+        layout.panes().iter().all(|p| !self.panes.contains_key(p))
+    }
+
+    /// The shown tab is a space's placeholder (not the empty window).
+    fn shown_ghost(&self) -> bool {
+        !self.empty && self.peek.is_none() && self.is_ghost(self.book.current)
+    }
+
+    /// Drops space `sid`'s placeholder tabs once it has a real one.
+    fn drop_ghosts(&mut self, sid: workspace::SpaceId) {
+        let ghosts: Vec<workspace::TabId> = self
+            .book
+            .tabs_of(sid)
+            .into_iter()
+            .filter(|t| *t != self.book.current && self.is_ghost(*t))
+            .collect();
+        for g in ghosts {
+            self.book.remove_parked(g);
+        }
     }
 
     /// Name of space `sid`: the user's, else the folder of its shown tab's
@@ -898,6 +938,7 @@ impl Win {
         focused
             .and_then(|f| self.panes.get(&f))
             .and_then(App::pane_cwd)
+            .or_else(|| self.book.space(sid).and_then(|s| s.dir.clone()))
             .map(|p| sidebar::short_place(&p.to_string_lossy()))
             .unwrap_or_else(|| "space".into())
     }
@@ -1571,6 +1612,13 @@ impl App {
         } else {
             None
         }
+        // An empty space: its folder.
+        .or_else(|| {
+            win_ref!(self)
+                .filter(|w| w.shown_ghost())
+                .and_then(|_| self.space_folder())
+                .filter(|d| d.is_dir())
+        })
         .unwrap_or_else(|| self.user.config.start_dir())
     }
 
@@ -2080,24 +2128,36 @@ impl App {
             w.empty = false;
             w.window.set_visible(true);
         }
+        let space = w.book.current_space();
+        w.drop_ghosts(space);
         self.redraw_all();
     }
 
     /// Closes tab `tid` of window `wid` with its panes. `undoable`: by the
-    /// user, so it is kept (programs running) for `undo_timeout`. The
-    /// window's last tab closes the window.
+    /// user, so it is kept (programs running) for `undo_timeout`.
+    /// `keep_space`: a space's last tab leaves the space open and empty (a
+    /// space is a project folder; only closing the space removes it).
+    /// Otherwise the window's last tab closes the window.
     fn close_tab(
         &mut self,
         event_loop: &ActiveEventLoop,
         wid: WindowId,
         tid: workspace::TabId,
         undoable: bool,
+        keep_space: bool,
     ) {
         let until = self.undo_deadline().filter(|_| undoable);
         let Some(w) = self.wins.get_mut(&wid) else {
             return;
         };
         if w.book.tab(tid).is_none() {
+            return;
+        }
+        let space = w.book.tab(tid).map_or(0, |t| t.space);
+        if keep_space && !w.empty && w.book.tabs_of(space).len() == 1 {
+            if !w.is_ghost(tid) {
+                self.ghost_tab(wid, tid, until);
+            }
             return;
         }
         if w.book.tabs.len() == 1 {
@@ -2134,6 +2194,60 @@ impl App {
             };
             w.window.request_redraw();
             state
+        };
+        let panes: Vec<(PaneId, Pane)> = state
+            .layout
+            .panes()
+            .into_iter()
+            .filter_map(|p| Some((p, w.panes.remove(&p)?)))
+            .collect();
+        if self
+            .drag
+            .is_some_and(|(p, _)| panes.iter().any(|(q, _)| *q == p))
+        {
+            self.drag = None;
+        }
+        if let Some(until) = until {
+            self.tab_stash.insert(
+                (wid, tid),
+                StashedTab {
+                    space,
+                    state,
+                    panes,
+                    until,
+                },
+            );
+            self.undo.push(Undoable::Tab(wid, tid));
+            self.redo.clear();
+        }
+        self.redraw_all();
+    }
+
+    /// Empties tab `tid` (a space's last): its panes end (or wait for
+    /// Undo until `until`), the tab stays as the space's placeholder, so
+    /// the space shows "no terminals" with buttons.
+    fn ghost_tab(&mut self, wid: WindowId, tid: workspace::TabId, until: Option<Instant>) {
+        let ghost = self.next_id;
+        self.next_id += 1;
+        let Some(w) = self.wins.get_mut(&wid) else {
+            return;
+        };
+        let space = w.book.tab(tid).map_or(0, |t| t.space);
+        if let Some(dir) = w.space_cwd(space)
+            && let Some(s) = w.book.space_mut(space)
+        {
+            s.dir = Some(dir);
+        }
+        let state = if tid == w.book.current {
+            let state = w.take_tab();
+            w.put_tab(TabState::new(ghost));
+            w.after_tab_change();
+            state
+        } else {
+            let Some((_, t)) = w.book.parked_mut().find(|(t, _)| *t == tid) else {
+                return;
+            };
+            std::mem::replace(t, TabState::new(ghost))
         };
         let panes: Vec<(PaneId, Pane)> = state
             .layout
@@ -2222,6 +2336,7 @@ impl App {
         w.panes.extend(st.panes);
         let new = w.book.insert(space, st.state);
         w.show_tab(new);
+        w.drop_ghosts(space);
         w.relayout();
         if !no_activate() {
             w.window.focus_window();
@@ -2255,7 +2370,7 @@ impl App {
         match item {
             Undoable::Window(id) => self.close_window_undoable(event_loop, id),
             Undoable::Pane(id) => self.close_pane(event_loop, id, true),
-            Undoable::Tab(w, t) => self.close_tab(event_loop, w, t, true),
+            Undoable::Tab(w, t) => self.close_tab(event_loop, w, t, true, true),
         }
         self.redo = redo;
         true
@@ -2760,6 +2875,7 @@ impl App {
         let rects = w.rects();
         let focused_rect = w.rect_of(w.focused);
         let side_rect = w.sidebar_rect();
+        let ghost_shown = w.shown_ghost();
         let usage_rect = w.usage_rect();
         let bar_rect = w.tab_bar_rect();
         type BarTab = (
@@ -3209,6 +3325,18 @@ impl App {
                     pane_area,
                     "No terminals open",
                     &[("New Terminal", Ui::Act(Action::NewTab))],
+                );
+            } else if ghost_shown {
+                // A space with no terminals stays (a project folder).
+                chrome::empty_screen(
+                    &mut p,
+                    pane_area,
+                    "No terminals in this space",
+                    &[
+                        ("New Terminal", Ui::Act(Action::NewTab)),
+                        ("Start Agent", Ui::NewMenu),
+                        ("Close Space", Ui::Act(Action::CloseSpace)),
+                    ],
                 );
             }
             if w.has_focus && !toast_list.is_empty() {
@@ -3718,6 +3846,7 @@ impl App {
                 } else {
                     tab_ids
                         .iter()
+                        .filter(|t| !w.is_ghost(**t))
                         .map(|t| TabInfo {
                             window: (id, *t),
                             title: w.tab_title(*t),
@@ -4195,7 +4324,7 @@ impl App {
         {
             let wid = w.window.id();
             if w.panes_of_tab(tab).len() == 1 {
-                self.close_tab(event_loop, wid, tab, undoable);
+                self.close_tab(event_loop, wid, tab, undoable, true);
                 return;
             }
             if let Some((_, t)) = w.book.parked_mut().find(|(t, _)| *t == tab) {
@@ -4213,7 +4342,7 @@ impl App {
             // The tab's last pane: the tab goes (the window's last tab
             // closes the window).
             let (wid, tab) = (w.window.id(), w.book.current);
-            self.close_tab(event_loop, wid, tab, undoable);
+            self.close_tab(event_loop, wid, tab, undoable, true);
             return;
         }
         let layout = w.layout.clone();
@@ -4600,7 +4729,7 @@ impl App {
                 w.show_tab(start.1);
             }
         } else {
-            self.close_tab(event_loop, start.0, start.1, false);
+            self.close_tab(event_loop, start.0, start.1, false, false);
         }
         self.redraw_all();
     }
@@ -5295,7 +5424,7 @@ impl App {
                 let doomed = self.doomed_tabs(*mode);
                 let any = !doomed.is_empty();
                 for t in doomed {
-                    self.close_tab(event_loop, wid, t, true);
+                    self.close_tab(event_loop, wid, t, true, true);
                 }
                 return any;
             }
@@ -6739,7 +6868,7 @@ impl App {
             .map(|w| w.book.tabs_of(sid))
             .unwrap_or_default();
         for t in tabs {
-            self.close_tab(event_loop, wid, t, undoable);
+            self.close_tab(event_loop, wid, t, undoable, false);
         }
         self.redraw_all();
     }
