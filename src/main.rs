@@ -11,6 +11,7 @@ mod palette;
 mod present;
 mod session;
 mod sidebar;
+mod workspace;
 
 /// The window events and actions currently apply to.
 macro_rules! win {
@@ -278,16 +279,54 @@ struct Win {
     title_override: Option<String>,
     /// Closed by the user but kept (hidden) for Undo until then.
     closed_until: Option<Instant>,
-    /// A tab of the same group, to rejoin on Undo.
-    tab_host: Option<WindowId>,
     /// Open command palette.
     palette: Option<palette::Palette>,
     /// Terminal inspector shown over the focused pane.
     inspector: bool,
     /// Sidebar width in columns; 0 = hidden.
     sidebar_cols: usize,
-    /// Name the user gave this space (its tab group); None = folder name.
-    space_name: Option<String>,
+    /// This window's spaces and tabs. The shown tab's layout, focus,
+    /// zoom and title are the fields above; the others are parked here.
+    /// `panes` holds the panes of every tab.
+    book: workspace::Book<TabState>,
+    /// Draw the tab row (`tab_bar` config; the quick terminal never).
+    tab_bar: bool,
+    /// Only when the current space has more than one tab.
+    tab_bar_auto: bool,
+    /// What each part of the tab row does: x range in pixels.
+    tab_hits: Vec<(usize, usize, TabHit)>,
+}
+
+/// A tab of a window, as the sidebar points at it (tab 0 = whichever
+/// tab holds the pane).
+type Spot = (WindowId, workspace::TabId);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TabHit {
+    Show(workspace::TabId),
+    Close(workspace::TabId),
+    New,
+    /// The row's empty part.
+    None,
+}
+
+/// A tab while it isn't shown.
+struct TabState {
+    layout: Layout,
+    focused: PaneId,
+    zoomed: bool,
+    title_override: Option<String>,
+}
+
+impl TabState {
+    fn new(pane: PaneId) -> TabState {
+        TabState {
+            layout: Layout::new(pane),
+            focused: pane,
+            zoomed: false,
+            title_override: None,
+        }
+    }
 }
 
 impl Win {
@@ -295,12 +334,39 @@ impl Win {
     fn area(&self) -> Rect {
         let size = self.window.inner_size();
         let side = self.sidebar_px().min(size.width as usize / 2);
+        let top = self.tab_bar_px();
         Rect {
+            x: side,
+            y: top,
+            w: (size.width as usize).saturating_sub(side),
+            h: (size.height as usize).saturating_sub(top),
+        }
+    }
+
+    /// Height of the tab row drawn above the panes (0 = hidden).
+    fn tab_bar_px(&self) -> usize {
+        if self.tab_bar_shown() {
+            self.renderer.cell_h + self.renderer.cell_h / 2
+        } else {
+            0
+        }
+    }
+
+    fn tab_bar_shown(&self) -> bool {
+        self.tab_bar
+            && (!self.tab_bar_auto || self.book.tabs_of(self.book.current_space()).len() > 1)
+    }
+
+    /// The tab row's rectangle, if shown.
+    fn tab_bar_rect(&self) -> Option<Rect> {
+        let size = self.window.inner_size();
+        let side = self.sidebar_px().min(size.width as usize / 2);
+        self.tab_bar_shown().then_some(Rect {
             x: side,
             y: 0,
             w: (size.width as usize).saturating_sub(side),
-            h: size.height as usize,
-        }
+            h: self.tab_bar_px(),
+        })
     }
 
     fn sidebar_px(&self) -> usize {
@@ -388,6 +454,147 @@ impl Win {
         }
     }
 
+    /// Takes the shown tab's state out (to park it).
+    fn take_tab(&mut self) -> TabState {
+        let divider = self.layout.divider;
+        let mut placeholder = Layout::new(self.focused);
+        placeholder.divider = divider;
+        TabState {
+            layout: std::mem::replace(&mut self.layout, placeholder),
+            focused: self.focused,
+            zoomed: self.zoomed,
+            title_override: self.title_override.take(),
+        }
+    }
+
+    /// Makes `t` the shown tab's state.
+    fn put_tab(&mut self, t: TabState) {
+        let divider = self.layout.divider;
+        self.layout = t.layout;
+        self.layout.divider = divider;
+        self.focused = t.focused;
+        self.zoomed = t.zoomed;
+        self.title_override = t.title_override;
+    }
+
+    /// Shows tab `to` (of this window). False if it's already shown.
+    fn show_tab(&mut self, to: workspace::TabId) -> bool {
+        let park = self.take_tab();
+        match self.book.switch(to, park) {
+            Ok(state) => {
+                if let Some(p) = self.panes.get_mut(&self.focused) {
+                    send_focus(p, false);
+                }
+                self.put_tab(state);
+                if let Some(p) = self.panes.get_mut(&self.focused)
+                    && self.has_focus
+                {
+                    send_focus(p, true);
+                }
+                self.after_tab_change();
+                true
+            }
+            Err(park) => {
+                self.put_tab(park);
+                false
+            }
+        }
+    }
+
+    /// Shows pane `id`: its tab comes up and it gets the focus.
+    fn reveal(&mut self, id: PaneId) {
+        if let Some(tab) = self.tab_of_pane(id) {
+            self.show_tab(tab);
+        }
+        if self.zoomed && self.focused != id {
+            self.zoomed = false;
+            self.relayout();
+        }
+        self.set_focus(id);
+        self.window.request_redraw();
+    }
+
+    /// Fits and shows whatever tab is now current.
+    fn after_tab_change(&mut self) {
+        self.relayout();
+        self.update_title();
+        if self.has_focus {
+            self.mark_seen(self.focused);
+        }
+        self.window.request_redraw();
+    }
+
+    /// The tab holding pane `id`.
+    fn tab_of_pane(&self, id: PaneId) -> Option<workspace::TabId> {
+        if self.layout.panes().contains(&id) {
+            return Some(self.book.current);
+        }
+        self.book
+            .parked()
+            .find(|(_, t)| t.layout.panes().contains(&id))
+            .map(|(tid, _)| tid)
+    }
+
+    /// Panes of tab `tid`, in reading order.
+    fn panes_of_tab(&self, tid: workspace::TabId) -> Vec<PaneId> {
+        if tid == self.book.current {
+            return self.layout.panes();
+        }
+        self.book
+            .parked()
+            .find(|(t, _)| *t == tid)
+            .map(|(_, t)| t.layout.panes())
+            .unwrap_or_default()
+    }
+
+    /// Title of tab `tid`, without its agent mark.
+    fn tab_title(&self, tid: workspace::TabId) -> String {
+        let (over, focused) = if tid == self.book.current {
+            (self.title_override.clone(), self.focused)
+        } else {
+            match self.book.parked().find(|(t, _)| *t == tid) {
+                Some((_, t)) => (t.title_override.clone(), t.focused),
+                None => return String::new(),
+            }
+        };
+        over.unwrap_or_else(|| {
+            self.panes
+                .get(&focused)
+                .map(Pane::title)
+                .unwrap_or_else(|| "Silk".into())
+        })
+    }
+
+    /// The most urgent agent mark among a set of panes.
+    fn mark_of(&self, panes: &[PaneId]) -> Option<(u8, &'static str, String)> {
+        panes
+            .iter()
+            .filter_map(|p| self.panes.get(p)?.badge())
+            .max_by_key(|b| b.0)
+    }
+
+    /// Name of space `sid`: the user's, else the folder of its shown tab's
+    /// focused pane.
+    fn space_label(&self, sid: workspace::SpaceId) -> String {
+        if let Some(name) = self.book.space(sid).and_then(|s| s.name.clone()) {
+            return name;
+        }
+        let tab = self.book.space_tab(sid).unwrap_or(self.book.current);
+        let focused = if tab == self.book.current {
+            Some(self.focused)
+        } else {
+            self.book
+                .parked()
+                .find(|(t, _)| *t == tab)
+                .map(|(_, t)| t.focused)
+        };
+        focused
+            .and_then(|f| self.panes.get(&f))
+            .and_then(App::pane_cwd)
+            .map(|p| sidebar::short_place(&p.to_string_lossy()))
+            .unwrap_or_else(|| "space".into())
+    }
+
     fn focused_pane(&mut self) -> Option<&mut Pane> {
         self.panes.get_mut(&self.focused)
     }
@@ -435,6 +642,16 @@ impl Win {
 enum Undoable {
     Window(WindowId),
     Pane(PaneId),
+    /// A tab of a window, by its id when it was closed.
+    Tab(WindowId, workspace::TabId),
+}
+
+/// A tab closed by the user, its programs still running, waiting for Undo.
+struct StashedTab {
+    space: workspace::SpaceId,
+    state: TabState,
+    panes: Vec<(PaneId, Pane)>,
+    until: Instant,
 }
 
 /// A pane closed by the user, still running, waiting for Undo.
@@ -471,9 +688,11 @@ struct App {
     split_drag: Option<usize>,
     /// The resize cursor shown over an edge or divider, if any.
     resize_cursor: Option<CursorIcon>,
-    sidebar_clicks: HashMap<WindowId, Vec<Option<sidebar::Click<WindowId, PaneId>>>>,
+    sidebar_clicks: HashMap<WindowId, Vec<Option<sidebar::Click<Spot, PaneId>>>>,
     /// The core terminal the next `open_window` shows (session restore).
     attach_next: Option<String>,
+    /// The next window shows this tab (moved from another window).
+    adopt_next: Option<(TabState, Vec<(PaneId, Pane)>)>,
     user: UserLayer,
     wins: HashMap<WindowId, Win>,
     /// Window the current event or action is for.
@@ -502,6 +721,9 @@ struct App {
     redo: Vec<Undoable>,
     /// Panes closed by the user, kept alive for Undo.
     stash: HashMap<PaneId, Stashed>,
+    tab_stash: HashMap<(WindowId, workspace::TabId), StashedTab>,
+    /// The mouse was over the tab row (to redraw once when it leaves).
+    tab_bar_hovered: bool,
     /// The quick terminal's window, once created.
     quick: Option<WindowId>,
     /// Running the close the user already confirmed (no second question).
@@ -551,6 +773,7 @@ impl App {
             resize_cursor: None,
             sidebar_clicks: HashMap::new(),
             attach_next: None,
+            adopt_next: None,
             modifiers: ModifiersState::empty(),
             mouse: PhysicalPosition::new(0.0, 0.0),
             drag: None,
@@ -567,6 +790,8 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             stash: HashMap::new(),
+            tab_stash: HashMap::new(),
+            tab_bar_hovered: false,
             quick: None,
             global_actions: Vec::new(),
             opaque_override: false,
@@ -831,7 +1056,6 @@ impl App {
         &mut self,
         event_loop: &ActiveEventLoop,
         cwd: PathBuf,
-        tab_of: Option<WindowId>,
         quick: Option<(LogicalPosition<f64>, LogicalSize<f64>)>,
     ) -> Result<WindowId, String> {
         let cfg = self.user.config.clone();
@@ -846,8 +1070,7 @@ impl App {
         let mut attrs = Window::default_attributes()
             .with_title("Silk")
             .with_inner_size(logical)
-            .with_min_inner_size(LogicalSize::new(200.0, 100.0))
-            .with_tabbing_identifier("silk");
+            .with_min_inner_size(LogicalSize::new(200.0, 100.0));
         if let Some((pos, size)) = quick {
             // Quick terminal: borderless, on top, across the top of a screen.
             attrs = attrs
@@ -877,30 +1100,36 @@ impl App {
 
         let size = window.inner_size();
         let (cols, rows) = renderer.grid_size(size.width as usize, size.height as usize);
-        let attach = self.attach_next.take();
-        let (id, pane) = self.pane_or_shell(cols, rows, cwd, attach)?;
-        pane.pty.resize(
-            cols as u16,
-            rows as u16,
-            renderer.cell_w as u16,
-            renderer.cell_h as u16,
-        );
+        // A tab moved out of another window keeps its panes.
+        let (state, panes) = match self.adopt_next.take() {
+            Some(moved) => moved,
+            None => {
+                let attach = self.attach_next.take();
+                let (id, pane) = self.pane_or_shell(cols, rows, cwd, attach)?;
+                pane.pty.resize(
+                    cols as u16,
+                    rows as u16,
+                    renderer.cell_w as u16,
+                    renderer.cell_h as u16,
+                );
+                (TabState::new(id), vec![(id, pane)])
+            }
+        };
 
         let mut win = Win {
             window,
             presenter,
             pixels: Vec::new(),
             renderer,
-            layout: Layout::new(id),
-            panes: HashMap::from([(id, pane)]),
-            focused: id,
-            zoomed: false,
+            layout: state.layout,
+            panes: panes.into_iter().collect(),
+            focused: state.focused,
+            zoomed: state.zoomed,
             has_focus: true,
             ns_id: 0,
             on_top: false,
-            title_override: None,
+            title_override: state.title_override,
             closed_until: None,
-            tab_host: None,
             palette: None,
             inspector: false,
             sidebar_cols: if quick.is_none() && cfg.sidebar {
@@ -908,12 +1137,13 @@ impl App {
             } else {
                 0
             },
-            space_name: None,
+            book: workspace::Book::new(),
+            tab_bar: quick.is_none() && cfg.tab_bar != "never",
+            tab_bar_auto: cfg.tab_bar == "auto",
+            tab_hits: Vec::new(),
         };
+        macos::disallow_native_tabs(&win.window);
         win.ns_id = macos::ns_id(&win.window);
-        if let Some(host) = tab_of.and_then(|h| self.wins.get(&h)) {
-            macos::add_tab(&host.window, &win.window);
-        }
         win.relayout();
         let wid = win.window.id();
         self.wins.insert(wid, win);
@@ -951,8 +1181,7 @@ impl App {
             self.user.config.window_inherit_cwd
         };
         let cwd = self.inherited_cwd(inherit);
-        let host = if as_tab { self.active } else { None };
-        match self.open_window(event_loop, cwd, host, None) {
+        match self.open_window(event_loop, cwd, None) {
             Ok(_) => true,
             Err(e) => {
                 eprintln!("silk: new window: {e}");
@@ -982,12 +1211,10 @@ impl App {
             self.close_window(event_loop, id);
             return;
         };
-        let host = self.tabs_of(id).into_iter().find(|t| *t != id);
         let Some(w) = self.wins.get_mut(&id) else {
             return;
         };
         w.closed_until = Some(until);
-        w.tab_host = host;
         w.window.set_visible(false);
         self.undo.push(Undoable::Window(id));
         self.redo.clear();
@@ -1007,22 +1234,33 @@ impl App {
         }
     }
 
-    /// Tabs `close_tab:<mode>` would close.
-    fn doomed_tabs(&self, mode: CloseTabMode) -> Vec<WindowId> {
-        let Some(active) = self.active else {
+    /// Tabs (of the active window's current space) `close_tab:<mode>`
+    /// would close.
+    fn doomed_tabs(&self, mode: CloseTabMode) -> Vec<workspace::TabId> {
+        let Some(w) = win_ref!(self) else {
             return Vec::new();
         };
-        let tabs = self.tabs_of(active);
-        let me = tabs.iter().position(|t| *t == active).unwrap_or(0);
+        let cur = w.book.current;
+        let tabs = w.book.tabs_of(w.book.current_space());
+        let me = tabs.iter().position(|t| *t == cur).unwrap_or(0);
         match mode {
-            CloseTabMode::This => vec![active],
-            CloseTabMode::Other => tabs.into_iter().filter(|t| *t != active).collect(),
+            CloseTabMode::This => vec![cur],
+            CloseTabMode::Other => tabs.into_iter().filter(|t| *t != cur).collect(),
             CloseTabMode::Right => tabs.into_iter().skip(me + 1).collect(),
         }
     }
 
     /// Programs (other than idle shells) that `action` would close.
     fn running_for(&self, action: &Action) -> Vec<String> {
+        let in_tabs = |tabs: Vec<workspace::TabId>| -> Vec<String> {
+            let Some(w) = win_ref!(self) else {
+                return Vec::new();
+            };
+            tabs.iter()
+                .flat_map(|t| w.panes_of_tab(*t))
+                .filter_map(|p| w.panes.get(&p)?.pty.running_program())
+                .collect()
+        };
         let windows: Vec<WindowId> = match action {
             Action::CloseSurface => {
                 let Some(w) = win_ref!(self) else {
@@ -1035,14 +1273,8 @@ impl App {
                     .into_iter()
                     .collect();
             }
-            Action::CloseTab(mode) => self.doomed_tabs(*mode),
-            Action::CloseWindow => {
-                let Some(active) = self.active else {
-                    return Vec::new();
-                };
-                let tabs = self.tabs_of(active);
-                if tabs.is_empty() { vec![active] } else { tabs }
-            }
+            Action::CloseTab(mode) => return in_tabs(self.doomed_tabs(*mode)),
+            Action::CloseWindow => self.active.into_iter().collect(),
             Action::CloseAllWindows | Action::Quit => {
                 self.open_windows().map(|(id, _)| *id).collect()
             }
@@ -1104,7 +1336,7 @@ impl App {
         let fraction = self.user.config.quick_terminal_height.clamp(0.1, 1.0) as f64;
         let size = LogicalSize::new(full.width, full.height * fraction);
         let cwd = self.user.config.start_dir();
-        let Ok(id) = self.open_window(event_loop, cwd, None, Some((pos, size))) else {
+        let Ok(id) = self.open_window(event_loop, cwd, Some((pos, size))) else {
             return false;
         };
         self.quick = Some(id);
@@ -1247,19 +1479,197 @@ impl App {
             self.answer(then, text);
         }
         if let Some(to) = jump {
+            let to = match to {
+                sidebar::Click::Window(w) => sidebar::Click::Window((w, 0)),
+                sidebar::Click::Pane(w, p) => sidebar::Click::Pane((w, 0), p),
+                sidebar::Click::Terminal(t) => sidebar::Click::Terminal(t),
+            };
             self.sidebar_click(event_loop, to);
         }
         true
+    }
+
+    /// A new tab in the active window (in a new space if `new_space`),
+    /// running a shell in `cwd` or showing core terminal `attach`.
+    fn new_tab(
+        &mut self,
+        cwd: PathBuf,
+        attach: Option<String>,
+        new_space: bool,
+    ) -> Result<PaneId, String> {
+        let (cols, rows) = {
+            let w = win_ref!(self).ok_or("no window")?;
+            let area = w.area();
+            w.renderer.grid_size(area.w, area.h)
+        };
+        let (id, pane) = self.pane_or_shell(cols, rows, cwd, attach)?;
+        self.add_tab(id, pane, new_space);
+        Ok(id)
+    }
+
+    /// Shows an existing pane as a new tab of the active window.
+    fn add_tab(&mut self, id: PaneId, pane: Pane, new_space: bool) {
+        let Some(w) = win!(self) else { return };
+        w.panes.insert(id, pane);
+        let tid = if new_space {
+            w.book.insert_space(None, TabState::new(id)).1
+        } else {
+            let space = w.book.current_space();
+            w.book.insert(space, TabState::new(id))
+        };
+        w.show_tab(tid);
+    }
+
+    /// Closes tab `tid` of window `wid` with its panes. `undoable`: by the
+    /// user, so it is kept (programs running) for `undo_timeout`. The
+    /// window's last tab closes the window.
+    fn close_tab(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        wid: WindowId,
+        tid: workspace::TabId,
+        undoable: bool,
+    ) {
+        let until = self.undo_deadline().filter(|_| undoable);
+        let Some(w) = self.wins.get_mut(&wid) else {
+            return;
+        };
+        if w.book.tab(tid).is_none() {
+            return;
+        }
+        if w.book.tabs.len() == 1 {
+            if undoable {
+                self.close_window_undoable(event_loop, wid);
+            } else {
+                self.close_window(event_loop, wid);
+            }
+            return;
+        }
+        let space = w.book.tab(tid).map_or(0, |t| t.space);
+        let state = if tid == w.book.current {
+            let state = w.take_tab();
+            match w.book.remove_current() {
+                Some((_, next)) => {
+                    w.put_tab(next);
+                    if let Some(p) = w.panes.get_mut(&w.focused)
+                        && w.has_focus
+                    {
+                        send_focus(p, true);
+                    }
+                }
+                None => return,
+            }
+            w.after_tab_change();
+            state
+        } else {
+            let Some(state) = w.book.remove_parked(tid) else {
+                return;
+            };
+            w.window.request_redraw();
+            state
+        };
+        let panes: Vec<(PaneId, Pane)> = state
+            .layout
+            .panes()
+            .into_iter()
+            .filter_map(|p| Some((p, w.panes.remove(&p)?)))
+            .collect();
+        if self
+            .drag
+            .is_some_and(|(p, _)| panes.iter().any(|(q, _)| *q == p))
+        {
+            self.drag = None;
+        }
+        if let Some(until) = until {
+            self.tab_stash.insert(
+                (wid, tid),
+                StashedTab {
+                    space,
+                    state,
+                    panes,
+                    until,
+                },
+            );
+            self.undo.push(Undoable::Tab(wid, tid));
+            self.redo.clear();
+        }
+        self.redraw_all();
+    }
+
+    /// Moves the shown tab (its panes keep running) into a window of its
+    /// own. Not for a window's only tab.
+    fn move_tab_to_new_window(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(w) = win!(self) else { return false };
+        if w.book.tabs.len() < 2 {
+            return false;
+        }
+        let state = w.take_tab();
+        let Some((_, next)) = w.book.remove_current() else {
+            w.put_tab(state);
+            return false;
+        };
+        w.put_tab(next);
+        w.after_tab_change();
+        let panes: Vec<(PaneId, Pane)> = state
+            .layout
+            .panes()
+            .into_iter()
+            .filter_map(|p| Some((p, w.panes.remove(&p)?)))
+            .collect();
+        let cwd = self.user.config.start_dir();
+        self.adopt_next = Some((state, panes));
+        let from = self.active;
+        let ok = self.open_window(event_loop, cwd, None);
+        if let Err(e) = &ok {
+            eprintln!("silk: move tab to a new window: {e}");
+            // No window: the tab goes back where it was.
+            if let Some((state, panes)) = self.adopt_next.take()
+                && let Some(w) = from.and_then(|f| self.wins.get_mut(&f))
+            {
+                w.panes.extend(panes);
+                let space = w.book.current_space();
+                let tid = w.book.insert(space, state);
+                w.show_tab(tid);
+            }
+        }
+        if let Some(w) = win!(self) {
+            w.update_title();
+        }
+        self.redraw_all();
+        ok.is_ok()
+    }
+
+    /// Brings a closed tab back into its window (and space, if it still
+    /// exists). Returns its new id.
+    fn restore_tab(&mut self, wid: WindowId, tid: workspace::TabId) -> Option<workspace::TabId> {
+        let w = self
+            .wins
+            .get_mut(&wid)
+            .filter(|w| w.closed_until.is_none())?;
+        let st = self.tab_stash.remove(&(wid, tid))?;
+        let space = if w.book.space(st.space).is_some() {
+            st.space
+        } else {
+            w.book.current_space()
+        };
+        w.panes.extend(st.panes);
+        let new = w.book.insert(space, st.state);
+        w.show_tab(new);
+        w.window.focus_window();
+        self.active = Some(wid);
+        self.redraw_all();
+        Some(new)
     }
 
     /// Undo: brings back the last thing closed that still exists.
     fn undo_close(&mut self) -> bool {
         while let Some(item) = self.undo.pop() {
             let restored = match item {
-                Undoable::Window(id) => self.restore_window(id),
-                Undoable::Pane(id) => self.restore_pane(id),
+                Undoable::Window(id) => self.restore_window(id).then_some(item),
+                Undoable::Pane(id) => self.restore_pane(id).then_some(item),
+                Undoable::Tab(w, t) => self.restore_tab(w, t).map(|t| Undoable::Tab(w, t)),
             };
-            if restored {
+            if let Some(item) = restored {
                 self.redo.push(item);
                 return true;
             }
@@ -1275,6 +1685,7 @@ impl App {
         match item {
             Undoable::Window(id) => self.close_window_undoable(event_loop, id),
             Undoable::Pane(id) => self.close_pane(event_loop, id, true),
+            Undoable::Tab(w, t) => self.close_tab(event_loop, w, t, true),
         }
         self.redo = redo;
         true
@@ -1287,15 +1698,8 @@ impl App {
         if w.closed_until.take().is_none() {
             return false;
         }
-        let host = w.tab_host.take();
         w.window.set_visible(true);
-        match host
-            .and_then(|h| self.wins.get(&h))
-            .filter(|h| h.closed_until.is_none())
-        {
-            Some(h) => macos::add_tab(&h.window, &self.wins[&id].window),
-            None => self.wins[&id].window.focus_window(),
-        }
+        w.window.focus_window();
         self.active = Some(id);
         true
     }
@@ -1349,9 +1753,11 @@ impl App {
             self.wins.remove(&id);
         }
         self.stash.retain(|_, st| st.until > now);
+        self.tab_stash.retain(|_, st| st.until > now);
         let windows = self.wins.values().filter_map(|w| w.closed_until);
         let panes = self.stash.values().map(|st| st.until);
-        windows.chain(panes).min()
+        let tabs = self.tab_stash.values().map(|st| st.until);
+        windows.chain(panes).chain(tabs).min()
     }
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
@@ -1375,21 +1781,6 @@ impl App {
         }
     }
 
-    /// Our windows in `id`'s native tab group, in tab order.
-    fn tabs_of(&self, id: WindowId) -> Vec<WindowId> {
-        let Some(w) = self.wins.get(&id) else {
-            return Vec::new();
-        };
-        macos::tab_ids(&w.window)
-            .into_iter()
-            .filter_map(|ns| {
-                self.open_windows()
-                    .find(|(_, w)| w.ns_id == ns)
-                    .map(|(wid, _)| *wid)
-            })
-            .collect()
-    }
-
     fn focus_window(&self, id: WindowId) {
         if let Some(w) = self.wins.get(&id) {
             w.window.focus_window();
@@ -1409,7 +1800,6 @@ impl App {
 
     /// All open windows (not the quick terminal) as a saved session.
     fn session(&self) -> session::Session {
-        let mut seen = std::collections::HashSet::new();
         let mut windows = Vec::new();
         // Stable order: windows by their AppKit number.
         let mut ids: Vec<(usize, WindowId)> = self
@@ -1418,65 +1808,63 @@ impl App {
             .map(|(id, w)| (w.ns_id, *id))
             .collect();
         ids.sort();
+        let home = self.user.config.start_dir();
         for (_, id) in ids {
-            if seen.contains(&id) {
-                continue;
-            }
-            let mut group = self.tabs_of(id);
-            if group.is_empty() {
-                group = vec![id];
-            }
-            seen.extend(group.iter().copied());
-            let Some(first) = self.wins.get(&group[0]) else {
-                continue;
-            };
-            let scale = first.window.scale_factor();
-            let pos = first
+            let w = &self.wins[&id];
+            let scale = w.window.scale_factor();
+            let pos = w
                 .window
                 .outer_position()
                 .map(|p| p.to_logical::<f64>(scale))
                 .unwrap_or(LogicalPosition::new(100.0, 100.0));
-            let size = first.window.inner_size().to_logical::<f64>(scale);
-            let home = self.user.config.start_dir();
-            let tabs = group
-                .iter()
-                .filter_map(|id| self.wins.get(id))
-                .map(|w| {
-                    let tree = w.layout.tree().map(&mut |pid| session::Leaf {
-                        cwd: w
-                            .panes
-                            .get(&pid)
-                            .and_then(Self::pane_cwd)
-                            .unwrap_or_else(|| home.clone())
-                            .to_string_lossy()
-                            .into_owned(),
-                        terminal: w
-                            .panes
-                            .get(&pid)
-                            .and_then(|p| p.pty.core_id())
-                            .map(String::from),
-                    });
-                    session::SavedTab {
-                        title: w.title_override.clone(),
+            let size = w.window.inner_size().to_logical::<f64>(scale);
+            let leaf = |pid: PaneId| session::Leaf {
+                cwd: w
+                    .panes
+                    .get(&pid)
+                    .and_then(Self::pane_cwd)
+                    .unwrap_or_else(|| home.clone())
+                    .to_string_lossy()
+                    .into_owned(),
+                terminal: w
+                    .panes
+                    .get(&pid)
+                    .and_then(|p| p.pty.core_id())
+                    .map(String::from),
+            };
+            let mut tabs = Vec::new();
+            let mut spaces = Vec::new();
+            let mut selected = 0;
+            for (si, space) in w.book.spaces.iter().enumerate() {
+                spaces.push(session::SavedSpace {
+                    name: space.name.clone(),
+                });
+                for tid in w.book.tabs_of(space.id) {
+                    let (layout, focused, title) = if tid == w.book.current {
+                        selected = tabs.len();
+                        (&w.layout, w.focused, w.title_override.clone())
+                    } else {
+                        let Some((_, t)) = w.book.parked().find(|(t, _)| *t == tid) else {
+                            continue;
+                        };
+                        (&t.layout, t.focused, t.title_override.clone())
+                    };
+                    let tree = layout.tree().map(&mut |pid| leaf(pid));
+                    tabs.push(session::SavedTab {
+                        title,
                         layout: session::SavedNode::from_tree(&tree),
-                        focused: w
-                            .layout
+                        focused: layout
                             .panes()
                             .iter()
-                            .position(|p| *p == w.focused)
+                            .position(|p| *p == focused)
                             .unwrap_or(0),
-                    }
-                })
-                .collect();
-            let selected = self
-                .key_win
-                .and_then(|k| group.iter().position(|g| *g == k))
-                .unwrap_or(0);
-            let space = group
-                .iter()
-                .find_map(|g| self.wins.get(g)?.space_name.clone());
+                        space: si,
+                    });
+                }
+            }
             windows.push(session::SavedWindow {
-                space,
+                space: None,
+                spaces,
                 x: pos.x,
                 y: pos.y,
                 width: size.width,
@@ -1488,8 +1876,8 @@ impl App {
         session::Session { windows }
     }
 
-    /// Reopens saved windows, tabs and splits (fresh shells in the saved
-    /// folders). False if nothing could be opened.
+    /// Reopens saved windows, spaces, tabs and splits (fresh shells in the
+    /// saved folders, or their core terminals). False if nothing opened.
     fn restore_session(&mut self, event_loop: &ActiveEventLoop, s: session::Session) -> bool {
         let home = self.user.config.start_dir();
         let folder = |cwd: String| {
@@ -1498,7 +1886,16 @@ impl App {
         };
         let mut any = false;
         for saved in s.windows {
-            let mut group: Vec<WindowId> = Vec::new();
+            let name_of = |i: usize| {
+                saved
+                    .spaces
+                    .get(i)
+                    .and_then(|s| s.name.clone())
+                    .or_else(|| (i == 0).then(|| saved.space.clone()).flatten())
+            };
+            let mut wid: Option<WindowId> = None;
+            let mut last_space = None;
+            let mut shown = Vec::new();
             for tab in saved.tabs {
                 let tree = tab
                     .layout
@@ -1506,38 +1903,57 @@ impl App {
                     .map(&mut |l| (folder(l.cwd), l.terminal));
                 let leaves: Vec<(PathBuf, Option<String>)> =
                     tree.leaves().into_iter().cloned().collect();
-                self.attach_next = leaves[0].1.clone();
-                let Ok(wid) = self.open_window(
-                    event_loop,
-                    leaves[0].0.clone(),
-                    group.first().copied(),
-                    None,
-                ) else {
-                    continue;
-                };
-                if group.is_empty() {
-                    let w = &self.wins[&wid];
-                    w.window
-                        .set_outer_position(LogicalPosition::new(saved.x, saved.y));
-                    let _ = w
-                        .window
-                        .request_inner_size(LogicalSize::new(saved.width, saved.height));
+                let (cwd, attach) = leaves[0].clone();
+                match wid {
+                    None => {
+                        self.attach_next = attach;
+                        let Ok(id) = self.open_window(event_loop, cwd, None) else {
+                            continue;
+                        };
+                        let w = &self.wins[&id];
+                        w.window
+                            .set_outer_position(LogicalPosition::new(saved.x, saved.y));
+                        let _ = w
+                            .window
+                            .request_inner_size(LogicalSize::new(saved.width, saved.height));
+                        wid = Some(id);
+                    }
+                    Some(id) => {
+                        self.active = Some(id);
+                        let new_space = last_space != Some(tab.space);
+                        if let Err(e) = self.new_tab(cwd, attach, new_space) {
+                            eprintln!("silk: restoring a tab: {e}");
+                            continue;
+                        }
+                    }
                 }
-                group.push(wid);
+                let Some(id) = wid else { continue };
                 any = true;
-                if let Some(w) = self.wins.get_mut(&wid) {
-                    w.space_name = saved.space.clone();
+                if last_space != Some(tab.space)
+                    && let Some(w) = self.wins.get_mut(&id)
+                {
+                    let sid = w.book.current_space();
+                    if let Some(sp) = w.book.space_mut(sid) {
+                        sp.name = name_of(tab.space);
+                    }
                 }
-                if let Err(e) = self.fill_layout(wid, &tree, tab.focused) {
+                last_space = Some(tab.space);
+                if let Err(e) = self.fill_layout(id, &tree, tab.focused) {
                     eprintln!("silk: restoring splits: {e}");
                 }
-                if let Some(w) = self.wins.get_mut(&wid) {
+                if let Some(w) = self.wins.get_mut(&id) {
                     w.title_override = tab.title;
                     w.update_title();
+                    shown.push(w.book.current);
                 }
             }
-            if let Some(id) = group.get(saved.selected).or(group.first()) {
-                self.focus_window(*id);
+            if let Some(id) = wid
+                && let Some(w) = self.wins.get_mut(&id)
+            {
+                if let Some(t) = shown.get(saved.selected) {
+                    w.show_tab(*t);
+                }
+                w.window.focus_window();
             }
         }
         any
@@ -1581,26 +1997,79 @@ impl App {
         Ok(())
     }
 
-    /// Selects tab `index` (0-based, clamped) of the active window's group.
-    fn goto_tab(&self, index: TabTarget) -> bool {
-        let Some(active) = self.active else {
-            return false;
-        };
-        let tabs = self.tabs_of(active);
-        if tabs.len() < 2 {
-            return false;
-        }
-        let cur = tabs.iter().position(|t| *t == active).unwrap_or(0);
+    /// Shows tab `index` (0-based, clamped) of the active window's
+    /// current space.
+    fn goto_tab(&mut self, index: TabTarget) -> bool {
+        let Some(w) = win!(self) else { return false };
+        let tabs = w.book.tabs_of(w.book.current_space());
         let n = tabs.len();
+        let cur = tabs.iter().position(|t| *t == w.book.current).unwrap_or(0);
         let to = match index {
             TabTarget::Index(i) => i.min(n - 1),
             TabTarget::Last => n - 1,
             TabTarget::Offset(d) => (cur as isize + d).rem_euclid(n as isize) as usize,
         };
-        if to == cur {
+        let shown = w.show_tab(tabs[to]);
+        if shown {
+            self.redraw_all();
+        }
+        shown
+    }
+
+    /// Shows another space of the active window.
+    fn goto_space(&mut self, index: TabTarget) -> bool {
+        let Some(w) = win!(self) else { return false };
+        let n = w.book.spaces.len();
+        let cur_space = w.book.current_space();
+        let cur = w
+            .book
+            .spaces
+            .iter()
+            .position(|s| s.id == cur_space)
+            .unwrap_or(0);
+        let to = match index {
+            TabTarget::Index(i) => i.min(n - 1),
+            TabTarget::Last => n - 1,
+            TabTarget::Offset(d) => (cur as isize + d).rem_euclid(n as isize) as usize,
+        };
+        let sid = w.book.spaces[to].id;
+        let shown = w.book.space_tab(sid).is_some_and(|t| w.show_tab(t));
+        if shown {
+            self.redraw_all();
+        }
+        shown
+    }
+
+    /// Focuses the next/previous agent of the sidebar's AGENTS list.
+    fn goto_agent(&mut self, delta: isize) -> bool {
+        let Some(wid) = self.active else { return false };
+        let agents: Vec<(WindowId, PaneId)> = self
+            .sidebar_rows(wid)
+            .into_iter()
+            .filter_map(|r| match r.click {
+                Some(sidebar::Click::Pane((w, _), p)) => Some((w, p)),
+                _ => None,
+            })
+            .collect();
+        if agents.is_empty() {
             return false;
         }
-        self.focus_window(tabs[to]);
+        let focused = win_ref!(self).map(|w| (wid, w.focused));
+        let n = agents.len() as isize;
+        let to = match agents.iter().position(|a| Some(*a) == focused) {
+            Some(i) => (i as isize + delta).rem_euclid(n) as usize,
+            None if delta < 0 => agents.len() - 1,
+            None => 0,
+        };
+        let (w, p) = agents[to];
+        if Some((w, p)) == focused {
+            return false;
+        }
+        self.focus_window(w);
+        if let Some(win) = self.wins.get_mut(&w) {
+            win.reveal(p);
+        }
+        self.redraw_all();
         true
     }
 
@@ -1614,6 +2083,7 @@ impl App {
         self.sidebar_clicks
             .insert(wid, side_rows.iter().map(|r| r.click.clone()).collect());
         let hover = self.sidebar_hover;
+        let mouse = (self.mouse.x, self.mouse.y);
         let Some(w) = win!(self) else { return };
         let size = w.window.inner_size();
         let (width, height) = (size.width as usize, size.height as usize);
@@ -1624,6 +2094,31 @@ impl App {
         let rects = w.rects();
         let focused_rect = w.rect_of(w.focused);
         let side_rect = w.sidebar_rect();
+        let bar_rect = w.tab_bar_rect();
+        let bar_tabs: Vec<(workspace::TabId, String, Option<&'static str>)> = if bar_rect.is_some()
+        {
+            w.book
+                .tabs_of(w.book.current_space())
+                .into_iter()
+                .map(|t| {
+                    (
+                        t,
+                        w.tab_title(t),
+                        w.mark_of(&w.panes_of_tab(t)).map(|b| b.1),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bar_right = if bar_rect.is_some() && w.book.spaces.len() > 1 {
+            w.space_label(w.book.current_space())
+        } else {
+            String::new()
+        };
+        let bar_hover = bar_rect
+            .filter(|r| r.contains(mouse.0, mouse.1))
+            .map(|_| mouse.0 as usize);
         let cell = (w.renderer.cell_w, w.renderer.cell_h);
         for p in w.panes.values_mut() {
             p.term.cell_px = cell;
@@ -1748,6 +2243,40 @@ impl App {
                 .collect();
             w.renderer
                 .draw_side_panel(&mut frame, side, &rows, hover, theme);
+        }
+        if let Some(bar) = bar_rect {
+            let p = &theme.palette;
+            let chips: Vec<engine::render::TabChip> = bar_tabs
+                .iter()
+                .map(|(t, title, mark)| engine::render::TabChip {
+                    title,
+                    current: *t == w.book.current,
+                    mark: mark.map(|m| {
+                        let color = match m {
+                            "●" | "✕" => p[9],
+                            "✓" => p[10],
+                            _ => p[11],
+                        };
+                        (m, color)
+                    }),
+                })
+                .collect();
+            let hits = w
+                .renderer
+                .draw_tab_bar(&mut frame, bar, &chips, &bar_right, bar_hover, theme);
+            w.tab_hits = hits
+                .into_iter()
+                .map(|(x0, x1, hit)| {
+                    let hit = match hit {
+                        engine::render::BarHit::Tab(i) => TabHit::Show(bar_tabs[i].0),
+                        engine::render::BarHit::Close(i) => TabHit::Close(bar_tabs[i].0),
+                        engine::render::BarHit::New => TabHit::New,
+                    };
+                    (x0, x1, hit)
+                })
+                .collect();
+        } else {
+            w.tab_hits.clear();
         }
         if w.inspector
             && let Some(rect) = focused_rect
@@ -1963,7 +2492,7 @@ impl App {
     }
 
     /// The sidebar's rows as seen from window `current`.
-    fn sidebar_rows(&self, current: WindowId) -> Vec<sidebar::Row<WindowId, PaneId>> {
+    fn sidebar_rows(&self, current: WindowId) -> Vec<sidebar::Row<Spot, PaneId>> {
         use sidebar::{AgentInfo, BackgroundInfo, Click, SpaceInfo, TabInfo};
         let mut ids: Vec<(usize, WindowId)> = self
             .open_windows()
@@ -1971,48 +2500,35 @@ impl App {
             .map(|(id, w)| (w.ns_id, *id))
             .collect();
         ids.sort();
-        let mut seen = std::collections::HashSet::new();
         let mut spaces = Vec::new();
         for (_, id) in ids {
-            if seen.contains(&id) {
-                continue;
-            }
-            let mut group = self.tabs_of(id);
-            if group.is_empty() {
-                group = vec![id];
-            }
-            seen.extend(group.iter().copied());
-            let first = &self.wins[&group[0]];
-            let name = group
-                .iter()
-                .filter_map(|g| self.wins.get(g)?.space_name.clone())
-                .next()
-                .unwrap_or_else(|| {
-                    first
-                        .panes
-                        .get(&first.focused)
-                        .and_then(Self::pane_cwd)
-                        .map(|p| sidebar::short_place(&p.to_string_lossy()))
-                        .unwrap_or_else(|| "space".into())
+            let w = &self.wins[&id];
+            for space in &w.book.spaces {
+                let tab_ids = w.book.tabs_of(space.id);
+                let all: Vec<PaneId> = tab_ids.iter().flat_map(|t| w.panes_of_tab(*t)).collect();
+                let at = w.book.space_tab(space.id).unwrap_or(w.book.current);
+                let is_current = id == current && space.id == w.book.current_space();
+                let tabs = if w.tab_bar_shown() {
+                    Vec::new()
+                } else {
+                    tab_ids
+                        .iter()
+                        .map(|t| TabInfo {
+                            window: (id, *t),
+                            title: w.tab_title(*t),
+                            current: id == current && *t == w.book.current,
+                            mark: w.mark_of(&w.panes_of_tab(*t)).map(|b| b.1),
+                        })
+                        .collect()
+                };
+                spaces.push(SpaceInfo {
+                    name: w.space_label(space.id),
+                    at: (id, at),
+                    current: is_current,
+                    mark: w.mark_of(&all).map(|b| b.1),
+                    tabs,
                 });
-            let tabs = group
-                .iter()
-                .filter_map(|g| Some((*g, self.wins.get(g)?)))
-                .map(|(g, w)| TabInfo {
-                    window: g,
-                    title: w.title_override.clone().unwrap_or_else(|| {
-                        w.panes.get(&w.focused).map(Pane::title).unwrap_or_default()
-                    }),
-                    current: g == current,
-                    mark: w
-                        .panes
-                        .values()
-                        .filter_map(Pane::badge)
-                        .max_by_key(|b| b.0)
-                        .map(|b| b.1),
-                })
-                .collect();
-            spaces.push(SpaceInfo { name, tabs });
+            }
         }
 
         let mut agents = Vec::new();
@@ -2033,7 +2549,7 @@ impl App {
                         .map(|c| sidebar::short_place(&c.to_string_lossy()))
                         .unwrap_or_default(),
                     progress: s.progress,
-                    at: Click::Pane(*wid, *pid),
+                    at: Click::Pane((*wid, 0), *pid),
                 });
             }
         }
@@ -2110,7 +2626,7 @@ impl App {
 
     /// Starts a plugin pane's command in the core, then shows it as a
     /// split or a tab.
-    fn open_plugin_pane(&mut self, event_loop: &ActiveEventLoop, name: &str) -> bool {
+    fn open_plugin_pane(&mut self, name: &str) -> bool {
         let Some((p, entry)) = daemon::plugins::find_pane(name) else {
             eprintln!("silk: no plugin pane {name}");
             return false;
@@ -2138,14 +2654,11 @@ impl App {
             }
         };
         if entry.placement == "tab" {
-            self.attach_next = Some(t);
-            let cwd = p.root.clone();
-            let host = self.active;
-            let ok = self.open_window(event_loop, cwd, host, None);
-            self.attach_next = None;
+            let ok = self.new_tab(p.root.clone(), Some(t), false);
             if let Err(e) = &ok {
                 eprintln!("silk: plugin pane {name}: {e}");
             }
+            self.redraw_all();
             ok.is_ok()
         } else {
             self.new_split_with(engine::layout::Direction::Right, Some(t))
@@ -2162,19 +2675,22 @@ impl App {
             if Some(*wid) == self.quick {
                 continue;
             }
-            // The tab's own title, without its agent mark.
-            let tab = w
-                .title_override
-                .clone()
-                .unwrap_or_else(|| w.panes.get(&w.focused).map(Pane::title).unwrap_or_default());
-            let space = w.space_name.clone().unwrap_or_else(|| {
-                w.panes
-                    .get(&w.focused)
-                    .and_then(Self::pane_cwd)
-                    .map(|p| sidebar::short_place(&p.to_string_lossy()))
-                    .unwrap_or_default()
-            });
-            for id in w.layout.panes() {
+            let tabs: Vec<(String, String, PaneId)> = w
+                .book
+                .spaces
+                .iter()
+                .flat_map(|sp| {
+                    let space = w.space_label(sp.id);
+                    w.book.tabs_of(sp.id).into_iter().flat_map(move |t| {
+                        let tab = w.tab_title(t);
+                        let space = space.clone();
+                        w.panes_of_tab(t)
+                            .into_iter()
+                            .map(move |id| (space.clone(), tab.clone(), id))
+                    })
+                })
+                .collect();
+            for (space, tab, id) in tabs {
                 let Some(p) = w.panes.get(&id) else { continue };
                 if let Some(t) = p.pty.core_id() {
                     shown.insert(t.to_string());
@@ -2243,30 +2759,35 @@ impl App {
     }
 
     /// Runs what a sidebar row does.
-    fn sidebar_click(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        click: sidebar::Click<WindowId, PaneId>,
-    ) {
+    fn sidebar_click(&mut self, event_loop: &ActiveEventLoop, click: sidebar::Click<Spot, PaneId>) {
         use sidebar::Click;
         match click {
-            Click::Window(w) => self.focus_window(w),
-            Click::Pane(w, p) => {
+            Click::Window((w, tab)) => {
                 self.focus_window(w);
                 if let Some(win) = self.wins.get_mut(&w) {
-                    win.set_focus(p);
-                    win.window.request_redraw();
+                    win.show_tab(tab);
                 }
+                self.redraw_all();
+            }
+            Click::Pane((w, _), p) => {
+                self.focus_window(w);
+                if let Some(win) = self.wins.get_mut(&w) {
+                    win.reveal(p);
+                }
+                self.redraw_all();
             }
             Click::Terminal(t) => {
                 // Show it as a new tab here.
-                self.attach_next = Some(t);
                 let cwd = self.user.config.start_dir();
-                let host = self.active;
-                if let Err(e) = self.open_window(event_loop, cwd, host, None) {
+                if win_ref!(self).is_none() {
+                    self.attach_next = Some(t);
+                    if let Err(e) = self.open_window(event_loop, cwd, None) {
+                        eprintln!("silk: open terminal: {e}");
+                    }
+                    self.attach_next = None;
+                } else if let Err(e) = self.new_tab(cwd, Some(t), false) {
                     eprintln!("silk: open terminal: {e}");
                 }
-                self.attach_next = None;
                 self.on_core_event(&serde_json::Value::Null);
             }
         }
@@ -2336,13 +2857,32 @@ impl App {
         }
         let until = self.undo_deadline().filter(|_| undoable);
         let Some(w) = win!(self) else { return };
-        if w.panes.len() == 1 {
+        // A pane of a hidden tab (its shell exited): taken out of that
+        // tab without showing it.
+        if !w.layout.panes().contains(&id)
+            && let Some(tab) = w.tab_of_pane(id)
+        {
             let wid = w.window.id();
-            if undoable {
-                self.close_window_undoable(event_loop, wid);
-            } else {
-                self.close_window(event_loop, wid);
+            if w.panes_of_tab(tab).len() == 1 {
+                self.close_tab(event_loop, wid, tab, undoable);
+                return;
             }
+            if let Some((_, t)) = w.book.parked_mut().find(|(t, _)| *t == tab) {
+                t.layout.remove(id);
+                if t.focused == id {
+                    t.focused = t.layout.panes()[0];
+                }
+                t.zoomed = false;
+            }
+            w.panes.remove(&id);
+            w.window.request_redraw();
+            return;
+        }
+        if w.layout.panes().len() == 1 {
+            // The tab's last pane: the tab goes (the window's last tab
+            // closes the window).
+            let (wid, tab) = (w.window.id(), w.book.current);
+            self.close_tab(event_loop, wid, tab, undoable);
             return;
         }
         let layout = w.layout.clone();
@@ -2658,28 +3198,47 @@ impl App {
                 return true;
             }
             Action::NewWindow => return self.new_window(event_loop, false),
-            Action::NewTab => return self.new_window(event_loop, true),
+            Action::NewTab | Action::NewSpace => {
+                if win_ref!(self).is_none() || self.active == self.quick {
+                    // No window (or the quick terminal): a new window.
+                    return self.new_window(event_loop, true);
+                }
+                let cwd = self.inherited_cwd(self.user.config.tab_inherit_cwd);
+                let space = matches!(action, Action::NewSpace);
+                if let Err(e) = self.new_tab(cwd, None, space) {
+                    eprintln!("silk: new tab: {e}");
+                    return false;
+                }
+                self.redraw_all();
+                return true;
+            }
             Action::GotoTab(t) => return self.goto_tab(*t),
+            Action::MoveTabToNewWindow => return self.move_tab_to_new_window(event_loop),
+            // The tab overview is the Go To picker.
+            Action::ToggleTabOverview => return self.perform(event_loop, &Action::GotoPicker),
+            Action::GotoSpace(t) => return self.goto_space(*t),
+            Action::MoveSpace(delta) => {
+                let Some(w) = win!(self) else { return false };
+                let sid = w.book.current_space();
+                let moved = w.book.move_space(sid, *delta);
+                self.redraw_all();
+                return moved;
+            }
+            Action::GotoAgent(delta) => return self.goto_agent(*delta),
             Action::CloseTab(mode) => {
+                let Some(wid) = self.active else { return false };
                 let doomed = self.doomed_tabs(*mode);
                 let any = !doomed.is_empty();
                 for t in doomed {
-                    self.close_window_undoable(event_loop, t);
+                    self.close_tab(event_loop, wid, t, true);
                 }
                 return any;
             }
             Action::CloseWindow => {
-                // A window with tabs closes all of them, like Ghostty.
                 let Some(active) = self.active else {
                     return false;
                 };
-                let mut tabs = self.tabs_of(active);
-                if tabs.is_empty() {
-                    tabs.push(active);
-                }
-                for t in tabs {
-                    self.close_window_undoable(event_loop, t);
-                }
+                self.close_window_undoable(event_loop, active);
                 return true;
             }
             Action::CloseAllWindows | Action::Quit => {
@@ -2707,22 +3266,10 @@ impl App {
                 return true;
             }
             Action::GotoWindow(delta) => {
-                // One entry per window, i.e. per tab group's selected tab.
-                let mut groups: Vec<(Vec<WindowId>, WindowId)> = Vec::new();
                 let mut ids: Vec<WindowId> = self.open_windows().map(|(id, _)| *id).collect();
                 ids.sort_by_key(|id| self.wins[id].ns_id);
-                for id in ids {
-                    if groups.iter().any(|(g, _)| g.contains(&id)) {
-                        continue;
-                    }
-                    let tabs = self.tabs_of(id);
-                    let shown = tabs
-                        .iter()
-                        .copied()
-                        .find(|t| self.wins[t].window.is_visible().unwrap_or(true))
-                        .unwrap_or(id);
-                    groups.push((if tabs.is_empty() { vec![id] } else { tabs }, shown));
-                }
+                let groups: Vec<(Vec<WindowId>, WindowId)> =
+                    ids.into_iter().map(|id| (vec![id], id)).collect();
                 let Some(active) = self.active else {
                     return false;
                 };
@@ -2750,7 +3297,7 @@ impl App {
                 return true;
             }
             Action::Plugin(name) => return self.run_plugin_action(name),
-            Action::PluginPane(name) => return self.open_plugin_pane(event_loop, name),
+            Action::PluginPane(name) => return self.open_plugin_pane(name),
             Action::CopyMode => {
                 let seps = self.user.config.word_separators.clone();
                 let Some(w) = win!(self) else { return false };
@@ -2969,12 +3516,12 @@ impl App {
                 w.relayout();
                 true
             }
-            Action::MoveTab(delta) => macos::move_tab(&w.window, *delta),
-            Action::ToggleTabOverview => {
-                macos::toggle_tab_overview(&w.window);
-                true
+            Action::MoveTab(delta) => {
+                let moved = w.book.move_current(*delta);
+                w.window.request_redraw();
+                moved
             }
-            Action::MoveTabToNewWindow => macos::move_tab_to_new_window(&w.window),
+            // Silk's tabs live inside the window: not yet movable out.
             Action::ToggleMaximize => {
                 macos::toggle_zoom(&w.window);
                 true
@@ -3178,6 +3725,12 @@ impl App {
             | Action::ReloadConfig
             | Action::NewWindow
             | Action::NewTab
+            | Action::NewSpace
+            | Action::GotoSpace(_)
+            | Action::MoveSpace(_)
+            | Action::GotoAgent(_)
+            | Action::ToggleTabOverview
+            | Action::MoveTabToNewWindow
             | Action::GotoTab(_)
             | Action::CloseTab(_)
             | Action::CloseWindow
@@ -3312,14 +3865,14 @@ impl App {
     /// `window`: the tab/window title instead of the pane's.
     /// Asks for this space's name in the palette.
     fn ask_space_name(&mut self) {
-        let Some(id) = self.active else { return };
-        let current = self
-            .tabs_of(id)
-            .iter()
-            .chain([&id])
-            .find_map(|g| self.wins.get(g)?.space_name.clone())
+        let Some(w) = win!(self) else { return };
+        let sid = w.book.current_space();
+        let current = w
+            .book
+            .space(sid)
+            .and_then(|s| s.name.clone())
             .unwrap_or_default();
-        if let Some(w) = win!(self) {
+        {
             w.palette = Some(palette::Palette::asking(
                 "Space name (empty = its folder)".into(),
                 current,
@@ -3568,6 +4121,57 @@ impl App {
     }
 
     /// Middle and right buttons when an app has the mouse. True if sent.
+    /// The part of the active window's tab row under the mouse.
+    fn tab_bar_hit(&self) -> Option<TabHit> {
+        let w = win_ref!(self)?;
+        let bar = w.tab_bar_rect()?;
+        if !bar.contains(self.mouse.x, self.mouse.y) {
+            return None;
+        }
+        let x = self.mouse.x as usize;
+        // Empty space of the row does nothing (but is still the row).
+        Some(
+            w.tab_hits
+                .iter()
+                .find(|(x0, x1, _)| x >= *x0 && x < *x1)
+                .map_or(TabHit::None, |h| h.2),
+        )
+    }
+
+    /// A click on the tab row; `middle`: the middle button closes a tab.
+    fn tab_bar_click(&mut self, event_loop: &ActiveEventLoop, hit: TabHit, middle: bool) {
+        let Some(wid) = self.active else { return };
+        match hit {
+            TabHit::Show(t) if middle => self.close_tab_asking(event_loop, wid, t),
+            TabHit::Show(t) => {
+                if let Some(w) = self.wins.get_mut(&wid) {
+                    w.show_tab(t);
+                }
+                self.redraw_all();
+            }
+            TabHit::Close(t) => self.close_tab_asking(event_loop, wid, t),
+            TabHit::New if !middle => {
+                self.perform(event_loop, &Action::NewTab);
+            }
+            TabHit::New | TabHit::None => {}
+        }
+    }
+
+    /// Closes tab `t`, asking first if programs run in it: the confirm
+    /// path goes through the current tab, so it is shown first.
+    fn close_tab_asking(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        wid: WindowId,
+        t: workspace::TabId,
+    ) {
+        if let Some(w) = self.wins.get_mut(&wid) {
+            w.show_tab(t);
+        }
+        self.perform(event_loop, &Action::CloseTab(CloseTabMode::This));
+        self.redraw_all();
+    }
+
     fn on_other_button(&mut self, button: u8, pressed: bool) -> bool {
         if pressed {
             let sent = self.report_mouse(button, MouseAction::Press);
@@ -3664,7 +4268,7 @@ impl App {
 
     /// For a press over the sidebar: Some(what the row does). None = the
     /// press isn't over the sidebar.
-    fn sidebar_row_click(&self) -> Option<Option<sidebar::Click<WindowId, PaneId>>> {
+    fn sidebar_row_click(&self) -> Option<Option<sidebar::Click<Spot, PaneId>>> {
         let row = self.sidebar_row_at()?;
         let clicks = self.active.and_then(|id| self.sidebar_clicks.get(&id));
         Some(row.and_then(|r| clicks?.get(r)?.clone()))
@@ -3713,6 +4317,19 @@ impl App {
         }
         if want.is_some() {
             return;
+        }
+        if let Some(w) = win_ref!(self)
+            && let Some(bar) = w.tab_bar_rect()
+        {
+            // Hover highlight on the tab row (and leaving it).
+            let inside = bar.contains(self.mouse.x, self.mouse.y);
+            if inside || self.tab_bar_hovered {
+                w.window.request_redraw();
+            }
+            self.tab_bar_hovered = inside;
+            if inside {
+                return;
+            }
         }
         let hover = self.sidebar_row_at().flatten();
         if hover != self.sidebar_hover {
@@ -3967,7 +4584,7 @@ impl ApplicationHandler<UserEvent> for App {
         let opened = if restored {
             Ok(())
         } else {
-            self.open_window(event_loop, cwd, None, None).map(|_| ())
+            self.open_window(event_loop, cwd, None).map(|_| ())
         };
         match opened {
             Ok(_) => {
@@ -4001,12 +4618,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Core(ev) => self.on_core_event(&ev),
             UserEvent::SetSpaceName(id, name) => {
-                let mut group = self.tabs_of(id);
-                group.push(id);
-                for g in group {
-                    if let Some(w) = self.wins.get_mut(&g) {
-                        w.space_name = name.clone();
-                        w.window.request_redraw();
+                // The space shown when the user was asked.
+                if let Some(w) = self.wins.get_mut(&id) {
+                    let sid = w.book.current_space();
+                    if let Some(sp) = w.book.space_mut(sid) {
+                        sp.name = name;
                     }
                 }
                 self.redraw_all();
@@ -4118,7 +4734,13 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Middle,
                 ..
             } => {
-                self.on_other_button(mouse_button::MIDDLE, state == ElementState::Pressed);
+                if state == ElementState::Pressed
+                    && let Some(hit) = self.tab_bar_hit()
+                {
+                    self.tab_bar_click(event_loop, hit, true);
+                } else {
+                    self.on_other_button(mouse_button::MIDDLE, state == ElementState::Pressed);
+                }
             }
             WindowEvent::MouseInput {
                 state,
@@ -4134,6 +4756,8 @@ impl ApplicationHandler<UserEvent> for App {
                         if let Some(click) = click {
                             self.sidebar_click(event_loop, click);
                         }
+                    } else if let Some(hit) = self.tab_bar_hit() {
+                        self.tab_bar_click(event_loop, hit, false);
                     } else {
                         self.on_mouse_press();
                     }

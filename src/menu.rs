@@ -418,6 +418,16 @@ impl MenuBar {
             b.action("Move Tab to New Window", Action::MoveTabToNewWindow),
             b.action("Show All Tabs", Action::ToggleTabOverview),
         ];
+        let space_items = [
+            b.action("New Space", Action::NewSpace),
+            b.action(
+                "Show Previous Space",
+                Action::GotoSpace(TabTarget::Offset(-1)),
+            ),
+            b.action("Show Next Space", Action::GotoSpace(TabTarget::Offset(1))),
+            b.action("Previous Agent", Action::GotoAgent(-1)),
+            b.action("Next Agent", Action::GotoAgent(1)),
+        ];
         let float = b.action("Float on Top", Action::ToggleWindowFloatOnTop);
         let window = submenu(
             "Window",
@@ -432,6 +442,12 @@ impl MenuBar {
                 &tab_items[3],
                 &tab_items[4],
                 &tab_items[5],
+                &sep(),
+                &space_items[0],
+                &space_items[1],
+                &space_items[2],
+                &space_items[3],
+                &space_items[4],
                 &sep(),
                 &zoom_split,
                 &equalize,

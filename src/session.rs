@@ -15,7 +15,8 @@ pub struct Session {
     pub windows: Vec<SavedWindow>,
 }
 
-/// One window = a group of native tabs.
+/// One window: its spaces and their tabs (older files: one space, whose
+/// name is `space`).
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedWindow {
     /// Logical position and inner size.
@@ -26,9 +27,19 @@ pub struct SavedWindow {
     pub tabs: Vec<SavedTab>,
     #[serde(default)]
     pub selected: usize,
-    /// The space's name, if the user gave one.
+    /// The space's name, if the user gave one (files before spaces lived
+    /// inside a window; read only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// Spaces in sidebar order; tabs point at them by index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<SavedSpace>,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedSpace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -39,6 +50,9 @@ pub struct SavedTab {
     /// Index of the focused pane in reading order.
     #[serde(default)]
     pub focused: usize,
+    /// Index into the window's `spaces`.
+    #[serde(default)]
+    pub space: usize,
 }
 
 /// A split tree node: a pane (`cwd`) or a split. A struct rather than an
@@ -199,6 +213,7 @@ mod tests {
                         title: Some("build".into()),
                         layout: SavedNode::from_tree(&tree),
                         focused: 1,
+                        space: 0,
                     },
                     SavedTab {
                         title: None,
@@ -207,16 +222,42 @@ mod tests {
                             terminal: None,
                         })),
                         focused: 0,
+                        space: 1,
                     },
                 ],
                 selected: 1,
-                space: Some("api".into()),
+                space: None,
+                spaces: vec![
+                    SavedSpace {
+                        name: Some("api".into()),
+                    },
+                    SavedSpace::default(),
+                ],
             }],
         };
         let text = toml::to_string(&s).unwrap();
         let back: Session = toml::from_str(&text).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.windows[0].tabs[0].layout.to_tree(), tree);
+    }
+
+    #[test]
+    fn reads_files_from_before_spaces() {
+        let old = r#"
+[[windows]]
+x = 1.0
+y = 2.0
+width = 3.0
+height = 4.0
+selected = 0
+space = "api"
+[[windows.tabs]]
+layout = { cwd = "/" }
+"#;
+        let s: Session = toml::from_str(old).unwrap();
+        assert_eq!(s.windows[0].space.as_deref(), Some("api"));
+        assert!(s.windows[0].spaces.is_empty());
+        assert_eq!(s.windows[0].tabs[0].space, 0);
     }
 
     #[test]
@@ -233,6 +274,7 @@ mod tests {
                 tabs: vec![],
                 selected: 0,
                 space: None,
+                spaces: vec![],
             }],
         })
         .unwrap();

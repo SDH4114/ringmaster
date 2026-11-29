@@ -159,6 +159,15 @@ pub enum Action {
     ToggleSidebar,
     /// Jump to any agent or terminal, in any window (Herdr's Go To).
     GotoPicker,
+    /// A new space (its own tabs) in this window, after the current one.
+    NewSpace,
+    /// Show another space of this window (`goto_space:3`, next, previous).
+    GotoSpace(TabTarget),
+    /// Move the current space up or down in the sidebar.
+    MoveSpace(isize),
+    /// Focus the next (1) or previous (-1) agent that reports status, in
+    /// sidebar order (most urgent first), in any window.
+    GotoAgent(isize),
     /// Swap the focused pane with its neighbor (focus follows it).
     SwapSplit(Direction),
     /// Vi-style cursor over the screen and scrollback to select and copy.
@@ -383,6 +392,16 @@ impl Action {
             "toggle_background_opacity" => Action::ToggleBackgroundOpacity,
             "toggle_sidebar" => Action::ToggleSidebar,
             "goto_picker" => Action::GotoPicker,
+            "new_space" => Action::NewSpace,
+            "next_space" => Action::GotoSpace(TabTarget::Offset(1)),
+            "previous_space" => Action::GotoSpace(TabTarget::Offset(-1)),
+            "goto_space" => {
+                let n: usize = int(s, param)?;
+                Action::GotoSpace(TabTarget::Index(n.max(1) - 1))
+            }
+            "move_space" => Action::MoveSpace(int(s, param)?),
+            "next_agent" => Action::GotoAgent(1),
+            "previous_agent" => Action::GotoAgent(-1),
             "swap_split" => Action::SwapSplit(
                 param
                     .and_then(|p| Direction::parse(p.trim()))

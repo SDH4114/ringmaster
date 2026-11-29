@@ -5,7 +5,7 @@
 /// What a click on a row does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Click<W, P> {
-    /// Bring this window (tab) to front.
+    /// Show this place (a window's tab) and bring its window to front.
     Window(W),
     /// Focus this pane in its window.
     Pane(W, P),
@@ -47,6 +47,13 @@ pub struct TabInfo<W> {
 
 pub struct SpaceInfo<W> {
     pub name: String,
+    /// Where a click goes (the tab the space shows).
+    pub at: W,
+    /// The space being looked at.
+    pub current: bool,
+    /// The most urgent agent mark among all its tabs.
+    pub mark: Option<&'static str>,
+    /// Listed under it (empty when the window draws a tab row).
     pub tabs: Vec<TabInfo<W>>,
 }
 
@@ -101,12 +108,17 @@ pub fn build<W: Clone, P: Clone>(
 
     heading(&mut rows, "SPACES");
     for space in spaces {
+        let (mark, tone) = match (space.mark, space.current) {
+            (Some(m), _) => (m.to_string(), mark_tone(m)),
+            (None, true) => ("›".to_string(), Tone::Current),
+            (None, false) => (" ".to_string(), Tone::Normal),
+        };
         rows.push(Row {
-            mark: String::new(),
+            mark,
             text: space.name.clone(),
-            tone: Tone::Normal,
+            tone: if space.current { Tone::Current } else { tone },
             indent: 0,
-            click: space.tabs.first().map(|t| Click::Window(t.window.clone())),
+            click: Some(Click::Window(space.at.clone())),
         });
         for tab in &space.tabs {
             let (mark, tone) = match (tab.mark, tab.current) {
@@ -197,6 +209,9 @@ mod tests {
     fn rows_for_spaces_agents_and_background() {
         let spaces = vec![SpaceInfo {
             name: "silk".into(),
+            at: 1,
+            current: true,
+            mark: Some("●"),
             tabs: vec![
                 TabInfo {
                     window: 1,
@@ -236,6 +251,8 @@ mod tests {
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts[0], "SPACES");
         assert_eq!(texts[1], "silk");
+        assert_eq!(rows[1].tone, Tone::Current);
+        assert_eq!(rows[1].mark, "●");
         assert_eq!(rows[2].mark, "›");
         assert_eq!(rows[3].tone, Tone::Alert);
         let agents_at = texts.iter().position(|t| *t == "AGENTS").unwrap();

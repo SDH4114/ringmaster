@@ -71,6 +71,30 @@ pub struct PanelRow<'a> {
     pub clickable: bool,
 }
 
+/// One tab of the tab row.
+pub struct TabChip<'a> {
+    pub title: &'a str,
+    /// Agent mark and its color.
+    pub mark: Option<(&'a str, u32)>,
+    pub current: bool,
+}
+
+/// A clickable part of the tab row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BarHit {
+    Tab(usize),
+    Close(usize),
+    New,
+}
+
+/// Width of each tab in cells, so `n` tabs plus the "+" fit in `cells`.
+pub fn tab_cells(n: usize, cells: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    (cells.saturating_sub(4) / n).clamp(6, 28)
+}
+
 /// What to draw in a cell after ligature shaping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CellGlyph {
@@ -685,6 +709,119 @@ impl Renderer {
                 put(self, c, row.color, &mut col);
             }
         }
+    }
+
+    /// The tab row (like herdr-app's): one chip per tab with its agent
+    /// mark, the current one in the terminal background, a close "×" on the
+    /// current or hovered tab, then "+". `right`: text at the right end (the
+    /// space's name). Returns the clickable x ranges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tab_bar(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        tabs: &[TabChip],
+        right: &str,
+        hover_x: Option<usize>,
+        theme: &Theme,
+    ) -> Vec<(usize, usize, BarHit)> {
+        let (width, height) = (frame.width, frame.height);
+        let buf = &mut *frame.buf;
+        let clip = Rect {
+            w: area.w.min(width.saturating_sub(area.x)),
+            h: area.h.min(height.saturating_sub(area.y)),
+            ..area
+        };
+        let (cw, ch) = (self.cell_w, self.cell_h);
+        let shade = blend(theme.background, theme.foreground, 10);
+        let dim = blend(theme.background, theme.foreground, 140);
+        let edge = self.scale.round().max(1.0) as usize;
+        fill_rect(buf, width, clip, area.x, area.y, area.w, area.h, shade);
+        fill_rect(
+            buf,
+            width,
+            clip,
+            area.x,
+            (area.y + area.h).saturating_sub(edge),
+            area.w,
+            edge,
+            theme.split_divider,
+        );
+        let top = area.y + (area.h.saturating_sub(ch)) / 2;
+        let cells = area.w / cw;
+        let tab_w = tab_cells(tabs.len(), cells.saturating_sub(right.chars().count() + 2));
+        let mut hits = Vec::new();
+        let mut x = area.x;
+        for (i, tab) in tabs.iter().enumerate() {
+            let x1 = x + tab_w * cw;
+            let hovered = hover_x.is_some_and(|h| h >= x && h < x1);
+            if tab.current {
+                fill_rect(
+                    buf,
+                    width,
+                    clip,
+                    x,
+                    area.y,
+                    x1 - x,
+                    area.h,
+                    theme.background,
+                );
+            } else if hovered {
+                let hl = blend(theme.background, theme.foreground, 22);
+                fill_rect(buf, width, clip, x, area.y, x1 - x, area.h - edge, hl);
+            }
+            fill_rect(
+                buf,
+                width,
+                clip,
+                x1 - edge,
+                area.y,
+                edge,
+                area.h,
+                theme.split_divider,
+            );
+            let color = if tab.current { theme.foreground } else { dim };
+            let style = if tab.current { flags::BOLD } else { 0 };
+            let mut col = 1;
+            if let Some((mark, mark_color)) = tab.mark {
+                for c in mark.chars() {
+                    self.draw_glyph(buf, width, clip, c, 0, x + col * cw, top, mark_color);
+                    col += 1;
+                }
+                col += 1;
+            }
+            // Leave room for " ×".
+            let room = tab_w.saturating_sub(col + 3);
+            let chars: Vec<char> = tab.title.chars().collect();
+            let shown: Vec<char> = if chars.len() > room && room > 1 {
+                chars[..room - 1].iter().copied().chain(['…']).collect()
+            } else {
+                chars.into_iter().take(room).collect()
+            };
+            for c in shown {
+                self.draw_glyph(buf, width, clip, c, style, x + col * cw, top, color);
+                col += 1;
+            }
+            let close_x = x1 - 2 * cw;
+            if tab.current || hovered {
+                self.draw_glyph(buf, width, clip, '×', 0, close_x, top, dim);
+            }
+            hits.push((x, close_x, BarHit::Tab(i)));
+            hits.push((close_x, x1, BarHit::Close(i)));
+            x = x1;
+        }
+        let plus = x + cw;
+        self.draw_glyph(buf, width, clip, '+', 0, plus, top, dim);
+        hits.push((x, plus + 2 * cw, BarHit::New));
+        let rlen = right.chars().count();
+        if rlen > 0 && (plus + 3 * cw) + (rlen + 1) * cw <= area.x + area.w {
+            let mut rx = area.x + area.w - (rlen + 1) * cw;
+            for c in right.chars() {
+                self.draw_glyph(buf, width, clip, c, 0, rx, top, dim);
+                rx += cw;
+            }
+        }
+        hits
     }
 
     /// A hollow box around cell (col, row) of a pane drawn in `area` (the

@@ -107,10 +107,13 @@ undo_timeout = 5.0
 # or Silk quits (`silk ls` lists them; relaunching reattaches). Off =
 # every shell belongs to its window.
 core = true
-# The sidebar: spaces (a window's tabs), agents with their status from
+# The sidebar: spaces and their tabs, agents with their status from
 # every window, and core terminals no window shows. Cmd+\ toggles it.
 sidebar = true
 sidebar_width = 30
+# The tab row above the panes: "always", "auto" (only when the space has
+# more than one tab) or "never".
+tab_bar = "always"
 # Reopen windows, tabs and splits (in the same folders) after quitting
 # with Cmd+Q: "always", "never", or "default" = follow macOS "Close
 # windows when quitting an application" (Desktop & Dock settings).
@@ -138,7 +141,9 @@ pub const DEFAULT_KEYBINDS: &str = r#"# Silk keybinds, Ghostty syntax. Ghostty's
 # Splits: new_split:right|down|left|up, goto_split:previous|next|up|down|left|right,
 # resize_split:<dir>,<pixels>, equalize_splits, toggle_split_zoom, close_surface.
 # Tabs: new_tab, next_tab, previous_tab, last_tab, goto_tab:<n>, move_tab:<+-n>,
-# close_tab:this|other|right, toggle_tab_overview, move_tab_to_new_window.
+# close_tab:this|other|right, toggle_tab_overview, move_tab_to_new_window,
+# new_space, next_space, previous_space, goto_space:N, move_space:N,
+# next_agent, previous_agent.
 # Windows: new_window, close_window, close_all_windows, goto_window:next|previous,
 # toggle_maximize, toggle_window_float_on_top, toggle_window_decorations,
 # reset_window_size, toggle_visibility, toggle_fullscreen.
@@ -206,6 +211,7 @@ pub struct Config {
     pub sidebar: bool,
     /// In columns.
     pub sidebar_width: u16,
+    pub tab_bar: String,
     pub window_save_state: String,
     pub confirm_close: bool,
     pub quick_terminal_height: f32,
@@ -254,6 +260,7 @@ impl Default for Config {
             core: true,
             sidebar: true,
             sidebar_width: 30,
+            tab_bar: "always".into(),
             window_save_state: "always".into(),
             confirm_close: true,
             quick_terminal_height: 0.4,
