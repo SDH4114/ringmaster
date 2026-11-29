@@ -11,6 +11,16 @@ pub struct Palette {
     pub selected: usize,
     /// Set when the palette asks for text instead of an action.
     pub ask: Option<Ask>,
+    /// Set for the Go To picker: places to jump to instead of actions.
+    pub places: Option<Vec<Place>>,
+}
+
+/// A Go To destination: a pane (agent or shell) or a background terminal.
+pub struct Place {
+    pub title: String,
+    /// Where it is and its status, shown on the right.
+    pub detail: String,
+    pub to: crate::sidebar::Click<winit::window::WindowId, crate::engine::layout::PaneId>,
 }
 
 /// A question shown in the palette (Silk's own text input; no system
@@ -38,7 +48,27 @@ impl Palette {
             query: String::new(),
             selected: 0,
             ask: None,
+            places: None,
         }
+    }
+
+    pub fn goto(places: Vec<Place>) -> Palette {
+        Palette {
+            places: Some(places),
+            ..Palette::new()
+        }
+    }
+
+    /// Indices of the places matching the query, best first.
+    pub fn place_hits(&self) -> Vec<usize> {
+        let Some(places) = &self.places else {
+            return Vec::new();
+        };
+        let texts: Vec<(String, ())> = places
+            .iter()
+            .map(|p| (format!("{} {}", p.title, p.detail), ()))
+            .collect();
+        filter_by(&texts, &self.query)
     }
 
     pub fn asking(label: String, current: String, then: Answer) -> Palette {
@@ -46,6 +76,7 @@ impl Palette {
             query: current,
             selected: 0,
             ask: Some(Ask { label, then }),
+            places: None,
         }
     }
 }
@@ -132,6 +163,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Float on Top", ToggleWindowFloatOnTop),
         ("Toggle Background Opacity", ToggleBackgroundOpacity),
         ("Toggle Sidebar", ToggleSidebar),
+        ("Go To Agent or Terminal…", GotoPicker),
         ("Rename Space…", RenameSpace),
         ("Toggle Window Decorations", ToggleWindowDecorations),
         ("Reset Window Size", ResetWindowSize),
@@ -188,6 +220,11 @@ pub fn score(title: &str, query: &str) -> Option<i32> {
 
 /// Indexes into `entries` matching `query`, best first (stable for ties).
 pub fn filter<T: AsRef<str>>(entries: &[(T, Action)], query: &str) -> Vec<usize> {
+    filter_by(entries, query)
+}
+
+/// Fuzzy filter over the first item of each pair.
+pub fn filter_by<T: AsRef<str>, U>(entries: &[(T, U)], query: &str) -> Vec<usize> {
     let mut hits: Vec<(i32, usize)> = entries
         .iter()
         .enumerate()

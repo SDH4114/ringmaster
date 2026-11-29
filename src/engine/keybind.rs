@@ -95,6 +95,7 @@ keybind = super+enter=toggle_fullscreen
 keybind = super+shift+enter=toggle_split_zoom
 keybind = super+shift+p=toggle_command_palette
 keybind = super+backslash=toggle_sidebar
+keybind = super+p=goto_picker
 keybind = super+q=quit
 keybind = super+k=clear_screen
 keybind = super+a=select_all

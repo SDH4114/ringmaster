@@ -1136,13 +1136,22 @@ impl App {
         };
         let hits = if pal.ask.is_some() {
             Vec::new()
+        } else if pal.places.is_some() {
+            pal.place_hits()
         } else {
             palette::filter(entries, &pal.query)
         };
         let mut run = None;
         let mut answered = None;
+        let mut jump = None;
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => w.palette = None,
+            Key::Named(NamedKey::Enter) if pal.places.is_some() => {
+                jump = hits
+                    .get(pal.selected)
+                    .and_then(|&i| Some(pal.places.as_ref()?[i].to.clone()));
+                w.palette = None;
+            }
             Key::Named(NamedKey::Enter) if pal.ask.is_some() => {
                 if let Some(ask) = pal.ask.take() {
                     answered = Some((ask.then, std::mem::take(&mut pal.query)));
@@ -1178,6 +1187,9 @@ impl App {
         }
         if let Some((then, text)) = answered {
             self.answer(then, text);
+        }
+        if let Some(to) = jump {
+            self.sidebar_click(event_loop, to);
         }
         true
     }
@@ -1693,6 +1705,16 @@ impl App {
             w.renderer.draw_panel(&mut frame, rect, &lines, theme);
         }
         if let Some(pal) = &w.palette
+            && let Some(places) = &pal.places
+        {
+            let rows: Vec<(String, String)> = pal
+                .place_hits()
+                .iter()
+                .map(|&i| (places[i].title.clone(), places[i].detail.clone()))
+                .collect();
+            w.renderer
+                .draw_palette(&mut frame, full, &pal.query, &rows, pal.selected, theme);
+        } else if let Some(pal) = &w.palette
             && let Some(ask) = &pal.ask
         {
             let rows = vec![(ask.label.clone(), "Enter · Esc".to_string())];
@@ -2060,6 +2082,96 @@ impl App {
         } else {
             self.new_split_with(engine::layout::Direction::Right, Some(t))
         }
+    }
+
+    /// Every pane in every window (agents first, then by space and tab)
+    /// and every core terminal no window shows: the Go To list.
+    fn places(&self) -> Vec<palette::Place> {
+        use sidebar::Click;
+        let mut out: Vec<(u8, palette::Place)> = Vec::new();
+        let mut shown = std::collections::HashSet::new();
+        for (wid, w) in self.open_windows() {
+            if Some(*wid) == self.quick {
+                continue;
+            }
+            // The tab's own title, without its agent mark.
+            let tab = w
+                .title_override
+                .clone()
+                .unwrap_or_else(|| w.panes.get(&w.focused).map(Pane::title).unwrap_or_default());
+            let space = w.space_name.clone().unwrap_or_else(|| {
+                w.panes
+                    .get(&w.focused)
+                    .and_then(Self::pane_cwd)
+                    .map(|p| sidebar::short_place(&p.to_string_lossy()))
+                    .unwrap_or_default()
+            });
+            for id in w.layout.panes() {
+                let Some(p) = w.panes.get(&id) else { continue };
+                if let Some(t) = p.pty.core_id() {
+                    shown.insert(t.to_string());
+                }
+                let (urgency, mark, words) = match p.badge() {
+                    Some((u, m, words)) => (u, m, words),
+                    None => (0, " ", String::new()),
+                };
+                let place = Self::pane_cwd(p)
+                    .map(|c| sidebar::short_place(&c.to_string_lossy()))
+                    .unwrap_or_default();
+                out.push((
+                    urgency,
+                    palette::Place {
+                        title: format!("{mark} {}", p.title()),
+                        detail: {
+                            // Space, tab, folder and status, each once.
+                            let title = p.title();
+                            let mut parts: Vec<&str> = Vec::new();
+                            for part in
+                                [space.as_str(), tab.as_str(), place.as_str(), words.as_str()]
+                            {
+                                if !part.is_empty() && part != title && !parts.contains(&part) {
+                                    parts.push(part);
+                                }
+                            }
+                            parts.join(" · ")
+                        },
+                        to: Click::Pane(*wid, id),
+                    },
+                ));
+            }
+        }
+        for i in self.core_infos.iter().filter(|i| !shown.contains(&i.id)) {
+            let state = i
+                .status
+                .as_ref()
+                .map(|s| s.state.clone())
+                .unwrap_or_default();
+            let urgency = match state.as_str() {
+                "blocked" => 4,
+                "error" => 3,
+                "done" => 2,
+                "working" => 1,
+                _ => 0,
+            };
+            out.push((
+                urgency,
+                palette::Place {
+                    title: format!(
+                        "▸ {} {}",
+                        i.id,
+                        i.name.clone().unwrap_or_else(|| i.command.clone())
+                    ),
+                    detail: format!(
+                        "background · {} {state}",
+                        sidebar::short_place(i.where_.as_deref().unwrap_or(&i.cwd))
+                    ),
+                    to: Click::Terminal(i.id.clone()),
+                },
+            ));
+        }
+        // Agents that need you first; otherwise keep window order.
+        out.sort_by_key(|(u, _)| std::cmp::Reverse(*u));
+        out.into_iter().map(|(_, p)| p).collect()
     }
 
     /// Runs what a sidebar row does.
@@ -2568,6 +2680,14 @@ impl App {
             }
             Action::Plugin(name) => return self.run_plugin_action(name),
             Action::PluginPane(name) => return self.open_plugin_pane(event_loop, name),
+            Action::GotoPicker => {
+                let places = self.places();
+                if let Some(w) = win!(self) {
+                    w.palette = Some(palette::Palette::goto(places));
+                    w.window.request_redraw();
+                }
+                return true;
+            }
             Action::ToggleSidebar => {
                 let show = !self
                     .open_windows()
@@ -2969,6 +3089,7 @@ impl App {
             | Action::ToggleSecureInput
             | Action::PromptTitle { .. }
             | Action::ToggleSidebar
+            | Action::GotoPicker
             | Action::Plugin(_)
             | Action::PluginPane(_)
             | Action::RenameSpace
