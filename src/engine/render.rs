@@ -26,6 +26,40 @@ struct Glyph {
     bitmap: Vec<u8>,
 }
 
+/// A change to the cell size: points or percent of the font's own size.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CellAdjust {
+    #[default]
+    None,
+    Points(f32),
+    Percent(f32),
+}
+
+impl CellAdjust {
+    /// "", "2", "-1.5", "10%". Err for anything else.
+    pub fn parse(s: &str) -> Result<CellAdjust, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            return Ok(CellAdjust::None);
+        }
+        let bad = || format!("{s:?}: use points (\"2\") or percent (\"10%\")");
+        match s.strip_suffix('%') {
+            Some(p) => p.trim().parse().map(CellAdjust::Percent).map_err(|_| bad()),
+            None => s.parse().map(CellAdjust::Points).map_err(|_| bad()),
+        }
+    }
+
+    /// The adjusted size in pixels; never below half the natural size.
+    fn apply(self, natural: f32, scale: f32) -> f32 {
+        let v = match self {
+            CellAdjust::None => natural,
+            CellAdjust::Points(p) => natural + p * scale,
+            CellAdjust::Percent(p) => natural * (1.0 + p / 100.0),
+        };
+        v.max(natural / 2.0)
+    }
+}
+
 /// One line of a side panel.
 pub struct PanelRow<'a> {
     pub mark: &'a str,
@@ -97,6 +131,8 @@ pub struct Renderer {
     scale: f32,
     pub cell_w: usize,
     pub cell_h: usize,
+    /// adjust_cell_width / adjust_cell_height.
+    adjust: (CellAdjust, CellAdjust),
     baseline: usize,
     /// Key: character and style (`flags::BOLD | flags::ITALIC` bits).
     cache: HashMap<(char, u8), Glyph>,
@@ -192,6 +228,7 @@ impl Renderer {
                 resolved.bold_italic.clone(),
             ],
             shape_cache: HashMap::new(),
+            adjust: Default::default(),
             emoji: None,
             emoji_cache: HashMap::new(),
             image_cache: HashMap::new(),
@@ -207,13 +244,18 @@ impl Renderer {
     fn update_metrics(&mut self) {
         let px = self.px();
         let font = &self.fonts[0];
-        self.cell_w = font.metrics('M', px).advance_width.round().max(1.0) as usize;
+        let natural_w = font.metrics('M', px).advance_width;
         let (ascent, descent, gap) = font
             .horizontal_line_metrics(px)
             .map(|m| (m.ascent, m.descent, m.line_gap))
             .unwrap_or((px * 0.8, -px * 0.2, 0.0));
-        self.cell_h = (ascent - descent + gap).ceil().max(1.0) as usize;
-        self.baseline = (ascent + gap / 2.0).ceil() as usize;
+        let natural_h = ascent - descent + gap;
+        let (aw, ah) = self.adjust;
+        self.cell_w = aw.apply(natural_w, self.scale).round().max(1.0) as usize;
+        self.cell_h = ah.apply(natural_h, self.scale).ceil().max(1.0) as usize;
+        // Extra height is split above and below the text.
+        let extra = self.cell_h as f32 - natural_h;
+        self.baseline = (ascent + gap / 2.0 + extra / 2.0).ceil().max(1.0) as usize;
         self.cache.clear();
         self.id_cache.clear();
         self.emoji_cache.clear();
@@ -225,6 +267,11 @@ impl Renderer {
 
     pub fn set_font_size(&mut self, size: f32) {
         self.font_size = size.clamp(6.0, 72.0);
+        self.update_metrics();
+    }
+
+    pub fn set_cell_adjust(&mut self, width: CellAdjust, height: CellAdjust) {
+        self.adjust = (width, height);
         self.update_metrics();
     }
 
@@ -1305,5 +1352,19 @@ mod tests {
         let shaped = r.shape_row(&row, Some(1));
         assert_eq!(shaped[1], CellGlyph::Normal);
         assert_eq!(shaped[2], CellGlyph::Normal);
+    }
+
+    #[test]
+    fn cell_adjust() {
+        assert_eq!(CellAdjust::parse(""), Ok(CellAdjust::None));
+        assert_eq!(CellAdjust::parse("2"), Ok(CellAdjust::Points(2.0)));
+        assert_eq!(CellAdjust::parse(" 10% "), Ok(CellAdjust::Percent(10.0)));
+        assert!(CellAdjust::parse("big").is_err());
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w, r.cell_h);
+        r.set_cell_adjust(CellAdjust::Points(1.0), CellAdjust::Percent(50.0));
+        assert_eq!(r.cell_w, w + 2, "points scale with the display");
+        assert!(r.cell_h >= h * 3 / 2 - 1 && r.cell_h <= h * 3 / 2 + 1);
+        assert!(r.baseline < r.cell_h);
     }
 }

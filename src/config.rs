@@ -22,6 +22,10 @@ font_size = 14.0
 # Programming ligatures (-> != === ...) where the font has them
 # (JetBrains Mono and Fira Code do). Like Ghostty's calt/liga features.
 font_ligatures = true
+# Make cells wider/taller than the font asks for: points ("2", "-1") or
+# percent ("10%"). Height is line spacing; text stays centered.
+adjust_cell_width = ""
+adjust_cell_height = ""
 
 # --- Look --------------------------------------------------------------
 # Built in: "silk", "silk-light", "ember", "graphite".
@@ -82,6 +86,8 @@ option_as_alt = false
 copy_on_select = false
 # Hide the mouse pointer while typing.
 mouse_hide_while_typing = false
+# How fast the wheel/trackpad scrolls (1.0 = 3 lines per wheel click).
+mouse_scroll_multiplier = 1.0
 # Programs like vim, htop and tmux may use the mouse. Hold Shift to
 # select text anyway.
 mouse_reporting = true
@@ -170,6 +176,8 @@ pub struct Config {
     pub font_family: String,
     pub font_size: f32,
     pub font_ligatures: bool,
+    pub adjust_cell_width: String,
+    pub adjust_cell_height: String,
     pub theme: String,
     pub colors: Option<ThemeFile>,
     pub padding: f32,
@@ -205,6 +213,7 @@ pub struct Config {
     pub option_as_alt: bool,
     pub copy_on_select: bool,
     pub mouse_hide_while_typing: bool,
+    pub mouse_scroll_multiplier: f64,
     pub word_separators: String,
     pub columns: u16,
     pub rows: u16,
@@ -216,6 +225,8 @@ impl Default for Config {
             font_family: crate::engine::fonts::DEFAULT_FAMILY.into(),
             font_size: 14.0,
             font_ligatures: true,
+            adjust_cell_width: String::new(),
+            adjust_cell_height: String::new(),
             theme: "silk".into(),
             colors: None,
             padding: 10.0,
@@ -250,6 +261,7 @@ impl Default for Config {
             option_as_alt: false,
             copy_on_select: false,
             mouse_hide_while_typing: false,
+            mouse_scroll_multiplier: 1.0,
             word_separators: " \t'\"│`|:;,()[]{}<>$".into(),
             columns: 110,
             rows: 32,

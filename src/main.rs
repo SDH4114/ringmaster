@@ -825,7 +825,7 @@ impl App {
         let cfg = self.user.config.clone();
 
         // Size the window from the cell size at scale 1 (logical pixels).
-        let probe = Renderer::new(&cfg.font_family, cfg.font_size, cfg.padding, 1.0)?;
+        let probe = make_renderer(&cfg, 1.0)?;
         let pad = probe.padding_px() * 2;
         let logical = LogicalSize::new(
             (cfg.columns as usize * probe.cell_w + pad) as f64,
@@ -847,12 +847,7 @@ impl App {
         }
         let window = Rc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
 
-        let renderer = Renderer::new(
-            &cfg.font_family,
-            cfg.font_size,
-            cfg.padding,
-            window.scale_factor() as f32,
-        )?;
+        let renderer = make_renderer(&cfg, window.scale_factor() as f32)?;
         // The scale-1 estimate rounds cells differently than Retina does;
         // now that the real cell size is known, ask for an exact fit.
         let pad = renderer.padding_px() * 2;
@@ -3013,12 +3008,7 @@ impl App {
         self.register_globals();
         let cfg = &self.user.config;
         for w in self.wins.values_mut() {
-            match Renderer::new(
-                &cfg.font_family,
-                cfg.font_size,
-                cfg.padding,
-                w.window.scale_factor() as f32,
-            ) {
+            match make_renderer(cfg, w.window.scale_factor() as f32) {
                 Ok(r) => w.renderer = r,
                 Err(e) => eprintln!("silk: reload font: {e}"),
             }
@@ -3305,10 +3295,16 @@ impl App {
             return;
         };
         let cell_h = w.renderer.cell_h as f64;
+        let speed = self.user.config.mouse_scroll_multiplier.clamp(0.01, 100.0);
         let lines = match delta {
-            MouseScrollDelta::LineDelta(_, y) => (y * 3.0) as isize,
+            MouseScrollDelta::LineDelta(_, y) => {
+                self.scroll_pixels += y as f64 * 3.0 * speed * cell_h;
+                let whole = (self.scroll_pixels / cell_h).trunc();
+                self.scroll_pixels -= whole * cell_h;
+                whole as isize
+            }
             MouseScrollDelta::PixelDelta(p) => {
-                self.scroll_pixels += p.y;
+                self.scroll_pixels += p.y * speed;
                 let whole = (self.scroll_pixels / cell_h).trunc();
                 self.scroll_pixels -= whole * cell_h;
                 whole as isize
@@ -3351,6 +3347,22 @@ impl App {
 }
 
 /// Applies at once visually; the grids follow when the resize settles.
+/// A renderer for this config (font, size, padding, cell adjustments).
+fn make_renderer(cfg: &config::Config, scale: f32) -> Result<Renderer, String> {
+    let mut r = Renderer::new(&cfg.font_family, cfg.font_size, cfg.padding, scale)?;
+    let adjust = |name: &str, v: &str| {
+        engine::render::CellAdjust::parse(v).unwrap_or_else(|e| {
+            eprintln!("silk: {name}: {e}");
+            Default::default()
+        })
+    };
+    r.set_cell_adjust(
+        adjust("adjust_cell_width", &cfg.adjust_cell_width),
+        adjust("adjust_cell_height", &cfg.adjust_cell_height),
+    );
+    Ok(r)
+}
+
 fn set_font_size(w: &mut Win, size: f32) -> bool {
     w.renderer.set_font_size(size);
     w.window.request_redraw();
