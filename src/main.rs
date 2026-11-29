@@ -464,6 +464,9 @@ struct App {
     /// Sidebar row under the mouse, and what each row of each window's
     /// sidebar does when clicked.
     sidebar_hover: Option<usize>,
+    /// Dragging the sidebar's edge; and the mouse is over that edge.
+    sidebar_drag: bool,
+    sidebar_edge_hover: bool,
     sidebar_clicks: HashMap<WindowId, Vec<Option<sidebar::Click<WindowId, PaneId>>>>,
     /// The core terminal the next `open_window` shows (session restore).
     attach_next: Option<String>,
@@ -539,6 +542,8 @@ impl App {
             core_infos: Vec::new(),
             core_refresh_at: None,
             sidebar_hover: None,
+            sidebar_drag: false,
+            sidebar_edge_hover: false,
             sidebar_clicks: HashMap::new(),
             attach_next: None,
             modifiers: ModifiersState::empty(),
@@ -1044,31 +1049,25 @@ impl App {
             .collect()
     }
 
-    /// Asks (off the main thread) whether to close although programs run;
-    /// "Close" comes back as UserEvent::ConfirmClose.
+    /// Asks (in a sheet on the window) whether to close although programs
+    /// run; "Close" comes back as UserEvent::ConfirmClose.
     fn ask_confirm_close(&self, action: Action, running: &[String]) {
         let Some(wid) = self.active else { return };
+        let Some(w) = win_ref!(self) else { return };
         let mut names: Vec<&str> = running.iter().map(String::as_str).collect();
         names.sort_unstable();
         names.dedup();
         let what = names.join(", ");
         let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let script = format!(
-                "display dialog \"{} is still running. Close anyway?\" \
-                 buttons {{\"Cancel\", \"Close\"}} default button \"Close\" \
-                 with title \"Silk\" with icon caution",
-                applescript_escape(&what)
-            );
-            let ok = Command::new("osascript")
-                .arg("-e")
-                .arg(script)
-                .output()
-                .is_ok_and(|o| o.status.success());
-            if ok {
-                let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action));
-            }
-        });
+        macos::confirm_sheet(
+            &w.window,
+            &format!("{what} is still running."),
+            "Closing will end it.",
+            "Close",
+            move || {
+                let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
+            },
+        );
     }
 
     /// Shows, focuses or hides the dropdown quick terminal.
@@ -1114,6 +1113,17 @@ impl App {
     fn palette_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
         use winit::keyboard::NamedKey;
         if self.modifiers.super_key() {
+            // Cmd+V pastes into the palette's text.
+            if input::physical_char(event.physical_key) == Some('v')
+                && let Some(text) = pbpaste()
+                && let Some(w) = win!(self)
+                && let Some(pal) = &mut w.palette
+            {
+                pal.query.push_str(&text.replace(['\n', '\r'], " "));
+                pal.selected = 0;
+                w.window.request_redraw();
+                return true;
+            }
             return false; // Cmd shortcuts still work (and Cmd+Shift+P closes it).
         }
         let entries = &self.palette_entries;
@@ -1121,10 +1131,21 @@ impl App {
         let Some(pal) = &mut w.palette else {
             return false;
         };
-        let hits = palette::filter(entries, &pal.query);
+        let hits = if pal.ask.is_some() {
+            Vec::new()
+        } else {
+            palette::filter(entries, &pal.query)
+        };
         let mut run = None;
+        let mut answered = None;
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => w.palette = None,
+            Key::Named(NamedKey::Enter) if pal.ask.is_some() => {
+                if let Some(ask) = pal.ask.take() {
+                    answered = Some((ask.then, std::mem::take(&mut pal.query)));
+                }
+                w.palette = None;
+            }
             Key::Named(NamedKey::ArrowDown) => {
                 pal.selected = (pal.selected + 1).min(hits.len().saturating_sub(1));
             }
@@ -1151,6 +1172,9 @@ impl App {
         w.window.request_redraw();
         if let Some(action) = run {
             self.perform(event_loop, &action);
+        }
+        if let Some((then, text)) = answered {
+            self.answer(then, text);
         }
         true
     }
@@ -1665,7 +1689,13 @@ impl App {
             lines.extend(self.key_log.iter().cloned());
             w.renderer.draw_panel(&mut frame, rect, &lines, theme);
         }
-        if let Some(pal) = &w.palette {
+        if let Some(pal) = &w.palette
+            && let Some(ask) = &pal.ask
+        {
+            let rows = vec![(ask.label.clone(), "Enter · Esc".to_string())];
+            w.renderer
+                .draw_palette(&mut frame, full, &pal.query, &rows, 0, theme);
+        } else if let Some(pal) = &w.palette {
             let hits = palette::filter(&self.palette_entries, &pal.query);
             let rows: Vec<(String, String)> = hits
                 .iter()
@@ -3039,9 +3069,8 @@ impl App {
     /// Asks for a new title in a small dialog (off the main thread, so the
     /// terminal keeps running), then sends it back as UserEvent::SetTitle.
     /// `window`: the tab/window title instead of the pane's.
-    /// Asks for this space's name; the answer comes back as
-    /// `UserEvent::SetSpaceName`.
-    fn ask_space_name(&self) {
+    /// Asks for this space's name in the palette.
+    fn ask_space_name(&mut self) {
         let Some(id) = self.active else { return };
         let current = self
             .tabs_of(id)
@@ -3049,58 +3078,55 @@ impl App {
             .chain([&id])
             .find_map(|g| self.wins.get(g)?.space_name.clone())
             .unwrap_or_default();
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let script = format!(
-                "text returned of (display dialog \"Space name (empty = its folder):\" \
-                 default answer \"{}\" with title \"Silk\")",
-                applescript_escape(&current)
-            );
-            let Ok(out) = Command::new("osascript").arg("-e").arg(script).output() else {
-                return;
-            };
-            if out.status.success() {
-                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let name = (!name.is_empty()).then_some(name);
-                let _ = proxy.send_event(UserEvent::SetSpaceName(id, name));
-            }
-        });
+        if let Some(w) = win!(self) {
+            w.palette = Some(palette::Palette::asking(
+                "Space name (empty = its folder)".into(),
+                current,
+                palette::Answer::SpaceName,
+            ));
+            w.window.request_redraw();
+        }
     }
 
-    fn ask_title(&self, window: bool) {
-        let Some(w) = win_ref!(self) else { return };
+    /// Asks for a pane's (or the tab's) title in the palette.
+    fn ask_title(&mut self, window: bool) {
+        let Some(w) = win!(self) else { return };
         let id = w.focused;
         let current = if window {
-            w.title()
+            w.title_override.clone().unwrap_or_default()
         } else {
             w.panes
                 .get(&id)
-                .map(|p| {
-                    p.title_override
-                        .clone()
-                        .unwrap_or_else(|| p.term.title.clone())
-                })
+                .and_then(|p| p.title_override.clone())
                 .unwrap_or_default()
         };
-        let label = if window { "Tab" } else { "Terminal" };
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let script = format!(
-                "text returned of (display dialog \"{label} title (empty = automatic):\" \
-                 default answer \"{}\" with title \"Silk\")",
-                applescript_escape(&current)
-            );
-            let Ok(out) = Command::new("osascript").arg("-e").arg(script).output() else {
-                return;
-            };
-            if !out.status.success() {
-                return; // Cancel
-            }
-            let title = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let title = if title.is_empty() { None } else { Some(title) };
-            let _ = proxy.send_event(UserEvent::SetTitle(id, window, title));
-        });
+        let label = if window {
+            "Tab title (empty = automatic)"
+        } else {
+            "Terminal title (empty = automatic)"
+        };
+        w.palette = Some(palette::Palette::asking(
+            label.into(),
+            current,
+            palette::Answer::Title { pane: id, window },
+        ));
+        w.window.request_redraw();
     }
+
+    /// The text typed for a palette question.
+    fn answer(&mut self, then: palette::Answer, text: String) {
+        let text = text.trim().to_string();
+        let value = (!text.is_empty()).then_some(text);
+        let event = match then {
+            palette::Answer::Title { pane, window } => UserEvent::SetTitle(pane, window, value),
+            palette::Answer::SpaceName => match self.active {
+                Some(id) => UserEvent::SetSpaceName(id, value),
+                None => return,
+            },
+        };
+        let _ = self.proxy.send_event(event);
+    }
+
     fn reload_config(&mut self) {
         self.user = UserLayer::load();
         self.palette_entries = palette::with_plugins();
@@ -3336,6 +3362,42 @@ impl App {
         }
     }
 
+    /// The mouse is on the sidebar's right edge (a few points either side).
+    fn over_sidebar_edge(&self) -> bool {
+        let Some(w) = win_ref!(self) else {
+            return false;
+        };
+        let Some(side) = w.sidebar_rect() else {
+            return false;
+        };
+        let grab = 4.0 * w.renderer.scale() as f64;
+        let edge = (side.x + side.w) as f64;
+        (self.mouse.x - edge).abs() <= grab && self.mouse.y >= side.y as f64
+    }
+
+    /// Sets the sidebar width from the mouse while dragging its edge. The
+    /// width is for this session (every window), like a View menu choice.
+    fn drag_sidebar(&mut self) {
+        let Some(w) = win_ref!(self) else { return };
+        let cell = w.renderer.cell_w.max(1) as f64;
+        let pad = w.renderer.padding_px().max(w.renderer.cell_w / 2) as f64;
+        let max = (w.window.inner_size().width as f64 / cell / 2.0).max(10.0);
+        let cols = ((self.mouse.x - pad) / cell).round().clamp(10.0, max) as usize;
+        if cols == w.sidebar_cols {
+            return;
+        }
+        self.user.config.sidebar_width = cols as u16;
+        let quick = self.quick;
+        for (id, w) in self.wins.iter_mut() {
+            if Some(*id) != quick && w.sidebar_cols > 0 {
+                w.sidebar_cols = cols;
+                w.window.request_redraw();
+            }
+        }
+        // Grids follow once the drag settles (as with window resizes).
+        self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
+    }
+
     /// Sidebar row under the mouse (None = not over the sidebar).
     fn sidebar_row_at(&self) -> Option<Option<usize>> {
         let w = win_ref!(self)?;
@@ -3360,6 +3422,21 @@ impl App {
         self.mouse = position;
         if let Some(w) = win_ref!(self) {
             w.window.set_cursor_visible(true);
+        }
+        if self.sidebar_drag {
+            self.drag_sidebar();
+            return;
+        }
+        let edge = self.over_sidebar_edge();
+        if edge != self.sidebar_edge_hover {
+            self.sidebar_edge_hover = edge;
+            if let Some(w) = win_ref!(self) {
+                w.window.set_cursor(if edge {
+                    CursorIcon::ColResize
+                } else {
+                    CursorIcon::Text
+                });
+            }
         }
         let hover = self.sidebar_row_at().flatten();
         if hover != self.sidebar_hover {
@@ -3519,11 +3596,6 @@ mod secure_input {
     }
 }
 
-/// Escapes text for a double-quoted AppleScript string.
-fn applescript_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn open_path(path: &std::path::Path, as_text: bool) {
     let mut cmd = Command::new("open");
     if as_text {
@@ -3592,16 +3664,12 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-/// A macOS notification (OSC 9 / 777), via AppleScript on a thread.
+/// A macOS notification (OSC 9 / 777, agents). Only from Silk.app; run
+/// unbundled, the Dock bounce (request_user_attention) is all you get.
 fn notify(title: &str, body: &str) {
-    let script = format!(
-        "display notification \"{}\" with title \"{}\"",
-        applescript_escape(body),
-        applescript_escape(title)
-    );
-    std::thread::spawn(move || {
-        let _ = Command::new("osascript").arg("-e").arg(script).output();
-    });
+    if !macos::notify(title, body) {
+        eprintln!("silk: notification (needs Silk.app): {title}: {body}");
+    }
 }
 
 fn pbpaste() -> Option<String> {
@@ -3782,13 +3850,19 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
-                    if let Some(click) = self.sidebar_row_click() {
+                    if self.over_sidebar_edge() {
+                        self.sidebar_drag = true;
+                    } else if let Some(click) = self.sidebar_row_click() {
                         if let Some(click) = click {
                             self.sidebar_click(event_loop, click);
                         }
                     } else {
                         self.on_mouse_press();
                     }
+                }
+                ElementState::Released if self.sidebar_drag => {
+                    self.sidebar_drag = false;
+                    self.resize_deadline = Some(Instant::now());
                 }
                 ElementState::Released => self.on_mouse_release(),
             },

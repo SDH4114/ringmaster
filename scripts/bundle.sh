@@ -44,5 +44,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Ad-hoc sign the whole bundle so its signature carries the bundle id:
+# macOS refuses notifications to an app signed only by the linker.
+codesign --force --sign - "$APP"
+
 echo "Built $APP"
 echo "Install: cp -R $APP /Applications/"

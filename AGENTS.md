@@ -67,7 +67,7 @@ scripts/bundle.sh    builds target/release/Silk.app
 - Run: `cargo run --release`
 - Test: `cargo test` (128 tests, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
-- App bundle: `scripts/bundle.sh`; icon: `swift scripts/make_icon.swift assets/icon.png 1024`
+- App bundle: `scripts/bundle.sh` (ad-hoc signs the bundle: notifications need the bundle id in the signature); icon: `swift scripts/make_icon.swift assets/icon.png 1024`
 - Debug bytes: `SILK_TRACE=/tmp/silk.trace cargo run` (`<<` from the shell, `>>` to it)
 - Core in tests: `SILK_SOCKET=/tmp/x/core.sock` (keep the path short: Unix socket paths max ~104 bytes); `silk core stop` waits until it's gone.
 - Test config without touching ~/.config/silk: `SILK_CONFIG_DIR=/tmp/cfg cargo run`; saved session: `SILK_STATE_DIR=/tmp/state` (default `~/Library/Application Support/silk/session.toml`)
@@ -87,7 +87,7 @@ scripts/bundle.sh    builds target/release/Silk.app
 - `global:` keybinds use Carbon `RegisterEventHotKey` (no Accessibility permission), re-registered on reload.
 - Key sequences: `App.pending_keys` (+ `pending_bytes`, what they'd send); a prefix wins over a single-key binding; a key that breaks a sequence flushes the earlier keys to the program and is then tried alone; bare modifier presses are ignored.
 - Key tables: `App.key_tables` stack (innermost last, `once` flag). Lookup: tables innermost-first, then defaults; every spelling of a key (layout, physical) is tried before any `catch_all`.
-- Confirm close: `Pty::running_program` = `tcgetpgrp` of the PTY != the shell's pid. The dialog is osascript on a thread; "Close" comes back as `UserEvent::ConfirmClose` and runs the action with `App.confirmed` set.
+- Confirm close: `Pty::running_program` = `tcgetpgrp` of the PTY != the shell's pid. The dialog is a native NSAlert sheet (`macos::confirm_sheet`); "Close" comes back as `UserEvent::ConfirmClose` and runs the action with `App.confirmed` set.
 - Ligatures: rows are shaped with rustybuzz per run of ASCII cells of one style (cached by row content); a ligature glyph is drawn per cell, never under the cursor. Real italic/bold faces come from the family (JetBrains Mono bundles Italic/BoldItalic); synthetic slant/smear only as fallback.
 - Color emoji: pictograph blocks (U+1F000+) always in color; other emoji-capable symbols only if no text font has them.
 - Kitty images live in `Term.graphics`, anchored at absolute lines; scrollback eviction, ED 2/3, alt-screen exit and scroll regions update them. Replies only when the command has `i=`.
@@ -103,7 +103,7 @@ scripts/bundle.sh    builds target/release/Silk.app
 - `fork`: build every CString (argv, envp, cwd) before forking; child only calls `setsid`, `ioctl`, `dup2`, `chdir`, `execve`. PTY fds get `FD_CLOEXEC` right after `openpty` so other panes' shells don't inherit them.
 - `Pty::cwd()` right after spawn returns Silk's own cwd (the child hasn't run `chdir` yet).
 - Older Apple fonts (Menlo, Monaco) have only Mac Roman name records; `fonts.rs` decodes them. Monaco lacks the monospace flag, so monospace is also detected by equal advances. SF Mono's internal name is `.SF NS Mono`.
-- "Change Terminal Title…" uses an `osascript` dialog on a thread (takes ~1-2 s to appear); result comes back as `UserEvent::SetTitle`.
+- Never AppleScript/`osascript` (Haos's rule): text input is the palette in ask mode (`palette::Ask`, titles, space name), confirmations are NSAlert sheets, notifications are UserNotifications (`macos::notify`, only from Silk.app: unbundled runs have no bundle id and the framework would throw).
 - Run unbundled, the menu bar shows the binary name `silk`; `Silk.app` shows `Silk`.
 - A context menu runs a modal loop and can swallow mouse events, so the left-drag is reset on right-click and on focus loss.
 - Haos uses a Russian layout: shortcuts and Ctrl/Alt fall back to the physical key.
@@ -111,7 +111,7 @@ scripts/bundle.sh    builds target/release/Silk.app
 - Prompt marks are a `Row.prompt` flag: reflow keeps it on the first row of a logical line; erasing whole rows (ED) clears it, EL does not (zsh PROMPT_SP erases the prompt row with EL).
 - A new window may get `Focused(false)` before it is ever shown: the quick terminal's autohide checks it really had focus.
 - Mouse reporting: Shift bypasses it; a drag keeps reporting to the pane it started in.
-- To drive Silk in tests from osascript on a Russian layout use `key code`, not `keystroke`; System Events `click at` doesn't reach winit, post CGEvents instead.
+- To drive Silk in tests post CGEvents (keys and clicks) from a small Swift tool; never osascript. Use virtual key codes (layout-independent).
 - Not supported yet: combining chars and emoji sequences (ZWJ, flags: a cell holds one char), kitty keyboard flags 2/4/16, kitty graphics shared memory/zlib/animation/placeholders, images below text.
 - An image reply (`ESC _ G ... ;OK`) that the program doesn't read lands in the shell's input (same in kitty); tools use `q=2` or read it.
 - Kitty image placements aren't moved by reflow.

@@ -9,6 +9,27 @@ pub struct Palette {
     pub query: String,
     /// Index into the filtered list.
     pub selected: usize,
+    /// Set when the palette asks for text instead of an action.
+    pub ask: Option<Ask>,
+}
+
+/// A question shown in the palette (Silk's own text input; no system
+/// dialogs).
+pub struct Ask {
+    pub label: String,
+    pub then: Answer,
+}
+
+/// What the typed text is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Answer {
+    /// A pane's title (`window = true`: the tab's).
+    Title {
+        pane: crate::engine::layout::PaneId,
+        window: bool,
+    },
+    /// The name of the current space.
+    SpaceName,
 }
 
 impl Palette {
@@ -16,6 +37,15 @@ impl Palette {
         Palette {
             query: String::new(),
             selected: 0,
+            ask: None,
+        }
+    }
+
+    pub fn asking(label: String, current: String, then: Answer) -> Palette {
+        Palette {
+            query: current,
+            selected: 0,
+            ask: Some(Ask { label, then }),
         }
     }
 }

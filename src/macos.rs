@@ -404,3 +404,83 @@ pub fn set_blur(window: &Window, radius: u32) {
         }
     }
 }
+
+/// A warning sheet on `window` with a default button `ok` and Cancel.
+/// `on_ok` runs (on the main thread) if `ok` was chosen.
+pub fn confirm_sheet(
+    window: &Window,
+    message: &str,
+    info: &str,
+    ok: &str,
+    on_ok: impl Fn() + 'static,
+) {
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSModalResponse};
+    use objc2_foundation::NSString;
+    let Some(ns) = ns_window(window) else { return };
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(info));
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.addButtonWithTitle(&NSString::from_str(ok));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    let handler = block2::RcBlock::new(move |response: NSModalResponse| {
+        if response == NSAlertFirstButtonReturn {
+            on_ok();
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&ns, Some(&handler));
+}
+
+/// A system notification (UserNotifications). Works only from Silk.app:
+/// without a bundle the framework throws, so unbundled runs skip it.
+/// Returns whether it was handed to the system.
+pub fn notify(title: &str, body: &str) -> bool {
+    use objc2_foundation::{NSBundle, NSError, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
+        UNUserNotificationCenter,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return false;
+    }
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    if !ASKED.swap(true, Ordering::Relaxed) {
+        let done = block2::RcBlock::new(|ok: objc2::runtime::Bool, err: *mut NSError| {
+            if !ok.as_bool() {
+                // SAFETY: the framework passes a valid NSError or null.
+                let why = unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string());
+                eprintln!(
+                    "silk: notifications not allowed ({}); System Settings > Notifications > Silk",
+                    why.unwrap_or_else(|| "turned off".into())
+                );
+            }
+        });
+        center.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+            &done,
+        );
+    }
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(body));
+    let id = format!("silk-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(&id),
+        &content,
+        None,
+    );
+    let added = block2::RcBlock::new(|err: *mut NSError| {
+        // SAFETY: the framework passes a valid NSError or null.
+        if let Some(e) = unsafe { err.as_ref() } {
+            eprintln!("silk: notification: {}", e.localizedDescription());
+        }
+    });
+    center.addNotificationRequest_withCompletionHandler(&request, Some(&added));
+    true
+}
