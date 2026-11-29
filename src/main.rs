@@ -1360,7 +1360,8 @@ impl App {
         let mut attrs = Window::default_attributes()
             .with_title("Silk")
             .with_inner_size(logical)
-            .with_min_inner_size(LogicalSize::new(200.0, 100.0));
+            .with_min_inner_size(LogicalSize::new(200.0, 100.0))
+            .with_active(!no_activate());
         if let Some((pos, size)) = quick {
             // Quick terminal: borderless, on top, across the top of a screen.
             attrs = attrs
@@ -2370,7 +2371,9 @@ impl App {
                 if let Some(t) = shown.get(saved.selected) {
                     w.show_tab(*t);
                 }
-                w.window.focus_window();
+                if !no_activate() {
+                    w.window.focus_window();
+                }
             }
         }
         self.machine_next = None;
@@ -2609,7 +2612,14 @@ impl App {
                             .map_or(words.clone(), |(_, w)| w.to_string());
                         (m, sidebar::mark_tone(m), words)
                     });
-                    Some((id, Rect { h: head_h, ..r }, p.title(), folder, agent))
+                    // The folder only when the title doesn't already say it.
+                    let title = p.title();
+                    let folder = if title.ends_with(&folder) {
+                        String::new()
+                    } else {
+                        folder
+                    };
+                    Some((id, Rect { h: head_h, ..r }, title, folder, agent))
                 })
                 .collect()
         } else {
@@ -2735,7 +2745,9 @@ impl App {
             } else if focused && let Some((table, _)) = self.key_tables.last() {
                 // Which key table is active, like a vim mode indicator.
                 w.renderer.draw_overlay(&mut frame, rect, table, theme);
-            } else if let Some((_, symbol, words)) = pane.badge() {
+            } else if head_h == 0
+                && let Some((_, symbol, words)) = pane.badge()
+            {
                 w.renderer
                     .draw_overlay(&mut frame, rect, &format!("{symbol} {words}"), theme);
             }
@@ -6104,6 +6116,11 @@ fn panels_kind_name(kind: panels::Kind) -> String {
     }
 }
 
+/// SILK_NO_ACTIVATE=1: windows open without taking the focus.
+fn no_activate() -> bool {
+    std::env::var_os("SILK_NO_ACTIVATE").is_some()
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6554,8 +6571,12 @@ fn main() {
     }
 
     // Silk installs its own menu bar (see menu.rs) instead of winit's.
+    // SILK_NO_ACTIVATE=1 starts Silk without taking the focus from the
+    // app in front (for looking at it in tests while someone works).
+    let activate = !no_activate();
     let event_loop = match EventLoop::<UserEvent>::with_user_event()
         .with_default_menu(false)
+        .with_activate_ignoring_other_apps(activate)
         .build()
     {
         Ok(l) => l,

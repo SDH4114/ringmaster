@@ -44,9 +44,29 @@ code (all three are Apache-2.0).
 Also taken from Herdr's UI (done): Go To picker (Cmd+P), copy mode
 (Cmd+Shift+C), swap panes (Cmd+Ctrl+Shift+arrows), draggable split borders
 and sidebar edge, Claude Code status via hooks (`silk integration install
-claude`; Herdr reads Claude's screen instead). Still open: text-field
-editing (cursor moves, Ctrl+W...) in palette questions, keybind help
-overlay, git worktree spaces, sidebar row layouts (tokens).
+claude`; Herdr reads Claude's screen instead).
+
+herdr-app window model (done): spaces and tabs live inside one window
+(`workspace.rs`); Silk draws the tab row (click, ×, middle-click close, +,
+agent marks); new space (Cmd+Alt+N), next/previous space (Cmd+Alt+]/[),
+spaces 1-9 (Ctrl+1..9), next/previous agent (Cmd+Ctrl+]/[), move space,
+move tab to a new window, tab undo. Native macOS tabs are gone.
+
+Clickable interface (done, `chrome.rs`): agent cards tinted by state
+with spinners; red frame, tab and space dot and a Dock badge count when
+an agent needs you; pane headers with split/zoom/close buttons; in-app
+toasts and sounds; peek (background terminals, diffs and files over the
+tab); palette text editing, mouse clicks and the keyboard shortcuts list
+(Cmd+/); settings screen (Cmd+,); tab row status (zoom, space, time,
+host, command); git worktree spaces (new/open/delete, grouped under
+their parent); right-click menus on spaces, tabs and machines; Changes
+and Files panels (Cmd+Shift+G/E); SSH machines (spaces whose panes run
+`ssh -t`).
+
+Still open: a core on the remote machine (herdr-app keeps spaces and
+live terminals in the remote core; Silk runs plain ssh), sidebar row
+layouts (tokens), What's New / welcome screens, theme auto-switch with
+the system appearance.
 
 ## Not taken
 - Screen-text guessing of agent status (Herdr 1 manifests): herdr-core

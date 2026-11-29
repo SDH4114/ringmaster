@@ -8,7 +8,7 @@ Haos leads decisions. Claude implements at Haos's request.
 Branding: web/thread motif, red on dark (icon = red silk web + dew drop). **Never use spider names, images or spider logos.**
 
 ## Status
-v1.0.0 (2026-11-28), active. Working: multiple windows in one process, command palette, undo/redo close, quick terminal, key sequences, key tables, `global:` hotkeys, kitty keyboard protocol, real italic faces, ligatures, color emoji, kitty graphics (images), background opacity/blur, confirm close of running programs, window/tab/split restore after relaunch, terminal inspector, cursor blink, native menu bar + right-click menu, splits, reflow, Ghostty keybinds and most Ghostty actions, mouse reporting, scrollback search, shell integration (OSC 133 prompt marks, OSC 7 cwd, title), Cmd+click links, OSC 52/9/777, fonts by name, themes, shell by name, prompt (zsh/bash), app bundle with icon. Branch `feat/herdr` (plan: `herdr.md`) makes Silk a Herdr-like app: a core daemon that keeps terminals alive (`silk core`), a CLI (`silk run/ls/read/send/wait/attach...`), agent status (OSC 7501) with badges and notifications, a sidebar (spaces, agents, background terminals), agent templates, plugins (`silk-plugin.toml`), cell size/scroll settings, Claude Code integration (`silk integration install claude`: hooks → `silk status`), Go To picker (Cmd+P), copy mode (Cmd+Shift+C, `engine/copymode.rs`), swap panes, mouse-draggable sidebar edge and split dividers, system font fallback (CoreText cascade for symbols no bundled font has), herdr-app window model: spaces and tabs inside one window (`workspace.rs`), a drawn tab row (click, ×, middle-click, +), next/previous space and agent, move tab to a new window. Next there: SSH machines (phase 7). Out of scope for now: browser (`browser.md`), MCP. Ghostty actions still `NotYet`: set_window_theme, check_for_updates and a few GTK/platform ones (`ideas.md`).
+v1.1.0 (2026-11-29), active. Working: multiple windows in one process, command palette, undo/redo close, quick terminal, key sequences, key tables, `global:` hotkeys, kitty keyboard protocol, real italic faces, ligatures, color emoji, kitty graphics (images), background opacity/blur, confirm close of running programs, window/tab/split restore after relaunch, terminal inspector, cursor blink, native menu bar + right-click menu, splits, reflow, Ghostty keybinds and most Ghostty actions, mouse reporting, scrollback search, shell integration (OSC 133 prompt marks, OSC 7 cwd, title), Cmd+click links, OSC 52/9/777, fonts by name, themes, shell by name, prompt (zsh/bash), app bundle with icon. Branch `feat/herdr` (plan: `herdr.md`) makes Silk a Herdr-like app: a core daemon that keeps terminals alive (`silk core`), a CLI (`silk run/ls/read/send/wait/attach...`), agent status (OSC 7501) with badges and notifications, a sidebar (spaces, agents, background terminals), agent templates, plugins (`silk-plugin.toml`), cell size/scroll settings, Claude Code integration (`silk integration install claude`: hooks → `silk status`), Go To picker (Cmd+P), copy mode (Cmd+Shift+C, `engine/copymode.rs`), swap panes, mouse-draggable sidebar edge and split dividers, system font fallback (CoreText cascade for symbols no bundled font has), herdr-app window model: spaces and tabs inside one window (`workspace.rs`), a drawn tab row (click, ×, middle-click, +), next/previous space and agent, move tab to a new window; a clickable interface (`chrome.rs`): agent cards tinted by state with spinners, red frame/tab/space dot and Dock badge count when an agent needs you, pane headers with split/zoom/close buttons, in-app toasts and sounds, peek (background terminals and diffs over the tab), palette text editing + mouse + keyboard shortcuts list (Cmd+/), settings screen (Cmd+,), tab row status (zoom/space/time/host/command), git worktree spaces grouped under their parent, right-click menus on spaces/tabs/machines, Changes and Files panels, SSH machines (spaces whose panes run `ssh -t`). Next there: a Silk core on the remote machine (today a machine space runs plain ssh). Out of scope for now: browser (`browser.md`), MCP. Ghostty actions still `NotYet`: set_window_theme, check_for_updates and a few GTK/platform ones (`ideas.md`).
 
 ## Stack
 Rust edition 2024 (rustc 1.97 via Homebrew), Cargo. Crates: `winit` 0.30 (`ApplicationHandler`), `fontdue` 0.9 (rasterizing), `ttf-parser` 0.25 (font names; already a fontdue dependency), `rustybuzz` 0.20 (shaping, for ligatures), `png` 0.18 (kitty images), `libc` (PTY, proc_pidinfo), `serde` + `toml`, `dirs`, `unicode-width`, `muda` 0.21 (native macOS menus, default features off), `objc2` 0.6 + `objc2-app-kit`/`objc2-foundation`/`objc2-core-graphics`/`objc2-quartz-core`/`objc2-core-text` 0.3 (NSWindow calls winit lacks, our CALayer presenter, color emoji).
@@ -18,13 +18,20 @@ Rust edition 2024 (rustc 1.97 via Homebrew), Cargo. Crates: `winit` 0.30 (`Appli
 src/main.rs          App (all windows) + Win (one window/tab): event loop, panes/layout, Actions, search bar, mouse/keys, CLI
 src/macos.rs         AppKit helpers: NSWindow from winit, no native tabbing, zoom, hide/activate app, NSAlert sheet, notifications; `hotkeys`: Carbon global hotkeys
 src/workspace.rs     Book: a window's spaces and tabs (order, current, parked tab states; pure, tested)
-src/palette.rs       command palette entries + fuzzy filter (pure, tested)
+src/palette.rs       command palette entries + fuzzy filter + text field editing (pure, tested)
+src/chrome.rs        Silk's own interface: Painter + sidebar, tab row, pane header, toasts, palette, settings, side list; records click hits (snapshot tests: SILK_SNAPSHOT_DIR=dir cargo test chrome)
+src/settings.rs      settings screen model: sections/options, step values, upsert one line of config.toml (tested)
+src/tabstatus.rs     tab row status items, strftime, status command runner (tested)
+src/worktree.rs      git worktree add/list/remove, slugs (tested against real git)
+src/panels.rs        Changes (git status -z) and Files (tree) panels, preview commands (tested)
+src/machines.rs      SSH machines: hosts from ~/.ssh/config, ssh argv, validation (tested)
+src/sound.rs         agent sounds via afplay (system sound names or paths)
 src/present.rs       Presenter: pixel buffer -> CGImage -> CALayer, premultiplied alpha (background_opacity)
 src/session.rs       window_save_state: save windows/tabs/splits/cwds on Quit, restore on launch (session.toml)
 src/menu.rs          menu bar (Silk/File/Edit/View/Window/Help) + right-click menu; Command enum
 src/config.rs        USER LAYER: Config (all options), Theme + built-in themes, UserLayer::load
 src/backend.rs       pane backend: Local(Pty) or Core(CoreTerm: a terminal in the core)
-src/sidebar.rs       sidebar rows from spaces/agents/background terminals (pure, tested)
+src/sidebar.rs       sidebar rows from spaces/agents/machines/background terminals, git branch from .git/HEAD (pure, tested)
 src/daemon/          the core (feat/herdr)
   mod.rs             socket path, autostart (`silk core serve`, setsid), Client (calls + events)
   proto.rs           JSON protocol: Req/Op, Run, Info, ErrorBody
@@ -61,13 +68,16 @@ scripts/bundle.sh    builds target/release/Silk.app
 - Key press → binding (layout key, then physical key) → `App::perform(Action)`; unbound → `input::encode` → focused pane's PTY.
 - Menus: muda sends MenuEvent → `UserEvent::Menu(id)` → `menu::Command` (an Action or a UI command: theme, read-only, rename, secure input). Menu shortcuts are built from the current keybinds (`Keybinds::triggers_for`), so rebinding a key changes the menu; the bar is rebuilt on reload.
 - Core (feat/herdr): newline JSON over a Unix socket (`$SILK_SOCKET`, else `~/Library/Caches/silk/core.sock`; log `core.log` beside it). With `core = true` every pane's shell runs in the core; the window attaches (snapshot = `Term::snapshot()` VT bytes, then `data` events) and the core answers terminal queries. The GUI resizes its copy of a core Term only on the core's ordered `resize` event. Quit keeps core terminals (`Backend::keep`); closing a pane removes its terminal. Session stores terminal ids and reattaches.
+- Interface clicks: every frame `draw()` paints chrome through `chrome::Painter`, which collects `(Rect, Ui)` hits into `Win.hits` (later = on top). Mouse press: sidebar edge → split divider → `ui_hit()` → pane. Right-click on a space/tab/machine hit opens its muda menu. Overlays (palette, settings) are drawn last and append their hits.
+- Peek: `Win.peek` is a pane in `Win.panes` but in no tab; while shown it has the focus and `rects()` returns only it. Layout actions and tab switches end it first. Closing it keeps the core terminal (`pty.keep()`).
+- Spaces on a machine: `Space.machine`; `open_pane` spawns `ssh -t` when the current space has one (`App.machine_next` / `local_next` override while making spaces and windows).
 - Agents: OSC 7501 → `Request::Status` → core `status` event + pane badge; OSC 133;A clears a status. A child's parent = caller's `SILK_TERMINAL_ID`; an agent parent gets `<silk from="t5 name">…</silk>` lines when a child exits, blocks or errors.
 - Plugins: actions/panes run from the window (palette, `plugin:`/`plugin_pane:` actions), startup/event hooks from the core's plugin thread. The `silk` CLI is the plugin API.
 - The user layer only configures the core or calls Actions. Defaults are compiled in; user files override; `super+shift+,` reloads.
 
 ## Commands (verified)
 - Run: `cargo run --release`
-- Test: `cargo test` (128 tests, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
+- Test: `cargo test` (162 tests, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh` (ad-hoc signs the bundle: notifications need the bundle id in the signature); icon: `swift scripts/make_icon.swift assets/icon.png 1024`
 - Debug bytes: `SILK_TRACE=/tmp/silk.trace cargo run` (`<<` from the shell, `>>` to it)
@@ -103,6 +113,8 @@ scripts/bundle.sh    builds target/release/Silk.app
 - Browser later: WKWebView or Servo, never Chromium.
 
 ## Gotchas
+- `silk run` without `--bg` attaches and blocks: in scripts and tests always use `silk run --bg` (and `timeout`).
+- Looking at the GUI in tests without taking Haos's focus: `SILK_NO_ACTIVATE=1` (no app activation, windows open inactive, restore doesn't focus), then `screencapture -x -o -l <window number>`; drive it with input only when Silk is frontmost.
 - `fork`: build every CString (argv, envp, cwd) before forking; child only calls `setsid`, `ioctl`, `dup2`, `chdir`, `execve`. PTY fds get `FD_CLOEXEC` right after `openpty` so other panes' shells don't inherit them.
 - `Pty::cwd()` right after spawn returns Silk's own cwd (the child hasn't run `chdir` yet).
 - Older Apple fonts (Menlo, Monaco) have only Mac Roman name records; `fonts.rs` decodes them. Monaco lacks the monospace flag, so monospace is also detected by equal advances. SF Mono's internal name is `.SF NS Mono`.

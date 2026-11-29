@@ -337,9 +337,12 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 }
                 let mut x = r.x + cw + row.indent * 2 * cw;
                 if !row.mark.trim().is_empty() {
+                    // The mark's own color (a current space keeps its red
+                    // dot when an agent there needs you).
                     let color = match row.kind {
                         Kind::Background => c.dim,
-                        _ => c.tone(row.tone),
+                        _ if row.mark == "⇄" => c.dim,
+                        _ => c.tone(crate::sidebar::mark_tone(&row.mark)),
                     };
                     let tone = if row.mark == "◌" {
                         Tone::Working
