@@ -78,6 +78,11 @@ Events (`on`): `terminal.created`, `terminal.exited`, `agent.status`
 - `silk kill <t>`, `silk rm <t>`, `silk label <t> ...`
 - `silk status <state> --t <t> --app A --msg M`: show an agent state on
   a terminal (badge, sidebar card, notification).
+- `silk do <action> [--t T]`: run a window action in the open Silk
+  window (the window of terminal T, or of the calling terminal, else the
+  front one): `new_tab`, `new_split:right`, `open_space:<preset>`,
+  `start_agent:claude`, `toggle_panel:changes`, `goto_space:2`... Fails
+  with "no Silk window is open" when there is none.
 
 ## Steps
 

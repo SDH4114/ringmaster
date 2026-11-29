@@ -124,6 +124,15 @@ pub enum Op {
     },
     /// Subscribe to lifecycle events (created, exited, status, title...).
     Events,
+    /// A Silk window app says it takes `do` commands (and gets events).
+    WindowApp,
+    /// Run a window action (Action syntax, e.g. `new_tab`, `open_space:x`)
+    /// in the window showing terminal `t`, else the frontmost one.
+    Do {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        t: Option<Target>,
+    },
     /// Shut the core down (ends every terminal).
     Stop,
 }

@@ -83,6 +83,9 @@ enum UserEvent {
     Reopen,
     /// Stop these core terminals (the user agreed).
     StopTerminals(Vec<String>),
+    /// `silk do <action>`: run it in the window showing terminal `t` (if
+    /// given), else the frontmost window.
+    Do(String, Option<String>),
     PtyOutput(PaneId, Vec<u8>),
     PtyExited(PaneId),
     /// A core terminal changed size (in order with its output).
@@ -1239,6 +1242,12 @@ impl App {
                 let _ = proxy.send_event(UserEvent::CoreResize(pane, n("cols"), n("rows")));
                 return;
             }
+            if ev["ev"] == "do" {
+                let action = ev["action"].as_str().unwrap_or_default().to_string();
+                let t = ev["t"].as_str().map(String::from);
+                let _ = proxy.send_event(UserEvent::Do(action, t));
+                return;
+            }
             if ev["ev"] == "exit"
                 && let Some(pane) = ev["t"].as_str().and_then(pane_of)
             {
@@ -1249,6 +1258,8 @@ impl App {
         let client = Arc::new(client);
         // Lifecycle events keep the sidebar current.
         drop(client.request(daemon::proto::Op::Events));
+        // This window app runs `silk do` actions.
+        drop(client.request(daemon::proto::Op::WindowApp));
         self.core = Some(client.clone());
         self.core_refresh_at = Some(Instant::now());
         Ok(client)
@@ -4122,6 +4133,52 @@ impl App {
         );
     }
 
+    /// `silk do`: runs `action` in the window (and pane) showing terminal
+    /// `t`, else in the frontmost regular window.
+    fn do_action(&mut self, event_loop: &ActiveEventLoop, action: &str, t: Option<&str>) {
+        let action = match Action::parse(action) {
+            Ok(a) => a,
+            Err(e) => {
+                self.error_toast("silk do", &e);
+                return;
+            }
+        };
+        let pane = t.and_then(|t| {
+            self.wins.iter().find_map(|(wid, w)| {
+                w.panes
+                    .iter()
+                    .find(|(_, p)| p.pty.core_id() == Some(t))
+                    .map(|(id, _)| (*wid, *id))
+            })
+        });
+        match pane {
+            Some((wid, id)) => {
+                self.active = Some(wid);
+                if let Some(w) = self.wins.get_mut(&wid)
+                    && !w.layout.panes().contains(&id)
+                    && let Some(tab) = w.tab_of_pane(id)
+                {
+                    // Only when it is in a hidden tab: show that tab.
+                    w.show_tab(tab);
+                }
+                if let Some(w) = self.wins.get_mut(&wid)
+                    && w.layout.panes().contains(&id)
+                {
+                    w.set_focus(id);
+                }
+            }
+            None => {
+                let front = self
+                    .key_win
+                    .filter(|id| Some(*id) != self.quick && self.wins.contains_key(id))
+                    .or_else(|| self.regular_windows().next().map(|(id, _)| *id));
+                self.active = front;
+            }
+        }
+        self.perform(event_loop, &action);
+        self.redraw_all();
+    }
+
     /// Opens presets with `open_on_launch` that aren't open yet (a
     /// restored session may have them). A fresh start's default tab goes
     /// when a preset took its place; a restored one keeps its current tab.
@@ -6890,6 +6947,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PtyExited(id) => self.close_pane(event_loop, id, false),
             UserEvent::Reopen => self.on_reopen(event_loop),
             UserEvent::StopTerminals(ids) => self.stop_terminals(&ids),
+            UserEvent::Do(action, t) => self.do_action(event_loop, &action, t.as_deref()),
             UserEvent::Menu(id) => {
                 // Menu commands go to the window the user was typing in.
                 self.active = self.key_win.or(self.active);

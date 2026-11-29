@@ -9,9 +9,8 @@ AGENTS.md (Status); this file is what is still open.
   `ssh -t`: its shells end when the connection or the window goes.
   herdr-core keeps remote terminals alive in a core on that machine
   (`hc machine`). Biggest missing piece.
-- **Drive the open window from a shell** (like `herdr-app do <command>`,
-  `ls`, `status`): the `silk` CLI talks to the core, not to the window
-  (open a tab, switch space, run an action from a script or agent).
+- **Window state for scripts**: `silk do` runs actions; a `silk window`
+  query (spaces, tabs, panes as JSON) is still missing.
 - **Drag panes and tabs with the mouse** to rearrange them; floating panes.
 - **Program table with names and icons** (herdr-app `programs.json`):
   tabs and agent cards show the program's icon.

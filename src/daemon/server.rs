@@ -118,6 +118,8 @@ struct Core {
     conns: HashMap<ConnId, Sender<String>>,
     /// Connections that asked for lifecycle events.
     subscribers: HashSet<ConnId>,
+    /// Connections of Silk window apps (they run `do` actions).
+    apps: HashSet<ConnId>,
     next_waiter: u64,
     user: UserLayer,
     socket: PathBuf,
@@ -224,6 +226,7 @@ pub fn run() -> Result<(), String> {
             next_id: 1,
             conns: HashMap::new(),
             subscribers: HashSet::new(),
+            apps: HashSet::new(),
             next_waiter: 1,
             user: UserLayer::load(),
             socket,
@@ -307,6 +310,7 @@ fn serve(shared: Arc<Shared>, conn: ConnId, stream: UnixStream) {
     let mut core = shared.lock();
     core.conns.remove(&conn);
     core.subscribers.remove(&conn);
+    core.apps.remove(&conn);
     for t in core.terms.values_mut() {
         t.viewers.remove(&conn);
     }
@@ -542,6 +546,29 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             Ok(json!(
                 core.terms.values().map(Terminal::info).collect::<Vec<_>>()
             ))
+        }
+        Op::WindowApp => {
+            core.apps.insert(conn);
+            core.subscribers.insert(conn);
+            Ok(json!(true))
+        }
+        Op::Do { action, t } => {
+            if core.apps.is_empty() {
+                Err(ErrorBody {
+                    kind: "not_found".into(),
+                    message: "no Silk window is open".into(),
+                })
+            } else {
+                let t = match t.as_deref().map(|t| core.resolve(t)).transpose() {
+                    Ok(id) => id.map(|id| format!("t{id}")),
+                    Err(e) => return Reply::Now(Err(e)),
+                };
+                let line = json!({"ev": "do", "action": action, "t": t}).to_string();
+                for conn in core.apps.iter().copied() {
+                    core.send_to(conn, line.clone());
+                }
+                Ok(json!({"sent": core.apps.len()}))
+            }
         }
         Op::Stop => return Reply::Stop,
     };
@@ -1352,6 +1379,38 @@ mod live {
         assert!(!ls.to_string().contains("\"agent\""), "{ls}");
         let err = c.call(Op::Get { t: "nope".into() }).unwrap_err();
         assert_eq!(err.kind, "not_found");
+        // `silk do`: needs a window app; the app gets the action.
+        let err = c
+            .call(Op::Do {
+                action: "new_tab".into(),
+                t: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, "not_found");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = Client::open(
+            std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+            move |ev| {
+                if let Some(ev) = ev
+                    && ev["ev"] == "do"
+                {
+                    let _ = tx.send(ev);
+                }
+            },
+        )
+        .unwrap();
+        app.call(Op::WindowApp).unwrap();
+        let sent = c
+            .call(Op::Do {
+                action: "open_space:work".into(),
+                t: None,
+            })
+            .unwrap();
+        assert_eq!(sent["sent"], 1);
+        let ev = rx.recv_timeout(Duration::from_secs(2)).expect("do event");
+        assert_eq!(ev["action"], "open_space:work");
+        assert!(ev["t"].is_null());
+        drop(app);
         // (No Op::Stop: it ends the process, i.e. the test runner.)
         let _ = std::fs::remove_file(&sock);
     }

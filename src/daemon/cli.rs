@@ -24,6 +24,9 @@ pub const HELP: &str = "Terminals that keep running (the Silk core):
   silk status <state> [--app A] [--msg M]   report this terminal's agent status
   silk integration install|uninstall|status [claude]
                          Claude Code hooks that report its status to Silk
+  silk do <action> [--t T]  run a window action (keybind syntax) in the
+                         open window, e.g. new_tab, open_space:work,
+                         new_split:right, start_agent:claude, goto_space:2
   silk skills [name]     how an agent makes Silk themes, plugins, commands
   silk plugin list | run <id.action> | link <folder> | unlink <id>
                          plugins in ~/.config/silk/plugins (silk-plugin.toml)
@@ -56,6 +59,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "integration",
         "plugin",
         "skills",
+        "do",
         "templates",
         "run",
         "ls",
@@ -323,6 +327,23 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
         }
         "wait" => wait_cmd(rest),
         "plugin" => plugin_cmd(rest),
+        // Run a window action (keybind syntax) in the open Silk window.
+        "do" => {
+            let a = Args::parse(rest, &["t"]);
+            let Some(action) = a.pos.first().cloned() else {
+                return Err(bad(
+                    "usage: silk do <action> [--t T]   e.g. silk do new_tab, silk do open_space:work, silk do toggle_panel:changes",
+                ));
+            };
+            crate::engine::action::Action::parse(&action).map_err(bad)?;
+            // From inside a Silk terminal: that terminal's window.
+            let t = a.get("t").map(String::from).or_else(me);
+            // No core means no window: don't start one.
+            let stream = connect_existing().ok_or_else(|| not_found("no Silk window is open"))?;
+            let c = Client::open(stream, |_| {}).map_err(bad)?;
+            c.call(Op::Do { action, t })?;
+            Ok(0)
+        }
         // For any agent: how to make Silk themes, plugins and commands.
         "skills" => {
             use super::integration::SKILLS;

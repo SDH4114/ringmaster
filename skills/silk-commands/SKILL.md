@@ -48,6 +48,12 @@ Most Ghostty actions also work: `new_tab`, `new_window`,
 `increase_font_size:<n>`, `toggle_fullscreen`, `reload_config`, `quit`.
 `keybind_help` (Cmd+/) in Silk shows every binding.
 
+## Running an action from a shell or script
+
+`silk do <action>` runs any action above in the open window (inside a
+Silk terminal: that terminal's window and pane; `--t t5` picks another).
+Example: `silk do open_space:silk`, `silk do new_split:down`.
+
 ## A palette command that runs a script
 
 The command palette (Cmd+Shift+P) lists Silk's actions and plugin
