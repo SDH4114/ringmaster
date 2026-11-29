@@ -464,9 +464,11 @@ struct App {
     /// Sidebar row under the mouse, and what each row of each window's
     /// sidebar does when clicked.
     sidebar_hover: Option<usize>,
-    /// Dragging the sidebar's edge; and the mouse is over that edge.
+    /// Dragging the sidebar's edge, or a split divider (its index).
     sidebar_drag: bool,
-    sidebar_edge_hover: bool,
+    split_drag: Option<usize>,
+    /// The resize cursor shown over an edge or divider, if any.
+    resize_cursor: Option<CursorIcon>,
     sidebar_clicks: HashMap<WindowId, Vec<Option<sidebar::Click<WindowId, PaneId>>>>,
     /// The core terminal the next `open_window` shows (session restore).
     attach_next: Option<String>,
@@ -543,7 +545,8 @@ impl App {
             core_refresh_at: None,
             sidebar_hover: None,
             sidebar_drag: false,
-            sidebar_edge_hover: false,
+            split_drag: None,
+            resize_cursor: None,
             sidebar_clicks: HashMap::new(),
             attach_next: None,
             modifiers: ModifiersState::empty(),
@@ -3375,6 +3378,17 @@ impl App {
         (self.mouse.x - edge).abs() <= grab && self.mouse.y >= side.y as f64
     }
 
+    /// The split divider under the mouse: (index, vertical bar).
+    fn divider_under_mouse(&self) -> Option<(usize, bool)> {
+        let w = win_ref!(self)?;
+        if w.zoomed {
+            return None;
+        }
+        let grab = 3.0 * w.renderer.scale() as f64;
+        w.layout
+            .divider_at(w.area(), self.mouse.x, self.mouse.y, grab)
+    }
+
     /// Sets the sidebar width from the mouse while dragging its edge. The
     /// width is for this session (every window), like a View menu choice.
     fn drag_sidebar(&mut self) {
@@ -3427,16 +3441,40 @@ impl App {
             self.drag_sidebar();
             return;
         }
-        let edge = self.over_sidebar_edge();
-        if edge != self.sidebar_edge_hover {
-            self.sidebar_edge_hover = edge;
-            if let Some(w) = win_ref!(self) {
-                w.window.set_cursor(if edge {
+        if let Some(index) = self.split_drag {
+            let (x, y) = (self.mouse.x, self.mouse.y);
+            if let Some(w) = win!(self) {
+                let area = w.area();
+                if w.layout.drag_divider(index, area, x, y) {
+                    w.window.request_redraw();
+                }
+            }
+            self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
+            return;
+        }
+        // Not while selecting or reporting a drag to a program.
+        let busy = self.drag.is_some() || self.mouse_held.is_some();
+        let want = if busy {
+            None
+        } else if self.over_sidebar_edge() {
+            Some(CursorIcon::ColResize)
+        } else {
+            self.divider_under_mouse().map(|(_, vertical)| {
+                if vertical {
                     CursorIcon::ColResize
                 } else {
-                    CursorIcon::Text
-                });
+                    CursorIcon::RowResize
+                }
+            })
+        };
+        if want != self.resize_cursor {
+            self.resize_cursor = want;
+            if let Some(w) = win_ref!(self) {
+                w.window.set_cursor(want.unwrap_or(CursorIcon::Text));
             }
+        }
+        if want.is_some() {
+            return;
         }
         let hover = self.sidebar_row_at().flatten();
         if hover != self.sidebar_hover {
@@ -3852,6 +3890,8 @@ impl ApplicationHandler<UserEvent> for App {
                 ElementState::Pressed => {
                     if self.over_sidebar_edge() {
                         self.sidebar_drag = true;
+                    } else if let Some((index, _)) = self.divider_under_mouse() {
+                        self.split_drag = Some(index);
                     } else if let Some(click) = self.sidebar_row_click() {
                         if let Some(click) = click {
                             self.sidebar_click(event_loop, click);
@@ -3860,8 +3900,9 @@ impl ApplicationHandler<UserEvent> for App {
                         self.on_mouse_press();
                     }
                 }
-                ElementState::Released if self.sidebar_drag => {
+                ElementState::Released if self.sidebar_drag || self.split_drag.is_some() => {
                     self.sidebar_drag = false;
+                    self.split_drag = None;
                     self.resize_deadline = Some(Instant::now());
                 }
                 ElementState::Released => self.on_mouse_release(),

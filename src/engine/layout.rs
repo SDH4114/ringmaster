@@ -181,6 +181,30 @@ impl Layout {
         resize_in(&mut self.root, pane, dir, pixels as f32, area, self.divider).unwrap_or(false)
     }
 
+    /// The divider under (x, y), within `grab` pixels: its index (splits
+    /// in pre-order) and whether it's vertical (moves left/right).
+    pub fn divider_at(&self, area: Rect, x: f64, y: f64, grab: f64) -> Option<(usize, bool)> {
+        let mut hit = None;
+        let mut index = 0;
+        find_divider(
+            &self.root,
+            area,
+            self.divider,
+            x,
+            y,
+            grab,
+            &mut index,
+            &mut hit,
+        );
+        hit
+    }
+
+    /// Puts divider `index` (from `divider_at`) at x or y.
+    pub fn drag_divider(&mut self, index: usize, area: Rect, x: f64, y: f64) -> bool {
+        let mut i = 0;
+        drag_in(&mut self.root, area, self.divider, index, x, y, &mut i)
+    }
+
     /// Makes panes equal size: each split's ratio follows how many panes
     /// sit on each side along the same axis.
     pub fn equalize(&mut self) {
@@ -331,6 +355,70 @@ fn remove_from(node: &mut Node, pane: PaneId) -> bool {
 }
 
 /// Splits `area` along `axis`: (first, divider, second).
+#[allow(clippy::too_many_arguments)]
+fn find_divider(
+    node: &Node,
+    area: Rect,
+    divider: usize,
+    x: f64,
+    y: f64,
+    grab: f64,
+    index: &mut usize,
+    hit: &mut Option<(usize, bool)>,
+) {
+    let Node::Split { axis, ratio, a, b } = node else {
+        return;
+    };
+    let me = *index;
+    *index += 1;
+    let (ra, d, rb) = split_rect(area, *axis, *ratio, divider);
+    let near = match axis {
+        Axis::Horizontal => {
+            x >= d.x as f64 - grab
+                && x <= (d.x + d.w) as f64 + grab
+                && y >= d.y as f64
+                && y < (d.y + d.h) as f64
+        }
+        Axis::Vertical => {
+            y >= d.y as f64 - grab
+                && y <= (d.y + d.h) as f64 + grab
+                && x >= d.x as f64
+                && x < (d.x + d.w) as f64
+        }
+    };
+    if near && hit.is_none() {
+        *hit = Some((me, *axis == Axis::Horizontal));
+    }
+    find_divider(a, ra, divider, x, y, grab, index, hit);
+    find_divider(b, rb, divider, x, y, grab, index, hit);
+}
+
+fn drag_in(
+    node: &mut Node,
+    area: Rect,
+    divider: usize,
+    target: usize,
+    x: f64,
+    y: f64,
+    i: &mut usize,
+) -> bool {
+    let Node::Split { axis, ratio, a, b } = node else {
+        return false;
+    };
+    let (ra, _, rb) = split_rect(area, *axis, *ratio, divider);
+    if *i == target {
+        let (start, size, at) = match axis {
+            Axis::Horizontal => (area.x as f64, area.w, x),
+            Axis::Vertical => (area.y as f64, area.h, y),
+        };
+        let usable = size.saturating_sub(divider).max(1) as f64;
+        *ratio = (((at - start) / usable) as f32).clamp(0.05, 0.95);
+        return true;
+    }
+    *i += 1;
+    drag_in(a, ra, divider, target, x, y, i) || drag_in(b, rb, divider, target, x, y, i)
+}
+
 fn split_rect(area: Rect, axis: Axis, ratio: f32, divider: usize) -> (Rect, Rect, Rect) {
     match axis {
         Axis::Horizontal => {
@@ -563,5 +651,28 @@ mod tests {
             .map(|(_, r)| r.w)
             .collect();
         assert_eq!(widths, [34, 33, 33]);
+    }
+
+    #[test]
+    fn drag_dividers() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 1002,
+            h: 600,
+        };
+        let mut l = Layout::new(1);
+        l.split(1, 2, Direction::Right);
+        l.split(2, 3, Direction::Down);
+        // The vertical bar between 1 and 2 sits at x = 500.
+        assert_eq!(l.divider_at(area, 501.0, 100.0, 3.0), Some((0, true)));
+        assert_eq!(l.divider_at(area, 200.0, 100.0, 3.0), None);
+        // The horizontal bar in the right half.
+        assert_eq!(l.divider_at(area, 700.0, 299.0, 3.0), Some((1, false)));
+        assert!(l.drag_divider(0, area, 250.0, 0.0));
+        assert_eq!(l.rects(area)[0].1.w, 250);
+        // Clamped: never a zero-size pane.
+        assert!(l.drag_divider(1, area, 0.0, -50.0));
+        assert!(l.rects(area)[1].1.h > 0);
     }
 }
