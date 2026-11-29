@@ -74,6 +74,8 @@ pub enum Answer {
     SpaceName,
     /// A branch to make a worktree space of.
     Worktree,
+    /// The name to save the current space as a preset under.
+    PresetName,
 }
 
 impl Palette {
@@ -272,6 +274,8 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Add SSH Machine…", AddMachine),
         ("Stop All Background Terminals", StopBackground),
         ("Restart Core (update it; its terminals end)", RestartCore),
+        ("Install silk Command (~/.local/bin)", InstallCli),
+        ("Save Space as Preset…", SaveSpacePreset),
         ("Next Space", GotoSpace(TabTarget::Offset(1))),
         ("Previous Space", GotoSpace(TabTarget::Offset(-1))),
         ("Move Space Up", MoveSpace(-1)),

@@ -4133,6 +4133,90 @@ impl App {
         );
     }
 
+    /// The current space as a preset named `name`: its folder, and per tab
+    /// its title, split direction and what runs in each pane (an agent's
+    /// app, else the program in front, else a shell). Saved, and the space
+    /// becomes that preset.
+    fn save_space_preset(&mut self, name: &str) {
+        let Some(w) = win_ref!(self) else { return };
+        let sid = w.book.current_space();
+        let Some(dir) = w.space_cwd(sid) else {
+            self.error_toast("Couldn't save the preset", "this space has no folder");
+            return;
+        };
+        let home = dirs::home_dir().unwrap_or_default();
+        let dir_text = match dir.strip_prefix(&home) {
+            Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+            _ => dir.display().to_string(),
+        };
+        let mut tabs = Vec::new();
+        for tid in w.book.tabs_of(sid) {
+            let (layout, title) = if tid == w.book.current {
+                (&w.layout, w.title_override.clone())
+            } else {
+                match w.book.parked().find(|(t, _)| *t == tid) {
+                    Some((_, t)) => (&t.layout, t.title_override.clone()),
+                    None => continue,
+                }
+            };
+            let split = match layout.tree() {
+                Tree::Split {
+                    horizontal: false, ..
+                } => "down",
+                _ => "right",
+            };
+            let panes = layout
+                .panes()
+                .into_iter()
+                .map(|id| {
+                    let Some(p) = w.panes.get(&id) else {
+                        return String::new();
+                    };
+                    p.status
+                        .as_ref()
+                        .map(|s| s.app.clone())
+                        .filter(|a| !a.is_empty())
+                        .or_else(|| p.pty.running_program())
+                        .unwrap_or_default()
+                })
+                .collect();
+            tabs.push(presets::Tab {
+                title,
+                split: split.into(),
+                panes,
+            });
+        }
+        let launch = presets::find(name).is_some_and(|p| p.open_on_launch);
+        let preset = presets::Preset {
+            name: name.to_string(),
+            dir: dir_text,
+            open_on_launch: launch,
+            tabs,
+            file: PathBuf::new(),
+        };
+        match presets::save(&preset) {
+            Ok(file) => {
+                if let Some(w) = win!(self)
+                    && let Some(s) = w.book.space_mut(sid)
+                {
+                    s.preset = Some(name.to_string());
+                    if s.name.is_none() {
+                        s.name = Some(name.to_string());
+                    }
+                }
+                self.palette_entries = palette::with_plugins();
+                self.push_toast(
+                    format!("Saved preset {name}"),
+                    file.display().to_string(),
+                    "done",
+                    None,
+                );
+            }
+            Err(e) => self.error_toast("Couldn't save the preset", &e),
+        }
+        self.redraw_all();
+    }
+
     /// `silk do`: runs `action` in the window (and pane) showing terminal
     /// `t`, else in the frontmost regular window.
     fn do_action(&mut self, event_loop: &ActiveEventLoop, action: &str, t: Option<&str>) {
@@ -4575,6 +4659,7 @@ impl App {
                 | Action::StartAgent(_)
                 | Action::OpenSpace(_)
                 | Action::RestartCore
+                | Action::InstallCli
                 | Action::Plugin(_) => {}
                 Action::CloseWindow | Action::CloseTab(_) | Action::CloseSurface => {
                     // The red button on an empty window: hide it; the Dock
@@ -4655,6 +4740,84 @@ impl App {
                 return true;
             }
             Action::OpenSpace(name) => return self.open_preset(event_loop, name),
+            Action::SaveSpacePreset => {
+                let Some(w) = win!(self) else { return false };
+                if w.empty {
+                    return false;
+                }
+                let sid = w.book.current_space();
+                let current = w
+                    .book
+                    .space(sid)
+                    .and_then(|s| s.preset.clone().or_else(|| s.name.clone()))
+                    .unwrap_or_else(|| w.space_label(sid));
+                w.palette = Some(palette::Palette::asking(
+                    "Save this space as preset (name)".into(),
+                    current,
+                    palette::Answer::PresetName,
+                ));
+                w.window.request_redraw();
+                return true;
+            }
+            Action::TogglePresetLaunch(name) => {
+                let on = presets::find(name).is_some_and(|p| p.open_on_launch);
+                match presets::set_open_on_launch(name, !on) {
+                    Ok(()) => self.push_toast(
+                        format!(
+                            "{name}: {}",
+                            if on {
+                                "won't open on launch"
+                            } else {
+                                "opens on launch"
+                            }
+                        ),
+                        String::new(),
+                        "done",
+                        None,
+                    ),
+                    Err(e) => self.error_toast("Couldn't change the preset", &e),
+                }
+                return true;
+            }
+            Action::DeleteSpacePreset(name) => {
+                match presets::delete(name) {
+                    Ok(()) => {
+                        // The open space stays; it is just no preset now.
+                        for w in self.wins.values_mut() {
+                            for s in w.book.spaces.iter_mut() {
+                                if s.preset.as_deref() == Some(name.as_str()) {
+                                    s.preset = None;
+                                }
+                            }
+                        }
+                        self.palette_entries = palette::with_plugins();
+                        self.push_toast(
+                            format!("Deleted preset {name}"),
+                            String::new(),
+                            "done",
+                            None,
+                        );
+                    }
+                    Err(e) => self.error_toast("Couldn't delete the preset", &e),
+                }
+                return true;
+            }
+            Action::InstallCli => {
+                let link = dirs::home_dir().unwrap_or_default().join(".local/bin/silk");
+                let result = std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|exe| daemon::integration::link_cli(&link, &exe));
+                match result {
+                    Ok(msg) => self.push_toast(
+                        "silk command installed".into(),
+                        format!("{msg}. ~/.local/bin must be on PATH."),
+                        "done",
+                        None,
+                    ),
+                    Err(e) => self.error_toast("Couldn't install silk", &e),
+                }
+                return true;
+            }
             Action::RestartCore => {
                 if !self.confirmed {
                     let n = self.core_infos.len();
@@ -5335,6 +5498,10 @@ impl App {
             | Action::StartAgent(_)
             | Action::OpenSpace(_)
             | Action::RestartCore
+            | Action::InstallCli
+            | Action::SaveSpacePreset
+            | Action::TogglePresetLaunch(_)
+            | Action::DeleteSpacePreset(_)
             | Action::OpenWorktree
             | Action::DeleteWorktree
             | Action::CloseSpace
@@ -5432,8 +5599,19 @@ impl App {
                     .as_deref()
                     .and_then(|d| worktree::list(d).ok())
                     .is_some_and(|l| l.iter().any(|w| !w.main && Some(&w.path) == top.as_ref()));
-                let (menu, commands) =
-                    menu::space_menu(&self.user.keybinds, top.is_some(), worktree);
+                let (menu, commands) = {
+                    let preset = win_ref!(self)
+                        .and_then(|w| w.book.space(w.book.current_space()))
+                        .and_then(|s| s.preset.clone())
+                        .and_then(|name| presets::find(&name))
+                        .map(|p| (p.name, p.open_on_launch));
+                    menu::space_menu(
+                        &self.user.keybinds,
+                        top.is_some(),
+                        worktree,
+                        preset.as_ref().map(|(n, on)| (n.as_str(), *on)),
+                    )
+                };
                 self.context_commands = commands;
                 if let Some(w) = win_ref!(self) {
                     let window = w.window.clone();
@@ -5911,6 +6089,12 @@ impl App {
             palette::Answer::Worktree => {
                 if let Some(branch) = value {
                     self.new_worktree(&branch);
+                }
+                return;
+            }
+            palette::Answer::PresetName => {
+                if let Some(name) = value {
+                    self.save_space_preset(&name);
                 }
                 return;
             }

@@ -111,6 +111,8 @@ _silk_prompt() {
 # Runs once at the first prompt (after .zshrc), then moves the real hook
 # to the end of precmd_functions so prompt frameworks don't override it.
 _silk_prompt_init() {
+  # After .zshrc set PATH: the `silk` command of this Silk, if missing.
+  [[ -n "$SILK_BIN_DIR" && ":$PATH:" != *":$SILK_BIN_DIR:"* ]] && PATH="$PATH:$SILK_BIN_DIR"
   precmd_functions=(${precmd_functions:#_silk_prompt_init})
   precmd_functions+=(_silk_prompt)
   _silk_prompt
@@ -146,6 +148,8 @@ else
   [ -f ~/.bashrc ] && . ~/.bashrc
 fi
 unset SILK_LOGIN
+# The `silk` command of this Silk, if PATH lacks it.
+case ":$PATH:" in *":$SILK_BIN_DIR:"*) ;; *) [ -n "$SILK_BIN_DIR" ] && PATH="$PATH:$SILK_BIN_DIR" ;; esac
 _silk_prompt() {
   [ -n "$SILK_PROMPT" ] && PS1="$SILK_PROMPT"
   if [ -n "$_SILK_MARKS" ]; then
@@ -182,7 +186,17 @@ fn base_env() -> Vec<(String, String)> {
     if std::env::var_os("LANG").is_none() {
         env.push(("LANG".into(), "en_US.UTF-8".into()));
     }
+    if let Some(dir) = bin_dir() {
+        env.push(("SILK_BIN_DIR".into(), dir));
+    }
     env
+}
+
+/// The folder of the running `silk` binary (inside Silk.app when bundled):
+/// shell integration adds it to PATH so `silk` works in Silk terminals.
+pub fn bin_dir() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.to_string_lossy().into_owned())
 }
 
 /// Builds the command for a new pane. `integration_dir` is where the
@@ -389,5 +403,58 @@ mod tests {
         // "classic" = "%n@%m %~ %# "; %n expands to the user name.
         let user = std::env::var("USER").unwrap_or_default();
         prompt_appears("zsh", "classic", &format!("{user}@"));
+    }
+
+    /// A real shell with integration puts SILK_BIN_DIR on PATH after the
+    /// user's own files ran.
+    fn bin_dir_on_path(shell: &str) {
+        use crate::engine::grid::Term;
+        use crate::engine::parser::Parser;
+        use crate::engine::pty::Pty;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tmp(&format!("path-{shell}"));
+        let mut o = opts(shell, "SILKP> ");
+        o.integration = true;
+        let mut spec = build(&o, &dir);
+        spec.env.retain(|(k, _)| k != "SILK_BIN_DIR");
+        spec.env
+            .push(("SILK_BIN_DIR".into(), "/silk-test-bin".into()));
+        let mut pty = Pty::spawn(&spec, 120, 10).expect("spawn");
+        let (tx, rx) = mpsc::channel();
+        pty.spawn_reader(move |b| drop(tx.send(b)), || {})
+            .expect("reader");
+        let mut term = Term::new(120, 10, 100);
+        let mut parser = Parser::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut asked = false;
+        let mut found = false;
+        while Instant::now() < deadline && !found {
+            if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(200)) {
+                parser.advance(&mut term, &bytes);
+                let replies = std::mem::take(&mut term.responses);
+                pty.write(&replies);
+            }
+            let lines = term.lines_text();
+            if !asked && lines.iter().any(|l| l.starts_with("SILKP>")) {
+                pty.write(b"case :$PATH: in *:/silk-test-bin:*) echo ON''PATH;; esac\n");
+                asked = true;
+            }
+            found = lines.iter().any(|l| l.trim() == "ONPATH");
+        }
+        pty.write(b"exit\n");
+        let _ = fs::remove_dir_all(dir);
+        assert!(found, "{shell}: {:?}", term.lines_text());
+    }
+
+    #[test]
+    fn zsh_gets_silk_on_path() {
+        bin_dir_on_path("zsh");
+    }
+
+    #[test]
+    fn bash_gets_silk_on_path() {
+        bin_dir_on_path("bash");
     }
 }

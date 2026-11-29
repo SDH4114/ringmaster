@@ -285,8 +285,14 @@ fn serve(shared: Arc<Shared>, conn: ConnId, stream: UnixStream) {
         let req: Req = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
-                let _ =
-                    tx.send(json!({"id": 0, "err": err("bad_request", e.to_string())}).to_string());
+                // Answer the request's own id when it has one (an op this
+                // core doesn't know), so the caller doesn't wait forever.
+                let id = serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|v| v["id"].as_u64())
+                    .unwrap_or(0);
+                let _ = tx
+                    .send(json!({"id": id, "err": err("bad_request", e.to_string())}).to_string());
                 continue;
             }
         };
@@ -925,15 +931,21 @@ pub fn default_spec(user: &UserLayer, argv: &[String], cwd: PathBuf) -> SpawnSpe
         program: sh,
         argv: args,
         cwd,
-        env: vec![
-            ("TERM".into(), "xterm-256color".into()),
-            ("COLORTERM".into(), "truecolor".into()),
-            ("TERM_PROGRAM".into(), "Silk".into()),
-            (
-                "TERM_PROGRAM_VERSION".into(),
-                env!("CARGO_PKG_VERSION").into(),
-            ),
-        ],
+        env: {
+            let mut env = vec![
+                ("TERM".into(), "xterm-256color".into()),
+                ("COLORTERM".into(), "truecolor".into()),
+                ("TERM_PROGRAM".into(), "Silk".into()),
+                (
+                    "TERM_PROGRAM_VERSION".into(),
+                    env!("CARGO_PKG_VERSION").into(),
+                ),
+            ];
+            if let Some(dir) = crate::engine::shell::bin_dir() {
+                env.push(("SILK_BIN_DIR".into(), dir));
+            }
+            env
+        },
     }
 }
 

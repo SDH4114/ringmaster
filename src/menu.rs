@@ -263,6 +263,8 @@ impl MenuBar {
         let open_file = b.action("Open Config File", Action::OpenConfig);
         let folder = b.command("Open Config Folder", Command::OpenConfigFolder);
         let secure_input = b.check("Secure Keyboard Entry", Command::ToggleSecureInput, false);
+        let install_cli = b.action("Install silk Command…", Action::InstallCli);
+        let restart_core = b.action("Restart Core…", Action::RestartCore);
         let quit = b.action("Quit Silk", Action::Quit);
         let app = submenu(
             "Silk",
@@ -274,6 +276,8 @@ impl MenuBar {
                 &reload,
                 &folder,
                 &sep(),
+                &install_cli,
+                &restart_core,
                 &secure_input,
                 &sep(),
                 &PredefinedMenuItem::services(None),
@@ -583,6 +587,7 @@ pub fn space_menu(
     keybinds: &Keybinds,
     repo: bool,
     worktree: bool,
+    preset: Option<(&str, bool)>,
 ) -> (Menu, HashMap<MenuId, Command>) {
     let mut b = Builder {
         keybinds,
@@ -602,21 +607,38 @@ pub fn space_menu(
     let down = b.action("Move Space Down", Action::MoveSpace(1));
     let new_space = b.action("New Space", Action::NewSpace);
     let close = b.action("Close Space", Action::CloseSpace);
-    let menu = Menu::with_items(&[
-        &rename,
-        &new_tab,
-        &sep(),
-        &new_wt,
-        &open_wt,
-        &del_wt,
-        &sep(),
-        &up,
-        &down,
-        &sep(),
-        &new_space,
-        &close,
-    ])
-    .expect("menu items are valid");
+    let save = b.action(
+        if preset.is_some() {
+            "Update Preset…"
+        } else {
+            "Save as Preset…"
+        },
+        Action::SaveSpacePreset,
+    );
+    let launch = preset.map(|(name, on)| {
+        let id = b.id(Command::Action(Action::TogglePresetLaunch(
+            name.to_string(),
+        )));
+        muda::CheckMenuItem::with_id(id, "Open on Launch", true, on, None)
+    });
+    let delete = preset.map(|(name, _)| {
+        b.action(
+            &format!("Delete Preset \u{201c}{name}\u{201d}"),
+            Action::DeleteSpacePreset(name.to_string()),
+        )
+    });
+    let mut items: Vec<&dyn IsMenuItem> = vec![&rename, &new_tab, &save];
+    if let Some(l) = &launch {
+        items.push(l);
+    }
+    if let Some(d) = &delete {
+        items.push(d);
+    }
+    let (s1, s2) = (sep(), sep());
+    items.extend([&s1 as &dyn IsMenuItem, &new_wt, &open_wt, &del_wt, &s2]);
+    let s3 = sep();
+    items.extend([&up as &dyn IsMenuItem, &down, &s3, &new_space, &close]);
+    let menu = Menu::with_items(&items).expect("menu items are valid");
     (menu, b.commands)
 }
 

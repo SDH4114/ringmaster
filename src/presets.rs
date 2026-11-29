@@ -20,9 +20,9 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Preset {
     #[serde(default)]
@@ -32,12 +32,15 @@ pub struct Preset {
     pub open_on_launch: bool,
     #[serde(default = "one_shell")]
     pub tabs: Vec<Tab>,
+    /// The file it was read from (not in the file).
+    #[serde(skip)]
+    pub file: PathBuf,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Tab {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default = "right")]
     pub split: String,
@@ -114,7 +117,10 @@ pub fn list_in(folder: &Path) -> (Vec<Preset>, Vec<(PathBuf, String)>) {
             .map_err(|e| e.to_string())
             .and_then(|t| parse(&t, &stem))
         {
-            Ok(p) => ok.push(p),
+            Ok(mut p) => {
+                p.file = path;
+                ok.push(p);
+            }
             Err(e) => broken.push((path, e)),
         }
     }
@@ -127,6 +133,42 @@ pub fn list() -> (Vec<Preset>, Vec<(PathBuf, String)>) {
 
 pub fn find(name: &str) -> Option<Preset> {
     list().0.into_iter().find(|p| p.name == name)
+}
+
+/// Writes `preset` to `folder/<slug of its name>.toml` (a new name gets a
+/// new file; the same name overwrites its own). Returns the file.
+pub fn save_in(folder: &Path, preset: &Preset) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let file = list_in(folder)
+        .0
+        .into_iter()
+        .find(|p| p.name == preset.name)
+        .map(|p| p.file)
+        .unwrap_or_else(|| folder.join(format!("{}.toml", crate::worktree::slug(&preset.name))));
+    let text = format!(
+        "# Space preset (Silk). Open it from the + menu or open_space:{}\n{}",
+        preset.name,
+        toml::to_string(preset).map_err(|e| e.to_string())?
+    );
+    std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
+}
+
+pub fn save(preset: &Preset) -> Result<PathBuf, String> {
+    save_in(&dir(), preset)
+}
+
+/// Turns `open_on_launch` on or off in preset `name`'s file.
+pub fn set_open_on_launch(name: &str, on: bool) -> Result<(), String> {
+    let mut p = find(name).ok_or_else(|| format!("no space preset {name}"))?;
+    p.open_on_launch = on;
+    save(&p).map(|_| ())
+}
+
+/// Deletes preset `name`'s file.
+pub fn delete(name: &str) -> Result<(), String> {
+    let p = find(name).ok_or_else(|| format!("no space preset {name}"))?;
+    std::fs::remove_file(&p.file).map_err(|e| format!("{}: {e}", p.file.display()))
 }
 
 #[cfg(test)]
@@ -172,6 +214,48 @@ mod tests {
         let names: Vec<&str> = ok.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Alpha", "b"]);
         assert_eq!(broken.len(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn saves_and_reads_back() {
+        let d = std::env::temp_dir().join(format!("silk-presave-{}", std::process::id()));
+        let p = Preset {
+            name: "My Work".into(),
+            dir: "/tmp".into(),
+            open_on_launch: true,
+            tabs: vec![
+                Tab {
+                    title: Some("agents".into()),
+                    split: "down".into(),
+                    panes: vec!["claude".into(), "".into()],
+                },
+                Tab {
+                    title: None,
+                    split: "right".into(),
+                    panes: vec!["".into()],
+                },
+            ],
+            file: PathBuf::new(),
+        };
+        let file = save_in(&d, &p).unwrap();
+        assert_eq!(file, d.join("My-Work.toml"));
+        let (back, broken) = list_in(&d);
+        assert!(broken.is_empty(), "{broken:?}");
+        assert_eq!(back[0].tabs, p.tabs);
+        assert_eq!(back[0].name, "My Work");
+        assert!(back[0].open_on_launch);
+        // Saving the same name again overwrites its own file.
+        let again = save_in(
+            &d,
+            &Preset {
+                open_on_launch: false,
+                ..back[0].clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(again, file);
+        assert_eq!(list_in(&d).0.len(), 1);
         let _ = std::fs::remove_dir_all(d);
     }
 }

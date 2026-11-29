@@ -134,6 +134,17 @@ impl Client {
                     };
                     match msg.get("id").and_then(Value::as_u64) {
                         Some(id) => {
+                            // An older core answers a request it can't read
+                            // with id 0: that's the oldest one still waiting.
+                            let id = if id == 0 && msg.get("err").is_some() {
+                                replies
+                                    .lock()
+                                    .ok()
+                                    .and_then(|p| p.keys().min().copied())
+                                    .unwrap_or(0)
+                            } else {
+                                id
+                            };
                             let tx = replies.lock().ok().and_then(|mut p| p.remove(&id));
                             if let Some(tx) = tx {
                                 let result = match msg.get("err") {

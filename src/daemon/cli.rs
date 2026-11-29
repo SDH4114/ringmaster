@@ -341,7 +341,20 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             // No core means no window: don't start one.
             let stream = connect_existing().ok_or_else(|| not_found("no Silk window is open"))?;
             let c = Client::open(stream, |_| {}).map_err(bad)?;
-            c.call(Op::Do { action, t })?;
+            if let Err(e) = c.call(Op::Do { action, t }) {
+                if e.kind == "bad_request" && e.message.contains("unknown variant") {
+                    let v = c.call(Op::Hello).ok();
+                    let version = v
+                        .as_ref()
+                        .and_then(|v| v["version"].as_str())
+                        .unwrap_or("old");
+                    return Err(bad(format!(
+                        "the running Silk core ({version}) is older than this silk ({}) and has no `do`: restart it (Restart Core in Silk's palette, or silk core stop; its terminals end)",
+                        env!("CARGO_PKG_VERSION")
+                    )));
+                }
+                return Err(e);
+            }
             Ok(0)
         }
         // For any agent: how to make Silk themes, plugins and commands.

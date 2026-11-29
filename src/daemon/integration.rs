@@ -121,6 +121,31 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Makes `link` a symlink to `target` (replacing an older symlink, never a
+/// real file). Returns what it did.
+pub fn link_cli(link: &Path, target: &Path) -> Result<String, String> {
+    if let Some(dir) = link.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    match std::fs::symlink_metadata(link) {
+        Ok(m) if m.file_type().is_symlink() => {
+            if std::fs::read_link(link).ok().as_deref() == Some(target) {
+                return Ok(format!("{} already points here", link.display()));
+            }
+            std::fs::remove_file(link).map_err(|e| format!("{}: {e}", link.display()))?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{} exists and is not a link; remove it first",
+                link.display()
+            ));
+        }
+        Err(_) => {}
+    }
+    std::os::unix::fs::symlink(target, link).map_err(|e| format!("{}: {e}", link.display()))?;
+    Ok(format!("{} -> {}", link.display(), target.display()))
+}
+
 /// Skills that teach an agent to make Silk themes, plugins and commands
 /// (`skills/` in the repo), installed as `<dir>/skills/<name>/SKILL.md`.
 pub const SKILLS: &[(&str, &str)] = &[
@@ -312,5 +337,26 @@ mod tests {
         crate::config::check_theme_file(&toml_block("silk-theme")).unwrap();
         let preset = crate::presets::parse(&toml_block("silk-commands"), "x").unwrap();
         assert_eq!(preset.tabs[0].panes, ["claude", "codex"]);
+    }
+
+    #[test]
+    fn cli_link_replaces_links_not_files() {
+        let d = std::env::temp_dir().join(format!("silk-cli-{}", std::process::id()));
+        let link = d.join("bin").join("silk");
+        let (a, b) = (d.join("a"), d.join("b"));
+        assert!(link_cli(&link, &a).unwrap().contains("->"));
+        assert_eq!(std::fs::read_link(&link).unwrap(), a);
+        assert!(link_cli(&link, &a).unwrap().contains("already"));
+        link_cli(&link, &b).unwrap();
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            b,
+            "an old link is replaced"
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "mine").unwrap();
+        assert!(link_cli(&link, &a).is_err(), "a real file stays");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(d);
     }
 }

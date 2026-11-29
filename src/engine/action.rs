@@ -188,6 +188,14 @@ pub enum Action {
     /// Stop the core and start the current version (asks first: its
     /// terminals end).
     RestartCore,
+    /// Link `~/.local/bin/silk` to this Silk's binary (for other terminals).
+    InstallCli,
+    /// Save the current space (folder, tabs, splits, programs) as a preset.
+    SaveSpacePreset,
+    /// Turn a preset's `open_on_launch` on/off: `toggle_preset_launch:<name>`.
+    TogglePresetLaunch(String),
+    /// Delete a preset's file: `delete_space_preset:<name>`.
+    DeleteSpacePreset(String),
     /// Forget an SSH machine (`remove_machine:<target>`).
     RemoveMachine(String),
     /// Show another space of this window (`goto_space:3`, next, previous).
@@ -222,6 +230,11 @@ pub enum Action {
 }
 
 /// Ghostty actions we know about but haven't built yet.
+/// Whether `s` (`name` or `name:param`) is action `name`.
+fn name_is(s: &str, name: &str) -> bool {
+    s.split(':').next().map(str::trim) == Some(name)
+}
+
 const NOT_YET: &[&str] = &[
     "check_for_updates",
     "show_on_screen_keyboard",
@@ -431,6 +444,20 @@ impl Action {
             "add_machine" => Action::AddMachine,
             "stop_background" => Action::StopBackground,
             "restart_core" => Action::RestartCore,
+            "install_cli" => Action::InstallCli,
+            "save_space_preset" => Action::SaveSpacePreset,
+            "toggle_preset_launch" | "delete_space_preset" => {
+                let name = param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a preset name"))?
+                    .to_string();
+                if name_is(s, "toggle_preset_launch") {
+                    Action::TogglePresetLaunch(name)
+                } else {
+                    Action::DeleteSpacePreset(name)
+                }
+            }
             "open_space" => Action::OpenSpace(
                 param
                     .map(str::trim)
