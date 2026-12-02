@@ -24,6 +24,7 @@ mod sidebar;
 mod sound;
 mod spaceform;
 mod tabstatus;
+mod uifont;
 mod usage;
 mod workspace;
 mod worktree;

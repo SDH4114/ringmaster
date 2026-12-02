@@ -7,6 +7,7 @@ use crate::config::Theme;
 use crate::engine::layout::Rect;
 use crate::engine::render::{self, Frame, Renderer, mix};
 use crate::sidebar::{Click, Kind, Row, Tone};
+use crate::uifont;
 
 /// Braille spinner for working agents.
 pub const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -129,7 +130,38 @@ impl<H: Clone> Painter<'_, '_, H> {
         bold: bool,
         max: usize,
     ) -> usize {
-        self.r.text(self.frame, clip, x, y, s, color, bold, max)
+        let weight = if bold {
+            uifont::Weight::Bold
+        } else {
+            uifont::Weight::Regular
+        };
+        let (px, cw) = (self.ui_px(), self.cw());
+        let shown = uifont::fit(s, px, weight, max * cw);
+        let Some(line) = uifont::line(&shown, px, weight) else {
+            return 0;
+        };
+        // On the terminal font's baseline, so rows keep their rhythm.
+        let top = (y + self.r.baseline_px()) as isize - line.baseline as isize;
+        self.frame
+            .mask(clip, &line.mask, x as isize - 1, top, color);
+        line.width.div_ceil(cw.max(1))
+    }
+
+    /// The interface font's size in pixels: a bit under the terminal's
+    /// (13 pt next to a 14 pt terminal font), like a native sidebar.
+    pub fn ui_px(&self) -> f64 {
+        let pt = (self.r.font_size() as f64 * 0.93).clamp(11.0, 22.0);
+        pt * self.r.scale() as f64
+    }
+
+    /// How many pixels `s` takes in the interface font.
+    pub fn text_w(&self, s: &str, bold: bool) -> usize {
+        let weight = if bold {
+            uifont::Weight::Bold
+        } else {
+            uifont::Weight::Regular
+        };
+        uifont::width(s, self.ui_px(), weight)
     }
 
     pub fn text(
@@ -198,9 +230,9 @@ impl<H: Clone> Painter<'_, '_, H> {
 
     /// Text right-aligned so it ends at `right`; returns where it starts.
     pub fn text_right(&mut self, right: usize, y: usize, s: &str, color: u32, max: usize) -> usize {
-        let n = s.chars().count().min(max);
-        let x = right.saturating_sub(n * self.cw());
-        self.text(x, y, s, color, false, n);
+        let w = self.text_w(s, false).min(max * self.cw());
+        let x = right.saturating_sub(w);
+        self.text(x, y, s, color, false, max);
         x
     }
 
@@ -961,13 +993,14 @@ pub fn space_form<H: Clone>(
             }
         }
         if focused {
-            let at = text[..field.cursor.min(text.len())]
+            let before: String = text[..field.cursor.min(text.len())]
                 .chars()
-                .count()
-                .saturating_sub(skip);
+                .skip(skip)
+                .collect();
+            let at = p.text_w(&before, false);
             p.fill(
                 Rect {
-                    x: bx.x + cw + at * cw,
+                    x: bx.x + cw + at,
                     y: ty,
                     w: px * 2,
                     h: ch,
@@ -1616,7 +1649,11 @@ pub fn palette<H: Clone>(
     let fy = r.y + (field_h - ch) / 2;
     p.text(r.x + cw, fy, "›", c.dim, true, 1);
     p.text(r.x + 3 * cw, fy, &shown, c.fg, false, text_cells);
-    let cx = r.x + 3 * cw + (before - skip) * cw;
+    let typed: String = query[..cursor.min(query.len())]
+        .chars()
+        .skip(skip)
+        .collect();
+    let cx = r.x + 3 * cw + p.text_w(&typed, false);
     p.fill(
         Rect {
             x: cx,

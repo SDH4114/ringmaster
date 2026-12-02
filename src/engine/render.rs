@@ -271,6 +271,11 @@ impl Renderer {
         self.font_size
     }
 
+    /// Pixels from a cell's top to the text baseline.
+    pub fn baseline_px(&self) -> usize {
+        self.baseline
+    }
+
     pub fn set_font_size(&mut self, size: f32) {
         self.font_size = size.clamp(6.0, 72.0);
         self.update_metrics();
@@ -615,40 +620,6 @@ impl Renderer {
         }
         let cx = left + cw + shown.len() * cw;
         frame.fill(clip, cx, ty, edge * 2, ch, theme.cursor);
-    }
-
-    /// Draws `text` with its top-left at (x, y), at most `max_cells` cells
-    /// wide ("…" when cut), clipped to `clip`. Returns the cells used.
-    #[allow(clippy::too_many_arguments)]
-    pub fn text(
-        &mut self,
-        frame: &mut Frame,
-        clip: Rect,
-        x: usize,
-        y: usize,
-        text: &str,
-        color: u32,
-        bold: bool,
-        max_cells: usize,
-    ) -> usize {
-        let style = if bold { flags::BOLD } else { 0 };
-        let chars: Vec<char> = text.chars().collect();
-        let shown: Vec<char> = if chars.len() > max_cells {
-            if max_cells == 0 {
-                return 0;
-            }
-            chars[..max_cells - 1]
-                .iter()
-                .copied()
-                .chain(['…'])
-                .collect()
-        } else {
-            chars
-        };
-        for (i, c) in shown.iter().enumerate() {
-            self.draw_glyph(frame, clip, *c, style, x + i * self.cell_w, y, color);
-        }
-        shown.len()
     }
 
     /// A hollow box around cell (col, row) of a pane drawn in `area` (the
