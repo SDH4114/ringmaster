@@ -109,6 +109,66 @@ impl Emoji {
     }
 }
 
+impl Emoji {
+    /// An emoji sequence (ZWJ family, flag, skin tone, keycap) shaped by
+    /// CoreText into one picture, fit (centered) in `w`×`h`. None if
+    /// Apple Color Emoji draws nothing for it.
+    pub fn rasterize_text(&self, text: &str, w: usize, h: usize) -> Option<Bitmap> {
+        use objc2_core_foundation::{CFAttributedString, CFDictionary, CFType};
+        use objc2_core_text::{CTLine, kCTFontAttributeName};
+        if w == 0 || h == 0 || text.is_empty() {
+            return None;
+        }
+        let line_at = |size: f64| -> Option<CFRetained<CTLine>> {
+            // SAFETY: null matrix = identity.
+            let font =
+                unsafe { CTFont::with_name(&self.font.family_name(), size, std::ptr::null()) };
+            // SAFETY: a static CoreText key.
+            let key: &CFString = unsafe { kCTFontAttributeName };
+            let attrs: CFRetained<CFDictionary<CFString, CFType>> =
+                CFDictionary::from_slices(&[key], &[font.as_ref() as &CFType]);
+            let string = CFString::from_str(text);
+            // SAFETY: valid string and attribute dictionary.
+            let attributed =
+                unsafe { CFAttributedString::new(None, Some(&string), Some(attrs.as_opaque())) }?;
+            // SAFETY: a valid attributed string.
+            Some(unsafe { CTLine::with_attributed_string(&attributed) })
+        };
+        let line = line_at(64.0)?;
+        // SAFETY: bounds of a live line (no context needed).
+        let b = unsafe { line.image_bounds(None) };
+        if b.size.width <= 0.0 || b.size.height <= 0.0 {
+            return None;
+        }
+        let fit = (w as f64 * 0.95 / b.size.width).min(h as f64 * 0.9 / b.size.height);
+        let line = line_at(64.0 * fit)?;
+        // SAFETY: as above.
+        let b = unsafe { line.image_bounds(None) };
+        let space = CGColorSpace::new_device_rgb()?;
+        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        // SAFETY: null data = CoreGraphics owns the buffer; sizes are ours.
+        let ctx = unsafe {
+            CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, w * 4, Some(&space), info)
+        }?;
+        let x = (w as f64 - b.size.width) / 2.0 - b.origin.x;
+        let y = (h as f64 - b.size.height) / 2.0 - b.origin.y;
+        objc2_core_graphics::CGContext::set_text_position(Some(&ctx), x, y);
+        // SAFETY: a live line into a live context.
+        unsafe { line.draw(&ctx) };
+        let data = CGBitmapContextGetData(Some(&ctx)) as *const u32;
+        if data.is_null() {
+            return None;
+        }
+        // SAFETY: the context's buffer is w*h 32-bit pixels, alive while
+        // `ctx` is.
+        let pixels = unsafe { std::slice::from_raw_parts(data, w * h) }.to_vec();
+        pixels
+            .iter()
+            .any(|p| p >> 24 != 0)
+            .then_some(Bitmap { w, h, pixels })
+    }
+}
+
 /// Any character no bundled font has (⏺ ⏵ ⎿ ...): macOS picks a font for
 /// it (CTFontCreateForString, the system cascade) and CoreText draws it.
 /// Returns an alpha mask `w`×`h` with the glyph on the text baseline

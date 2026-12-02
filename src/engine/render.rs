@@ -9,6 +9,7 @@ use fontdue::{Font, FontSettings, Metrics};
 
 use super::emoji;
 use super::fonts::{self, FontData};
+use super::grapheme;
 use super::graphics;
 use super::grid::{Cell, Color, CursorShape, Point, Row, Term, flags};
 use super::layout::Rect;
@@ -136,6 +137,8 @@ pub struct Renderer {
     /// Color emoji (loaded on first use) and drawn emoji by (char, width).
     emoji: Option<emoji::Emoji>,
     emoji_cache: HashMap<(char, usize), Option<emoji::Bitmap>>,
+    /// Emoji sequences drawn by (text, width).
+    cluster_cache: HashMap<(String, usize), Option<emoji::Bitmap>>,
     /// Kitty images cut and scaled for a placement.
     image_cache: HashMap<ImageKey, Rc<Vec<u32>>>,
 }
@@ -248,6 +251,7 @@ impl Renderer {
             emoji: None,
             emoji_cache: HashMap::new(),
             image_cache: HashMap::new(),
+            cluster_cache: HashMap::new(),
         };
         r.update_metrics();
         Ok(r)
@@ -431,6 +435,9 @@ impl Renderer {
                 self.draw_images(buf, stride, clip, area, term, Layer::UnderText);
             }
             for y in 0..term.rows() {
+                // The placeholder cell to the left (kitty images shown
+                // through U+10EEEE cells): later cells continue its row.
+                let mut left_ph: Option<(graphics::Placeholder, u32, u32)> = None;
                 let row = term.view_row(y);
                 let line = term.view_to_line(y);
                 let top = area.y + pad + y * ch;
@@ -497,7 +504,46 @@ impl Renderer {
                         .cells
                         .get(x + 1)
                         .is_some_and(|n| n.flags & flags::WIDE_SPACER != 0);
-                    if visible
+                    // A cluster (marks, emoji sequence, image placeholder).
+                    let cluster = grapheme::cluster(cell.c);
+                    let placeholder = match &cluster {
+                        Some(t) => graphics::Placeholder::parse(t, color_id(cell.fg)),
+                        None if cell.c == grapheme::PLACEHOLDER => {
+                            graphics::Placeholder::parse(&cell.c.to_string(), color_id(cell.fg))
+                        }
+                        None => None,
+                    };
+                    if let Some(ph) = placeholder {
+                        let (r, c) = ph.after(left_ph);
+                        left_ph = Some((ph, r, c));
+                        self.draw_placeholder(
+                            buf,
+                            stride,
+                            clip,
+                            term,
+                            ph.image,
+                            (r, c),
+                            (left, top),
+                        );
+                    } else {
+                        left_ph = None;
+                    }
+                    if placeholder.is_some() {
+                        // Drawn above.
+                    } else if let Some(text) = &cluster {
+                        if visible && !text.starts_with(grapheme::PLACEHOLDER) {
+                            self.draw_cluster(
+                                buf,
+                                stride,
+                                clip,
+                                text,
+                                style,
+                                (left, top),
+                                if wide { 2 } else { 1 },
+                                fg,
+                            );
+                        }
+                    } else if visible
                         && self.wants_color_emoji(cell.c)
                         && self.draw_emoji(
                             buf,
@@ -890,6 +936,133 @@ impl Renderer {
         }
     }
 
+    /// One cell of an image shown through unicode placeholders: piece
+    /// (`row`, `col`) of the virtual placement's grid, the image fit
+    /// into that grid keeping its shape, centered.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_placeholder(
+        &mut self,
+        buf: &mut [u32],
+        stride: usize,
+        clip: Rect,
+        term: &Term,
+        image: u32,
+        (row, col): (u32, u32),
+        (left, top): (usize, usize),
+    ) {
+        let (cw, ch) = (self.cell_w.max(1), self.cell_h.max(1));
+        let g = &term.graphics;
+        let Some((_, cols, rows)) = g.virtual_target(image, cw, ch) else {
+            return;
+        };
+        let (row, col) = (row as usize, col as usize);
+        if row >= rows || col >= cols {
+            return;
+        }
+        let Some(img) = g.images.get(&image) else {
+            return;
+        };
+        let (gw, gh) = (cols * cw, rows * ch);
+        let key = (image, img.serial, img.current, (0, 0, cols, rows), gw, gh);
+        let canvas = self
+            .image_cache
+            .entry(key)
+            .or_insert_with(|| {
+                // Fit inside the grid, centered.
+                let (w, h) = if img.w * gh > img.h * gw {
+                    (gw, (img.h * gw / img.w.max(1)).max(1))
+                } else {
+                    ((img.w * gh / img.h.max(1)).max(1), gh)
+                };
+                let scaled = scale_image(img.pixels(), img.w, img.h, w, h);
+                let (ox, oy) = ((gw - w) / 2, (gh - h) / 2);
+                let mut out = vec![0u32; gw * gh];
+                for y in 0..h {
+                    out[(oy + y) * gw + ox..(oy + y) * gw + ox + w]
+                        .copy_from_slice(&scaled[y * w..(y + 1) * w]);
+                }
+                Rc::new(out)
+            })
+            .clone();
+        for y in 0..ch {
+            let py = top + y;
+            if py < clip.y || py >= clip.y + clip.h {
+                continue;
+            }
+            for x in 0..cw {
+                let px = left + x;
+                if px < clip.x || px >= clip.x + clip.w {
+                    continue;
+                }
+                let src = canvas[(row * ch + y) * gw + col * cw + x];
+                if src >> 24 != 0 {
+                    let i = py * stride + px;
+                    buf[i] = over_premultiplied(buf[i], src);
+                }
+            }
+        }
+    }
+
+    /// A grapheme cluster: an emoji sequence as one color picture, else
+    /// the base letter with its marks drawn over it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cluster(
+        &mut self,
+        buf: &mut [u32],
+        stride: usize,
+        clip: Rect,
+        text: &str,
+        style: u8,
+        (left, top): (usize, usize),
+        cells: usize,
+        fg: u32,
+    ) {
+        let emoji_like = text
+            .chars()
+            .any(|c| emoji::is_emoji(c) || matches!(c, '\u{FE0F}' | '\u{200D}' | '\u{20E3}'));
+        if emoji_like {
+            let (w, h) = (self.cell_w * cells, self.cell_h);
+            let key = (text.to_string(), cells);
+            if !self.cluster_cache.contains_key(&key) {
+                let emoji = self.emoji.get_or_insert_with(emoji::Emoji::new);
+                let bmp = emoji.rasterize_text(text, w, h);
+                self.cluster_cache.insert(key.clone(), bmp);
+            }
+            if let Some(bmp) = &self.cluster_cache[&key] {
+                for y in 0..bmp.h {
+                    let py = top + y;
+                    if py < clip.y || py >= clip.y + clip.h {
+                        continue;
+                    }
+                    for x in 0..bmp.w {
+                        let px = left + x;
+                        if px < clip.x || px >= clip.x + clip.w {
+                            continue;
+                        }
+                        let src = bmp.pixels[y * bmp.w + x];
+                        if src >> 24 != 0 {
+                            let i = py * stride + px;
+                            buf[i] = over_premultiplied(buf[i], src);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        // The base, then its marks: a mark has no advance and is drawn
+        // back over the letter before it, so its pen starts after the base.
+        let mut chars = text.chars();
+        if let Some(base) = chars.next() {
+            self.draw_glyph(buf, stride, clip, base, style, left, top, fg);
+        }
+        let after = left + self.cell_w * cells;
+        for c in chars {
+            if c != '\u{200D}' && !('\u{FE00}'..='\u{FE0F}').contains(&c) {
+                self.draw_glyph(buf, stride, clip, c, style, after, top, fg);
+            }
+        }
+    }
+
     /// Emoji from the pictograph blocks are always drawn in color; other
     /// emoji-capable symbols (☀ ✔) only when no text font has them.
     fn wants_color_emoji(&self, c: char) -> bool {
@@ -1216,6 +1389,15 @@ fn scale_image(src: &[u32], sw: usize, sh: usize, w: usize, h: usize) -> Vec<u32
         }
     }
     out
+}
+
+/// A color as a kitty image id: a palette index or 24-bit RGB.
+fn color_id(c: Color) -> u32 {
+    match c {
+        Color::Default => 0,
+        Color::Indexed(n) => n as u32,
+        Color::Rgb(r, g, b) => (r as u32) << 16 | (g as u32) << 8 | b as u32,
+    }
 }
 
 /// `a` moved toward `b` by `t` (0..1).

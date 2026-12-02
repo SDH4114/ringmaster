@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use unicode_width::UnicodeWidthChar;
 
 use super::action::Adjust;
+use super::grapheme;
 use super::graphics::{self, Graphics};
 use super::parser::Perform;
 
@@ -366,7 +367,7 @@ impl Term {
                 self.line(l)
                     .cells
                     .iter()
-                    .map(|c| c.c)
+                    .map(|c| grapheme::text(c.c))
                     .collect::<String>()
                     .trim_end()
                     .to_string()
@@ -564,12 +565,14 @@ impl Term {
         let to = to.min(self.total_lines());
         for l in from..to {
             let row = self.line(l);
-            let text: String = row
+            let mut text = String::new();
+            for c in row
                 .cells
                 .iter()
                 .filter(|c| c.flags & flags::WIDE_SPACER == 0)
-                .map(|c| c.c)
-                .collect();
+            {
+                grapheme::push(&mut text, c.c);
+            }
             if row.wrapped && l + 1 < to {
                 out.push_str(&text);
             } else {
@@ -607,7 +610,10 @@ impl Term {
     }
 
     fn cell_char(&self, line: usize, col: usize) -> char {
-        self.line(line).cells.get(col).map_or(' ', |c| c.c)
+        self.line(line)
+            .cells
+            .get(col)
+            .map_or(' ', |c| grapheme::base(c.c))
     }
 
     /// Steps one cell left/right in reading order, following soft wraps.
@@ -784,7 +790,7 @@ impl Term {
                 .take((to + 1).saturating_sub(from))
             {
                 if cell.flags & flags::WIDE_SPACER == 0 {
-                    text.push(cell.c);
+                    grapheme::push(&mut text, cell.c);
                 }
             }
             let soft_wrapped = row.wrapped && line != end.line;
@@ -1014,6 +1020,59 @@ impl Term {
         if to == self.cols {
             row.wrapped = false;
         }
+    }
+
+    /// The cell holding the cluster just before the cursor (where a
+    /// combining mark or a ZWJ-joined emoji goes).
+    fn cluster_before_cursor(&self) -> Option<(usize, usize)> {
+        let y = self.cursor.y;
+        let mut x = if self.cursor.pending_wrap {
+            self.cursor.x
+        } else {
+            self.cursor.x.checked_sub(1)?
+        };
+        let cells = &self.screen[y].cells;
+        if x > 0 && cells[x].flags & flags::WIDE_SPACER != 0 {
+            x -= 1;
+        }
+        Some((x, y))
+    }
+
+    /// `c` continues the cluster before the cursor: the cell gets the
+    /// longer cluster (and a second column when it became wide).
+    fn join(&mut self, x: usize, y: usize, c: char) -> bool {
+        let old = self.screen[y].cells[x];
+        if old.flags & flags::WIDE_SPACER != 0 {
+            return false;
+        }
+        let mut text = grapheme::text(old.c);
+        if !grapheme::joins(&text, c) {
+            return false;
+        }
+        text.push(c);
+        let Some(stand_in) = grapheme::intern(&text) else {
+            return true; // table full: drop the extra char
+        };
+        self.screen[y].cells[x].c = stand_in;
+        let was_wide = self.screen[y]
+            .cells
+            .get(x + 1)
+            .is_some_and(|n| n.flags & flags::WIDE_SPACER != 0);
+        if grapheme::width(&text) == 2 && !was_wide && x + 1 < self.cols {
+            let mut spacer = old;
+            spacer.c = ' ';
+            spacer.flags |= flags::WIDE_SPACER;
+            self.screen[y].cells[x + 1] = spacer;
+            if !self.cursor.pending_wrap && self.cursor.x == x + 1 {
+                if x + 2 >= self.cols {
+                    self.cursor.x = self.cols - 1;
+                    self.cursor.pending_wrap = true;
+                } else {
+                    self.cursor.x = x + 2;
+                }
+            }
+        }
+        true
     }
 
     /// Ghostty's "clearing at a prompt": when the last non-blank row of
@@ -1417,8 +1476,9 @@ fn write_rows(out: &mut Vec<u8>, rows: &[&Row], before: &dyn Fn(usize) -> Vec<u8
                 out.extend_from_slice(sgr(cell).as_bytes());
                 last = attrs;
             }
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(cell.c.encode_utf8(&mut buf).as_bytes());
+            let mut text = String::new();
+            grapheme::push(&mut text, cell.c);
+            out.extend_from_slice(text.as_bytes());
         }
         if !row.wrapped && i + 1 < rows.len() {
             if last != Cell::default() {
@@ -1493,9 +1553,14 @@ fn arg0(params: &[u16], i: usize) -> usize {
 
 impl Perform for Term {
     fn print(&mut self, c: char) {
+        if let Some((x, y)) = self.cluster_before_cursor()
+            && self.join(x, y, c)
+        {
+            return;
+        }
         let width = c.width().unwrap_or(0);
         if width == 0 {
-            // Combining marks / zero-width: not supported in the MVP.
+            // Nothing to attach a mark to.
             return;
         }
         if self.cursor.pending_wrap && self.autowrap {
@@ -1883,7 +1948,8 @@ mod tests {
         term.view_row(y)
             .cells
             .iter()
-            .map(|c| c.c)
+            .filter(|c| c.flags & flags::WIDE_SPACER == 0)
+            .map(|c| grapheme::text(c.c))
             .collect::<String>()
             .trim_end()
             .to_string()
@@ -2196,6 +2262,36 @@ mod tests {
         t.resize(10, 4);
         let p = t.graphics.placements[0];
         assert_eq!((p.line, p.col), (0, 8));
+    }
+
+    #[test]
+    fn grapheme_clusters_share_a_cell() {
+        // e + combining acute: one column.
+        let t = term_with(10, 2, "e\u{301}x".as_bytes());
+        assert_eq!(row_text(&t, 0), "e\u{301}x");
+        assert_eq!(t.cursor.x, 2);
+        // A ZWJ sequence and a flag: two columns each.
+        let t = term_with(10, 2, "👩\u{200D}💻🇺🇸|".as_bytes());
+        assert_eq!(row_text(&t, 0), "👩\u{200D}💻🇺🇸|");
+        assert_eq!(t.cursor.x, 5);
+        assert_eq!(t.screen[0].cells[4].c, '|');
+        // Two flags in a row stay two flags.
+        let t = term_with(10, 2, "🇺🇸🇩🇪".as_bytes());
+        assert_eq!(t.cursor.x, 4);
+        // U+FE0F widens a narrow symbol to two columns.
+        let t = term_with(10, 2, "❤\u{FE0F}x".as_bytes());
+        assert_eq!(t.screen[0].cells[2].c, 'x');
+        assert_ne!(t.screen[0].cells[1].flags & flags::WIDE_SPACER, 0);
+        // A skin tone joins its emoji.
+        let t = term_with(10, 2, "👍\u{1F3FD}.".as_bytes());
+        assert_eq!(t.cursor.x, 3);
+        // Selection copies the whole cluster; reflow keeps it.
+        let mut t = term_with(4, 2, "ab👩\u{200D}💻".as_bytes());
+        t.resize(2, 3);
+        assert!(t.lines_text().concat().contains("👩\u{200D}💻"));
+        // A mark with nothing before it is dropped.
+        let t = term_with(10, 2, "\u{301}a".as_bytes());
+        assert_eq!(row_text(&t, 0), "a");
     }
 
     #[test]

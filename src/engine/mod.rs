@@ -5,6 +5,7 @@ pub mod action;
 pub mod copymode;
 pub mod emoji;
 pub mod fonts;
+pub mod grapheme;
 pub mod graphics;
 pub mod grid;
 pub mod input;

@@ -305,7 +305,10 @@ impl CopyMode {
 }
 
 fn char_at(term: &Term, p: Point) -> char {
-    term.line(p.line).cells.get(p.col).map_or(' ', |c| c.c)
+    term.line(p.line)
+        .cells
+        .get(p.col)
+        .map_or(' ', |c| super::grapheme::base(c.c))
 }
 
 fn next(term: &Term, p: Point) -> Option<Point> {

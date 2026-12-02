@@ -25,7 +25,9 @@ fn logical_lines(term: &Term) -> Vec<Vec<(char, Point)>> {
         let row = term.line(line);
         for (col, cell) in row.cells.iter().enumerate() {
             if cell.flags & flags::WIDE_SPACER == 0 {
-                cur.push((cell.c, Point { line, col }));
+                for c in super::grapheme::text(cell.c).chars() {
+                    cur.push((c, Point { line, col }));
+                }
             }
         }
         if !row.wrapped {
@@ -52,7 +54,9 @@ fn logical_line_at(term: &Term, line: usize) -> Vec<(char, Point)> {
         let row = term.line(l);
         for (col, cell) in row.cells.iter().enumerate() {
             if cell.flags & flags::WIDE_SPACER == 0 {
-                out.push((cell.c, Point { line: l, col }));
+                for c in super::grapheme::text(cell.c).chars() {
+                    out.push((c, Point { line: l, col }));
+                }
             }
         }
         if !row.wrapped || l == last {
