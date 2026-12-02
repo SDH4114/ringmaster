@@ -1,7 +1,6 @@
-// Draws the Ringmaster app icon: a gold ring, tilted a little in
-// perspective and turned to the side, glowing on a dark rounded square;
-// agents orbit it as small gold dots, one burns brighter (the agent that
-// needs you). Usage: swift scripts/make_icon.swift <out.png> [size]
+// Draws the Ringmaster app icon: a gold ring standing up, leaned a little
+// back and to the right, glowing on a dark rounded square.
+// Usage: swift scripts/make_icon.swift <out.png> [size]
 import AppKit
 import CoreGraphics
 import Foundation
@@ -55,7 +54,7 @@ ctx.drawLinearGradient(
     gradient([(0x24201a, 1), (0x0a0907, 1)], [0, 1]),
     start: CGPoint(x: 512, y: 924), end: CGPoint(x: 512, y: 100), options: [])
 
-let center = CGPoint(x: 512, y: 500)
+let center = CGPoint(x: 512, y: 520)
 
 // A soft spotlight from the top.
 ctx.drawRadialGradient(
@@ -68,20 +67,25 @@ ctx.drawRadialGradient(
     gradient([(0xf5c451, 0.40), (0xf5c451, 0.10), (0xf5c451, 0)], [0, 0.5, 1]),
     startCenter: center, startRadius: 0, endCenter: center, endRadius: 400, options: [])
 
-// Everything ring-shaped is tilted: squashed vertically (seen from a
-// little above) and turned to the side.
-let tilt: CGFloat = 0.66       // height / width of the ellipses
-let turn: CGFloat = -0.30      // radians, about -17 degrees
+// The ring stands, leaned a little back (squashed vertically) and turned
+// a little to the right (narrower, its top tipped right); its thickness
+// shows at the lower left.
+let sx: CGFloat = 0.84
+let sy: CGFloat = 0.93
+let turn: CGFloat = -0.12
+let back = CGPoint(x: -0.78, y: -0.62)
 
+/// A ring-shaped ellipse of radius `r`; `dy` < 0 is that far into the
+/// ring's thickness (toward its back face).
 func ellipse(_ r: CGFloat, dy: CGFloat = 0) -> CGPath {
-    var t = CGAffineTransform(translationX: center.x, y: center.y)
+    let k = -dy
+    var t = CGAffineTransform(translationX: center.x + back.x * k, y: center.y + back.y * k)
         .rotated(by: turn)
-        .translatedBy(x: 0, y: dy)
-        .scaledBy(x: 1, y: tilt)
+        .scaledBy(x: sx, y: sy)
     return CGPath(ellipseIn: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r), transform: &t)
 }
 func point(_ r: CGFloat, _ angle: CGFloat) -> CGPoint {
-    let p = CGPoint(x: r * cos(angle), y: r * sin(angle) * tilt)
+    let p = CGPoint(x: r * cos(angle) * sx, y: r * sin(angle) * sy)
     return CGPoint(
         x: center.x + p.x * cos(turn) - p.y * sin(turn),
         y: center.y + p.x * sin(turn) + p.y * cos(turn))
@@ -96,39 +100,13 @@ func fill(_ paths: [CGPath], _ g: CGGradient, from: CGPoint, to: CGPoint) {
     ctx.restoreGState()
 }
 
-// Agents on a wide orbit (back half first, so the ring covers it).
-let orbit: CGFloat = 360
-ctx.saveGState()
-ctx.addPath(ellipse(orbit))
-ctx.setLineWidth(3)
-ctx.setStrokeColor(rgb(0xf5c451, 0.22))
-ctx.strokePath()
-ctx.restoreGState()
-func agent(_ angle: CGFloat, hot: Bool) {
-    let c = point(orbit, angle)
-    let r: CGFloat = hot ? 30 : 19
-    ctx.drawRadialGradient(
-        gradient([(0xffd76a, hot ? 0.6 : 0.3), (0xffd76a, 0)], [0, 1]),
-        startCenter: c, startRadius: 0, endCenter: c, endRadius: r * 2.8, options: [])
-    ctx.saveGState()
-    ctx.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
-    ctx.clip()
-    ctx.drawRadialGradient(
-        gradient([(0xfffbe8, 1), (0xf2c14e, 1), (0x8a5a0c, 1)], [0, 0.5, 1]),
-        startCenter: CGPoint(x: c.x - r * 0.35, y: c.y + r * 0.4), startRadius: 0,
-        endCenter: c, endRadius: r, options: [])
-    ctx.restoreGState()
-}
-let agents: [(CGFloat, Bool)] = [(0.55, false), (1.55, true), (2.55, false), (3.75, false), (5.2, false)]
-for (a, hot) in agents where sin(a) > 0 { agent(a, hot: hot) }  // behind
-
 // The ring: an outer and inner ellipse, the band between them, with a
 // thickness seen below it (the side) and through the hole (the far wall).
-let outerR: CGFloat = 250
-let innerR: CGFloat = 178
-let depth: CGFloat = 44
-let lo = point(outerR, -.pi / 2)
-let hi = point(outerR, .pi / 2)
+let outerR: CGFloat = 262
+let innerR: CGFloat = 190
+let depth: CGFloat = 40
+let lo = point(outerR, 3.8)
+let hi = point(outerR, 0.66)
 
 // Glow under the band (the band only: the hole stays open).
 ctx.saveGState()
@@ -169,7 +147,7 @@ ctx.addPath(wall)
 ctx.clip(using: .evenOdd)
 ctx.drawLinearGradient(
     gradient([(0x5c3c07, 1), (0xb47c1a, 1)], [0, 1]),
-    start: point(innerR, .pi / 2), end: point(innerR, -.pi / 2), options: [])
+    start: point(innerR, 0.66), end: point(innerR, 3.8), options: [])
 ctx.restoreGState()
 
 // Shine: a bright arc along the top face and a glint.
@@ -192,7 +170,6 @@ ctx.drawRadialGradient(
     startCenter: glint, startRadius: 0, endCenter: glint, endRadius: 42, options: [])
 ctx.restoreGState()
 
-for (a, hot) in agents where sin(a) <= 0 { agent(a, hot: hot) }  // in front
 
 ctx.restoreGState()  // body clip
 
