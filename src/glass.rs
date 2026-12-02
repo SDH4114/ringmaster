@@ -14,31 +14,32 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use crate::engine::scene::Glass;
 
-/// The glass view class, once registered (None: no Liquid Glass here).
+/// A subclass of `superclass` named `name` whose `hitTest:` is nil: a view
+/// that never takes the mouse, so clicks fall through to winit's view.
+fn passive(name: &'static std::ffi::CStr, superclass: &std::ffi::CStr) -> Option<usize> {
+    let superclass = AnyClass::get(superclass)?;
+    unsafe extern "C-unwind" fn hit_test(
+        _this: &AnyObject,
+        _cmd: Sel,
+        _point: CGPoint,
+    ) -> *mut AnyObject {
+        std::ptr::null_mut()
+    }
+    let mut builder = ClassBuilder::new(name, superclass)?;
+    // SAFETY: the function matches `-(NSView *)hitTest:(NSPoint)`.
+    unsafe {
+        builder.add_method(
+            sel!(hitTest:),
+            hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _,
+        );
+    }
+    Some(builder.register() as *const AnyClass as usize)
+}
+
+// SAFETY: a registered class lives as long as the process.
 fn class() -> Option<&'static AnyClass> {
     static CLASS: OnceLock<Option<usize>> = OnceLock::new();
-    let addr = CLASS.get_or_init(|| {
-        let superclass = AnyClass::get(c"NSGlassEffectView")?;
-        // A view that never takes the mouse: clicks fall through to the
-        // window's own view under it.
-        unsafe extern "C-unwind" fn hit_test(
-            _this: &AnyObject,
-            _cmd: Sel,
-            _point: CGPoint,
-        ) -> *mut AnyObject {
-            std::ptr::null_mut()
-        }
-        let mut builder = ClassBuilder::new(c"SilkGlassView", superclass)?;
-        // SAFETY: the function matches `-(NSView *)hitTest:(NSPoint)`.
-        unsafe {
-            builder.add_method(
-                sel!(hitTest:),
-                hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _,
-            );
-        }
-        Some(builder.register() as *const AnyClass as usize)
-    });
-    // SAFETY: a registered class lives as long as the process.
+    let addr = CLASS.get_or_init(|| passive(c"SilkGlassView", c"NSGlassEffectView"));
     addr.map(|a| unsafe { &*(a as *const AnyClass) })
 }
 
@@ -52,12 +53,51 @@ pub fn available() -> bool {
 /// needed.
 #[derive(Default)]
 pub struct Panels {
+    /// The blur behind the whole window: a clear glass view. With glass in
+    /// the window, CoreGraphics' own background blur turns black.
+    backdrop: Option<Retained<AnyObject>>,
     views: Vec<Retained<AnyObject>>,
     shown: Vec<Glass>,
     tint: Option<u32>,
 }
 
 impl Panels {
+    /// Turns the blur behind the window on or off (main thread). It sits
+    /// behind `view` (winit's), the size of it.
+    pub fn set_backdrop(&mut self, view: &AnyObject, on: bool) {
+        if on && self.backdrop.is_none() {
+            let Some(class) = class() else { return };
+            // SAFETY: NSView/NSGlassEffectView calls with documented
+            // values; main thread.
+            unsafe {
+                let v: Option<Retained<AnyObject>> = msg_send![class, new];
+                let Some(v) = v else { return };
+                // Behind winit's view, in its superview: inside it, AppKit
+                // draws it over the Metal layers whatever their z.
+                let sup: Option<Retained<AnyObject>> = msg_send![view, superview];
+                let Some(sup) = sup else { return };
+                let frame: CGRect = msg_send![view, frame];
+                let _: () = msg_send![&*v, setFrame: frame];
+                // Width and height follow the window (NSViewWidthSizable |
+                // NSViewHeightSizable).
+                let _: () = msg_send![&*v, setAutoresizingMask: 18usize];
+                // Clear glass (NSGlassEffectViewStyleClear = 1): the
+                // desktop shows through, softened.
+                let _: () = msg_send![&*v, setStyle: 1isize];
+                // NSWindowBelow = -1.
+                let _: () =
+                    msg_send![&*sup, addSubview: &*v, positioned: -1isize, relativeTo: view];
+                self.backdrop = Some(v);
+            }
+        }
+        if let Some(v) = &self.backdrop {
+            // SAFETY: NSView setter on the main thread.
+            unsafe {
+                let _: () = msg_send![&**v, setHidden: !on];
+            }
+        }
+    }
+
     /// Shows `panels` (frame pixels at `scale` px a point) over `view`'s
     /// bottom layer, tinted toward `tint` (0xRRGGBB, the theme's panel
     /// color) so the glass matches the theme. Main thread only.

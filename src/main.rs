@@ -1637,7 +1637,13 @@ impl App {
             },
             None => Presenter::Cpu(present::Presenter::new(&window)?),
         };
-        set_window_look(&window, &cfg, &self.user.theme, self.opaque_override);
+        set_window_look(
+            &window,
+            &cfg,
+            &self.user.theme,
+            self.opaque_override,
+            self.glass_wanted(),
+        );
 
         let size = window.inner_size();
         let (cols, rows) = renderer.grid_size(size.width as usize, size.height as usize);
@@ -1799,6 +1805,11 @@ impl App {
         self.undo.push(Undoable::Window(id));
         self.redo.clear();
         self.forget_window(id);
+    }
+
+    /// Whether windows show Liquid Glass (GPU, macOS 26+, the setting).
+    fn glass_wanted(&self) -> bool {
+        self.gpu.is_some() && self.glass_ok && self.user.config.liquid_glass
     }
 
     /// The empty window, if there is one (there is at most one: only the
@@ -3861,6 +3872,8 @@ impl App {
                 let view: &objc2::runtime::AnyObject = unsafe { a.ns_view.cast().as_ref() };
                 w.glass
                     .sync(view, &panels, w.window.scale_factor(), chrome_bg);
+                w.glass
+                    .set_backdrop(view, glass_on && opacity < 1.0 && cfg.background_blur > 0);
             }
         }
         w.scene = scene;
@@ -6069,12 +6082,14 @@ impl App {
                     return false;
                 }
                 self.opaque_override = !self.opaque_override;
+                let glass = self.glass_wanted();
                 for w in self.wins.values() {
                     set_window_look(
                         &w.window,
                         &self.user.config,
                         &self.user.theme,
                         self.opaque_override,
+                        glass,
                     );
                     w.window.request_redraw();
                 }
@@ -7081,12 +7096,14 @@ impl App {
                 if let Some(bar) = &self.menu_bar {
                     bar.set_theme(&self.theme_name);
                 }
+                let glass = self.glass_wanted();
                 for w in self.wins.values() {
                     set_window_look(
                         &w.window,
                         &self.user.config,
                         &self.user.theme,
                         self.opaque_override,
+                        glass,
                     );
                     w.window.request_redraw();
                 }
@@ -7555,12 +7572,19 @@ impl App {
         if let Some(core) = &self.core {
             let _ = core.call(daemon::proto::Op::Reload);
         }
+        let glass = self.glass_wanted();
         let cfg = &self.user.config;
         for w in self.wins.values_mut() {
             for p in w.panes.values_mut() {
                 p.term.clear_to_scrollback = cfg.clear_to_scrollback;
             }
-            set_window_look(&w.window, cfg, &self.user.theme, self.opaque_override);
+            set_window_look(
+                &w.window,
+                cfg,
+                &self.user.theme,
+                self.opaque_override,
+                glass,
+            );
             match make_renderer(cfg, w.window.scale_factor() as f32) {
                 Ok(r) => w.renderer = r,
                 Err(e) => eprintln!("silk: reload font: {e}"),
@@ -8472,13 +8496,22 @@ fn panels_kind_name(kind: panels::Kind) -> String {
 
 /// The window's transparency, background color and blur from the config
 /// (`opaque`: background_opacity is toggled off for now).
-fn set_window_look(window: &Window, cfg: &config::Config, theme: &config::Theme, opaque: bool) {
+/// With `glass` the blur is the window's backdrop view (see
+/// `glass::Panels::set_backdrop`), so CoreGraphics' blur stays off: the two
+/// together turn the background black.
+fn set_window_look(
+    window: &Window,
+    cfg: &config::Config,
+    theme: &config::Theme,
+    opaque: bool,
+    glass: bool,
+) {
     let opacity = if opaque { 1.0 } else { cfg.background_opacity };
     window.set_transparent(opacity < 1.0);
     macos::set_titlebar_background(window, theme.background, opacity);
     macos::set_blur(
         window,
-        if opacity < 1.0 {
+        if opacity < 1.0 && !glass {
             cfg.background_blur
         } else {
             0
