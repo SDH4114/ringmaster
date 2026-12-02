@@ -47,6 +47,8 @@ bold_is_bright = false
 background_opacity = 0.9
 # Blur behind a transparent background, in points (0 = none).
 background_blur = 20
+# Sidebar, tab row and menus on Liquid Glass (macOS 26+, GPU drawing).
+liquid_glass = true
 # Panes without focus fade toward the background (1.0 = no fading).
 unfocused_split_opacity = 0.85
 # Divider between panes. Empty = from the theme.
@@ -235,6 +237,7 @@ pub struct Config {
     pub unfocused_split_opacity: f32,
     pub background_opacity: f32,
     pub background_blur: u32,
+    pub liquid_glass: bool,
     pub split_divider_color: String,
     pub shell: String,
     pub shell_login: bool,
@@ -304,6 +307,7 @@ impl Default for Config {
             unfocused_split_opacity: 0.85,
             background_opacity: 0.9,
             background_blur: 20,
+            liquid_glass: true,
             split_divider_color: String::new(),
             shell: String::new(),
             shell_login: true,

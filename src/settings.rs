@@ -84,6 +84,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     num(5.0, 0.0, 60.0),
                 ),
                 item(
+                    "liquid_glass",
+                    "Liquid Glass",
+                    "Sidebar, tabs and menus on glass (macOS 26+)",
+                    Kind::Bool,
+                ),
+                item(
                     "padding",
                     "Padding",
                     "Space around the terminal text, points",
@@ -297,6 +303,7 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "font_ligatures" => b(cfg.font_ligatures),
         "background_opacity" => n(cfg.background_opacity as f64),
         "background_blur" => n(cfg.background_blur as f64),
+        "liquid_glass" => b(cfg.liquid_glass),
         "padding" => n(cfg.padding as f64),
         "cursor_style" => cfg.cursor_style.clone(),
         "cursor_blink" => b(cfg.cursor_blink),

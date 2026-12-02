@@ -27,7 +27,14 @@ AGENTS.md (Status); this file is what is still open.
   known agents.
 - A narrow sidebar drops footer buttons that don't fit: could switch to
   short labels or icons instead.
-- Icons for Files / Changes like herdr-app.
+- Icons for Files / Changes like herdr-app (SF Symbols: sidebar.right,
+  arrow.triangle.branch).
+- Liquid Glass: animate panels in (spring) and use NSGlassEffectContainerView
+  so neighbouring glass merges; pane headers and the Changes/Files panel on
+  glass too.
+- Older interface code still lays out by cells: move widths to measured SF
+  text everywhere (footers, hint rows) for tighter spacing.
+- CPU renderer: the usage bar's meter tracks are almost invisible there.
 - The Dock-icon reopen of a hidden empty window is untested live.
 
 ## Customization

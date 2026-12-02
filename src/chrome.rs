@@ -75,6 +75,9 @@ pub struct Painter<'a, 'b, H> {
     pub tick: usize,
     /// Clickable parts drawn so far; later entries are on top.
     pub hits: Vec<(Rect, H)>,
+    /// Panels are Liquid Glass (GPU on macOS 26+): no solid backgrounds,
+    /// highlights see-through.
+    pub glass: bool,
 }
 
 impl<H: Clone> Painter<'_, '_, H> {
@@ -150,6 +153,17 @@ impl<H: Clone> Painter<'_, '_, H> {
     /// light edge and rounded corners, like a macOS popover.
     pub fn panel(&mut self, r: Rect, bg: u32) {
         let (px, rad) = (self.px(), self.radius() * 2);
+        if self.glass {
+            // Floating panels (and all drawn after them) sit above the
+            // bars and their content.
+            self.frame.set_layer(2);
+        }
+        if self.glass_panel(r, rad) {
+            // A faint wash of the theme keeps text readable on busy
+            // backgrounds without hiding the glass.
+            self.round_alpha(r, rad, bg, 70);
+            return;
+        }
         // The shadow: a few widening, fainter layers, a bit lower.
         for (grow, alpha) in [(px * 8, 18u8), (px * 5, 26), (px * 2, 40)] {
             let s = Rect {
@@ -205,7 +219,47 @@ impl<H: Clone> Painter<'_, '_, H> {
     }
 
     pub fn round(&mut self, r: Rect, radius: usize, color: u32) {
+        // On glass, solid highlight colors would hide it: they become a
+        // see-through wash of the text color instead.
+        if self.glass {
+            let wash = if color == self.c.selected {
+                Some(34)
+            } else if color == self.c.hover {
+                Some(20)
+            } else {
+                None
+            };
+            if let Some(a) = wash {
+                let fg = self.c.fg;
+                self.round_alpha(r, radius, fg, a);
+                return;
+            }
+        }
         self.round_alpha(r, radius, color, 255);
+    }
+
+    /// A Liquid Glass panel at `r` (nothing on the CPU or without glass).
+    pub fn glass_panel(&mut self, r: Rect, radius: usize) -> bool {
+        let level = self.frame.layer().max(1);
+        self.glass
+            && self.frame.glass(crate::engine::scene::Glass {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+                radius,
+                level,
+            })
+    }
+
+    /// `r` made smaller by `m` on every side.
+    pub fn inset(r: Rect, m: usize) -> Rect {
+        Rect {
+            x: r.x + m,
+            y: r.y + m,
+            w: r.w.saturating_sub(2 * m),
+            h: r.h.saturating_sub(2 * m),
+        }
     }
 
     /// Corner radius for rows and buttons (about 6 pt).
@@ -497,21 +551,29 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
     p.hit(area, none);
-    p.fill(area, c.chrome);
-    p.fill(
-        Rect {
-            x: (area.x + area.w).saturating_sub(px),
-            w: px,
-            ..area
-        },
-        c.line,
-    );
-    let pad = cw;
+    // On glass: a floating rounded panel, its rows a bit further in.
+    let float = Painter::<H>::inset(area, px * 6);
+    let rad = p.radius() * 3;
+    let glass = p.glass_panel(float, rad);
+    if !glass {
+        p.fill(area, c.chrome);
+        p.fill(
+            Rect {
+                x: (area.x + area.w).saturating_sub(px),
+                w: px,
+                ..area
+            },
+            c.line,
+        );
+    }
+    let pad = if glass { cw + px * 6 } else { cw };
     let inner = Rect {
-        x: area.x + pad / 2,
-        y: area.y,
-        w: area.w.saturating_sub(pad + px),
-        h: area.h,
+        x: area.x + pad / 2 + if glass { px * 3 } else { 0 },
+        y: area.y + if glass { px * 6 } else { 0 },
+        w: area
+            .w
+            .saturating_sub(pad + px + if glass { px * 6 } else { 0 }),
+        h: area.h.saturating_sub(if glass { px * 12 } else { 0 }),
     };
     let cells = inner.w / cw;
     let foot_h = if footer.is_empty() { 0 } else { ch * 2 };
@@ -715,16 +777,18 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
         y += h;
     }
     if !footer.is_empty() {
-        let fy = (area.y + area.h).saturating_sub(foot_h);
-        p.fill(
-            Rect {
-                x: area.x,
-                y: fy,
-                w: area.w.saturating_sub(px),
-                h: px,
-            },
-            c.line,
-        );
+        let fy = (inner.y + inner.h).saturating_sub(foot_h);
+        if !glass {
+            p.fill(
+                Rect {
+                    x: area.x,
+                    y: fy,
+                    w: area.w.saturating_sub(px),
+                    h: px,
+                },
+                c.line,
+            );
+        }
         // Only buttons that fit whole: a narrow sidebar drops the last.
         let right = inner.x + inner.w;
         let mut x = inner.x;
@@ -892,8 +956,11 @@ pub fn usage_bar<H: Clone>(
 ) {
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
-    p.fill(r, c.chrome);
-    p.fill(Rect { h: px, ..r }, c.line);
+    let strip = Painter::<H>::inset(r, px * 3);
+    if !p.glass_panel(strip, strip.h / 2) {
+        p.fill(r, c.chrome);
+        p.fill(Rect { h: px, ..r }, c.line);
+    }
     p.hit(r, click);
     let ty = r.y + r.h.saturating_sub(ch) / 2;
     let right = r.x + r.w;
@@ -1498,15 +1565,19 @@ pub fn tab_bar<H: Clone>(
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
     p.hit(area, none);
-    p.fill(area, c.chrome);
-    p.fill(
-        Rect {
-            y: (area.y + area.h).saturating_sub(px),
-            h: px,
-            ..area
-        },
-        c.line,
-    );
+    // On glass: one capsule along the row (Safari's tab bar).
+    let strip = Painter::<H>::inset(area, px * 3);
+    if !p.glass_panel(strip, strip.h / 2) {
+        p.fill(area, c.chrome);
+        p.fill(
+            Rect {
+                y: (area.y + area.h).saturating_sub(px),
+                h: px,
+                ..area
+            },
+            c.line,
+        );
+    }
     let ty = area.y + area.h.saturating_sub(ch) / 2;
     let right_text = right.join("  ·  ");
     let right_cells = right_text.chars().count();
@@ -2265,6 +2336,7 @@ pub mod tests {
             hover: None,
             tick: 3,
             hits: Vec::new(),
+            glass: false,
         };
         let area = Rect { x: 0, y: 0, w, h };
         let to_hit = |c: &Click<u8, u8>| T::Row(format!("{c:?}"));
@@ -2316,6 +2388,7 @@ pub mod tests {
                 hover: None,
                 tick: 0,
                 hits: Vec::new(),
+                glass: false,
             };
             sidebar(&mut p, area, &rows, &[], &to_hit, T::None);
             p.hits
@@ -2331,6 +2404,7 @@ pub mod tests {
             hover: Some(((row.x + 4) as f64, (row.y + row.h / 2) as f64)),
             tick: 0,
             hits: Vec::new(),
+            glass: false,
         };
         sidebar(&mut p, area, &rows, &[], &to_hit, T::None);
         let top = |x: usize, y: usize| {
@@ -2391,6 +2465,7 @@ pub mod tests {
                 hover: None,
                 tick: 0,
                 hits: Vec::new(),
+                glass: false,
             };
             usage_bar(
                 &mut p,
@@ -2435,6 +2510,7 @@ pub mod tests {
             hover: None,
             tick: 0,
             hits: Vec::new(),
+            glass: false,
         };
         f(&mut p, Rect { x: 0, y: 0, w, h });
         (buf, w, h)
@@ -2572,6 +2648,7 @@ pub mod tests {
             hover: None,
             tick: 0,
             hits: Vec::new(),
+            glass: false,
         };
         let area = Rect { x: 0, y: 0, w, h };
         let right = vec!["12:30".to_string(), "mac".to_string()];
@@ -2622,6 +2699,7 @@ pub mod tests {
             hover: None,
             tick: 0,
             hits: Vec::new(),
+            glass: false,
         };
         let ch = p.ch();
         let head = Rect {
@@ -2682,6 +2760,7 @@ pub mod tests {
             hover: None,
             tick: 0,
             hits: Vec::new(),
+            glass: false,
         };
         let rows: Vec<(String, String, Option<&'static crate::icons::Icon>)> = (0..20)
             .map(|i| {
@@ -2733,6 +2812,7 @@ pub mod tests {
             hover: None,
             tick: 0,
             hits: Vec::new(),
+            glass: false,
         };
         let b = Kind::Bool;
         let ch = Kind::Choice(vec!["silk".into(), "ember".into()]);
@@ -2806,6 +2886,7 @@ pub mod tests {
             hover: None,
             tick: 0,
             hits: Vec::new(),
+            glass: false,
         };
         let names: Vec<String> = (0..30).map(|i| format!("file{i}.rs")).collect();
         let rows: Vec<ListRow> = names
@@ -2858,6 +2939,7 @@ pub mod tests {
             hover: None,
             tick: 0,
             hits: Vec::new(),
+            glass: false,
         };
         let footer = [
             ("Go To", T::Foot("goto")),
@@ -2899,6 +2981,7 @@ pub mod tests {
             hover: None,
             tick: 0,
             hits: Vec::new(),
+            glass: false,
         };
         empty_screen(
             &mut p,

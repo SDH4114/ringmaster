@@ -7,6 +7,7 @@ mod chrome;
 mod config;
 mod daemon;
 mod engine;
+mod glass;
 mod icons;
 mod machines;
 mod macos;
@@ -362,6 +363,8 @@ struct Win {
     /// The last window, closed: its spaces stay (terminals ended), it is
     /// hidden until the Dock icon or a new terminal shows it again.
     retired: bool,
+    /// Its Liquid Glass views.
+    glass: glass::Panels,
     /// The right-hand panel (Changes or Files) and what it shows.
     panel: Option<panels::Kind>,
     panel_rows: Vec<panels::Row>,
@@ -1096,6 +1099,8 @@ struct App {
     window_theme: Option<winit::window::Theme>,
     /// Metal, shared by all windows; None = draw on the CPU.
     gpu: Option<metal::Gpu>,
+    /// This Mac has Liquid Glass (macOS 26+).
+    glass_ok: bool,
     /// Spaces as written to spaces.toml last, and when it was checked.
     projects_saved: Vec<projects::Project>,
     projects_checked: Instant,
@@ -1225,6 +1230,7 @@ impl App {
                     .inspect_err(|e| eprintln!("silk: {e}; drawing on the CPU"))
                     .ok()
             },
+            glass_ok: glass::available(),
             history_next: None,
             machine_next: None,
             pending_type: HashMap::new(),
@@ -1685,6 +1691,7 @@ impl App {
             settings: None,
             empty: false,
             retired: false,
+            glass: glass::Panels::default(),
             panel: None,
             panel_rows: Vec::new(),
             panel_root: None,
@@ -3326,6 +3333,7 @@ impl App {
             h: frame.height,
         };
         frame.fill(full, 0, 0, frame.width, frame.height, theme.background);
+        let glass_on = gpu && self.glass_ok && cfg.liquid_glass;
         for d in dividers {
             frame.fill(full, d.x, d.y, d.w, d.h, theme.split_divider);
         }
@@ -3397,6 +3405,8 @@ impl App {
                     .draw_overlay(&mut frame, rect, &format!("{symbol} {words}"), theme);
             }
         }
+        // Everything from here (the interface) is drawn above the glass.
+        frame.set_layer(u8::from(glass_on));
         {
             let current = w.book.current;
             let focused = w.focused;
@@ -3407,6 +3417,7 @@ impl App {
                 hover: Some(mouse),
                 tick,
                 hits: Vec::new(),
+                glass: glass_on,
             };
             let px = p.px();
             for r in &alerts {
@@ -3765,6 +3776,7 @@ impl App {
                 hover: Some(mouse),
                 tick,
                 hits: std::mem::take(&mut w.hits),
+                glass: glass_on,
             };
             chrome::palette(
                 &mut p,
@@ -3797,6 +3809,7 @@ impl App {
                 hover: Some(mouse),
                 tick,
                 hits: std::mem::take(&mut w.hits),
+                glass: glass_on,
             };
             let footer = [
                 ("Keyboard shortcuts", Ui::Act(Action::KeybindHelp)),
@@ -3834,6 +3847,21 @@ impl App {
                 }
             }
             Presenter::Cpu(p) => p.present(&w.pixels, width, height, &backgrounds, opacity),
+        }
+        if gpu {
+            let panels = if glass_on {
+                scene.glass.clone()
+            } else {
+                Vec::new()
+            };
+            if let Ok(h) = winit::raw_window_handle::HasWindowHandle::window_handle(&*w.window)
+                && let winit::raw_window_handle::RawWindowHandle::AppKit(a) = h.as_raw()
+            {
+                // SAFETY: winit's live NSView for this window; main thread.
+                let view: &objc2::runtime::AnyObject = unsafe { a.ns_view.cast().as_ref() };
+                w.glass
+                    .sync(view, &panels, w.window.scale_factor(), chrome_bg);
+            }
         }
         w.scene = scene;
         if std::env::var_os("SILK_FRAME_TIMES").is_some() {

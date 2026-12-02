@@ -98,6 +98,27 @@ pub struct Scene {
     pub width: usize,
     pub height: usize,
     pub prims: Vec<Prim>,
+    /// Drawn in a second layer above the bars' glass (the sidebar, tab
+    /// row and bottom bar: their text, icons, highlights).
+    pub over: Vec<Prim>,
+    /// A third layer above the floating panels' glass (menus, palette,
+    /// settings, toasts): their content.
+    pub top: Vec<Prim>,
+    /// Liquid Glass panels between the layers, in pixels.
+    pub glass: Vec<Glass>,
+    layer: u8,
+}
+
+/// A Liquid Glass panel: a rounded rectangle in frame pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Glass {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub radius: usize,
+    /// 1: under `over` (bars), 2: under `top` (floating panels).
+    pub level: u8,
 }
 
 impl Scene {
@@ -106,6 +127,18 @@ impl Scene {
         self.width = width;
         self.height = height;
         self.prims.clear();
+        self.over.clear();
+        self.top.clear();
+        self.glass.clear();
+        self.layer = 0;
+    }
+
+    fn list(&mut self) -> &mut Vec<Prim> {
+        match self.layer {
+            0 => &mut self.prims,
+            1 => &mut self.over,
+            _ => &mut self.top,
+        }
     }
 }
 
@@ -176,6 +209,34 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// From now on, draw in layer 0 (terminals), 1 (on the bars' glass)
+    /// or 2 (on floating panels' glass). GPU only: the CPU frame has one.
+    pub fn set_layer(&mut self, layer: u8) {
+        if let Target::Scene(s) = &mut self.target {
+            s.layer = layer.min(2);
+        }
+    }
+
+    /// The layer being drawn in.
+    pub fn layer(&self) -> u8 {
+        match &self.target {
+            Target::Scene(s) => s.layer,
+            Target::Pixels(_) => 0,
+        }
+    }
+
+    /// Asks for a Liquid Glass panel under what is drawn on top; false on
+    /// the CPU (no glass there: draw a solid panel instead).
+    pub fn glass(&mut self, g: Glass) -> bool {
+        match &mut self.target {
+            Target::Scene(s) => {
+                s.glass.push(g);
+                true
+            }
+            Target::Pixels(_) => false,
+        }
+    }
+
     fn size(&self) -> (usize, usize) {
         (self.width, self.height)
     }
@@ -219,7 +280,7 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
-            Target::Scene(s) => s.prims.push(Prim::Rect {
+            Target::Scene(s) => s.list().push(Prim::Rect {
                 x: x as u32,
                 y: y as u32,
                 w: w as u32,
@@ -248,7 +309,7 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
-            Target::Scene(s) => s.prims.push(Prim::Mask {
+            Target::Scene(s) => s.list().push(Prim::Mask {
                 x: x as u32,
                 y: y as u32,
                 w: w as u32,
@@ -290,7 +351,7 @@ impl<'a> Frame<'a> {
                     }
                 }
             }
-            Target::Scene(s) => s.prims.push(Prim::Pic {
+            Target::Scene(s) => s.list().push(Prim::Pic {
                 x: x as u32,
                 y: y as u32,
                 w: w as u32,
@@ -327,6 +388,59 @@ pub fn over_premultiplied(under: u32, top: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layers_split_the_scene() {
+        let mut scene = Scene::default();
+        scene.reset(10, 10);
+        let all = Rect {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+        };
+        {
+            let mut f = Frame::scene(&mut scene);
+            f.fill(all, 0, 0, 2, 2, 1);
+            f.set_layer(1);
+            assert!(f.glass(Glass {
+                x: 1,
+                y: 1,
+                w: 5,
+                h: 5,
+                radius: 2,
+                level: 1
+            }));
+            f.fill(all, 0, 0, 2, 2, 2);
+            f.set_layer(2);
+            f.fill(all, 0, 0, 2, 2, 3);
+            f.fill(all, 0, 0, 2, 2, 3);
+        }
+        assert_eq!(
+            (
+                scene.prims.len(),
+                scene.over.len(),
+                scene.top.len(),
+                scene.glass.len()
+            ),
+            (1, 1, 2, 1)
+        );
+        scene.reset(10, 10);
+        assert!(scene.over.is_empty() && scene.glass.is_empty());
+        let mut px = vec![0u32; 100];
+        let mut f = Frame::pixels(&mut px, 10, 10);
+        assert!(
+            !f.glass(Glass {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+                radius: 0,
+                level: 1
+            }),
+            "no glass on the CPU"
+        );
+    }
 
     fn whole(w: usize, h: usize) -> Rect {
         Rect { x: 0, y: 0, w, h }

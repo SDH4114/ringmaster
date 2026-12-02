@@ -224,6 +224,10 @@ fn upload(texture: &Texture, x: usize, y: usize, w: usize, h: usize, bytes: &[u8
 pub struct Surface {
     root: Retained<CALayer>,
     layer: Retained<CAMetalLayer>,
+    /// Above the bars' Liquid Glass: what sits on them.
+    over: Retained<CAMetalLayer>,
+    /// Above the floating panels' glass: menus, palette, settings.
+    top: Retained<CAMetalLayer>,
 }
 
 pub struct Gpu {
@@ -298,32 +302,46 @@ impl Gpu {
             msg_send![view, layer]
         };
         let root = root.ok_or("the view has no layer")?;
-        let layer = CAMetalLayer::new();
-        layer.setDevice(Some(&self.device));
-        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        layer.setFramebufferOnly(true);
-        // A frame shows together with the window's own changes (resizing).
-        layer.setPresentsWithTransaction(true);
-        layer.setOpaque(false);
-        layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
-        // The same colors as the CPU path (device RGB, no matching).
-        if let Some(space) = CGColorSpace::new_device_rgb() {
-            layer.setColorspace(Some(&space));
-        }
-        root.addSublayer(&layer);
-        Ok(Surface { root, layer })
+        let make = |z: f64| {
+            let layer = CAMetalLayer::new();
+            layer.setDevice(Some(&self.device));
+            layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            layer.setFramebufferOnly(true);
+            // A frame shows together with the window's own changes
+            // (resizing).
+            layer.setPresentsWithTransaction(true);
+            layer.setOpaque(false);
+            layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
+            // The same colors as the CPU path (device RGB, no matching).
+            if let Some(space) = CGColorSpace::new_device_rgb() {
+                layer.setColorspace(Some(&space));
+            }
+            layer.setZPosition(z);
+            root.addSublayer(&layer);
+            layer
+        };
+        // Glass views sit at z 5 (bars) and 20 (floating panels).
+        let layer = make(-1.0);
+        let over = make(10.0);
+        let top = make(30.0);
+        Ok(Surface {
+            root,
+            layer,
+            over,
+            top,
+        })
     }
 
     /// Instances and draw calls for the scene. False when an atlas filled
     /// up and was emptied: build again (if `retry`), the earlier slots of
     /// this frame are gone.
-    fn build(&mut self, scene: &Scene, backgrounds: &[u32], opacity: f32, retry: bool) -> bool {
+    fn build(&mut self, prims: &[Prim], backgrounds: &[u32], opacity: f32, retry: bool) -> bool {
         self.insts.clear();
         self.calls.clear();
         let see_through = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
         let mut texture: Option<Option<u64>> = None;
         let mut start = 0;
-        for prim in &scene.prims {
+        for prim in prims {
             let inst = match prim {
                 Prim::Rect {
                     x,
@@ -449,28 +467,34 @@ impl Gpu {
             return;
         }
         self.frame_no += 1;
-        if !self.build(scene, backgrounds, opacity, true) {
-            self.build(scene, backgrounds, opacity, false);
-        }
         let frame_no = self.frame_no;
         self.big
             .retain(|_, (_, used)| used.saturating_add(BIG_KEEP_FRAMES) >= frame_no);
 
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        surface.layer.setFrame(surface.root.bounds());
-        surface.layer.setContentsScale(surface.root.contentsScale());
         let size = CGSize::new(width as f64, height as f64);
-        let old = surface.layer.drawableSize();
-        if old.width != size.width || old.height != size.height {
-            surface.layer.setDrawableSize(size);
+        for (layer, prims) in [
+            (&surface.layer, &scene.prims),
+            (&surface.over, &scene.over),
+            (&surface.top, &scene.top),
+        ] {
+            if !self.build(prims, backgrounds, opacity, true) {
+                self.build(prims, backgrounds, opacity, false);
+            }
+            layer.setFrame(surface.root.bounds());
+            layer.setContentsScale(surface.root.contentsScale());
+            let old = layer.drawableSize();
+            if old.width != size.width || old.height != size.height {
+                layer.setDrawableSize(size);
+            }
+            self.encode(layer, width, height);
         }
-        self.encode(surface, width, height);
         CATransaction::commit();
     }
 
-    fn encode(&self, surface: &Surface, width: usize, height: usize) {
-        let Some(drawable) = surface.layer.nextDrawable() else {
+    fn encode(&self, layer: &CAMetalLayer, width: usize, height: usize) {
+        let Some(drawable) = layer.nextDrawable() else {
             return;
         };
         let pass = MTLRenderPassDescriptor::new();
@@ -580,7 +604,7 @@ mod tests {
         f.pic(all, &small, (0, 0, 2, 2), 0, 0);
         f.pic(all, &big, (0, 0, 600, 2), 10, 10);
         f.pic(all, &small, (0, 0, 2, 2), 0, 0);
-        assert!(gpu.build(&scene, &[0x101010], 0.5, true));
+        assert!(gpu.build(&scene.prims, &[0x101010], 0.5, true));
         assert_eq!(gpu.insts.len(), 5);
         assert_eq!(
             gpu.insts[0].color >> 24,
