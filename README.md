@@ -6,7 +6,7 @@
 
 Formerly Silk: on first launch your Silk settings, spaces and Claude Code integration move over by themselves. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
 
-Status: 1.17. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
+Status: 1.0.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
 
 ## Requirements
 - macOS 11+
