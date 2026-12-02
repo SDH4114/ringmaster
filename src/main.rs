@@ -1046,6 +1046,8 @@ struct App {
     resize_cursor: Option<CursorIcon>,
     /// The core terminal the next `open_window` shows (session restore).
     attach_next: Option<String>,
+    /// Keys whose press Silk used (their release isn't sent).
+    taken_keys: std::collections::HashSet<winit::keyboard::PhysicalKey>,
     /// Scrollback to show in the next new shell (a restored pane whose
     /// terminal is gone; `scrollback_restore`).
     history_next: Option<Vec<u8>>,
@@ -1158,6 +1160,7 @@ impl App {
             split_drag: None,
             resize_cursor: None,
             attach_next: None,
+            taken_keys: Default::default(),
             history_next: None,
             machine_next: None,
             pending_type: HashMap::new(),
@@ -4967,8 +4970,13 @@ impl App {
 
     fn on_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
         if event.state != ElementState::Pressed {
+            self.on_key_release(event);
             return;
         }
+        // A new press: taken by Silk (a binding, a menu, the palette...)
+        // unless it reaches the program below; a taken key's release is
+        // not sent either.
+        self.taken_keys.insert(event.physical_key);
         self.restart_blink();
         self.log_key(event);
         if self.popup_key(event_loop, event) {
@@ -5030,6 +5038,7 @@ impl App {
         }
 
         let hide_mouse = self.user.config.mouse_hide_while_typing;
+        self.taken_keys.remove(&event.physical_key);
         let bytes = self.encode_key(event, &key_plain, physical, mods);
         let Some(w) = win!(self) else { return };
         let Some(p) = w.panes.get_mut(&w.focused) else {
@@ -5044,6 +5053,31 @@ impl App {
                 w.window.set_cursor_visible(false);
             }
             w.window.request_redraw();
+        }
+    }
+
+    /// Kitty keyboard flag 2: the program hears key releases too (not of
+    /// keys whose press Silk used).
+    fn on_key_release(&mut self, event: &KeyEvent) {
+        if self.taken_keys.remove(&event.physical_key) {
+            return;
+        }
+        let wants = win_ref!(self)
+            .and_then(|w| w.panes.get(&w.focused))
+            .is_some_and(|p| p.term.kitty_flags() & input::kitty::REPORT_EVENTS != 0);
+        if !wants {
+            return;
+        }
+        let mods = input::mods_bits(self.modifiers);
+        let key_plain = event.key_without_modifiers();
+        let physical = input::physical_char(event.physical_key);
+        let bytes = self.encode_key(event, &key_plain, physical, mods);
+        if let Some(bytes) = bytes
+            && let Some(w) = win!(self)
+            && let Some(p) = w.panes.get_mut(&w.focused)
+            && !p.read_only
+        {
+            p.pty.write(&bytes);
         }
     }
 
@@ -5091,6 +5125,12 @@ impl App {
             app_cursor: p.term.app_cursor,
             option_as_alt: self.user.config.option_as_alt,
             kitty: p.term.kitty_flags(),
+            action: match (event.state, event.repeat) {
+                (ElementState::Released, _) => input::KeyAction::Release,
+                (_, true) => input::KeyAction::Repeat,
+                _ => input::KeyAction::Press,
+            },
+            location: event.location,
         })
     }
 

@@ -1,6 +1,6 @@
 //! Keyboard: winit key events -> keybind triggers and xterm byte sequences.
 
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 
 use super::keybind::{KeyName, Trigger, mods};
 
@@ -99,14 +99,34 @@ pub struct KeyInput<'a> {
     pub option_as_alt: bool,
     /// Kitty keyboard protocol flags from the app (0 = legacy).
     pub kitty: u8,
+    pub action: KeyAction,
+    /// Left/right modifier, numpad key.
+    pub location: KeyLocation,
 }
 
-/// Kitty keyboard flags Silk understands.
+/// Press, autorepeat or release (kitty's event types 1, 2, 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum KeyAction {
+    #[default]
+    Press,
+    Repeat,
+    Release,
+}
+
+/// Kitty keyboard flags (progressive enhancement).
 pub mod kitty {
-    /// Disambiguate escape codes.
+    /// Disambiguate escape codes (any flag turns the protocol on; this
+    /// one alone changes only ambiguous keys).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const DISAMBIGUATE: u8 = 1;
+    /// Report repeat and release events.
+    pub const REPORT_EVENTS: u8 = 2;
+    /// Report the shifted key and the base (US) layout key.
+    pub const REPORT_ALTERNATES: u8 = 4;
     /// Report all keys (text too) as escape codes.
     pub const ALL_AS_ESCAPES: u8 = 8;
+    /// Report the text a key types.
+    pub const REPORT_TEXT: u8 = 16;
 }
 
 /// The character a physical key has on a US layout. Used as a fallback so
@@ -146,70 +166,276 @@ pub fn physical_char(key: PhysicalKey) -> Option<char> {
     })
 }
 
-/// Bytes to send to the shell for a key press, or None if the key sends
-/// nothing (Cmd combos, bare modifiers, dead keys...).
+/// Bytes to send to the shell for a key event, or None if the key sends
+/// nothing (Cmd combos, bare modifiers, dead keys, releases without the
+/// kitty protocol...).
 pub fn encode(input: &KeyInput) -> Option<Vec<u8>> {
-    if input.kitty & (kitty::DISAMBIGUATE | kitty::ALL_AS_ESCAPES) != 0
-        && let Some(bytes) = encode_kitty(input)
-    {
-        return Some(bytes);
+    if input.kitty != 0 {
+        return encode_kitty(input);
+    }
+    if input.action == KeyAction::Release {
+        return None;
     }
     encode_legacy(input)
 }
 
-/// Kitty keyboard protocol (`CSI code;mods u`) for the keys whose legacy
-/// encoding is ambiguous, or for all keys with ALL_AS_ESCAPES. None =
-/// the legacy bytes are already what kitty sends (arrows, F-keys...).
-fn encode_kitty(input: &KeyInput) -> Option<Vec<u8>> {
-    let m = input.mods;
-    let all = input.kitty & kitty::ALL_AS_ESCAPES != 0;
-    let alt = m & mods::ALT != 0 && (input.option_as_alt || all);
-    // Kitty modifier value: 1 + shift + 2*alt + 4*ctrl + 8*super.
-    let bits = (m & mods::SHIFT != 0) as u8
-        + 2 * alt as u8
-        + 4 * (m & mods::CTRL != 0) as u8
-        + 8 * (m & mods::SUPER != 0) as u8;
-    if bits & 8 != 0 && !all {
-        return None; // Cmd combos stay Silk's own.
-    }
-    let csi = |code: u32| {
-        if bits == 0 {
-            format!("\x1b[{code}u").into_bytes()
-        } else {
-            format!("\x1b[{code};{}u", bits + 1).into_bytes()
-        }
-    };
-    if let Key::Named(named) = input.key {
-        use NamedKey::*;
-        let code = match named {
-            Escape => 27,
-            Enter => 13,
-            Tab => 9,
-            Backspace => 127,
-            Space => 32,
+/// A key in kitty's table: (code, final byte, is a modifier key).
+fn kitty_functional(key: &Key, location: KeyLocation) -> Option<(u32, u8, bool)> {
+    use NamedKey::*;
+    let numpad = location == KeyLocation::Numpad;
+    let right = location == KeyLocation::Right;
+    if let Key::Character(s) = key
+        && numpad
+    {
+        let code = match s.chars().next()? {
+            c @ '0'..='9' => 57399 + (c as u32 - '0' as u32),
+            '.' => 57409,
+            '/' => 57410,
+            '*' => 57411,
+            '-' => 57412,
+            '+' => 57413,
+            '=' => 57415,
+            ',' => 57416,
             _ => return None,
         };
-        // Escape is always ambiguous; Enter/Tab/Backspace only with mods.
-        return (code == 27 || all || bits != 0).then(|| csi(code));
+        return Some((code, b'u', false));
+    }
+    let Key::Named(named) = key else {
+        return None;
+    };
+    let f = |n: u32| (n, b'~', false);
+    let u = |n: u32| (n, b'u', false);
+    let m = |n: u32| (n, b'u', true);
+    let special = |c: u8| (1, c, false);
+    Some(match named {
+        Escape => u(27),
+        Enter if numpad => u(57414),
+        Enter => u(13),
+        Tab => u(9),
+        Backspace => u(127),
+        Insert => f(2),
+        Delete => f(3),
+        ArrowLeft => special(b'D'),
+        ArrowRight => special(b'C'),
+        ArrowUp => special(b'A'),
+        ArrowDown => special(b'B'),
+        PageUp => f(5),
+        PageDown => f(6),
+        Home => special(b'H'),
+        End => special(b'F'),
+        CapsLock => m(57358),
+        ScrollLock => u(57359),
+        NumLock => m(57360),
+        PrintScreen => u(57361),
+        Pause => u(57362),
+        ContextMenu => u(57363),
+        F1 => special(b'P'),
+        F2 => special(b'Q'),
+        F3 => f(13),
+        F4 => special(b'S'),
+        F5 => f(15),
+        F6 => f(17),
+        F7 => f(18),
+        F8 => f(19),
+        F9 => f(20),
+        F10 => f(21),
+        F11 => f(23),
+        F12 => f(24),
+        F13 => u(57376),
+        F14 => u(57377),
+        F15 => u(57378),
+        F16 => u(57379),
+        F17 => u(57380),
+        F18 => u(57381),
+        F19 => u(57382),
+        F20 => u(57383),
+        F21 => u(57384),
+        F22 => u(57385),
+        F23 => u(57386),
+        F24 => u(57387),
+        F25 => u(57388),
+        MediaPlay => u(57428),
+        MediaPause => u(57429),
+        MediaPlayPause => u(57430),
+        MediaStop => u(57432),
+        MediaFastForward => u(57433),
+        MediaRewind => u(57434),
+        MediaTrackNext => u(57435),
+        MediaTrackPrevious => u(57436),
+        MediaRecord => u(57437),
+        AudioVolumeDown => u(57438),
+        AudioVolumeUp => u(57439),
+        AudioVolumeMute => u(57440),
+        Shift if right => m(57447),
+        Shift => m(57441),
+        Control if right => m(57448),
+        Control => m(57442),
+        Alt if right => m(57449),
+        Alt => m(57443),
+        Super | Meta if right => m(57450),
+        Super | Meta => m(57444),
+        Hyper if right => m(57451),
+        Hyper => m(57445),
+        Space => u(32),
+        _ => return None,
+    })
+}
+
+fn is_control(c: char) -> bool {
+    (c as u32) < 0x20 || c == '\u{7f}' || ('\u{80}'..='\u{9f}').contains(&c)
+}
+
+/// Kitty keyboard protocol (progressive enhancement), as Ghostty does
+/// it: `CSI code[:shifted[:base]] ; mods[:event] ; text u`, or the
+/// special forms (`CSI 1;mods A`) for arrows, Home, End, F1, F2, F4.
+fn encode_kitty(input: &KeyInput) -> Option<Vec<u8>> {
+    let f = input.kitty;
+    let all = f & kitty::ALL_AS_ESCAPES != 0;
+    let events = f & kitty::REPORT_EVENTS != 0;
+    let release = input.action == KeyAction::Release;
+    let named = |n: NamedKey| matches!(input.key, Key::Named(k) if *k == n);
+    let enter_tab_bs = named(NamedKey::Enter) || named(NamedKey::Tab) || named(NamedKey::Backspace);
+    if release && (!events || (!all && enter_tab_bs)) {
+        return None;
+    }
+    let m = input.mods;
+    let text = input
+        .text
+        .filter(|t| !t.is_empty() && !t.chars().any(is_control));
+    // Mods the layout used up to make the text (Shift for "A", Option
+    // for "å" unless Option is Alt) don't count as shortcut mods.
+    let mut consumed = 0;
+    if text.is_some() {
+        consumed |= mods::SHIFT;
+        if !input.option_as_alt {
+            consumed |= mods::ALT;
+        }
+    }
+    let binding = m & !consumed & (mods::SHIFT | mods::CTRL | mods::ALT | mods::SUPER);
+    if binding & mods::SUPER != 0 && !all {
+        return None; // Cmd combos stay Silk's own.
     }
     let plain = match input.key_plain {
         Key::Character(s) => s.chars().next(),
         _ => None,
-    }?;
-    // Ctrl/Alt on a non-Latin layout: report the Latin key, so apps see
-    // ctrl+c, not ctrl+с (Silk does the same in legacy mode).
-    let base = if bits & 6 != 0 && !plain.is_ascii() {
-        input.physical.unwrap_or(plain)
-    } else {
-        plain
     };
-    let code = base.to_lowercase().next().unwrap_or(base) as u32;
-    // Plain and Shift+key still type text unless every key is an escape.
-    let text_only = bits & !1 == 0;
-    if text_only && !all {
+    let entry = kitty_functional(input.key, input.location).or_else(|| {
+        // Ctrl/Alt on a non-Latin layout: report the Latin key, so apps see
+        // ctrl+c, not ctrl+с (Silk does the same in legacy mode).
+        let base = plain?;
+        let base = if binding & (mods::CTRL | mods::ALT) != 0 && !base.is_ascii() {
+            input.physical.unwrap_or(base)
+        } else {
+            base
+        };
+        Some((
+            base.to_lowercase().next().unwrap_or(base) as u32,
+            b'u',
+            false,
+        ))
+    });
+
+    if !all {
+        // Enter, Tab and Backspace stay legacy without mods, so a shell
+        // still works after a program left the mode on.
+        if binding == 0 {
+            if named(NamedKey::Enter) {
+                return Some(b"\r".to_vec());
+            }
+            if named(NamedKey::Tab) {
+                return Some(b"\t".to_vec());
+            }
+            if named(NamedKey::Backspace) {
+                return Some(vec![0x7f]);
+            }
+        }
+        if let Some(t) = text
+            && binding == 0
+            && !release
+        {
+            return Some(t.as_bytes().to_vec());
+        }
+    }
+    let Some((code, last, modifier)) = entry else {
+        return (!release).then_some(text?.as_bytes().to_vec());
+    };
+    if modifier && !all {
         return None;
     }
-    Some(csi(code))
+
+    // Kitty mods: shift 1, alt 2, ctrl 4, super 8 (all held, consumed
+    // or not), sent as 1 + bits.
+    let bits = (m & mods::SHIFT != 0) as u32
+        + 2 * (m & mods::ALT != 0) as u32
+        + 4 * (m & mods::CTRL != 0) as u32
+        + 8 * (m & mods::SUPER != 0) as u32;
+    let mods_value = bits + 1;
+    let event = match (events, input.action) {
+        (true, KeyAction::Repeat) => Some(2),
+        (true, KeyAction::Release) => Some(3),
+        _ => None,
+    };
+    if last != b'u' && last != b'~' {
+        // CSI 1;mods A
+        return Some(
+            match (event, mods_value) {
+                (Some(e), mv) => format!("\x1b[1;{mv}:{e}{}", last as char),
+                (None, 1) => format!("\x1b[{}", last as char),
+                (None, mv) => format!("\x1b[1;{mv}{}", last as char),
+            }
+            .into_bytes(),
+        );
+    }
+
+    let mut out = format!("\x1b[{code}");
+    if f & kitty::REPORT_ALTERNATES != 0 && !is_control(char::from_u32(code).unwrap_or('\0')) {
+        let first = input.text.and_then(|t| t.chars().next());
+        let single = input.text.is_some_and(|t| t.chars().count() == 1);
+        let shifted = first.filter(|c| *c as u32 != code && m & mods::SHIFT != 0);
+        let base = input
+            .physical
+            .filter(|b| *b as u32 != code && (first != Some(*b) && (single || first.is_none())));
+        if let Some(s) = shifted {
+            out.push_str(&format!(":{}", s as u32));
+        }
+        if let Some(b) = base {
+            if shifted.is_none() {
+                out.push(':');
+            }
+            out.push_str(&format!(":{}", b as u32));
+        }
+    }
+    let mut wrote_mods = false;
+    if let Some(e) = event {
+        out.push_str(&format!(";{mods_value}:{e}"));
+        wrote_mods = true;
+    } else if mods_value > 1 {
+        out.push_str(&format!(";{mods_value}"));
+        wrote_mods = true;
+    }
+    // Text the key types (not with Ctrl/Cmd, or Alt when it is Alt).
+    let prevents =
+        m & (mods::CTRL | mods::SUPER) != 0 || (m & mods::ALT != 0 && input.option_as_alt);
+    if f & kitty::REPORT_TEXT != 0
+        && !release
+        && !prevents
+        && let Some(t) = input.text
+    {
+        let cps: Vec<String> = t
+            .chars()
+            .filter(|c| !is_control(*c))
+            .map(|c| (c as u32).to_string())
+            .collect();
+        if !cps.is_empty() {
+            if !wrote_mods {
+                out.push(';');
+            }
+            out.push(';');
+            out.push_str(&cps.join(":"));
+        }
+    }
+    out.push(last as char);
+    Some(out.into_bytes())
 }
 
 fn encode_legacy(input: &KeyInput) -> Option<Vec<u8>> {
@@ -404,6 +630,8 @@ mod tests {
             app_cursor,
             option_as_alt: true,
             kitty: 0,
+            action: KeyAction::Press,
+            location: KeyLocation::Standard,
         })
     }
 
@@ -435,6 +663,8 @@ mod tests {
             app_cursor: false,
             option_as_alt: false,
             kitty: 0,
+            action: KeyAction::Press,
+            location: KeyLocation::Standard,
         });
         assert_eq!(bytes, Some(vec![3]));
     }
@@ -517,6 +747,8 @@ mod tests {
             app_cursor: false,
             option_as_alt: false,
             kitty: flags,
+            action: KeyAction::Press,
+            location: KeyLocation::Standard,
         })
     }
 
@@ -552,6 +784,99 @@ mod tests {
         // Arrows keep their (already unambiguous) form.
         let up = Key::Named(NamedKey::ArrowUp);
         assert_eq!(kenc(up.clone(), up, None, 0, f), Some(b"\x1b[A".to_vec()));
+    }
+
+    fn kev(key: Key, text: Option<&str>, mods: u8, flags: u8, action: KeyAction) -> Option<String> {
+        let plain = match &key {
+            Key::Character(s) => Key::Character(s.to_lowercase().as_str().into()),
+            k => k.clone(),
+        };
+        encode(&KeyInput {
+            key: &key,
+            key_plain: &plain,
+            text,
+            physical: match &plain {
+                Key::Character(s) => s.chars().next(),
+                _ => None,
+            },
+            mods,
+            app_cursor: false,
+            option_as_alt: false,
+            kitty: flags,
+            action,
+            location: KeyLocation::Standard,
+        })
+        .map(|b| String::from_utf8(b).unwrap())
+    }
+
+    #[test]
+    fn kitty_events_alternates_and_text() {
+        use KeyAction::*;
+        let ev = kitty::DISAMBIGUATE | kitty::REPORT_EVENTS;
+        // Text keys: press is text, release is reported.
+        assert_eq!(kev(ch("a"), Some("a"), 0, ev, Press).as_deref(), Some("a"));
+        assert_eq!(
+            kev(ch("a"), None, 0, ev, Release).as_deref(),
+            Some("\x1b[97;1:3u")
+        );
+        assert_eq!(kev(ch("a"), Some("a"), 0, ev, Repeat).as_deref(), Some("a"));
+        // Without the flag releases send nothing.
+        assert_eq!(kev(ch("a"), None, 0, kitty::DISAMBIGUATE, Release), None);
+        // Enter: no release unless all keys are escapes.
+        let enter = Key::Named(NamedKey::Enter);
+        assert_eq!(kev(enter.clone(), None, 0, ev, Release), None);
+        assert_eq!(
+            kev(enter, None, 0, ev | kitty::ALL_AS_ESCAPES, Release).as_deref(),
+            Some("\x1b[13;1:3u")
+        );
+        // Arrows: special form with the event.
+        let up = Key::Named(NamedKey::ArrowUp);
+        assert_eq!(
+            kev(up.clone(), None, 0, ev, Repeat).as_deref(),
+            Some("\x1b[1;1:2A")
+        );
+        assert_eq!(
+            kev(up, None, mods::SHIFT, ev, Press).as_deref(),
+            Some("\x1b[1;2A")
+        );
+        // Alternates: shift+a reports A and nothing else.
+        let alt = kitty::DISAMBIGUATE | kitty::ALL_AS_ESCAPES | kitty::REPORT_ALTERNATES;
+        assert_eq!(
+            kev(ch("A"), Some("A"), mods::SHIFT, alt, Press).as_deref(),
+            Some("\x1b[97:65;2u")
+        );
+        // Associated text.
+        let txt = kitty::DISAMBIGUATE | kitty::ALL_AS_ESCAPES | kitty::REPORT_TEXT;
+        assert_eq!(
+            kev(ch("a"), Some("a"), 0, txt, Press).as_deref(),
+            Some("\x1b[97;;97u")
+        );
+        assert_eq!(
+            kev(ch("A"), Some("A"), mods::SHIFT, txt, Press).as_deref(),
+            Some("\x1b[97;2;65u")
+        );
+        assert_eq!(
+            kev(ch("c"), None, mods::CTRL, txt, Press).as_deref(),
+            Some("\x1b[99;5u")
+        );
+        // Modifier keys only with all keys as escapes.
+        let shift = Key::Named(NamedKey::Shift);
+        assert_eq!(kev(shift.clone(), None, mods::SHIFT, ev, Press), None);
+        assert_eq!(
+            kev(shift, None, mods::SHIFT, ev | kitty::ALL_AS_ESCAPES, Press).as_deref(),
+            Some("\x1b[57441;2u")
+        );
+        // F3 and F1.
+        let f3 = Key::Named(NamedKey::F3);
+        assert_eq!(
+            kev(f3, None, 0, kitty::DISAMBIGUATE, Press).as_deref(),
+            Some("\x1b[13~")
+        );
+        let f1 = Key::Named(NamedKey::F1);
+        assert_eq!(
+            kev(f1, None, mods::CTRL, kitty::DISAMBIGUATE, Press).as_deref(),
+            Some("\x1b[1;5P")
+        );
     }
 
     #[test]
