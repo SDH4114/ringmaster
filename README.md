@@ -24,6 +24,7 @@ cp -R target/release/Silk.app /Applications/
 ## Features
 - GPU rendering with Metal (falls back to the CPU where there is no GPU; `SILK_RENDERER=cpu` forces it)
 - Your shell (zsh, bash, fish, nu... by name) in a real PTY; 16/256/truecolor, bold/dim/underline/inverse/strikethrough
+- Spaces are projects (like in Codex or Claude Code desktop) and are remembered in `spaces.toml`: they stay when their terminals close, when the window closes (Silk keeps running; the Dock icon brings the window back), after a relaunch or a crash. Close Space removes one.
 - Spaces are project folders in the sidebar: each holds tabs; a space with no terminals stays (New Terminal, Start Agent, Close Space) until you close it (Cmd+W there, or × on its row). The SPACES "+" opens a New Space window (folder, agent, panes, save as preset)
 - Tabs (drawn in the tab row): Cmd+T new, Cmd+1…8 / Cmd+9 last, Ctrl+Tab and Cmd+Shift+[ ] to switch, Cmd+Alt+W close
 - Windows in one process: Cmd+N new window, Cmd+Shift+W close window

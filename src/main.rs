@@ -17,6 +17,7 @@ mod panels;
 mod popup;
 mod present;
 mod presets;
+mod projects;
 mod session;
 mod settings;
 mod sidebar;
@@ -356,6 +357,9 @@ struct Win {
     /// screen (Silk doesn't quit). The book keeps one ghost tab whose
     /// panes are gone; the next new tab replaces it.
     empty: bool,
+    /// The last window, closed: its spaces stay (terminals ended), it is
+    /// hidden until the Dock icon or a new terminal shows it again.
+    retired: bool,
     /// The right-hand panel (Changes or Files) and what it shows.
     panel: Option<panels::Kind>,
     panel_rows: Vec<panels::Row>,
@@ -900,6 +904,31 @@ impl Win {
             .or_else(remembered)
     }
 
+    /// This window's spaces as projects (those with a known folder).
+    fn projects(&self) -> Vec<projects::Project> {
+        if self.empty {
+            return Vec::new();
+        }
+        self.book
+            .spaces
+            .iter()
+            .filter_map(|s| {
+                let dir = self.space_cwd(s.id)?;
+                // One folder, one spelling (/tmp is /private/tmp).
+                let dir = match &s.machine {
+                    None => std::fs::canonicalize(&dir).unwrap_or(dir),
+                    Some(_) => dir,
+                };
+                Some(projects::Project {
+                    name: s.name.clone(),
+                    dir: dir.to_string_lossy().into_owned(),
+                    machine: s.machine.clone(),
+                    preset: s.preset.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// A space's placeholder tab: no terminal in it (the space has none).
     fn is_ghost(&self, tid: workspace::TabId) -> bool {
         let layout = if tid == self.book.current {
@@ -1063,6 +1092,11 @@ struct App {
     window_theme: Option<winit::window::Theme>,
     /// Metal, shared by all windows; None = draw on the CPU.
     gpu: Option<metal::Gpu>,
+    /// Spaces as written to spaces.toml last, and when it was checked.
+    projects_saved: Vec<projects::Project>,
+    projects_checked: Instant,
+    /// Saved projects are placed (at launch); only then is the file written.
+    projects_ready: bool,
     /// Scrollback to show in the next new shell (a restored pane whose
     /// terminal is gone; `scrollback_restore`).
     history_next: Option<Vec<u8>>,
@@ -1177,6 +1211,9 @@ impl App {
             attach_next: None,
             taken_keys: Default::default(),
             window_theme: None,
+            projects_saved: Vec::new(),
+            projects_checked: Instant::now(),
+            projects_ready: false,
             gpu: if std::env::var("SILK_RENDERER").is_ok_and(|r| r == "cpu") {
                 None
             } else {
@@ -1643,6 +1680,7 @@ impl App {
             peek_prev: 0,
             settings: None,
             empty: false,
+            retired: false,
             panel: None,
             panel_rows: Vec::new(),
             panel_root: None,
@@ -1755,13 +1793,17 @@ impl App {
     /// The empty window, if there is one (there is at most one: only the
     /// last regular window becomes empty).
     fn empty_window_id(&self) -> Option<WindowId> {
-        self.wins.iter().find(|(_, w)| w.empty).map(|(id, _)| *id)
+        self.wins
+            .iter()
+            .find(|(_, w)| w.empty || w.retired)
+            .map(|(id, _)| *id)
     }
 
     /// The Dock icon was clicked: shows the empty window if it was hidden,
     /// or opens a window if there is none.
     fn on_reopen(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(id) = self.empty_window_id() {
+            self.show_retired(id);
             let w = &self.wins[&id];
             w.window.set_visible(true);
             w.window.focus_window();
@@ -2533,8 +2575,33 @@ impl App {
     }
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        let quick = self.quick == Some(id);
+        let others: Vec<WindowId> = self
+            .regular_windows()
+            .filter(|(w, _)| **w != id)
+            .map(|(w, _)| *w)
+            .collect();
+        // The last window: its spaces (projects) stay, it only hides.
+        if !quick && others.is_empty() && self.wins.contains_key(&id) {
+            self.retire_window(event_loop, id);
+            return;
+        }
+        let moved = if quick {
+            Vec::new()
+        } else {
+            self.wins.get(&id).map(Win::projects).unwrap_or_default()
+        };
         if self.wins.remove(&id).is_none() {
             return;
+        }
+        // Its spaces go on in another window, without terminals.
+        let target = others
+            .iter()
+            .copied()
+            .max_by_key(|w| self.wins.get(w).map(|w| w.ns_id));
+        if let Some(target) = target {
+            let open = self.all_projects();
+            self.add_project_spaces(target, &projects::missing(&moved, &open));
         }
         if self.quick == Some(id) {
             self.quick = None;
@@ -2548,11 +2615,104 @@ impl App {
         if self.key_win == Some(id) {
             self.key_win = None;
         }
-        // The last window closed: Silk quits (the quick terminal goes too).
-        if self.regular_windows().next().is_none() {
-            self.wins.clear();
-            event_loop.exit();
+        self.sync_projects(true);
+    }
+
+    /// Closes the last window the way a project app does: every terminal
+    /// ends, every space stays (without terminals), the window hides.
+    fn retire_window(&mut self, event_loop: &ActiveEventLoop, wid: WindowId) {
+        let tabs: Vec<workspace::TabId> = match self.wins.get(&wid) {
+            Some(w) => w.book.tabs.iter().map(|t| t.id).collect(),
+            None => return,
+        };
+        for t in tabs {
+            self.close_tab(event_loop, wid, t, false, true);
         }
+        if let Some(w) = self.wins.get_mut(&wid) {
+            w.retired = !w.empty;
+            w.window.set_visible(false);
+        }
+        self.forget_window(wid);
+        self.sync_projects(true);
+    }
+
+    /// A retired window comes back (Dock icon, a new terminal).
+    fn show_retired(&mut self, wid: WindowId) {
+        if let Some(w) = self.wins.get_mut(&wid)
+            && w.retired
+        {
+            w.retired = false;
+            w.window.set_visible(true);
+            w.window.focus_window();
+        }
+    }
+
+    /// The spaces of every window (not the quick terminal), as projects.
+    fn all_projects(&self) -> Vec<projects::Project> {
+        let mut wins: Vec<&Win> = self
+            .wins
+            .iter()
+            .filter(|(id, _)| Some(**id) != self.quick)
+            .map(|(_, w)| w)
+            .collect();
+        wins.sort_by_key(|w| w.ns_id);
+        projects::dedup(wins.iter().flat_map(|w| w.projects()).collect())
+    }
+
+    /// Adds `list` to window `wid` as spaces without terminals.
+    fn add_project_spaces(&mut self, wid: WindowId, list: &[projects::Project]) {
+        // Each goes right after the current space, so add them backwards.
+        for p in list.iter().rev() {
+            let ghost = self.next_id;
+            self.next_id += 1;
+            let Some(w) = self.wins.get_mut(&wid) else {
+                return;
+            };
+            if w.empty {
+                return;
+            }
+            let (sid, _) = w.book.insert_space(p.name.clone(), TabState::new(ghost));
+            if let Some(sp) = w.book.space_mut(sid) {
+                sp.dir = Some(PathBuf::from(&p.dir));
+                sp.machine = p.machine.clone();
+                sp.preset = p.preset.clone();
+            }
+        }
+        self.redraw_all();
+    }
+
+    /// Writes spaces.toml when the spaces changed (checked at most once a
+    /// second unless `now`).
+    fn sync_projects(&mut self, now: bool) {
+        if !self.projects_ready
+            || (!now && self.projects_checked.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.projects_checked = Instant::now();
+        let list = self.all_projects();
+        if list != self.projects_saved {
+            if let Err(e) = projects::save(&projects::path(), &list) {
+                eprintln!("silk: saving spaces: {e}");
+            }
+            self.projects_saved = list;
+        }
+    }
+
+    /// At launch: saved spaces that no window has come back in the first
+    /// window, without terminals.
+    fn place_saved_projects(&mut self) {
+        let saved = projects::load(&projects::path());
+        let first = self
+            .regular_windows()
+            .min_by_key(|(_, w)| w.ns_id)
+            .map(|(id, _)| *id);
+        if let Some(wid) = first {
+            let open = self.all_projects();
+            self.add_project_spaces(wid, &projects::missing(&saved, &open));
+        }
+        self.projects_ready = true;
+        self.sync_projects(true);
     }
 
     fn focus_window(&self, id: WindowId) {
@@ -5281,10 +5441,19 @@ impl App {
         if matches!(
             action,
             Action::NewWindow | Action::NewTab | Action::NewSpace
-        ) && !win_ref!(self).is_some_and(|w| !w.empty && Some(w.window.id()) != self.quick)
+        ) && !win_ref!(self)
+            .is_some_and(|w| !w.empty && !w.retired && Some(w.window.id()) != self.quick)
             && let Some(id) = self.empty_window_id()
         {
             self.active = Some(id);
+            // The closed last window comes back with its spaces; a new
+            // window is a new tab in it.
+            if self.wins.get(&id).is_some_and(|w| w.retired) {
+                self.show_retired(id);
+                if matches!(action, Action::NewWindow) {
+                    return self.perform(event_loop, &Action::NewTab);
+                }
+            }
         }
         // An empty window has no pane or tab to act on: things that make
         // one open a terminal (in a new space), window/app things work,
@@ -5694,7 +5863,16 @@ impl App {
                 self.close_window_undoable(event_loop, active);
                 return true;
             }
-            Action::CloseAllWindows | Action::Quit => {
+            Action::CloseAllWindows => {
+                // Each window closes; the last keeps every space (hidden).
+                let mut ids: Vec<WindowId> = self.regular_windows().map(|(id, _)| *id).collect();
+                ids.sort_by_key(|id| self.wins[id].ns_id);
+                for id in ids {
+                    self.close_window(event_loop, id);
+                }
+                return true;
+            }
+            Action::Quit => {
                 let saving = matches!(action, Action::Quit)
                     && session::enabled(&self.user.config.window_save_state);
                 if saving {
@@ -5719,6 +5897,7 @@ impl App {
                 } else {
                     session::forget();
                 }
+                self.sync_projects(true);
                 self.wins.clear();
                 event_loop.exit();
                 return true;
@@ -8300,6 +8479,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.install_menu_bar();
                 self.register_globals();
                 self.start_status_command();
+                self.place_saved_projects();
                 self.open_launch_presets(event_loop, restored);
                 self.check_core_after_launch(event_loop);
             }
@@ -8540,6 +8720,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_projects(false);
         // Keep the Edit menu's check mark in step with the focused pane.
         if let (Some(bar), Some(w)) = (
             &self.menu_bar,
