@@ -1,7 +1,7 @@
-// Draws the Ringmaster app icon: a thick gold ring (a real torus, rendered
-// in 3D: ray marching with metal shading), turned a little to the right
-// about its vertical axis and leaned slightly back so its inside shows,
-// glowing on a dark rounded square.
+// Draws the Ringmaster app icon: a thick gold ring in a flat logo style
+// (its shape comes from a real torus, ray marched in 3D, painted in four
+// flat golds), turned a little to the right about its vertical axis and
+// leaned slightly back so its inside shows, centered on a dark square.
 // Usage: swift scripts/make_icon.swift <out.png> [size]
 import AppKit
 import CoreGraphics
@@ -75,14 +75,7 @@ func normal(_ p: V) -> V {
 
 let camera = V(0, 0, 6)
 let tanHalf = 0.43
-let gold = V(0.98, 0.66, 0.17)
 let key = V(-0.55, 0.75, 0.55).unit  // upper left, in front
-let fill = V(0.8, -0.15, 0.5).unit   // right, low
-
-func smooth(_ a: Double, _ b: Double, _ x: Double) -> Double {
-    let t = min(max((x - a) / (b - a), 0), 1)
-    return t * t * (3 - 2 * t)
-}
 
 /// The ring's color where a ray through (u, v) hits it, or nil.
 func shade(_ u: Double, _ v: Double) -> V? {
@@ -105,19 +98,25 @@ func shade(_ u: Double, _ v: Double) -> V? {
     if !hit { return nil }
     let n = toWorld(normal(o + d * t))
     let view = dirW * -1
+    // Drawn like a logo, not a 3D model: the light only picks one of four
+    // flat golds (shadow, base, light, shine), edges stay crisp.
     let diff = max(0, n.dot(key))
-    let back = max(0, n.dot(fill))
     let h = (key + view).unit
-    let spec = pow(max(0, n.dot(h)), 70)
-    // A metal mostly shows what it reflects: a warm studio, bright above,
-    // dark below.
-    let refl = dirW - n * (2 * dirW.dot(n))
-    let env = 0.08 + 0.92 * smooth(-0.35, 0.85, refl.y) + 0.25 * smooth(0.2, 1, -refl.x)
-    let fresnel = pow(1 - max(0, n.dot(view)), 3)
-    var col = gold * (0.06 + 0.55 * diff + 0.12 * back)
-    col = col + gold * (env * 0.42)
-    col = col + V(1, 0.9, 0.65) * (spec * 0.75 + fresnel * 0.10)
-    return col
+    let shine = pow(max(0, n.dot(h)), 40)
+    let tone: UInt32
+    if shine > 0.55 {
+        tone = 0xfff1bf
+    } else if diff > 0.62 {
+        tone = 0xf9cf5a
+    } else if diff > 0.22 {
+        tone = 0xe2a52a
+    } else {
+        tone = 0xa86c10
+    }
+    return V(
+        Double((tone >> 16) & 0xff) / 255,
+        Double((tone >> 8) & 0xff) / 255,
+        Double(tone & 0xff) / 255)
 }
 
 /// The ring rendered into premultiplied RGBA pixels (top row first), with
@@ -147,8 +146,7 @@ func renderRing(_ n: Int) -> [UInt8] {
             // Average color, gently tone mapped, gamma for display.
             let avg = acc * (1 / cover)
             func ch(_ x: Double) -> UInt8 {
-                let m = x / (1 + 0.2 * x)
-                return UInt8(min(255, max(0, pow(min(1, m), 1 / 1.25) * 255 * a)))
+                UInt8(min(255, max(0, x * 255 * a)))
             }
             let o = (j * n + i) * 4
             px[o] = ch(avg.x)
@@ -203,10 +201,18 @@ let ring: CGImage = pixels.withUnsafeMutableBytes { raw in
         space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     return c.makeImage()!
 }
-ctx.saveGState()
-ctx.setShadow(offset: CGSize(width: 0, height: -22), blur: 46, color: rgb(0x000000, 0.75))
-ctx.draw(ring, in: CGRect(x: 0, y: 0, width: 1024, height: 1024))
-ctx.restoreGState()
+// Centered by what was drawn: the bounding box of its pixels.
+var (minX, minY, maxX, maxY) = (n, n, 0, 0)
+for j in 0..<n {
+    for i in 0..<n where pixels[(j * n + i) * 4 + 3] > 0 {
+        minX = min(minX, i); maxX = max(maxX, i)
+        minY = min(minY, j); maxY = max(maxY, j)
+    }
+}
+let unit = 1024 / Double(n)
+let dx = (Double(n) / 2 - Double(minX + maxX + 1) / 2) * unit
+let dy = -(Double(n) / 2 - Double(minY + maxY + 1) / 2) * unit  // rows go down, y up
+ctx.draw(ring, in: CGRect(x: dx, y: dy, width: 1024, height: 1024))
 
 ctx.restoreGState()  // body clip
 
