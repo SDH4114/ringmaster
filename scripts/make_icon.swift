@@ -1,5 +1,5 @@
-// Draws the Ringmaster app icon: a thick gold ring in a flat logo style
-// (its shape comes from a real torus, ray marched in 3D, painted in four
+// Draws the Ringmaster app icon: a gold band ring in a flat logo style
+// (its shape comes from a real band-shaped torus, ray marched in 3D, painted in four
 // flat golds), turned a little to the right about its vertical axis and
 // leaned slightly back so its inside shows, centered on a dark square.
 // Usage: swift scripts/make_icon.swift <out.png> [size]
@@ -50,7 +50,13 @@ struct V {
 
 // Torus around the z axis: ring radius R, tube radius r (a chunky ring).
 let R = 1.0
-let r = 0.31
+// The band's section: a rounded rectangle (like a wedding ring), not a
+// circle (a doughnut): thin from inside to outside, wide along the axis,
+// its inner and outer faces nearly flat.
+let halfRadial = 0.17
+let halfAxial = 0.27
+let corner = 0.09
+let r = (halfRadial * halfRadial + halfAxial * halfAxial).squareRoot()  // bounding
 // Turned right about the vertical axis, leaned back (top away from us).
 let yaw = 0.46
 let pitch = -0.16
@@ -64,17 +70,23 @@ func rotY(_ p: V, _ a: Double) -> V {
 func toWorld(_ p: V) -> V { rotX(rotY(p, yaw), pitch) }
 func toObject(_ p: V) -> V { rotY(rotX(p, -pitch), -yaw) }
 func sdf(_ p: V) -> Double {
-    let a = (p.x * p.x + p.y * p.y).squareRoot() - R
-    return (a * a + p.z * p.z).squareRoot() - r
+    // Distance in the section plane (radial, axial) to a rounded rectangle.
+    let qx = abs((p.x * p.x + p.y * p.y).squareRoot() - R) - (halfRadial - corner)
+    let qy = abs(p.z) - (halfAxial - corner)
+    let outside = (max(qx, 0) * max(qx, 0) + max(qy, 0) * max(qy, 0)).squareRoot()
+    return outside + min(max(qx, qy), 0) - corner
 }
 func normal(_ p: V) -> V {
-    let k = (p.x * p.x + p.y * p.y).squareRoot()
-    let c = V(p.x / k * R, p.y / k * R, 0)
-    return (p - c).unit
+    let e = 1e-4
+    return V(
+        sdf(p + V(e, 0, 0)) - sdf(p - V(e, 0, 0)),
+        sdf(p + V(0, e, 0)) - sdf(p - V(0, e, 0)),
+        sdf(p + V(0, 0, e)) - sdf(p - V(0, 0, e))
+    ).unit
 }
 
 let camera = V(0, 0, 6)
-let tanHalf = 0.43
+let tanHalf = 0.38
 let key = V(-0.55, 0.75, 0.55).unit  // upper left, in front
 
 /// The ring's color where a ray through (u, v) hits it, or nil.
