@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "ringmaster"
-version = "1.18.2"
+version = "1.18.3"
 dependencies = [
  "block2 0.6.2",
  "dirs",

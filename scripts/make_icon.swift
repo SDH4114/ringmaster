@@ -1,6 +1,6 @@
 // Draws the Ringmaster app icon: a round gold ring (a tube, not a flat
-// band), facing us with a slight lean to the right, glowing on a dark
-// rounded square.
+// band), turned a little to the right about its vertical axis, glowing on
+// a dark rounded square.
 // Usage: swift scripts/make_icon.swift <out.png> [size]
 import AppKit
 import CoreGraphics
@@ -71,9 +71,9 @@ ctx.drawRadialGradient(
 // The ring stands, leaned a little back (squashed vertically) and turned
 // a little to the right (narrower, its top tipped right); its thickness
 // shows at the lower left.
-let sx: CGFloat = 0.95
-let sy: CGFloat = 0.985
-let turn: CGFloat = -0.20
+let sx: CGFloat = 0.86
+let sy: CGFloat = 1.0
+let turn: CGFloat = -0.04
 let back = CGPoint(x: -0.78, y: -0.62)
 
 /// A ring-shaped ellipse of radius `r`; `dy` < 0 is that far into the
@@ -165,7 +165,7 @@ ctx.drawLinearGradient(
     start: point(outerR, 2.3), end: point(outerR, -0.85), options: [])
 ctx.restoreGState()
 
-// The shine along the crest at the upper left, and a glint.
+// The shine along the crest at the upper left.
 ctx.saveGState()
 ctx.setLineCap(.round)
 for (width, alpha, from, to) in [(14.0, 0.18, 1.45, 3.05), (6.0, 0.8, 1.8, 2.7)] as [(CGFloat, CGFloat, CGFloat, CGFloat)] {
@@ -191,10 +191,6 @@ ctx.addPath(low)
 ctx.setLineWidth(5)
 ctx.setStrokeColor(rgb(0xffe9a8, 0.45))
 ctx.strokePath()
-let glint = point(midR + tube * 0.12, 2.2)
-ctx.drawRadialGradient(
-    gradient([(0xffffff, 1), (0xffffff, 0)], [0, 1]),
-    startCenter: glint, startRadius: 0, endCenter: glint, endRadius: 46, options: [])
 ctx.restoreGState()
 
 ctx.restoreGState()  // body clip
