@@ -233,24 +233,32 @@ pub enum Action {
     Ignore,
     /// Remove an existing binding (only meaningful while parsing).
     Unbind,
-    /// A real Ghostty action Silk doesn't implement yet (tabs, splits,
-    /// search...). The key is still consumed so it doesn't leak into the shell.
-    NotYet(String),
+    /// Window appearance (title bar, traffic lights, native menus and
+    /// sheets) for this session: `config`/`system` follow macOS, or
+    /// `light`/`dark`. The config file is untouched.
+    SetWindowTheme(Option<WindowTheme>),
+    /// Says which version this is; Silk has no update source to ask.
+    CheckForUpdates,
+    /// Crash on purpose (`main`, `io`, `render`), to test crash handling.
+    /// Silk draws and reads terminals on the main thread, so all three
+    /// panic there.
+    Crash,
+    /// A Ghostty action that exists only on Linux/GTK
+    /// (show_on_screen_keyboard, show_gtk_inspector): accepted, does
+    /// nothing on macOS, like Ghostty.
+    LinuxOnly(String),
 }
 
-/// Ghostty actions we know about but haven't built yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowTheme {
+    Light,
+    Dark,
+}
+
 /// Whether `s` (`name` or `name:param`) is action `name`.
 fn name_is(s: &str, name: &str) -> bool {
     s.split(':').next().map(str::trim) == Some(name)
 }
-
-const NOT_YET: &[&str] = &[
-    "check_for_updates",
-    "show_on_screen_keyboard",
-    "show_gtk_inspector",
-    "set_window_theme",
-    "crash",
-];
 
 impl Action {
     /// Parses `name` or `name:param`.
@@ -546,7 +554,18 @@ impl Action {
             "esc" => Action::Text([b"\x1b", param.unwrap_or("").as_bytes()].concat()),
             "ignore" => Action::Ignore,
             "unbind" => Action::Unbind,
-            n if NOT_YET.contains(&n) => Action::NotYet(n.to_string()),
+            "set_window_theme" => Action::SetWindowTheme(match param.map(str::trim) {
+                Some("config") | Some("system") => None,
+                Some("light") => Some(WindowTheme::Light),
+                Some("dark") => Some(WindowTheme::Dark),
+                _ => return Err("set_window_theme needs config, system, light or dark".into()),
+            }),
+            "check_for_updates" => Action::CheckForUpdates,
+            "crash" => match param.map(str::trim) {
+                Some("main") | Some("io") | Some("render") => Action::Crash,
+                _ => return Err("crash needs main, io or render".into()),
+            },
+            "show_on_screen_keyboard" | "show_gtk_inspector" => Action::LinuxOnly(name.to_string()),
             _ => return Err(format!("unknown action `{name}`")),
         })
     }
@@ -659,7 +678,22 @@ mod tests {
         );
         assert_eq!(
             Action::parse("check_for_updates"),
-            Ok(Action::NotYet("check_for_updates".into()))
+            Ok(Action::CheckForUpdates)
+        );
+        assert_eq!(
+            Action::parse("set_window_theme:dark"),
+            Ok(Action::SetWindowTheme(Some(WindowTheme::Dark)))
+        );
+        assert_eq!(
+            Action::parse("set_window_theme:system"),
+            Ok(Action::SetWindowTheme(None))
+        );
+        assert!(Action::parse("set_window_theme").is_err());
+        assert_eq!(Action::parse("crash:io"), Ok(Action::Crash));
+        assert!(Action::parse("crash").is_err());
+        assert_eq!(
+            Action::parse("show_gtk_inspector"),
+            Ok(Action::LinuxOnly("show_gtk_inspector".into()))
         );
         assert!(Action::parse("goto_tab").is_err());
         assert!(Action::parse("new_split:sideways").is_err());

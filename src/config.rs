@@ -77,9 +77,13 @@ window_inherit_cwd = true
 prompt = ""
 # zsh only: text on the right side of the prompt, e.g. "%T".
 right_prompt = ""
-# zsh and bash: mark prompts (Cmd+Up/Down jumps between them), report
-# the current folder and set the tab title. Like Ghostty's shell-integration.
+# zsh, bash, fish, elvish, nushell: mark prompts (Cmd+Up/Down jumps
+# between them), report the current folder and set the tab title. Like
+# Ghostty's shell-integration (elvish: add `use silk-integration` to rc.elv).
 shell_integration = true
+# With shell integration: a bar cursor at the prompt, the normal cursor
+# while a command runs (Ghostty's shell-integration-features = cursor).
+shell_cursor = true
 
 # --- Behavior ---------------------------------------------------------
 scrollback_lines = 10000
@@ -241,6 +245,7 @@ pub struct Config {
     pub prompt: String,
     pub right_prompt: String,
     pub shell_integration: bool,
+    pub shell_cursor: bool,
     pub mouse_reporting: bool,
     pub clipboard_write: bool,
     pub desktop_notifications: bool,
@@ -309,6 +314,7 @@ impl Default for Config {
             prompt: String::new(),
             right_prompt: String::new(),
             shell_integration: true,
+            shell_cursor: true,
             mouse_reporting: true,
             clipboard_write: true,
             desktop_notifications: true,

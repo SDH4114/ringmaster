@@ -163,6 +163,89 @@ pub fn url_at(term: &Term, p: Point) -> Option<(String, Span)> {
     None
 }
 
+fn path_char(c: char) -> bool {
+    c.is_alphanumeric() || "_-.~:/?#@!$&*+;=%".contains(c)
+}
+
+/// A file path under `p` (Ghostty's kinds: `/abs`, `./rel`, `../rel`,
+/// `~/x`, and bare `dir/file.ext`), resolved against `cwd` and `home`.
+/// Only paths `exists` accepts count, so random words with a slash
+/// aren't links. A `:line:col` suffix (compiler output) is dropped.
+/// Returns (absolute path, where it is).
+pub fn path_at(
+    term: &Term,
+    p: Point,
+    cwd: Option<&std::path::Path>,
+    home: &std::path::Path,
+    exists: &dyn Fn(&std::path::Path) -> bool,
+) -> Option<(String, Span)> {
+    let line = logical_line_at(term, p.line);
+    let chars: Vec<char> = line.iter().map(|(c, _)| *c).collect();
+    let pos = line.iter().position(|(_, q)| *q == p)?;
+    if !path_char(chars[pos]) {
+        return None;
+    }
+    let mut start = pos;
+    while start > 0 && path_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = pos + 1;
+    while end < chars.len() && path_char(chars[end]) {
+        end += 1;
+    }
+    // Sentence punctuation at the end isn't part of it ("see ./a.txt.").
+    while end > start + 1 && matches!(chars[end - 1], '.' | ',' | ';' | ':' | '!' | '?') {
+        let token: String = chars[start..end].iter().collect();
+        if token.ends_with("/.") || token.ends_with("/..") || token == "." || token == ".." {
+            break;
+        }
+        end -= 1;
+    }
+    let token: String = chars[start..end].iter().collect();
+    let rooted = token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token.starts_with("~/");
+    // Bare relative: a word, a slash, and a dot somewhere after it.
+    let bare = !rooted
+        && token
+            .find('/')
+            .is_some_and(|i| i > 0 && token[i..].contains('.') && !token.contains("://"));
+    if !rooted && !bare {
+        return None;
+    }
+    let resolve = |t: &str| -> Option<std::path::PathBuf> {
+        let path = if let Some(rest) = t.strip_prefix("~/") {
+            home.join(rest)
+        } else if t.starts_with('/') {
+            std::path::PathBuf::from(t)
+        } else {
+            cwd?.join(t)
+        };
+        exists(&path).then_some(path)
+    };
+    // Whole token, else without a `:line` or `:line:col` suffix.
+    let mut candidates = vec![token.clone()];
+    let mut t = token.as_str();
+    for _ in 0..2 {
+        match t.rsplit_once(':') {
+            Some((head, num)) if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) => {
+                t = head;
+                candidates.push(t.to_string());
+            }
+            _ => break,
+        }
+    }
+    let path = candidates.iter().find_map(|c| resolve(c))?;
+    Some((
+        path.to_string_lossy().into_owned(),
+        Span {
+            start: line[start].1,
+            end: line[end - 1].1,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +299,43 @@ mod tests {
         assert_eq!(match_at(&m, p(0, 4)), Some(0));
         assert_eq!(match_at(&m, p(0, 11)), Some(1));
         assert_eq!(match_at(&m, p(0, 7)), None);
+    }
+
+    #[test]
+    fn paths_under_point() {
+        use std::path::{Path, PathBuf};
+        let t = term(
+            60,
+            3,
+            b"edit src/main.rs:12:5 or ~/notes.md, /etc/hosts. foo/bar",
+        );
+        let cwd = Path::new("/proj");
+        let home = Path::new("/home/me");
+        let files = [
+            PathBuf::from("/proj/src/main.rs"),
+            PathBuf::from("/home/me/notes.md"),
+            PathBuf::from("/etc/hosts"),
+        ];
+        let exists = |p: &Path| files.iter().any(|f| f == p);
+        let at = |col| path_at(&t, p(0, col), Some(cwd), home, &exists);
+        let (path, span) = at(7).unwrap();
+        assert_eq!(path, "/proj/src/main.rs", "line:col dropped");
+        assert_eq!((span.start.col, span.end.col), (5, 20));
+        assert_eq!(at(25).unwrap().0, "/home/me/notes.md");
+        let (path, span) = at(39).unwrap();
+        assert_eq!(path, "/etc/hosts");
+        assert_eq!(
+            (span.start.col, span.end.col),
+            (37, 46),
+            "the period isn't part of it"
+        );
+        assert!(at(0).is_none(), "a word isn't a path");
+        // foo/bar: no dot, not rooted.
+        let t2 = term(20, 2, b"x foo/bar.rs y");
+        assert!(
+            path_at(&t2, p(0, 4), Some(cwd), home, &exists).is_none(),
+            "doesn't exist"
+        );
     }
 
     #[test]

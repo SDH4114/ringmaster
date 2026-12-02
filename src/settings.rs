@@ -268,6 +268,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "Prompt marks, folder and title from the shell",
                     Kind::Bool,
                 ),
+                item(
+                    "shell_cursor",
+                    "Bar cursor at prompt",
+                    "With shell integration, like Ghostty",
+                    Kind::Bool,
+                ),
             ],
         },
     ]
@@ -321,6 +327,7 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "mouse_reporting" => b(cfg.mouse_reporting),
         "clipboard_write" => b(cfg.clipboard_write),
         "shell_integration" => b(cfg.shell_integration),
+        "shell_cursor" => b(cfg.shell_cursor),
         _ => String::new(),
     }
 }

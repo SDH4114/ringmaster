@@ -926,6 +926,7 @@ pub fn default_spec(user: &UserLayer, argv: &[String], cwd: PathBuf) -> SpawnSpe
                 prompt: &cfg.prompt,
                 right_prompt: &cfg.right_prompt,
                 integration: cfg.shell_integration,
+                cursor: shell::prompt_cursor(cfg),
                 cwd,
             },
             &shell::integration_dir(),

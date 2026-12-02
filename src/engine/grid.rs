@@ -1886,9 +1886,12 @@ impl Perform for Term {
                     self.requests.push(Request::Status(report));
                 }
             }
-            // file://host/path
+            // file://host/path (kitty-shell-cwd:// from some shells)
             "7" => {
-                if let Some(path) = rest.strip_prefix("file://") {
+                if let Some(path) = rest
+                    .strip_prefix("file://")
+                    .or_else(|| rest.strip_prefix("kitty-shell-cwd://"))
+                {
                     let path = path.find('/').map_or("", |i| &path[i..]);
                     self.cwd = Some(percent_decode(path));
                 }

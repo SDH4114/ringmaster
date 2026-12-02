@@ -1,7 +1,9 @@
 //! What to run in a new pane: which shell, with which arguments,
 //! environment and folder. Also the optional prompt integration for zsh
 //! and bash (a small startup file that sets the prompt from Silk's config
-//! AFTER the user's own config has run).
+//! AFTER the user's own config has run), and shell integration for zsh,
+//! bash, fish, elvish and nushell (Ghostty's way: ZDOTDIR, --rcfile, or
+//! files found through XDG_DATA_DIRS).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,9 +25,12 @@ pub struct ShellOptions<'a> {
     /// "" = keep the shell's own prompt.
     pub prompt: &'a str,
     pub right_prompt: &'a str,
-    /// Shell integration (zsh, bash): prompt marks (OSC 133) for
-    /// jump_to_prompt, the folder (OSC 7) and an automatic title.
+    /// Shell integration: prompt marks (OSC 133) for jump_to_prompt, the
+    /// folder (OSC 7) and an automatic title.
     pub integration: bool,
+    /// With integration: the cursor at the prompt (DECSCUSR 5 = blinking
+    /// bar, 6 = steady bar); the normal one comes back for commands.
+    pub cursor: Option<u8>,
     pub cwd: PathBuf,
 }
 
@@ -70,6 +75,9 @@ pub fn resolve_shell(name: &str) -> PathBuf {
 enum Kind {
     Zsh,
     Bash,
+    Fish,
+    Elvish,
+    Nu,
     Other,
 }
 
@@ -77,8 +85,17 @@ fn kind_of(program: &Path) -> Kind {
     match program.file_name().and_then(|n| n.to_str()) {
         Some("zsh") => Kind::Zsh,
         Some("bash") => Kind::Bash,
+        Some("fish") => Kind::Fish,
+        Some("elvish") => Kind::Elvish,
+        Some("nu") => Kind::Nu,
         _ => Kind::Other,
     }
+}
+
+/// The prompt cursor the config asks for (`shell_cursor`), blinking like
+/// the configured cursor.
+pub fn prompt_cursor(cfg: &crate::config::Config) -> Option<u8> {
+    (cfg.shell_integration && cfg.shell_cursor).then_some(if cfg.cursor_blink { 5 } else { 6 })
 }
 
 /// Built-in prompt presets: (zsh, bash).
@@ -122,18 +139,22 @@ precmd_functions+=(_silk_prompt_init)
 # Shell integration: tell Silk where prompts start (OSC 133), the current
 # folder (OSC 7) and a title (cwd at the prompt, the command while it runs).
 if [[ -n "$SILK_INTEGRATION" ]]; then
+  # A bar cursor at the prompt, the normal one for commands.
+  _silk_cursor="$SILK_CURSOR"
   _silk_marks_precmd() {
     print -rn -- $'\e]133;D\a\e]133;A\a\e]7;file://'"${HOST}${PWD}"$'\a'
     print -Pn -- '\e]2;%~\a'
+    [[ -n "$_silk_cursor" ]] && print -rn -- $'\e['"$_silk_cursor"' q'
   }
   _silk_marks_preexec() {
+    [[ -n "$_silk_cursor" ]] && print -rn -- $'\e[0 q'
     print -rn -- $'\e]133;C\a\e]2;'"${1//[[:cntrl:]]/}"$'\a'
   }
   typeset -ga preexec_functions
   precmd_functions+=(_silk_marks_precmd)
   preexec_functions+=(_silk_marks_preexec)
 fi
-unset SILK_INTEGRATION
+unset SILK_INTEGRATION SILK_CURSOR
 "#;
 
 const BASH_INTEGRATION: &str = r#"# Silk prompt integration (generated, safe to delete).
@@ -154,11 +175,141 @@ _silk_prompt() {
   [ -n "$SILK_PROMPT" ] && PS1="$SILK_PROMPT"
   if [ -n "$_SILK_MARKS" ]; then
     printf '\e]133;D\a\e]133;A\a\e]7;file://%s%s\a\e]2;%s\a' "$HOSTNAME" "$PWD" "${PWD/#$HOME/\~}"
+    [ -n "$_SILK_CURSOR" ] && printf '\e[%s q' "$_SILK_CURSOR"
   fi
 }
 _SILK_MARKS="$SILK_INTEGRATION"
-unset SILK_INTEGRATION
+_SILK_CURSOR=
+# bash 4.4+ prints PS0 before each command: output starts there, and the
+# prompt's bar cursor goes back to normal (older bash has no hook for it).
+if [ -n "$_SILK_MARKS" ] && { [ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }; }; then
+  _SILK_CURSOR="$SILK_CURSOR"
+  PS0="${PS0}"'\e]133;C\a'
+  [ -n "$_SILK_CURSOR" ] && PS0="${PS0}"'\e[0 q'
+fi
+unset SILK_INTEGRATION SILK_CURSOR
 PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND; }_silk_prompt"
+"#;
+
+const FISH_INTEGRATION: &str = r#"# Silk shell integration for fish (generated, safe to delete).
+# Silk put its folder first in XDG_DATA_DIRS so fish finds this file; take
+# it out again so other programs don't see it.
+if set -q SILK_XDG_DIR; and set -q XDG_DATA_DIRS
+    set --local dirs (string split : -- $XDG_DATA_DIRS)
+    if set --local i (contains --index -- $SILK_XDG_DIR $dirs)
+        set --erase dirs[$i]
+    end
+    if set -q dirs[1]
+        set --global --export XDG_DATA_DIRS (string join : -- $dirs)
+    else
+        set --erase XDG_DATA_DIRS
+    end
+end
+set --erase SILK_XDG_DIR
+status --is-interactive; or exit 0
+
+set --global __silk_cursor "$SILK_CURSOR"
+set --erase SILK_CURSOR
+
+# At the first prompt, after config.fish.
+function __silk_setup --on-event fish_prompt
+    functions --erase __silk_setup
+    if test -n "$SILK_BIN_DIR"; and not contains -- $SILK_BIN_DIR $PATH
+        set --global --export --append PATH $SILK_BIN_DIR
+    end
+
+    function __silk_prompt_start --on-event fish_prompt --on-event fish_posterror
+        if test "$__silk_state" != prompt
+            printf '\e]133;D\a'
+        end
+        set --global __silk_state prompt
+        printf '\e]133;A\a'
+        if test -n "$__silk_cursor"; and not functions -q fish_vi_cursor_handle
+            printf '\e[%s q' $__silk_cursor
+        end
+    end
+
+    function __silk_output_start --on-event fish_preexec
+        set --global __silk_state exec
+        if test -n "$__silk_cursor"; and not functions -q fish_vi_cursor_handle
+            printf '\e[0 q'
+        end
+        printf '\e]133;C\a'
+    end
+
+    function __silk_output_end --on-event fish_postexec
+        set --global __silk_state done
+        printf '\e]133;D;%s\a' $status
+    end
+
+    function __silk_report_cwd --on-variable PWD
+        status --is-command-substitution; and return
+        printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD)
+    end
+
+    __silk_prompt_start
+    __silk_report_cwd
+end
+"#;
+
+const ELVISH_INTEGRATION: &str = r#"# Silk shell integration for elvish (generated, safe to delete).
+# Elvish finds this module through XDG_DATA_DIRS; load it from rc.elv:
+#   if (eq $E:TERM_PROGRAM Silk) { use silk-integration }
+use str
+use platform
+
+if (and (has-env SILK_XDG_DIR) (has-env XDG_DATA_DIRS)) {
+  set-env XDG_DATA_DIRS (str:replace $E:SILK_XDG_DIR":" "" $E:XDG_DATA_DIRS)
+}
+unset-env SILK_XDG_DIR
+var cursor = $E:SILK_CURSOR
+unset-env SILK_CURSOR
+var state = ''
+
+fn prompt-start {
+  if (not-eq $state prompt) { print "\e]133;D\a" }
+  set state = prompt
+  print "\e]133;A\a"
+  if (not-eq $cursor '') { print "\e["$cursor" q" }
+}
+
+fn output-start {|_|
+  set state = exec
+  if (not-eq $cursor '') { print "\e[0 q" }
+  print "\e]133;C\a"
+}
+
+fn output-end {|info|
+  var code = 0
+  if (not-eq $nil $info[error]) { set code = 1 }
+  set state = done
+  print "\e]133;D;"$code"\a"
+}
+
+fn report-pwd { print "\e]7;file://"(platform:hostname)$pwd"\a" }
+
+set edit:before-readline = (conj $edit:before-readline $prompt-start~)
+set edit:after-readline = (conj $edit:after-readline $output-start~)
+set edit:after-command = (conj $edit:after-command $output-end~)
+set after-chdir = (conj $after-chdir {|_| report-pwd })
+report-pwd
+
+if (and (has-env SILK_BIN_DIR) (not (has-value $paths $E:SILK_BIN_DIR))) {
+  set paths = [$@paths $E:SILK_BIN_DIR]
+}
+"#;
+
+const NU_INTEGRATION: &str = r#"# Silk shell integration for nushell (generated, safe to delete).
+# Nushell marks prompts (OSC 133), reports its folder (OSC 7) and sets the
+# title by itself; Silk adds its `silk` command to PATH and takes its
+# folder out of XDG_DATA_DIRS again.
+if ($env.SILK_XDG_DIR? | is-not-empty) and ($env.XDG_DATA_DIRS? | is-not-empty) {
+    $env.XDG_DATA_DIRS = ($env.XDG_DATA_DIRS | split row ':' | where {|d| $d != $env.SILK_XDG_DIR } | str join ':')
+}
+hide-env -i SILK_XDG_DIR
+if ($env.SILK_BIN_DIR? | is-not-empty) and ($env.SILK_BIN_DIR not-in $env.PATH) {
+    $env.PATH = ($env.PATH | append $env.SILK_BIN_DIR)
+}
 "#;
 
 /// Writes `content` to `path` unless it is already there.
@@ -232,6 +383,9 @@ pub fn build(opts: &ShellOptions, integration_dir: &Path) -> SpawnSpec {
     }
     if opts.integration {
         spec.env.push(("SILK_INTEGRATION".into(), "1".into()));
+        if let Some(c) = opts.cursor {
+            spec.env.push(("SILK_CURSOR".into(), c.to_string()));
+        }
     }
 
     match kind {
@@ -269,10 +423,41 @@ pub fn build(opts: &ShellOptions, integration_dir: &Path) -> SpawnSpec {
                 Err(e) => eprintln!("silk: prompt integration: {e}"),
             }
         }
-        Kind::Other if !prompt.is_empty() || !right.is_empty() => {
+        Kind::Fish | Kind::Elvish | Kind::Nu if opts.integration => {
+            // Like Ghostty: these shells load files from XDG_DATA_DIRS
+            // (fish/vendor_conf.d, elvish/lib, nushell/vendor/autoload).
+            let files = [
+                (
+                    "fish/vendor_conf.d/silk-shell-integration.fish",
+                    FISH_INTEGRATION,
+                ),
+                ("elvish/lib/silk-integration.elv", ELVISH_INTEGRATION),
+                ("nushell/vendor/autoload/silk.nu", NU_INTEGRATION),
+            ];
+            match files
+                .iter()
+                .try_for_each(|(f, text)| write_if_changed(&integration_dir.join(f), text))
+            {
+                Ok(()) => {
+                    let dir = integration_dir.to_string_lossy().into_owned();
+                    let old = std::env::var("XDG_DATA_DIRS")
+                        .ok()
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+                    spec.env
+                        .push(("XDG_DATA_DIRS".into(), format!("{dir}:{old}")));
+                    spec.env.push(("SILK_XDG_DIR".into(), dir));
+                }
+                Err(e) => eprintln!("silk: shell integration: {e}"),
+            }
+            if !prompt.is_empty() || !right.is_empty() {
+                eprintln!("silk: `prompt` is supported for zsh and bash only")
+            }
+        }
+        _ if !prompt.is_empty() || !right.is_empty() => {
             eprintln!("silk: `prompt` is supported for zsh and bash only")
         }
-        Kind::Other => {}
+        _ => {}
     }
     spec
 }
@@ -295,6 +480,7 @@ mod tests {
             prompt,
             right_prompt: "",
             integration: false,
+            cursor: None,
             cwd: PathBuf::from("/tmp"),
         }
     }
@@ -353,6 +539,95 @@ mod tests {
         assert_eq!(spec.argv[3], "-i");
         assert!(spec.env.contains(&("SILK_LOGIN".into(), "1".into())));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fish_elvish_nu_find_files_through_xdg() {
+        let dir = tmp("xdg");
+        // Any program named fish/elvish/nu: only the name matters here.
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in ["fish", "elvish", "nu"] {
+            let exe = bin.join(name);
+            fs::write(&exe, "").unwrap();
+            let mut o = opts(exe.to_str().unwrap(), "");
+            o.integration = true;
+            o.cursor = Some(5);
+            let spec = build(&o, &dir);
+            let get = |key: &str| {
+                spec.env
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            };
+            let xdg = get("XDG_DATA_DIRS").unwrap();
+            assert!(
+                xdg.starts_with(&format!("{}:", dir.display())),
+                "{name}: {xdg}"
+            );
+            assert_eq!(
+                get("SILK_XDG_DIR"),
+                Some(dir.to_string_lossy().into_owned())
+            );
+            assert_eq!(get("SILK_CURSOR").as_deref(), Some("5"));
+        }
+        assert!(
+            dir.join("fish/vendor_conf.d/silk-shell-integration.fish")
+                .is_file()
+        );
+        assert!(dir.join("elvish/lib/silk-integration.elv").is_file());
+        assert!(dir.join("nushell/vendor/autoload/silk.nu").is_file());
+        // Without integration nothing is added.
+        let spec = build(&opts(bin.join("fish").to_str().unwrap(), ""), &dir);
+        assert!(!spec.env.iter().any(|(k, _)| k == "XDG_DATA_DIRS"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A real zsh with integration: a bar cursor at the prompt, the
+    /// normal one back when a command runs.
+    #[test]
+    fn zsh_bar_cursor_at_prompt() {
+        use crate::engine::grid::{CursorShape, Term};
+        use crate::engine::parser::Parser;
+        use crate::engine::pty::Pty;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tmp("cursor");
+        let mut o = opts("zsh", "SILKC> ");
+        o.integration = true;
+        o.cursor = Some(6);
+        let spec = build(&o, &dir);
+        let mut pty = Pty::spawn(&spec, 80, 10).expect("spawn");
+        let (tx, rx) = mpsc::channel();
+        pty.spawn_reader(move |b| drop(tx.send(b)), || {})
+            .expect("reader");
+        let mut term = Term::new(80, 10, 100);
+        let mut parser = Parser::new();
+        let mut wait = |pty: &mut Pty, term: &mut Term, done: &dyn Fn(&Term) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(200)) {
+                    parser.advance(term, &bytes);
+                    let replies = std::mem::take(&mut term.responses);
+                    pty.write(&replies);
+                }
+                if done(term) {
+                    return true;
+                }
+            }
+            false
+        };
+        let at_prompt = wait(&mut pty, &mut term, &|t| {
+            t.lines_text().iter().any(|l| l.starts_with("SILKC>"))
+                && t.cursor_shape == Some(CursorShape::Bar)
+        });
+        assert!(at_prompt, "bar at the prompt: {:?}", term.cursor_shape);
+        pty.write(b"sleep 2\n");
+        let running = wait(&mut pty, &mut term, &|t| t.cursor_shape.is_none());
+        pty.write(b"exit\n");
+        let _ = fs::remove_dir_all(dir);
+        assert!(running, "normal cursor while a command runs");
     }
 
     /// Runs the real shell (with the user's own dotfiles) and waits until

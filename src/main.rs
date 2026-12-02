@@ -1048,6 +1048,8 @@ struct App {
     attach_next: Option<String>,
     /// Keys whose press Silk used (their release isn't sent).
     taken_keys: std::collections::HashSet<winit::keyboard::PhysicalKey>,
+    /// set_window_theme for this session (None = follow macOS).
+    window_theme: Option<winit::window::Theme>,
     /// Scrollback to show in the next new shell (a restored pane whose
     /// terminal is gone; `scrollback_restore`).
     history_next: Option<Vec<u8>>,
@@ -1161,6 +1163,7 @@ impl App {
             resize_cursor: None,
             attach_next: None,
             taken_keys: Default::default(),
+            window_theme: None,
             history_next: None,
             machine_next: None,
             pending_type: HashMap::new(),
@@ -1248,6 +1251,7 @@ impl App {
                     prompt: &cfg.prompt,
                     right_prompt: &cfg.right_prompt,
                     integration: cfg.shell_integration,
+                    cursor: shell::prompt_cursor(cfg),
                     cwd,
                 },
                 &shell::integration_dir(),
@@ -1533,7 +1537,8 @@ impl App {
             .with_title("Silk")
             .with_inner_size(logical)
             .with_min_inner_size(LogicalSize::new(200.0, 100.0))
-            .with_active(!no_activate());
+            .with_active(!no_activate())
+            .with_theme(self.window_theme);
         if let Some((pos, size)) = quick {
             // Quick terminal: borderless, on top, across the top of a screen.
             attrs = attrs
@@ -5268,6 +5273,9 @@ impl App {
                 | Action::KeybindHelp
                 | Action::OpenConfig
                 | Action::ReloadConfig
+                | Action::SetWindowTheme(_)
+                | Action::CheckForUpdates
+                | Action::Crash
                 | Action::ToggleSidebar
                 | Action::GotoPicker
                 | Action::ToggleQuickTerminal
@@ -5348,6 +5356,26 @@ impl App {
                 self.reload_config();
                 return true;
             }
+            Action::SetWindowTheme(theme) => {
+                self.window_theme = theme.map(|t| match t {
+                    engine::action::WindowTheme::Light => winit::window::Theme::Light,
+                    engine::action::WindowTheme::Dark => winit::window::Theme::Dark,
+                });
+                for w in self.wins.values() {
+                    w.window.set_theme(self.window_theme);
+                }
+                return true;
+            }
+            Action::CheckForUpdates => {
+                self.push_toast(
+                    format!("Silk {}", env!("CARGO_PKG_VERSION")),
+                    "Silk is built from source: there is no update feed to check.".into(),
+                    "",
+                    None,
+                );
+                return true;
+            }
+            Action::Crash => panic!("crash action"),
             Action::NewWindow => return self.new_window(event_loop, false),
             Action::NewTab | Action::NewSpace => {
                 if win_ref!(self).is_none() || self.active == self.quick {
@@ -6001,10 +6029,7 @@ impl App {
             }
             Action::Ignore => true,
             Action::Unbind => false,
-            Action::NotYet(name) => {
-                eprintln!("silk: `{name}` is not implemented yet");
-                true
-            }
+            Action::LinuxOnly(_) => false,
             Action::JumpToPrompt(n) => {
                 let jumped = w.focused_pane().is_some_and(|p| p.term.jump_to_prompt(*n));
                 w.window.request_redraw();
@@ -6177,6 +6202,9 @@ impl App {
             Action::NewSplit(_)
             | Action::CloseSurface
             | Action::ReloadConfig
+            | Action::SetWindowTheme(_)
+            | Action::CheckForUpdates
+            | Action::Crash
             | Action::NewWindow
             | Action::NewTab
             | Action::NewSpace
@@ -7195,8 +7223,15 @@ impl App {
         let w = win_ref!(self)?;
         let (id, _) = w.pane_at(self.mouse.x, self.mouse.y)?;
         let point = self.point_in(id)?;
-        let (url, span) = search::url_at(&w.panes.get(&id)?.term, point)?;
-        Some((id, span, url))
+        let p = w.panes.get(&id)?;
+        if let Some((url, span)) = search::url_at(&p.term, point) {
+            return Some((id, span, url));
+        }
+        // A file path (Ghostty's link: open it with its app).
+        let cwd = Self::pane_cwd(p);
+        let home = dirs::home_dir().unwrap_or_default();
+        let (path, span) = search::path_at(&p.term, point, cwd.as_deref(), &home, &|f| f.exists())?;
+        Some((id, span, path))
     }
 
     /// Cmd held over a link: underline it and show a hand pointer.

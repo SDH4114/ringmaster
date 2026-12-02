@@ -1,7 +1,9 @@
 //! Command palette (Ghostty's toggle_command_palette): every Action with a
 //! readable name, filtered by fuzzy typing.
 
-use crate::engine::action::{Action, CloseTabMode, SplitTarget, TabTarget, WriteMode, WriteWhat};
+use crate::engine::action::{
+    Action, CloseTabMode, SplitTarget, TabTarget, WindowTheme, WriteMode, WriteWhat,
+};
 use crate::engine::layout::Direction;
 
 /// Open palette state of a window.
@@ -381,6 +383,16 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Terminal Inspector", Inspector(None)),
         ("Open Config", OpenConfig),
         ("Reload Config", ReloadConfig),
+        (
+            "Window Theme: Dark",
+            SetWindowTheme(Some(WindowTheme::Dark)),
+        ),
+        (
+            "Window Theme: Light",
+            SetWindowTheme(Some(WindowTheme::Light)),
+        ),
+        ("Window Theme: System", SetWindowTheme(None)),
+        ("Check for Updates", CheckForUpdates),
         ("Quit Silk", Quit),
     ]
 }
@@ -511,7 +523,7 @@ mod tests {
     #[test]
     fn every_entry_is_a_real_action() {
         for (title, action) in entries() {
-            assert!(!matches!(action, Action::NotYet(_)), "{title}");
+            assert!(!matches!(action, Action::LinuxOnly(_)), "{title}");
         }
     }
 
