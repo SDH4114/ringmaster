@@ -247,6 +247,23 @@ pub fn orphans<'a>(infos: &'a [proto::Info], ours: &[&str]) -> Vec<&'a proto::In
         .collect()
 }
 
+/// Agents left by an earlier window (a window's terminal nobody shows,
+/// with an agent in front or reporting a state). Agents live in spaces,
+/// so the window opens them as tabs again.
+pub fn leftover_agents<'a>(infos: &'a [proto::Info], ours: &[&str]) -> Vec<&'a proto::Info> {
+    infos
+        .iter()
+        .filter(|i| {
+            i.window
+                && i.viewers == 0
+                && i.state == "live"
+                && !ours.contains(&i.id.as_str())
+                && (i.foreground.as_deref().is_some_and(crate::agents::is_agent)
+                    || i.status.as_ref().is_some_and(|s| s.state != "idle"))
+        })
+        .collect()
+}
+
 pub fn data_event(ev: &Value) -> Option<(&str, Vec<u8>)> {
     if ev.get("ev")?.as_str()? != "data" {
         return None;
@@ -298,5 +315,23 @@ mod orphan_tests {
             .map(|i| i.id.as_str())
             .collect();
         assert_eq!(ids, ["t1", "t7"]);
+    }
+
+    #[test]
+    fn leftover_agents_are_unshown_window_agents() {
+        let infos = vec![
+            info("t1", true, 0, None, None),            // a shell
+            info("t2", true, 0, Some("claude"), None),  // agent in front
+            info("t3", true, 1, Some("codex"), None),   // shown somewhere
+            info("t4", false, 0, Some("claude"), None), // `silk run` job
+            info("t5", true, 0, None, Some("working")), // reports a state
+            info("t6", true, 0, Some("vim"), None),     // not an agent
+            info("t7", true, 0, Some("codex"), None),   // ours
+        ];
+        let ids: Vec<&str> = leftover_agents(&infos, &["t7"])
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ids, ["t2", "t5"]);
     }
 }

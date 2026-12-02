@@ -954,7 +954,14 @@ impl Win {
                 .panes
                 .get(&self.focused)
                 .map(Pane::title)
-                .unwrap_or_else(|| "Silk".into()),
+                // A space with no terminals: the space's name.
+                .unwrap_or_else(|| {
+                    if self.empty {
+                        "Silk".into()
+                    } else {
+                        self.space_label(self.book.current_space())
+                    }
+                }),
         };
         // The tab shows its most urgent agent, so a blocked one is
         // visible from any other tab.
@@ -1779,11 +1786,16 @@ impl App {
             }
             _ => return Vec::new(),
         };
+        // Quitting with a saved session keeps core terminals running (the
+        // relaunch reattaches them): only local programs end.
+        let keeps =
+            matches!(action, Action::Quit) && session::enabled(&self.user.config.window_save_state);
         windows
             .iter()
-            .filter_map(|id| self.wins.get(id))
-            .flat_map(|w| w.panes.values())
-            .filter_map(|p| p.pty.running_program())
+            .filter_map(|id| Some((self.wins.get(id)?, Some(*id) == self.quick)))
+            .flat_map(|(w, quick)| w.panes.values().map(move |p| (p, quick)))
+            .filter(|(p, quick)| !keeps || *quick || p.pty.core_id().is_none())
+            .filter_map(|(p, _)| p.pty.running_program())
             .collect()
     }
 
@@ -2082,6 +2094,8 @@ impl App {
                 sidebar::Click::StopTerminal(t) => sidebar::Click::StopTerminal(t),
                 sidebar::Click::StopBackground => sidebar::Click::StopBackground,
                 sidebar::Click::NewAgent => sidebar::Click::NewAgent,
+                sidebar::Click::Open(t) => sidebar::Click::Open(t),
+                sidebar::Click::CloseSpace(w) => sidebar::Click::CloseSpace((w, 0)),
             };
             self.sidebar_click(event_loop, to);
         }
@@ -2534,6 +2548,7 @@ impl App {
                         .and_then(|p| w.book.spaces.iter().position(|s| s.id == p)),
                     machine: space.machine.clone(),
                     preset: space.preset.clone(),
+                    dir: space.dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
                 });
                 for tid in w.book.tabs_of(space.id) {
                     let (layout, focused, title) = if tid == w.book.current {
@@ -2555,6 +2570,7 @@ impl App {
                             .position(|p| *p == focused)
                             .unwrap_or(0),
                         space: si,
+                        empty: w.is_ghost(tid),
                     });
                 }
             }
@@ -2605,11 +2621,47 @@ impl App {
                 // Panes of a machine space start ssh again (unless their
                 // core terminal still runs).
                 let machine = saved.spaces.get(tab.space).and_then(|s| s.machine.clone());
+                let saved_dir = saved
+                    .spaces
+                    .get(tab.space)
+                    .and_then(|s| s.dir.clone())
+                    .map(PathBuf::from);
+                // A space with no terminals comes back without a shell.
+                if tab.empty
+                    && let Some(id) = wid
+                    && let Some(w) = self.wins.get_mut(&id)
+                {
+                    let ghost = self.next_id;
+                    self.next_id += 1;
+                    let new_space = last_space != Some(tab.space);
+                    let tid = if new_space {
+                        w.book.insert_space(None, TabState::new(ghost)).1
+                    } else {
+                        let sid = w.book.current_space();
+                        w.book.insert(sid, TabState::new(ghost))
+                    };
+                    w.show_tab(tid);
+                    let sid = w.book.current_space();
+                    if new_space {
+                        made.insert(tab.space, sid);
+                    }
+                    if let Some(sp) = w.book.space_mut(sid) {
+                        if new_space {
+                            sp.name = name_of(tab.space);
+                            sp.machine = machine.clone();
+                            sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
+                        }
+                        sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
+                    }
+                    last_space = Some(tab.space);
+                    shown.push(tid);
+                    continue;
+                }
                 self.machine_next = machine.clone();
                 match wid {
                     None => {
                         self.attach_next = attach;
-                        let Ok(id) = self.open_window(event_loop, cwd, None) else {
+                        let Ok(id) = self.open_window(event_loop, cwd.clone(), None) else {
                             continue;
                         };
                         let w = &self.wins[&id];
@@ -2623,7 +2675,7 @@ impl App {
                     Some(id) => {
                         self.active = Some(id);
                         let new_space = last_space != Some(tab.space);
-                        if let Err(e) = self.new_tab(cwd, attach, new_space) {
+                        if let Err(e) = self.new_tab(cwd.clone(), attach, new_space) {
                             eprintln!("silk: restoring a tab: {e}");
                             continue;
                         }
@@ -2640,6 +2692,7 @@ impl App {
                         sp.name = name_of(tab.space);
                         sp.machine = machine.clone();
                         sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
+                        sp.dir = saved_dir.clone();
                     }
                 }
                 last_space = Some(tab.space);
@@ -2647,6 +2700,19 @@ impl App {
                     eprintln!("silk: restoring splits: {e}");
                 }
                 self.machine_next = None;
+                // The window's first tab was a placeholder: it needed a
+                // shell to open the window; that shell goes now.
+                if tab.empty
+                    && let Some(tid) = self.wins.get(&id).map(|w| w.book.current)
+                {
+                    self.ghost_tab(id, tid, None);
+                    if let Some(w) = self.wins.get_mut(&id) {
+                        let sid = w.book.current_space();
+                        if let Some(sp) = w.book.space_mut(sid) {
+                            sp.dir = saved_dir.clone().or(Some(cwd.clone()));
+                        }
+                    }
+                }
                 if let Some(w) = self.wins.get_mut(&id) {
                     w.title_override = tab.title;
                     w.update_title();
@@ -2888,6 +2954,7 @@ impl App {
             w.book
                 .tabs_of(w.book.current_space())
                 .into_iter()
+                .filter(|t| !w.is_ghost(*t))
                 .map(|t| {
                     let panes = w.panes_of_tab(t);
                     // The most urgent agent's logo, else the first.
@@ -3965,7 +4032,7 @@ impl App {
                     app,
                     place: format!("{place} ({})", i.id),
                     progress: i.status.as_ref().and_then(|s| s.progress),
-                    at: Click::Terminal(i.id.clone()),
+                    at: Click::Open(i.id.clone()),
                 }),
                 _ => background.push(BackgroundInfo {
                     place: place.clone(),
@@ -4175,7 +4242,15 @@ impl App {
                         "background · {} {state}",
                         sidebar::short_place(i.where_.as_deref().unwrap_or(&i.cwd))
                     ),
-                    to: Click::Terminal(i.id.clone()),
+                    // An agent opens in its space; anything else is looked
+                    // at over the tab.
+                    to: if i.foreground.as_deref().is_some_and(agents::is_agent)
+                        || i.status.as_ref().is_some_and(|s| s.state != "idle")
+                    {
+                        Click::Open(i.id.clone())
+                    } else {
+                        Click::Terminal(i.id.clone())
+                    },
                     icon: i
                         .status
                         .as_ref()
@@ -4226,6 +4301,20 @@ impl App {
                 self.perform(event_loop, &Action::AddMachine);
             }
             Click::NewAgent => self.show_new_menu(true),
+            Click::CloseSpace((w, tab)) => {
+                // Show it, then close it (asks first if programs run).
+                self.focus_window(w);
+                if let Some(win) = self.wins.get_mut(&w) {
+                    win.show_tab(tab);
+                }
+                self.perform(event_loop, &Action::CloseSpace);
+            }
+            Click::Open(t) => {
+                if let Err(e) = self.open_terminal_in_space(event_loop, &t) {
+                    self.error_toast("Couldn't open the terminal", &e);
+                }
+                self.on_core_event(&serde_json::Value::Null);
+            }
             Click::Terminal(t) => {
                 // Look at it over the tab (peek); with no window, open one.
                 let cwd = self.user.config.start_dir();
@@ -4488,7 +4577,7 @@ impl App {
 
     /// After launch: says when the core is an older version (Restart Core
     /// updates it), and offers to stop shells left by earlier windows.
-    fn check_core_after_launch(&mut self) {
+    fn check_core_after_launch(&mut self, event_loop: &ActiveEventLoop) {
         let Some(client) = self.core.clone() else {
             return;
         };
@@ -4514,6 +4603,21 @@ impl App {
             .filter_map(|p| p.pty.core_id().map(String::from))
             .collect();
         let ours: Vec<&str> = ours.iter().map(String::as_str).collect();
+        // Agents an earlier window left come back as tabs in their spaces.
+        let agents: Vec<String> = daemon::leftover_agents(&self.core_infos, &ours)
+            .into_iter()
+            .map(|i| i.id.clone())
+            .collect();
+        for t in &agents {
+            if let Err(e) = self.open_terminal_in_space(event_loop, t) {
+                eprintln!("silk: reopen {t}: {e}");
+            }
+        }
+        let ours: Vec<&str> = ours
+            .iter()
+            .copied()
+            .chain(agents.iter().map(String::as_str))
+            .collect();
         let left: Vec<(String, String)> = daemon::orphans(&self.core_infos, &ours)
             .into_iter()
             .map(|i| {
@@ -5101,6 +5205,8 @@ impl App {
                 | Action::RestartCore
                 | Action::InstallCli
                 | Action::ConnectAgent(_)
+                | Action::NewMenu
+                | Action::NewSpaceDialog
                 | Action::Plugin(_) => {}
                 Action::CloseWindow | Action::CloseTab(_) | Action::CloseSurface => {
                     // The red button on an empty window: hide it; the Dock
@@ -5111,6 +5217,17 @@ impl App {
                     return true;
                 }
                 _ => return false,
+            }
+        }
+        // A space with no terminals: a split is a first terminal, closing
+        // it (Cmd+W) closes the space.
+        if win_ref!(self).is_some_and(|w| w.shown_ghost()) {
+            match action {
+                Action::NewSplit(_) => return self.perform(event_loop, &Action::NewTab),
+                Action::CloseSurface | Action::CloseTab(_) => {
+                    return self.perform(event_loop, &Action::CloseSpace);
+                }
+                _ => {}
             }
         }
         if !self.confirmed && self.user.config.confirm_close {
@@ -5442,11 +5559,14 @@ impl App {
                     // Quitting leaves core terminals running; relaunching
                     // reattaches them. Without a saved session nothing
                     // would, so they end with the window like local shells.
-                    for w in self.wins.values() {
+                    // Only what the session brings back: closed panes,
+                    // tabs and windows waiting for Undo end now (kept, they
+                    // would run on with no window or space).
+                    for (_, w) in self
+                        .open_windows()
+                        .filter(|(id, _)| Some(**id) != self.quick)
+                    {
                         w.panes.values().for_each(|p| p.pty.keep());
-                    }
-                    for st in self.stash.values() {
-                        st.pane.pty.keep();
                     }
                 }
                 if saving {
@@ -7153,6 +7273,49 @@ impl App {
             .cloned()
     }
 
+    /// Opens core terminal `t` (one no window shows) as a tab of the space
+    /// for its folder: the space whose folder holds it (the closest), else
+    /// a new space there. Agents live in spaces, like every terminal.
+    fn open_terminal_in_space(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        t: &str,
+    ) -> Result<(), String> {
+        let info = self
+            .core_infos
+            .iter()
+            .find(|i| i.id == t)
+            .ok_or_else(|| format!("no terminal {t}"))?;
+        let folder = PathBuf::from(info.where_.clone().unwrap_or_else(|| info.cwd.clone()));
+        if win_ref!(self).is_none() {
+            self.attach_next = Some(t.to_string());
+            let opened = self.open_window(event_loop, folder, None);
+            self.attach_next = None;
+            return opened.map(|_| ());
+        }
+        let w = win!(self).ok_or("no window")?;
+        // The space whose folder is the deepest one holding `folder`.
+        let space = (!w.empty)
+            .then(|| {
+                w.book
+                    .spaces
+                    .iter()
+                    .filter_map(|s| Some((s.id, w.space_cwd(s.id)?)))
+                    .filter(|(_, d)| folder.starts_with(d))
+                    .max_by_key(|(_, d)| d.components().count())
+                    .map(|(id, _)| id)
+            })
+            .flatten();
+        if let Some(sid) = space
+            && let Some(tab) = w.book.space_tab(sid)
+        {
+            w.show_tab(tab);
+        }
+        self.new_tab(folder, Some(t.to_string()), space.is_none())?;
+        self.redraw_all();
+        Ok(())
+    }
+
     /// Shows core terminal `t` over the active window's tab (peek). A
     /// second peek replaces the first.
     fn peek_terminal(&mut self, t: &str) -> Result<(), String> {
@@ -7982,7 +8145,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.register_globals();
                 self.start_status_command();
                 self.open_launch_presets(event_loop, restored);
-                self.check_core_after_launch();
+                self.check_core_after_launch(event_loop);
             }
             Err(e) => {
                 eprintln!("silk: {e}");

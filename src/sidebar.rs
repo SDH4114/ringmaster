@@ -11,6 +11,9 @@ pub enum Click<W, P> {
     Pane(W, P),
     /// Look at a core terminal no window shows (peek over the tab).
     Terminal(String),
+    /// Open a core terminal no window shows (an agent) as a tab in the
+    /// space of its folder.
+    Open(String),
     /// A new space in the current window.
     NewSpace,
     /// A folder (a worktree checkout) as a space: shown if a space is
@@ -26,6 +29,8 @@ pub enum Click<W, P> {
     StopBackground,
     /// Start an agent (the "+" menu's agents).
     NewAgent,
+    /// Close a space (its terminals end): the × on its row.
+    CloseSpace(W),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +181,7 @@ pub fn build<W: Clone, P: Clone>(
         row.detail = space.detail.clone();
         row.indent = usize::from(space.child);
         row.click = Some(Click::Window(space.at.clone()));
+        row.button = Some(("×".into(), Click::CloseSpace(space.at.clone())));
         rows.push(row);
         for tab in &space.tabs {
             let mut row = Row::new(Kind::Tab, tab.title.clone());
@@ -382,6 +388,11 @@ mod tests {
         assert_eq!(rows[1].tone, Tone::Current);
         assert_eq!(rows[1].mark, "●");
         assert_eq!(rows[1].detail, "main");
+        assert_eq!(
+            rows[1].button,
+            Some(("×".into(), Click::CloseSpace(1))),
+            "a space closes from its row"
+        );
         assert_eq!(rows[2].mark, "›");
         assert_eq!(rows[3].tone, Tone::Alert);
         let at = texts.iter().position(|t| *t == "AGENTS").unwrap();

@@ -49,6 +49,9 @@ pub struct SavedSpace {
     /// The space preset it came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    /// Its folder, for a space with no terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -62,6 +65,9 @@ pub struct SavedTab {
     /// Index into the window's `spaces`.
     #[serde(default)]
     pub space: usize,
+    /// A space's placeholder: no terminal (restored without a shell).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
 }
 
 /// A split tree node: a pane (`cwd`) or a split. A struct rather than an
@@ -223,6 +229,7 @@ mod tests {
                         layout: SavedNode::from_tree(&tree),
                         focused: 1,
                         space: 0,
+                        empty: false,
                     },
                     SavedTab {
                         title: None,
@@ -232,6 +239,7 @@ mod tests {
                         })),
                         focused: 0,
                         space: 1,
+                        empty: true,
                     },
                 ],
                 selected: 1,
@@ -242,8 +250,12 @@ mod tests {
                         parent: None,
                         machine: Some("vps".into()),
                         preset: Some("work".into()),
+                        dir: None,
                     },
-                    SavedSpace::default(),
+                    SavedSpace {
+                        dir: Some("/Users/x/proj".into()),
+                        ..SavedSpace::default()
+                    },
                 ],
             }],
         };
