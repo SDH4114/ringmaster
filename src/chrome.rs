@@ -699,6 +699,7 @@ pub fn popup<H: Clone>(
     from_left: bool,
     selected: Option<usize>,
     row_hit: &dyn Fn(usize) -> H,
+    remove_hit: &dyn Fn(usize) -> H,
     outside: H,
     inside: H,
 ) {
@@ -710,7 +711,7 @@ pub fn popup<H: Clone>(
     let sep_h = ch / 2;
     let height = |e: &crate::popup::Entry| match e.kind {
         Kind::Item => item_h,
-        Kind::Heading => head_h,
+        Kind::Heading | Kind::Hint => head_h,
         Kind::Separator => sep_h,
     };
     let any_icon = entries.iter().any(|e| e.icon.is_some());
@@ -718,9 +719,12 @@ pub fn popup<H: Clone>(
         .iter()
         .map(|e| {
             let keys = e.keys.chars().count();
+            let detail = e.detail.chars().count();
             usize::from(any_icon) * 3
                 + e.label.chars().count()
                 + if keys > 0 { keys + 4 } else { 0 }
+                + if detail > 0 { detail + 3 } else { 0 }
+                + if e.remove.is_some() { 3 } else { 0 }
         })
         .max()
         .unwrap_or(0)
@@ -781,9 +785,15 @@ pub fn popup<H: Clone>(
                 let ty = ry + eh.saturating_sub(ch);
                 p.text(row.x + cw, ty, &e.label, c.dim, false, cells);
             }
+            Kind::Hint => {
+                let ty = ry + eh.saturating_sub(ch) / 2;
+                let faint = mix(bg, c.dim, 0.75);
+                p.text(row.x + cw, ty, &e.label, faint, false, cells);
+            }
             Kind::Item => {
                 let pickable = e.enabled && e.action.is_some();
-                if pickable && (selected == Some(i) || p.hovered(row)) {
+                let lit = selected == Some(i) || p.hovered(row);
+                if pickable && lit {
                     p.fill(row, c.selected);
                     if selected == Some(i) {
                         p.fill(Rect { w: px * 3, ..row }, c.accent);
@@ -814,19 +824,44 @@ pub fn popup<H: Clone>(
                     tx += 3 * cw;
                 }
                 let keys = e.keys.chars().count();
-                p.text(
-                    tx,
-                    ty,
-                    &e.label,
-                    color,
-                    false,
-                    cells.saturating_sub(keys + 6),
+                let detail = e.detail.chars().count();
+                // Right edge for keys/detail: the × sits beyond it.
+                let mut right = row.x + row.w - cw;
+                let remove = e.remove.is_some() && pickable;
+                if remove {
+                    right = right.saturating_sub(3 * cw);
+                }
+                let label_room = cells.saturating_sub(
+                    keys + 6 + if detail > 0 { detail + 3 } else { 0 } + 3 * usize::from(remove),
                 );
+                p.text(tx, ty, &e.label, color, false, label_room.max(4));
                 if keys > 0 {
-                    p.text_right(row.x + row.w - cw, ty, &e.keys, c.dim, keys);
+                    right = p
+                        .text_right(right, ty, &e.keys, c.dim, keys)
+                        .saturating_sub(2 * cw);
+                }
+                if detail > 0 {
+                    p.text_right(right, ty, &e.detail, c.dim, detail);
                 }
                 if pickable {
                     p.hit(row, row_hit(i));
+                }
+                // The ×: faint on the lit row, red under the mouse; its
+                // hit comes after the row's, so it wins there.
+                if remove && lit {
+                    let bx = Rect {
+                        x: row.x + row.w - 3 * cw,
+                        y: row.y + px * 2,
+                        w: 3 * cw - px * 2,
+                        h: eh.saturating_sub(px * 4),
+                    };
+                    let over = p.hovered(bx);
+                    if over {
+                        p.fill(bx, mix(c.selected, c.alert, 0.45));
+                    }
+                    let tint = if over { c.fg } else { c.dim };
+                    p.text(bx.x + cw, ty, "×", tint, false, 1);
+                    p.hit(bx, remove_hit(i));
                 }
             }
         }
@@ -2161,11 +2196,18 @@ pub mod tests {
                     ..Entry::item("Codex", Action::StartAgent("codex".into()))
                 },
                 pi,
+                Entry::heading("Saved spaces"),
+                Entry {
+                    detail: "~/web".into(),
+                    remove: Some(Action::DeleteSpacePreset("web".into())),
+                    ..Entry::item("web", Action::OpenSpace("web".into()))
+                },
+                Entry::hint("↵ open   ⌫ delete"),
             ],
             (0, 0),
         );
         let mut hits = Vec::new();
-        let (buf, w, h) = painter_test(60, 20, |p, area| {
+        let (buf, w, h) = painter_test(60, 24, |p, area| {
             let anchor = (area.w - 10, 20);
             popup(
                 p,
@@ -2173,8 +2215,9 @@ pub mod tests {
                 &pop.entries,
                 anchor,
                 false,
-                Some(3),
+                Some(6),
                 &|i| T::Tab(i, false),
+                &|i| T::Tab(i, true),
                 T::None,
                 T::Foot("in"),
             );
@@ -2189,6 +2232,12 @@ pub mod tests {
             "not installed: no click"
         );
         assert!(!rows.contains(&&T::Tab(2, false)), "heading: no click");
+        assert!(rows.contains(&&T::Tab(6, false)), "saved space opens");
+        assert!(rows.contains(&&T::Tab(6, true)), "highlighted: its × shows");
+        let x = rows.iter().position(|r| **r == T::Tab(6, true));
+        let row = rows.iter().position(|r| **r == T::Tab(6, false));
+        assert!(x > row, "the × is on top of its row");
+        assert!(!rows.contains(&&T::Tab(7, false)), "a hint: no click");
         let blue = buf
             .iter()
             .any(|px| (px & 0xff) > 0xc0 && (px >> 16) & 0xff < 0x90);

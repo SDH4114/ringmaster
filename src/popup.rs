@@ -10,6 +10,8 @@ pub enum Kind {
     Item,
     Heading,
     Separator,
+    /// A dim line that explains (what's empty, which keys do what).
+    Hint,
 }
 
 #[derive(Clone)]
@@ -23,6 +25,10 @@ pub struct Entry {
     pub action: Option<Action>,
     /// Typing this digit picks it.
     pub digit: Option<char>,
+    /// Dim text at the right that says more (a saved space's folder).
+    pub detail: String,
+    /// A × on the row runs this (Backspace too, when highlighted).
+    pub remove: Option<Action>,
 }
 
 impl Entry {
@@ -35,6 +41,8 @@ impl Entry {
             enabled: true,
             action: Some(action),
             digit: None,
+            detail: String::new(),
+            remove: None,
         }
     }
 
@@ -51,6 +59,13 @@ impl Entry {
         Entry {
             kind: Kind::Separator,
             ..Entry::heading("")
+        }
+    }
+
+    pub fn hint(label: impl Into<String>) -> Entry {
+        Entry {
+            kind: Kind::Hint,
+            ..Entry::heading(label)
         }
     }
 
@@ -123,6 +138,18 @@ impl Popup {
         self.action_at(self.selected?)
     }
 
+    /// What row `i`'s × runs (deleting a saved space).
+    pub fn removal_at(&self, i: usize) -> Option<Action> {
+        self.entries
+            .get(i)
+            .filter(|e| e.pickable())
+            .and_then(|e| e.remove.clone())
+    }
+
+    pub fn chosen_removal(&self) -> Option<Action> {
+        self.removal_at(self.selected?)
+    }
+
     pub fn by_digit(&self, d: char) -> Option<Action> {
         self.entries
             .iter()
@@ -183,5 +210,31 @@ mod tests {
         assert_eq!(m.selected, Some(5));
         assert_eq!(m.action_at(2), None, "a heading does nothing");
         assert_eq!(m.action_at(4), None, "nor a disabled row");
+    }
+
+    #[test]
+    fn rows_with_a_remove_button() {
+        let mut m = Popup::new(
+            vec![
+                Entry::heading("Saved spaces"),
+                Entry {
+                    detail: "~/web".into(),
+                    remove: Some(Action::DeleteSpacePreset("web".into())),
+                    ..Entry::item("web", Action::OpenSpace("web".into()))
+                },
+                Entry::hint("↵ open"),
+            ],
+            (0, 0),
+        );
+        assert_eq!(m.chosen_removal(), None, "nothing highlighted");
+        m.step(1);
+        assert_eq!(m.selected, Some(1), "skips heading and hint");
+        assert_eq!(
+            m.chosen_removal(),
+            Some(Action::DeleteSpacePreset("web".into()))
+        );
+        assert_eq!(m.removal_at(2), None, "a hint has no button");
+        m.step(1);
+        assert_eq!(m.selected, Some(1), "the only row");
     }
 }

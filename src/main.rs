@@ -426,6 +426,8 @@ enum Ui {
     PeekClose,
     /// A row of the drawn menu (runs it) / beside it (closes it).
     PopupRow(usize),
+    /// The × on a drawn menu row (deletes a saved space).
+    PopupRemove(usize),
     PopupClose,
     /// The New Space window.
     Form(chrome::FormHit),
@@ -3673,6 +3675,7 @@ impl App {
                     pop.from_left,
                     pop.selected,
                     &Ui::PopupRow,
+                    &Ui::PopupRemove,
                     Ui::PopupClose,
                     Ui::None,
                 );
@@ -4528,8 +4531,8 @@ impl App {
                 self.redraw_all();
             }
             Click::NewSpace => {
-                // The New Space window (folder, agent, panes; or empty).
-                self.perform(event_loop, &Action::NewSpaceDialog);
+                // A menu: make a space, or open / delete a saved one.
+                self.show_space_menu(true);
             }
             Click::Folder(path) => self.show_folder_space(PathBuf::from(path)),
             Click::Machine(target) => self.show_machine_space(&target),
@@ -5497,6 +5500,7 @@ impl App {
                 | Action::InstallCli
                 | Action::ConnectAgent(_)
                 | Action::NewMenu
+                | Action::SpaceMenu
                 | Action::NewSpaceDialog
                 | Action::Plugin(_) => {}
                 Action::CloseWindow | Action::CloseTab(_) | Action::CloseSurface => {
@@ -5656,6 +5660,22 @@ impl App {
                 return true;
             }
             Action::DeleteSpacePreset(name) => {
+                if !self.confirmed {
+                    let Some(w) = win_ref!(self) else {
+                        return false;
+                    };
+                    let (wid, proxy, action) = (w.window.id(), self.proxy.clone(), action.clone());
+                    macos::confirm_sheet(
+                        &w.window,
+                        &format!("Delete the saved space \u{201c}{name}\u{201d}?"),
+                        "Only the saved layout goes (its file in ~/.config/silk/spaces). The folder and any open space stay.",
+                        "Delete",
+                        move || {
+                            let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
+                        },
+                    );
+                    return true;
+                }
                 match presets::delete(name) {
                     Ok(()) => {
                         // The open space stays; it is just no preset now.
@@ -5716,6 +5736,10 @@ impl App {
             }
             Action::NewMenu => {
                 self.show_new_menu(false);
+                return true;
+            }
+            Action::SpaceMenu => {
+                self.show_space_menu(false);
                 return true;
             }
             Action::InstallCli => {
@@ -6436,6 +6460,7 @@ impl App {
             | Action::InstallCli
             | Action::NewSpaceDialog
             | Action::NewMenu
+            | Action::SpaceMenu
             | Action::ConnectAgent(_)
             | Action::SaveSpacePreset
             | Action::TogglePresetLaunch(_)
@@ -6543,26 +6568,113 @@ impl App {
             e.icon = icons::find(cmd);
             entries.push(e);
         }
-        let presets: Vec<String> = presets::list().0.into_iter().map(|p| p.name).collect();
         entries.push(Entry::separator());
-        if !presets.is_empty() {
-            entries.push(Entry::heading("Open a space"));
-            for p in presets {
-                entries.push(Entry::item(p.clone(), Action::OpenSpace(p)));
-            }
+        let saved = Self::saved_space_entries();
+        if !saved.is_empty() {
+            entries.push(Entry::heading("Saved spaces"));
+            entries.extend(saved);
             entries.push(Entry::separator());
         }
+        entries.extend(self.make_space_entries(true));
+        self.place_popup(entries, at_mouse, None);
+    }
+
+    /// Rows that make a space: New Space…, Empty Space and, in a git
+    /// repository, worktrees (`all`: also Open Worktree…). Each says in a
+    /// few words what it does.
+    fn make_space_entries(&self, all: bool) -> Vec<popup::Entry> {
+        use popup::Entry;
+        let item = |label: &str, detail: &str, a: Action| Entry {
+            keys: self
+                .user
+                .keybinds
+                .triggers_for(&a)
+                .first()
+                .map(menu::trigger_label)
+                .unwrap_or_default(),
+            detail: detail.into(),
+            ..Entry::item(label, a)
+        };
         let repo = self
             .space_folder()
             .is_some_and(|d| worktree::toplevel(&d).is_ok());
-        entries.push(item("New Space…", Action::NewSpaceDialog));
-        entries.push(item("Empty Space", Action::NewSpace));
-        let mut wt = item("New Worktree…", Action::NewWorktree);
-        wt.enabled = repo;
-        entries.push(wt);
-        let mut open = item("Open Worktree…", Action::OpenWorktree);
-        open.enabled = repo;
-        entries.push(open);
+        let mut out = vec![
+            item("New Space…", "folder, agent, panes", Action::NewSpaceDialog),
+            item("Empty Space", "a shell, same folder", Action::NewSpace),
+        ];
+        if repo || all {
+            let mut wt = item("New Worktree…", "new branch", Action::NewWorktree);
+            wt.enabled = repo;
+            out.push(wt);
+        }
+        if all {
+            let mut open = item("Open Worktree…", "", Action::OpenWorktree);
+            open.enabled = repo;
+            out.push(open);
+        }
+        out
+    }
+
+    /// Saved spaces (presets): open on click, × or Backspace deletes.
+    fn saved_space_entries() -> Vec<popup::Entry> {
+        presets::list()
+            .0
+            .into_iter()
+            .map(|p| popup::Entry {
+                detail: {
+                    let home = dirs::home_dir().unwrap_or_default();
+                    let dir = p.folder();
+                    spaceform::tilde(&dir, &home)
+                },
+                remove: Some(Action::DeleteSpacePreset(p.name.clone())),
+                ..popup::Entry::item(p.name.clone(), Action::OpenSpace(p.name))
+            })
+            .collect()
+    }
+
+    /// The SPACES "+" menu: make a space, or open or delete a saved one.
+    fn show_space_menu(&mut self, clicked: bool) {
+        use popup::Entry;
+        self.drag = None;
+        let mut entries = vec![Entry::heading("New space")];
+        entries.extend(self.make_space_entries(false));
+        entries.push(Entry::separator());
+        entries.push(Entry::heading("Saved spaces"));
+        let saved = Self::saved_space_entries();
+        let any = !saved.is_empty();
+        if any {
+            entries.extend(saved);
+        } else {
+            entries.push(Entry::hint("None yet. To save one:"));
+            entries.push(Entry::hint("right-click a space → Save as Preset"));
+        }
+        entries.push(Entry::separator());
+        entries.push(Entry::hint(if any {
+            "↵ open   ⌫ delete   esc close"
+        } else {
+            "↵ open   esc close"
+        }));
+        // Hangs from the "+" itself, left edges lined up.
+        let plus = win_ref!(self).and_then(|w| {
+            w.hits
+                .iter()
+                .rev()
+                .find(|(_, u)| matches!(u, Ui::Side(sidebar::Click::NewSpace)))
+                .map(|(r, _)| *r)
+        });
+        self.place_popup(entries, true, plus);
+        // From the keyboard: the first row is highlighted, ready for ↵.
+        if !clicked
+            && let Some(w) = win!(self)
+            && let Some(pop) = &mut w.popup
+        {
+            pop.step(1);
+        }
+    }
+
+    /// Shows a drawn menu: under `under` (its left edge), else under the
+    /// mouse (`at_mouse`), else under the tab row's "+".
+    fn place_popup(&mut self, entries: Vec<popup::Entry>, at_mouse: bool, under: Option<Rect>) {
         let (mx, my) = (self.mouse.x as usize, self.mouse.y as usize);
         let Some(w) = win!(self) else { return };
         let width = w.window.inner_size().width as usize;
@@ -6573,6 +6685,12 @@ impl App {
             .find(|(_, u)| matches!(u, Ui::NewMenu))
             .map(|(r, _)| *r);
         let mut pop = match button.filter(|_| !at_mouse) {
+            _ if under.is_some() => {
+                let r = under.unwrap_or_default();
+                let mut pop = popup::Popup::new(entries, (r.x, r.y + r.h));
+                pop.from_left = true;
+                pop
+            }
             // Under the tab row's "+", right edges lined up.
             Some(r) => popup::Popup::new(entries, (r.x + r.w, r.y + r.h)),
             None if at_mouse => {
@@ -6807,6 +6925,12 @@ impl App {
                 let a = pop.chosen();
                 self.popup_pick(event_loop, a);
                 return true;
+            }
+            Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
+                if let Some(a) = pop.chosen_removal() {
+                    self.popup_pick(event_loop, Some(a));
+                    return true;
+                }
             }
             _ => {
                 if let Some(d) = digit
@@ -7876,6 +8000,12 @@ impl App {
                 let a = win_ref!(self)
                     .and_then(|w| w.popup.as_ref())
                     .and_then(|p| p.action_at(i));
+                self.popup_pick(event_loop, a);
+            }
+            Ui::PopupRemove(i) => {
+                let a = win_ref!(self)
+                    .and_then(|w| w.popup.as_ref())
+                    .and_then(|p| p.removal_at(i));
                 self.popup_pick(event_loop, a);
             }
             Ui::PopupClose => self.popup_pick(event_loop, None),

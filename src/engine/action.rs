@@ -196,6 +196,9 @@ pub enum Action {
     NewSpaceDialog,
     /// The "+" menu (terminal, agents, spaces, worktrees).
     NewMenu,
+    /// The spaces menu (the sidebar's SPACES "+"): make a space, open or
+    /// delete a saved one.
+    SpaceMenu,
     /// Connect an agent to Silk (`silk integration install`; asks first):
     /// `connect_agent:claude`.
     ConnectAgent(String),
@@ -464,6 +467,7 @@ impl Action {
             "install_cli" => Action::InstallCli,
             "new_space_dialog" => Action::NewSpaceDialog,
             "new_menu" => Action::NewMenu,
+            "space_menu" => Action::SpaceMenu,
             "connect_agent" => Action::ConnectAgent(
                 param
                     .map(str::trim)
