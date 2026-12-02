@@ -1,5 +1,5 @@
-//! Agent templates (as in herdr-core): `~/.config/silk/templates/<name>.md`
-//! saves a command and a role; `silk run --bg reviewer "task"` starts the
+//! Agent templates (as in herdr-core): `~/.config/ringmaster/templates/<name>.md`
+//! saves a command and a role; `ring run --bg reviewer "task"` starts the
 //! agent and sends it the role plus the task once it's ready.
 //!
 //! ```markdown

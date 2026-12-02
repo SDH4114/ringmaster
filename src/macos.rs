@@ -1,4 +1,4 @@
-//! Small AppKit helpers winit doesn't offer: native window tabs (each Silk
+//! Small AppKit helpers winit doesn't offer: native window tabs (each Ringmaster
 //! tab is an NSWindow in one tab group, like Ghostty on macOS).
 
 use objc2::rc::Retained;
@@ -23,7 +23,7 @@ pub fn ns_id(window: &Window) -> usize {
     ns_window(window).map_or(0, |w| Retained::as_ptr(&w) as usize)
 }
 
-/// Silk draws its own tabs: AppKit must not group its windows into
+/// Ringmaster draws its own tabs: AppKit must not group its windows into
 /// native tabs (or offer "Show Tab Bar").
 pub fn disallow_native_tabs(window: &Window) {
     if let Some(w) = ns_window(window) {
@@ -31,7 +31,7 @@ pub fn disallow_native_tabs(window: &Window) {
     }
 }
 
-/// The number on Silk's Dock icon (agents that need you); None clears it.
+/// The number on Ringmaster's Dock icon (agents that need you); None clears it.
 pub fn set_dock_badge(label: Option<&str>) {
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return;
@@ -49,7 +49,7 @@ pub fn toggle_zoom(window: &Window) {
     }
 }
 
-/// Hides Silk, or shows it again if it's hidden (Ghostty's toggle_visibility).
+/// Hides Ringmaster, or shows it again if it's hidden (Ghostty's toggle_visibility).
 pub fn toggle_app_hidden() {
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return;
@@ -63,7 +63,7 @@ pub fn toggle_app_hidden() {
     }
 }
 
-/// Brings Silk to the front (the quick terminal is shown from anywhere).
+/// Brings Ringmaster to the front (the quick terminal is shown from anywhere).
 pub fn activate_app() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
@@ -71,7 +71,7 @@ pub fn activate_app() {
 }
 
 /// System-wide hotkeys for `global:` keybinds (Carbon RegisterEventHotKey:
-/// works while Silk is in the background and needs no Accessibility
+/// works while Ringmaster is in the background and needs no Accessibility
 /// permission, unlike an event tap).
 pub mod hotkeys {
     use std::ffi::c_void;
@@ -129,7 +129,7 @@ pub mod hotkeys {
     const HOTKEY_PRESSED: u32 = 5;
     const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
     const TYPE_HOTKEY_ID: u32 = u32::from_be_bytes(*b"hkid");
-    const SIGNATURE: u32 = u32::from_be_bytes(*b"silk");
+    const SIGNATURE: u32 = u32::from_be_bytes(*b"ring");
 
     struct State {
         callback: Box<dyn Fn(u32) + Send>,
@@ -451,7 +451,7 @@ pub fn choose_folder(
     panel.beginSheetModalForWindow_completionHandler(&ns, &handler);
 }
 
-/// A system notification (UserNotifications). Works only from Silk.app:
+/// A system notification (UserNotifications). Works only from Ringmaster.app:
 /// without a bundle the framework throws, so unbundled runs skip it.
 /// Returns whether it was handed to the system.
 pub fn notify(title: &str, body: &str) -> bool {
@@ -473,7 +473,7 @@ pub fn notify(title: &str, body: &str) -> bool {
                 // SAFETY: the framework passes a valid NSError or null.
                 let why = unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string());
                 eprintln!(
-                    "silk: notifications not allowed ({}); System Settings > Notifications > Silk",
+                    "ring: notifications not allowed ({}); System Settings > Notifications > Ringmaster",
                     why.unwrap_or_else(|| "turned off".into())
                 );
             }
@@ -486,7 +486,7 @@ pub fn notify(title: &str, body: &str) -> bool {
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(body));
-    let id = format!("silk-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let id = format!("ring-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
         &NSString::from_str(&id),
         &content,
@@ -495,7 +495,7 @@ pub fn notify(title: &str, body: &str) -> bool {
     let added = block2::RcBlock::new(|err: *mut NSError| {
         // SAFETY: the framework passes a valid NSError or null.
         if let Some(e) = unsafe { err.as_ref() } {
-            eprintln!("silk: notification: {}", e.localizedDescription());
+            eprintln!("ring: notification: {}", e.localizedDescription());
         }
     });
     center.addNotificationRequest_withCompletionHandler(&request, Some(&added));
@@ -505,7 +505,7 @@ pub fn notify(title: &str, body: &str) -> bool {
 /// What to do when the Dock icon is clicked (set once).
 static ON_REOPEN: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
-/// Calls `f` when the Dock icon is clicked while Silk runs (AppKit's
+/// Calls `f` when the Dock icon is clicked while Ringmaster runs (AppKit's
 /// `applicationShouldHandleReopen:hasVisibleWindows:`, which winit's app
 /// delegate doesn't have: the method is added to its class).
 pub fn on_reopen(f: impl Fn() + Send + Sync + 'static) {
@@ -555,7 +555,7 @@ pub fn on_reopen(f: impl Fn() + Send + Sync + 'static) {
         )
     };
     if !added.as_bool() {
-        eprintln!("silk: the app delegate already handles reopen; Dock clicks won't reopen");
+        eprintln!("ring: the app delegate already handles reopen; Dock clicks won't reopen");
     }
 }
 

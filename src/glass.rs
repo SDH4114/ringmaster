@@ -1,5 +1,5 @@
 //! Liquid Glass (macOS 26+): `NSGlassEffectView`s placed in a window's
-//! view between Silk's two Metal layers. The bottom layer (terminals) is
+//! view between Ringmaster's two Metal layers. The bottom layer (terminals) is
 //! what the glass bends and blurs; the top layer draws what sits on it.
 //! The views are a runtime subclass whose `hitTest:` answers nil, so
 //! every click still reaches winit's view. Without the class (older
@@ -17,7 +17,7 @@ use crate::engine::scene::Glass;
 /// A subclass of `superclass` named `name` whose `hitTest:` is nil: a view
 /// that never takes the mouse, so clicks fall through to winit's view.
 /// `flipped`: y grows downward (like winit's view), for views that hold
-/// panels placed in Silk's top-down pixels.
+/// panels placed in Ringmaster's top-down pixels.
 fn passive(
     name: &'static std::ffi::CStr,
     superclass: &std::ffi::CStr,
@@ -55,7 +55,7 @@ fn passive(
 // SAFETY: a registered class lives as long as the process.
 fn class() -> Option<&'static AnyClass> {
     static CLASS: OnceLock<Option<usize>> = OnceLock::new();
-    let addr = CLASS.get_or_init(|| passive(c"SilkGlassView", c"NSGlassEffectView", false));
+    let addr = CLASS.get_or_init(|| passive(c"RingmasterGlassView", c"NSGlassEffectView", false));
     addr.map(|a| unsafe { &*(a as *const AnyClass) })
 }
 
@@ -64,8 +64,12 @@ fn class() -> Option<&'static AnyClass> {
 fn container_classes() -> Option<(&'static AnyClass, &'static AnyClass)> {
     static CLASSES: OnceLock<Option<(usize, usize)>> = OnceLock::new();
     let addrs = CLASSES.get_or_init(|| {
-        let container = passive(c"SilkGlassContainer", c"NSGlassEffectContainerView", false)?;
-        let content = passive(c"SilkGlassContent", c"NSView", true)?;
+        let container = passive(
+            c"RingmasterGlassContainer",
+            c"NSGlassEffectContainerView",
+            false,
+        )?;
+        let content = passive(c"RingmasterGlassContent", c"NSView", true)?;
         Some((container, content))
     });
     // SAFETY: registered classes live as long as the process.
@@ -77,10 +81,10 @@ fn container_classes() -> Option<(&'static AnyClass, &'static AnyClass)> {
 /// touch melt together like Apple's toolbars.
 const MERGE_SPACING: f64 = 4.0;
 
-/// Whether this Mac has Liquid Glass (and `SILK_GLASS=0` doesn't turn it
+/// Whether this Mac has Liquid Glass (and `RING_GLASS=0` doesn't turn it
 /// off).
 pub fn available() -> bool {
-    std::env::var("SILK_GLASS").map_or(true, |v| v != "0") && class().is_some()
+    std::env::var("RING_GLASS").map_or(true, |v| v != "0") && class().is_some()
 }
 
 /// A window's glass panels: views made once and reused, hidden when not
@@ -141,7 +145,7 @@ impl Panels {
     }
 
     /// Where glass views of `level` go, made on first use: a container
-    /// covering `view` at the level's depth, between Silk's Metal layers
+    /// covering `view` at the level's depth, between Ringmaster's Metal layers
     /// (bars at 5, under their content at 10; floating panels at 20, over
     /// that and under their content at 30). Without containers (older
     /// macOS 26 builds) `view` itself, each glass view getting the depth.

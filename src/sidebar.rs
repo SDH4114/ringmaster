@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn rows_for_spaces_agents_and_background() {
         let spaces = vec![SpaceInfo {
-            name: "silk".into(),
+            name: "ring".into(),
             detail: "main".into(),
             at: 1,
             current: true,
@@ -366,7 +366,7 @@ mod tests {
             AgentInfo {
                 state: "blocked".into(),
                 app: "claude".into(),
-                place: "silk".into(),
+                place: "ring".into(),
                 progress: None,
                 at: Click::Pane(2, 8u64),
             },
@@ -384,7 +384,7 @@ mod tests {
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts[0], "Spaces");
         assert_eq!(rows[0].button, Some(("+".into(), Click::NewSpace)));
-        assert_eq!(texts[1], "silk");
+        assert_eq!(texts[1], "ring");
         assert_eq!(rows[1].tone, Tone::Current);
         assert_eq!(rows[1].mark, "●");
         assert_eq!(rows[1].detail, "main");
@@ -427,13 +427,13 @@ mod tests {
 
     #[test]
     fn places() {
-        assert_eq!(short_place("/Users/x/code/silk/"), "silk");
+        assert_eq!(short_place("/Users/x/code/ring/"), "ring");
         assert_eq!(short_place("/"), "/");
     }
 
     #[test]
     fn branch_from_git_head() {
-        let dir = std::env::temp_dir().join(format!("silk-branch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ring-branch-{}", std::process::id()));
         let sub = dir.join("a/b");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();

@@ -188,13 +188,13 @@ mod tests {
         assert_eq!(items[4], Item::Text("prod".into()));
         let ctx = Ctx {
             zoomed: false,
-            space: "silk",
+            space: "ring",
             command: "",
             host: "mac",
             now: 1_700_000_000,
         };
         let t = texts(&items, &ctx);
-        assert_eq!(t[0], "silk", "zoom hidden, empty command dropped");
+        assert_eq!(t[0], "ring", "zoom hidden, empty command dropped");
         assert_eq!(t[1].len(), 4, "a year: {t:?}");
         assert_eq!(&t[2..], ["mac", "prod"]);
         let zoomed = Ctx {

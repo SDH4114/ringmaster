@@ -14,7 +14,7 @@ trap 'rm -rf "$TMP"' EXIT
 swiftc -O scripts/svg2png.swift -o "$TMP/svg2png"
 curl -fsSL https://raw.githubusercontent.com/lobehub/lobe-icons/master/LICENSE -o "$OUT/LICENSE-LobeHub.txt"
 
-# <silk id> <lobehub file>   (ids are used in src/icons.rs)
+# <ring id> <lobehub file>   (ids are used in src/icons.rs)
 while read -r id file; do
   [ -z "$id" ] && continue
   python3 scripts/svg_arcs.py "$TMP/package/icons/$file.svg" "$TMP/$id.svg"

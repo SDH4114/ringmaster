@@ -1,6 +1,6 @@
 //! Spaces and tabs of one window (like herdr-app): a window holds spaces,
 //! a space holds tabs, a tab holds a split layout of panes. Only one tab
-//! is shown; its state lives in the window itself (so the rest of Silk
+//! is shown; its state lives in the window itself (so the rest of Ringmaster
 //! works on "the current tab" directly) and every other tab is parked
 //! here. Pure bookkeeping, generic over the parked state, tested.
 

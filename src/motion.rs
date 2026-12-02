@@ -1,4 +1,4 @@
-//! Appear animations for Silk's panels (menus, palette, settings, toasts):
+//! Appear animations for Ringmaster's panels (menus, palette, settings, toasts):
 //! a fade plus a short move driven by a spring, like SwiftUI's default
 //! spring (about 0.3 s, a hint of overshoot). With Reduce Motion on (System
 //! Settings > Accessibility > Display) panels only fade. Pure: the window

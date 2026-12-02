@@ -1,4 +1,4 @@
-//! Silk: a terminal for macOS. This file is the glue between the window
+//! Ringmaster: a terminal for macOS. This file is the glue between the window
 //! (winit), the core (`engine`) and the user layer (`config`).
 
 mod agents;
@@ -20,6 +20,7 @@ mod popup;
 mod present;
 mod presets;
 mod projects;
+mod rename;
 mod session;
 mod settings;
 mod sidebar;
@@ -93,7 +94,7 @@ enum UserEvent {
     Reopen,
     /// Stop these core terminals (the user agreed).
     StopTerminals(Vec<String>),
-    /// `silk do <action>`: run it in the window showing terminal `t` (if
+    /// `ring do <action>`: run it in the window showing terminal `t` (if
     /// given), else the frontmost window.
     Do(String, Option<String>),
     PtyOutput(PaneId, Vec<u8>),
@@ -263,7 +264,7 @@ impl Pane {
         let base = self.title_override.as_deref().unwrap_or(&self.term.title);
         let base = match (base.is_empty(), &self.label) {
             (true, Some(label)) => label.as_str(),
-            (true, None) => "Silk",
+            (true, None) => "Ringmaster",
             (false, _) => base,
         };
         if self.read_only {
@@ -358,7 +359,7 @@ struct Win {
     /// The settings screen, when open: (section, selected row).
     settings: Option<(usize, usize)>,
     /// No spaces or terminals left: the window stays open with an empty
-    /// screen (Silk doesn't quit). The book keeps one ghost tab whose
+    /// screen (Ringmaster doesn't quit). The book keeps one ghost tab whose
     /// panes are gone; the next new tab replaces it.
     empty: bool,
     /// The last window, closed: its spaces stay (terminals ended), it is
@@ -412,7 +413,7 @@ struct Toast {
     until: Instant,
 }
 
-/// What a click on something Silk drew does.
+/// What a click on something Ringmaster drew does.
 #[derive(Clone, Debug, PartialEq)]
 enum Ui {
     /// Part of the interface that does nothing (but isn't a pane).
@@ -884,7 +885,7 @@ impl Win {
             self.panes
                 .get(&focused)
                 .map(Pane::title)
-                .unwrap_or_else(|| "Silk".into())
+                .unwrap_or_else(|| "Ringmaster".into())
         })
     }
 
@@ -1009,7 +1010,7 @@ impl Win {
                 // A space with no terminals: the space's name.
                 .unwrap_or_else(|| {
                     if self.empty {
-                        "Silk".into()
+                        "Ringmaster".into()
                     } else {
                         self.space_label(self.book.current_space())
                     }
@@ -1080,7 +1081,7 @@ struct Click {
 
 struct App {
     proxy: EventLoopProxy<UserEvent>,
-    /// Connection to the Silk core (opened on first use).
+    /// Connection to the Ringmaster core (opened on first use).
     core: Option<Arc<daemon::Client>>,
     core_routes: backend::CoreRoutes,
     /// Every core terminal, for the sidebar (refreshed on core events).
@@ -1089,7 +1090,7 @@ struct App {
     core_refresh_at: Option<Instant>,
     /// Sidebar row under the mouse, and what each row of each window's
     /// sidebar does when clicked.
-    /// What Silk drew under the mouse (to redraw its hover once).
+    /// What Ringmaster drew under the mouse (to redraw its hover once).
     hover_ui: Option<Rect>,
     /// Dragging the sidebar's edge, or a split divider (its index).
     sidebar_drag: bool,
@@ -1098,7 +1099,7 @@ struct App {
     resize_cursor: Option<CursorIcon>,
     /// The core terminal the next `open_window` shows (session restore).
     attach_next: Option<String>,
-    /// Keys whose press Silk used (their release isn't sent).
+    /// Keys whose press Ringmaster used (their release isn't sent).
     taken_keys: std::collections::HashSet<winit::keyboard::PhysicalKey>,
     /// set_window_theme for this session (None = follow macOS).
     window_theme: Option<winit::window::Theme>,
@@ -1156,7 +1157,7 @@ struct App {
     /// Panes closed by the user, kept alive for Undo.
     stash: HashMap<PaneId, Stashed>,
     tab_stash: HashMap<(WindowId, workspace::TabId), StashedTab>,
-    /// When Silk started (animation frames).
+    /// When Ringmaster started (animation frames).
     started: Instant,
     /// In-app notices (agent finished / needs you), newest first.
     toasts: Vec<Toast>,
@@ -1228,11 +1229,11 @@ impl App {
             projects_saved: Vec::new(),
             projects_checked: Instant::now(),
             projects_ready: false,
-            gpu: if std::env::var("SILK_RENDERER").is_ok_and(|r| r == "cpu") {
+            gpu: if std::env::var("RING_RENDERER").is_ok_and(|r| r == "cpu") {
                 None
             } else {
                 metal::Gpu::new()
-                    .inspect_err(|e| eprintln!("silk: {e}; drawing on the CPU"))
+                    .inspect_err(|e| eprintln!("ring: {e}; drawing on the CPU"))
                     .ok()
             },
             glass_ok: {
@@ -1352,7 +1353,7 @@ impl App {
             ) {
                 Ok(pane) => return Ok((id, pane)),
                 Err(e) if existing.is_some() => return Err(e),
-                Err(e) => eprintln!("silk: core: {e}; starting the shell in this window"),
+                Err(e) => eprintln!("ring: core: {e}; starting the shell in this window"),
             }
         }
         let cfg = &self.user.config;
@@ -1420,7 +1421,7 @@ impl App {
                     self.history_next = None;
                     return Ok(p);
                 }
-                Err(e) => eprintln!("silk: reattach: {e}; starting a new shell"),
+                Err(e) => eprintln!("ring: reattach: {e}; starting a new shell"),
             }
         }
         self.spawn_pane(cols, rows, cwd)
@@ -1470,7 +1471,7 @@ impl App {
         let client = Arc::new(client);
         // Lifecycle events keep the sidebar current.
         drop(client.request(daemon::proto::Op::Events));
-        // This window app runs `silk do` actions.
+        // This window app runs `ring do` actions.
         drop(client.request(daemon::proto::Op::WindowApp));
         self.core = Some(client.clone());
         self.core_refresh_at = Some(Instant::now());
@@ -1611,7 +1612,7 @@ impl App {
             (cfg.rows as usize * probe.cell_h + pad) as f64,
         );
         let mut attrs = Window::default_attributes()
-            .with_title("Silk")
+            .with_title("Ringmaster")
             .with_inner_size(logical)
             .with_min_inner_size(LogicalSize::new(200.0, 100.0))
             .with_active(!no_activate())
@@ -1623,7 +1624,7 @@ impl App {
                 .with_position(pos)
                 .with_decorations(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
-                .with_tabbing_identifier("silk-quick");
+                .with_tabbing_identifier("ring-quick");
         }
         let window = Rc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
 
@@ -1641,7 +1642,7 @@ impl App {
             Some(gpu) => match gpu.surface(&window) {
                 Ok(s) => Presenter::Gpu(s),
                 Err(e) => {
-                    eprintln!("silk: {e}; drawing on the CPU");
+                    eprintln!("ring: {e}; drawing on the CPU");
                     Presenter::Cpu(present::Presenter::new(&window)?)
                 }
             },
@@ -1775,7 +1776,7 @@ impl App {
         match self.open_window(event_loop, cwd, None) {
             Ok(_) => true,
             Err(e) => {
-                eprintln!("silk: new window: {e}");
+                eprintln!("ring: new window: {e}");
                 false
             }
         }
@@ -1787,8 +1788,8 @@ impl App {
         self.wins.iter().filter(|(_, w)| w.closed_until.is_none())
     }
 
-    /// Open windows that keep Silk running: the quick terminal doesn't
-    /// (it hides itself, so Silk would live on with nothing to show).
+    /// Open windows that keep Ringmaster running: the quick terminal doesn't
+    /// (it hides itself, so Ringmaster would live on with nothing to show).
     fn regular_windows(&self) -> impl Iterator<Item = (&WindowId, &Win)> {
         self.open_windows()
             .filter(|(id, _)| Some(**id) != self.quick)
@@ -1802,7 +1803,7 @@ impl App {
 
     /// Closes a window by the user's request: it is hidden and kept for
     /// `undo_timeout` (its shells keep running), then dropped. The last
-    /// open window really closes (and Silk quits).
+    /// open window really closes (and Ringmaster quits).
     fn close_window_undoable(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         let others = self.regular_windows().filter(|(w, _)| **w != id).count();
         let Some(until) = self.undo_deadline().filter(|_| others > 0) else {
@@ -1859,7 +1860,7 @@ impl App {
         w.zoomed = false;
         w.title_override = None;
         w.settings = None;
-        w.window.set_title("Silk");
+        w.window.set_title("Ringmaster");
         if self.drag.is_some() && self.active == Some(wid) {
             self.drag = None;
         }
@@ -2461,7 +2462,7 @@ impl App {
         let from = self.active;
         let ok = self.open_window(event_loop, cwd, None);
         if let Err(e) = &ok {
-            eprintln!("silk: move tab to a new window: {e}");
+            eprintln!("ring: move tab to a new window: {e}");
             // No window: the tab goes back where it was.
             if let Some((state, panes)) = self.adopt_next.take()
                 && let Some(w) = from.and_then(|f| self.wins.get_mut(&f))
@@ -2727,7 +2728,7 @@ impl App {
         let list = self.all_projects();
         if list != self.projects_saved {
             if let Err(e) = projects::save(&projects::path(), &list) {
-                eprintln!("silk: saving spaces: {e}");
+                eprintln!("ring: saving spaces: {e}");
             }
             self.projects_saved = list;
         }
@@ -2946,7 +2947,7 @@ impl App {
                         self.active = Some(id);
                         let new_space = last_space != Some(tab.space);
                         if let Err(e) = self.new_tab(cwd.clone(), attach, new_space) {
-                            eprintln!("silk: restoring a tab: {e}");
+                            eprintln!("ring: restoring a tab: {e}");
                             continue;
                         }
                     }
@@ -2967,7 +2968,7 @@ impl App {
                 }
                 last_space = Some(tab.space);
                 if let Err(e) = self.fill_layout(id, &tree, tab.focused) {
-                    eprintln!("silk: restoring splits: {e}");
+                    eprintln!("ring: restoring splits: {e}");
                 }
                 self.machine_next = None;
                 // The window's first tab was a placeholder: it needed a
@@ -3938,10 +3939,10 @@ impl App {
             .appear
             .end_frame(now)
             .then(|| now + Duration::from_millis(8));
-        if std::env::var_os("SILK_FRAME_TIMES").is_some() {
+        if std::env::var_os("RING_FRAME_TIMES").is_some() {
             let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "silk: frame {:.2} ms (present {:.2} ms, {})",
+                "ring: frame {:.2} ms (present {:.2} ms, {})",
                 ms(started),
                 ms(t_render),
                 if gpu { "metal" } else { "cpu" }
@@ -4080,7 +4081,7 @@ impl App {
         } else {
             &cfg.sound_blocked
         });
-        // Silk in front: a toast in the window; else the system's
+        // Ringmaster in front: a toast in the window; else the system's
         // notification and a bounce in the Dock.
         let in_front = self.wins.values().any(|w| w.has_focus);
         if in_front && cfg.agent_toasts {
@@ -4163,7 +4164,7 @@ impl App {
         (self.started.elapsed().as_millis() / 100) as usize
     }
 
-    /// An agent is working somewhere Silk shows (its spinner moves).
+    /// An agent is working somewhere Ringmaster shows (its spinner moves).
     fn anything_spins(&self) -> bool {
         let pane_working = self.open_windows().any(|(_, w)| {
             w.panes
@@ -4426,12 +4427,12 @@ impl App {
             && let Some(p) = w.panes.get(&w.focused)
         {
             if let Some(t) = p.pty.core_id() {
-                extra.push(("SILK_PLUGIN_TERMINAL", t.to_string()));
+                extra.push(("RING_PLUGIN_TERMINAL", t.to_string()));
                 ctx.insert("terminal".into(), t.into());
             }
             if let Some(cwd) = Self::pane_cwd(p) {
                 let cwd = cwd.to_string_lossy().into_owned();
-                extra.push(("SILK_PLUGIN_CWD", cwd.clone()));
+                extra.push(("RING_PLUGIN_CWD", cwd.clone()));
                 ctx.insert("cwd".into(), cwd.into());
             }
             if let Some(sel) = p.term.selection_text() {
@@ -4443,7 +4444,7 @@ impl App {
             }
         }
         extra.push((
-            "SILK_PLUGIN_CONTEXT_JSON",
+            "RING_PLUGIN_CONTEXT_JSON",
             serde_json::Value::Object(ctx).to_string(),
         ));
         extra
@@ -4451,15 +4452,15 @@ impl App {
 
     fn run_plugin_action(&mut self, name: &str) -> bool {
         let Some((p, action)) = daemon::plugins::find_action(name) else {
-            eprintln!("silk: no plugin action {name}");
+            eprintln!("ring: no plugin action {name}");
             return false;
         };
         let mut extra = self.plugin_context();
-        extra.push(("SILK_PLUGIN_ACTION_ID", name.to_string()));
+        extra.push(("RING_PLUGIN_ACTION_ID", name.to_string()));
         match p.spawn(&action.command, &p.env(&extra)) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("silk: plugin: {e}");
+                eprintln!("ring: plugin: {e}");
                 false
             }
         }
@@ -4469,11 +4470,11 @@ impl App {
     /// split or a tab.
     fn open_plugin_pane(&mut self, name: &str) -> bool {
         let Some((p, entry)) = daemon::plugins::find_pane(name) else {
-            eprintln!("silk: no plugin pane {name}");
+            eprintln!("ring: no plugin pane {name}");
             return false;
         };
         let mut extra = self.plugin_context();
-        extra.push(("SILK_PLUGIN_ENTRYPOINT_ID", name.to_string()));
+        extra.push(("RING_PLUGIN_ENTRYPOINT_ID", name.to_string()));
         let mut spec = daemon::server::default_spec(&self.user, &entry.command, p.root.clone());
         spec.env.extend(p.env(&extra));
         let started = self.core_client().and_then(|c| {
@@ -4490,14 +4491,14 @@ impl App {
         let t = match started {
             Ok(v) => v["id"].as_str().unwrap_or_default().to_string(),
             Err(e) => {
-                eprintln!("silk: plugin pane {name}: {e}");
+                eprintln!("ring: plugin pane {name}: {e}");
                 return false;
             }
         };
         if entry.placement == "tab" {
             let ok = self.new_tab(p.root.clone(), Some(t), false);
             if let Err(e) = &ok {
-                eprintln!("silk: plugin pane {name}: {e}");
+                eprintln!("ring: plugin pane {name}: {e}");
             }
             self.redraw_all();
             ok.is_ok()
@@ -4670,7 +4671,7 @@ impl App {
                 if win_ref!(self).is_none() {
                     self.attach_next = Some(t);
                     if let Err(e) = self.open_window(event_loop, cwd, None) {
-                        eprintln!("silk: open terminal: {e}");
+                        eprintln!("ring: open terminal: {e}");
                     }
                     self.attach_next = None;
                 } else {
@@ -4696,7 +4697,7 @@ impl App {
             Request::Notify(..) => {}
             Request::Bell => {
                 // Like Ghostty's bell "attention": bounce the Dock icon
-                // when Silk isn't in front.
+                // when Ringmaster isn't in front.
                 if !w.has_focus {
                     w.window
                         .request_user_attention(Some(UserAttentionType::Informational));
@@ -4845,7 +4846,7 @@ impl App {
         let (id, pane) = match self.open_pane(cols, rows, cwd, existing) {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("silk: split: {e}");
+                eprintln!("ring: split: {e}");
                 return None;
             }
         };
@@ -4895,7 +4896,7 @@ impl App {
         self.pending_type.values().map(|(_, t)| *t).min()
     }
 
-    /// A core left running by an older Silk with no terminals in it is
+    /// A core left running by an older Ringmaster with no terminals in it is
     /// stopped before anything attaches, so the next use starts the
     /// current version. (Only an already running core: none is started.)
     fn update_idle_core(&mut self) {
@@ -4935,7 +4936,7 @@ impl App {
             && version != env!("CARGO_PKG_VERSION")
         {
             self.push_toast(
-                format!("Silk core {version} is still running"),
+                format!("Ringmaster core {version} is still running"),
                 format!("This is {}: click to restart it", env!("CARGO_PKG_VERSION")),
                 "blocked",
                 None,
@@ -4959,7 +4960,7 @@ impl App {
             .collect();
         for t in &agents {
             if let Err(e) = self.open_terminal_in_space(event_loop, t) {
-                eprintln!("silk: reopen {t}: {e}");
+                eprintln!("ring: reopen {t}: {e}");
             }
         }
         let ours: Vec<&str> = ours
@@ -4980,7 +4981,7 @@ impl App {
             return;
         }
         if no_activate() {
-            // A sheet would bring Silk to the front.
+            // A sheet would bring Ringmaster to the front.
             self.push_toast(
                 format!("{} shell(s) left from an earlier window", left.len()),
                 "They are in BACKGROUND; stop them there.".into(),
@@ -4999,7 +5000,7 @@ impl App {
         macos::confirm_sheet(
             &w.window,
             &format!(
-                "{} shell(s) from an earlier Silk window are still running",
+                "{} shell(s) from an earlier Ringmaster window are still running",
                 ids.len()
             ),
             &format!(
@@ -5097,13 +5098,13 @@ impl App {
         self.redraw_all();
     }
 
-    /// `silk do`: runs `action` in the window (and pane) showing terminal
+    /// `ring do`: runs `action` in the window (and pane) showing terminal
     /// `t`, else in the frontmost regular window.
     fn do_action(&mut self, event_loop: &ActiveEventLoop, action: &str, t: Option<&str>) {
         let action = match Action::parse(action) {
             Ok(a) => a,
             Err(e) => {
-                self.error_toast("silk do", &e);
+                self.error_toast("ring do", &e);
                 return;
             }
         };
@@ -5149,7 +5150,7 @@ impl App {
     fn open_launch_presets(&mut self, event_loop: &ActiveEventLoop, restored: bool) {
         let (list, broken) = presets::list();
         for (path, e) in broken {
-            eprintln!("silk: space preset {}: {e}", path.display());
+            eprintln!("ring: space preset {}: {e}", path.display());
         }
         let launch: Vec<String> = list
             .into_iter()
@@ -5277,7 +5278,7 @@ impl App {
             self.on_key_release(event);
             return;
         }
-        // A new press: taken by Silk (a binding, a menu, the palette...)
+        // A new press: taken by Ringmaster (a binding, a menu, the palette...)
         // unless it reaches the program below; a taken key's release is
         // not sent either.
         self.taken_keys.insert(event.physical_key);
@@ -5361,7 +5362,7 @@ impl App {
     }
 
     /// Kitty keyboard flag 2: the program hears key releases too (not of
-    /// keys whose press Silk used).
+    /// keys whose press Ringmaster used).
     fn on_key_release(&mut self, event: &KeyEvent) {
         if self.taken_keys.remove(&event.physical_key) {
             return;
@@ -5677,8 +5678,8 @@ impl App {
             }
             Action::CheckForUpdates => {
                 self.push_toast(
-                    format!("Silk {}", env!("CARGO_PKG_VERSION")),
-                    "Silk is built from source: there is no update feed to check.".into(),
+                    format!("Ringmaster {}", env!("CARGO_PKG_VERSION")),
+                    "Ringmaster is built from source: there is no update feed to check.".into(),
                     "",
                     None,
                 );
@@ -5694,7 +5695,7 @@ impl App {
                 let cwd = self.inherited_cwd(self.user.config.tab_inherit_cwd);
                 let space = matches!(action, Action::NewSpace);
                 if let Err(e) = self.new_tab(cwd, None, space) {
-                    eprintln!("silk: new tab: {e}");
+                    eprintln!("ring: new tab: {e}");
                     return false;
                 }
                 self.redraw_all();
@@ -5774,7 +5775,7 @@ impl App {
                     macos::confirm_sheet(
                         &w.window,
                         &format!("Delete the saved space \u{201c}{name}\u{201d}?"),
-                        "Only the saved layout goes (its file in ~/.config/silk/spaces). The folder and any open space stay.",
+                        "Only the saved layout goes (its file in ~/.config/ringmaster/spaces). The folder and any open space stay.",
                         "Delete",
                         move || {
                             let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
@@ -5813,9 +5814,9 @@ impl App {
                     let dir = daemon::integration::claude_dir();
                     macos::confirm_sheet(
                         &w.window,
-                        "Connect Claude Code to Silk?",
+                        "Connect Claude Code to Ringmaster?",
                         &format!(
-                            "Adds Silk's hooks (agent status) and status line (plan limits) to {}. Your own status line keeps working; the file is backed up once.",
+                            "Adds Ringmaster's hooks (agent status) and status line (plan limits) to {}. Your own status line keeps working; the file is backed up once.",
                             dir.join("settings.json").display()
                         ),
                         "Connect",
@@ -5849,18 +5850,18 @@ impl App {
                 return true;
             }
             Action::InstallCli => {
-                let link = dirs::home_dir().unwrap_or_default().join(".local/bin/silk");
+                let link = dirs::home_dir().unwrap_or_default().join(".local/bin/ring");
                 let result = std::env::current_exe()
                     .map_err(|e| e.to_string())
                     .and_then(|exe| daemon::integration::link_cli(&link, &exe));
                 match result {
                     Ok(msg) => self.push_toast(
-                        "silk command installed".into(),
+                        "ring command installed".into(),
                         format!("{msg}. ~/.local/bin must be on PATH."),
                         "done",
                         None,
                     ),
-                    Err(e) => self.error_toast("Couldn't install silk", &e),
+                    Err(e) => self.error_toast("Couldn't install ring", &e),
                 }
                 return true;
             }
@@ -5873,7 +5874,7 @@ impl App {
                     let (wid, proxy) = (w.window.id(), self.proxy.clone());
                     macos::confirm_sheet(
                         &w.window,
-                        "Restart the Silk core?",
+                        "Restart the Ringmaster core?",
                         &format!(
                             "Its {n} terminal(s) end, programs in them too. A new terminal opens with the current version."
                         ),
@@ -6023,7 +6024,7 @@ impl App {
                 if saving {
                     session::clear_history();
                     if let Err(e) = session::save(&self.session()) {
-                        eprintln!("silk: saving windows: {e}");
+                        eprintln!("ring: saving windows: {e}");
                     }
                 } else {
                     session::forget();
@@ -6297,7 +6298,7 @@ impl App {
                 w.window.request_redraw();
                 moved
             }
-            // Silk's tabs live inside the window: not yet movable out.
+            // Ringmaster's tabs live inside the window: not yet movable out.
             Action::ToggleMaximize => {
                 macos::toggle_zoom(&w.window);
                 true
@@ -6352,7 +6353,7 @@ impl App {
             Action::OpenConfig => match config::ensure_starter_files() {
                 Ok(path) => Command::new("open").arg("-t").arg(path).spawn().is_ok(),
                 Err(e) => {
-                    eprintln!("silk: open config: {e}");
+                    eprintln!("ring: open config: {e}");
                     false
                 }
             },
@@ -6622,7 +6623,7 @@ impl App {
             let _ = proxy.send_event(UserEvent::GlobalKey(i));
         });
         for t in failed {
-            eprintln!("silk: global keybind `{t}` could not be registered");
+            eprintln!("ring: global keybind `{t}` could not be registered");
         }
     }
 
@@ -6635,7 +6636,7 @@ impl App {
     }
 
     /// Opens the "+" menu (terminal, agents, space, worktrees).
-    /// The "+" menu (drawn by Silk): a terminal, an agent, a space or a
+    /// The "+" menu (drawn by Ringmaster): a terminal, an agent, a space or a
     /// worktree. Hangs under the mouse (`at_mouse`, a click), else under
     /// the tab row's "+".
     fn show_new_menu(&mut self, at_mouse: bool) {
@@ -7199,10 +7200,10 @@ impl App {
             }
             menu::Command::OpenConfigFolder => match config::ensure_starter_files() {
                 Ok(_) => open_path(&config::config_dir(), false),
-                Err(e) => eprintln!("silk: config folder: {e}"),
+                Err(e) => eprintln!("ring: config folder: {e}"),
             },
             menu::Command::ShowAllOptions => {
-                show_text_file("silk-config-reference.toml", config::DEFAULT_CONFIG);
+                show_text_file("ring-config-reference.toml", config::DEFAULT_CONFIG);
             }
             menu::Command::ShowKeybinds => {
                 self.perform(event_loop, &Action::KeybindHelp);
@@ -7668,7 +7669,7 @@ impl App {
             );
             match make_renderer(cfg, w.window.scale_factor() as f32) {
                 Ok(r) => w.renderer = r,
-                Err(e) => eprintln!("silk: reload font: {e}"),
+                Err(e) => eprintln!("ring: reload font: {e}"),
             }
             w.relayout();
         }
@@ -7802,7 +7803,7 @@ impl App {
             && let Some((_, _, url)) = self.url_under_mouse()
         {
             if let Err(e) = Command::new("open").arg(&url).spawn() {
-                eprintln!("silk: open {url}: {e}");
+                eprintln!("ring: open {url}: {e}");
             }
             return;
         }
@@ -7865,7 +7866,7 @@ impl App {
     }
 
     /// Middle and right buttons when an app has the mouse. True if sent.
-    /// What Silk drew under the mouse in the active window (the topmost
+    /// What Ringmaster drew under the mouse in the active window (the topmost
     /// thing), if anything.
     fn ui_hit(&self) -> Option<(Rect, Ui)> {
         let w = win_ref!(self)?;
@@ -8025,7 +8026,7 @@ impl App {
         let now = settings::current(&self.user.config, item.key);
         let value = settings::step(&item.kind, &now, delta);
         if let Err(e) = settings::save(item.key, &value) {
-            eprintln!("silk: settings: {e}");
+            eprintln!("ring: settings: {e}");
             return;
         }
         // Hear a sound when picking it.
@@ -8128,7 +8129,7 @@ impl App {
         true
     }
 
-    /// Runs a click on something Silk drew; `middle`: the middle button.
+    /// Runs a click on something Ringmaster drew; `middle`: the middle button.
     fn ui_click(&mut self, event_loop: &ActiveEventLoop, ui: Ui, middle: bool) {
         match ui {
             Ui::None => {}
@@ -8374,7 +8375,7 @@ impl App {
         if want.is_some() {
             return;
         }
-        // Over Silk's own interface: highlight what's under the mouse
+        // Over Ringmaster's own interface: highlight what's under the mouse
         // (redraw when that changes) and show a hand over clickable parts.
         let hit = if self.drag.is_none() {
             self.ui_hit()
@@ -8490,7 +8491,7 @@ fn make_renderer(cfg: &config::Config, scale: f32) -> Result<Renderer, String> {
     let mut r = Renderer::new(&cfg.font_family, cfg.font_size, cfg.padding, scale)?;
     let adjust = |name: &str, v: &str| {
         engine::render::CellAdjust::parse(v).unwrap_or_else(|e| {
-            eprintln!("silk: {name}: {e}");
+            eprintln!("ring: {name}: {e}");
             Default::default()
         })
     };
@@ -8562,7 +8563,7 @@ fn open_path(path: &std::path::Path, as_text: bool) {
         cmd.arg("-t");
     }
     if let Err(e) = cmd.arg(path).spawn() {
-        eprintln!("silk: open {}: {e}", path.display());
+        eprintln!("ring: open {}: {e}", path.display());
     }
 }
 
@@ -8644,9 +8645,9 @@ fn usage_bar_on(cfg: &config::Config) -> bool {
     cfg.usage_bar && (cfg.usage_claude || cfg.usage_codex)
 }
 
-/// SILK_NO_ACTIVATE=1: windows open without taking the focus.
+/// RING_NO_ACTIVATE=1: windows open without taking the focus.
 fn no_activate() -> bool {
-    std::env::var_os("SILK_NO_ACTIVATE").is_some()
+    std::env::var_os("RING_NO_ACTIVATE").is_some()
 }
 
 fn unix_now() -> i64 {
@@ -8658,11 +8659,11 @@ fn unix_now() -> i64 {
 fn show_text_file(name: &str, text: &str) {
     let dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("silk");
+        .join("ringmaster");
     let path = dir.join(name);
     match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)) {
         Ok(()) => open_path(&path, true),
-        Err(e) => eprintln!("silk: {}: {e}", path.display()),
+        Err(e) => eprintln!("ring: {}: {e}", path.display()),
     }
 }
 fn pbcopy(text: &str) {
@@ -8673,7 +8674,7 @@ fn pbcopy(text: &str) {
             }
             let _ = child.wait();
         }
-        Err(e) => eprintln!("silk: pbcopy: {e}"),
+        Err(e) => eprintln!("ring: pbcopy: {e}"),
     }
 }
 
@@ -8681,7 +8682,7 @@ fn pbcopy(text: &str) {
 fn write_temp_file(what: WriteWhat, text: &str) -> Option<PathBuf> {
     let dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("silk")
+        .join("ringmaster")
         .join("files");
     let name = match what {
         WriteWhat::Screen => "screen",
@@ -8695,7 +8696,7 @@ fn write_temp_file(what: WriteWhat, text: &str) -> Option<PathBuf> {
     match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)) {
         Ok(()) => Some(path),
         Err(e) => {
-            eprintln!("silk: {}: {e}", path.display());
+            eprintln!("ring: {}: {e}", path.display());
             None
         }
     }
@@ -8712,11 +8713,11 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-/// A macOS notification (OSC 9 / 777, agents). Only from Silk.app; run
+/// A macOS notification (OSC 9 / 777, agents). Only from Ringmaster.app; run
 /// unbundled, the Dock bounce (request_user_attention) is all you get.
 fn notify(title: &str, body: &str) {
     if !macos::notify(title, body) {
-        eprintln!("silk: notification (needs Silk.app): {title}: {body}");
+        eprintln!("ring: notification (needs Ringmaster.app): {title}: {body}");
     }
 }
 
@@ -8780,15 +8781,16 @@ impl ApplicationHandler<UserEvent> for App {
                 self.place_saved_projects();
                 self.open_launch_presets(event_loop, restored);
                 self.check_core_after_launch(event_loop);
-                // A status line script from an older Silk saved no limits
-                // outside core terminals; fix it in place.
-                let hooks = daemon::integration::claude_dir().join("hooks");
-                if daemon::integration::repair_statusline(&hooks) {
-                    eprintln!("silk: repaired {}", hooks.display());
+                // Hooks, status line and skills installed while the app
+                // was called Silk become Ringmaster's.
+                match daemon::integration::migrate_from_silk() {
+                    Ok(Some(done)) => eprintln!("ring: {done}"),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("ring: Claude Code integration: {e}"),
                 }
             }
             Err(e) => {
-                eprintln!("silk: {e}");
+                eprintln!("ring: {e}");
                 event_loop.exit();
             }
         }
@@ -8862,7 +8864,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::CoreGone => {
-                eprintln!("silk: lost the connection to the core");
+                eprintln!("ring: lost the connection to the core");
                 self.core = None;
                 // Its terminals are gone with it: close their panes like
                 // exited shells instead of leaving frozen screens.
@@ -8889,7 +8891,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.perform(event_loop, &Action::NewTab);
                 } else if !self.wins.is_empty() {
                     self.error_toast(
-                        "Lost the Silk core",
+                        "Lost the Ringmaster core",
                         "Its terminals ended; new ones start a new core.",
                     );
                 }
@@ -9175,9 +9177,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-const HELP: &str = "Silk: a terminal for macOS
+const HELP: &str = "Ringmaster: a terminal for macOS
 
-Usage: silk [command]
+Usage: ring [command]
 
 Commands:
   +list-themes   show built-in and your themes
@@ -9187,11 +9189,11 @@ Commands:
   --help         this text
 
   run, ls, read, send, wait, attach...   terminals that keep running
-                 (silk --help shows them all)
+                 (ring --help shows them all)
 
-Config: ~/.config/silk/ (Cmd+, in Silk creates and opens it)";
+Config: ~/.config/ringmaster/ (Cmd+, in Ringmaster creates and opens it)";
 
-/// Handles `silk +something`. Returns true if Silk should exit after it.
+/// Handles `ring +something`. Returns true if Ringmaster should exit after it.
 fn run_cli(args: &[String]) -> bool {
     let Some(cmd) = args.first() else {
         return false;
@@ -9208,10 +9210,10 @@ fn run_cli(args: &[String]) -> bool {
             .iter()
             .for_each(|f| println!("{f}")),
         "+show-config" => print!("{}", config::DEFAULT_CONFIG),
-        "+version" | "--version" | "-V" => println!("silk {}", env!("CARGO_PKG_VERSION")),
+        "+version" | "--version" | "-V" => println!("ring {}", env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "+help" => println!("{HELP}\n\n{}", daemon::cli::HELP),
         other => {
-            eprintln!("silk: unknown command `{other}`\n\n{HELP}");
+            eprintln!("ring: unknown command `{other}`\n\n{HELP}");
             std::process::exit(2);
         }
     }
@@ -9220,6 +9222,8 @@ fn run_cli(args: &[String]) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Folders from when the app was Silk move first (CLI calls too).
+    rename::migrate();
     if let Some(code) = daemon::cli::run(&args) {
         std::process::exit(code);
     }
@@ -9227,8 +9231,8 @@ fn main() {
         return;
     }
 
-    // Silk installs its own menu bar (see menu.rs) instead of winit's.
-    // SILK_NO_ACTIVATE=1 starts Silk without taking the focus from the
+    // Ringmaster installs its own menu bar (see menu.rs) instead of winit's.
+    // RING_NO_ACTIVATE=1 starts Ringmaster without taking the focus from the
     // app in front (for looking at it in tests while someone works).
     let activate = !no_activate();
     let event_loop = match EventLoop::<UserEvent>::with_user_event()
@@ -9238,7 +9242,7 @@ fn main() {
     {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("silk: event loop: {e}");
+            eprintln!("ring: event loop: {e}");
             std::process::exit(1);
         }
     };
@@ -9251,7 +9255,7 @@ fn main() {
     }));
     let mut app = App::new(event_loop.create_proxy());
     if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("silk: {e}");
+        eprintln!("ring: {e}");
         std::process::exit(1);
     }
 }
@@ -9264,8 +9268,8 @@ mod tests {
     fn theme_backgrounds_pick_the_window_appearance() {
         assert!(is_dark(0x000000) && !is_dark(0xffffff));
         for (name, dark) in [
-            ("silk", true),
-            ("silk-light", false),
+            ("ringmaster", true),
+            ("ringmaster-light", false),
             ("catppuccin-latte", false),
             ("solarized-light", false),
             ("gruvbox-dark", true),

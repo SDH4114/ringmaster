@@ -59,7 +59,7 @@ pub struct Place {
     pub icon: Option<&'static crate::icons::Icon>,
 }
 
-/// A question shown in the palette (Silk's own text input; no system
+/// A question shown in the palette (Ringmaster's own text input; no system
 /// dialogs).
 pub struct Ask {
     pub label: String,
@@ -312,7 +312,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Add SSH Machine…", AddMachine),
         ("Stop All Background Terminals", StopBackground),
         ("Restart Core (update it; its terminals end)", RestartCore),
-        ("Install silk Command (~/.local/bin)", InstallCli),
+        ("Install ring Command (~/.local/bin)", InstallCli),
         ("Save Space as Preset…", SaveSpacePreset),
         ("Next Space", GotoSpace(TabTarget::Offset(1))),
         ("Previous Space", GotoSpace(TabTarget::Offset(-1))),
@@ -361,7 +361,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Rename Space…", RenameSpace),
         ("Toggle Window Decorations", ToggleWindowDecorations),
         ("Reset Window Size", ResetWindowSize),
-        ("Hide or Show Silk", ToggleVisibility),
+        ("Hide or Show Ringmaster", ToggleVisibility),
         ("Quick Terminal", ToggleQuickTerminal),
         ("Terminal Read-only", ToggleReadonly),
         ("Secure Keyboard Entry", ToggleSecureInput),
@@ -393,7 +393,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ),
         ("Window Theme: System", SetWindowTheme(None)),
         ("Check for Updates", CheckForUpdates),
-        ("Quit Silk", Quit),
+        ("Quit Ringmaster", Quit),
     ]
 }
 

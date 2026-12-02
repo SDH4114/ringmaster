@@ -1,10 +1,10 @@
-//! Space presets: `~/.config/silk/spaces/<name>.toml` describes a space
+//! Space presets: `~/.config/ringmaster/spaces/<name>.toml` describes a space
 //! that opens in a folder with set tabs, splits and programs.
 //!
 //! ```toml
-//! name = "silk"              # optional, else the file name
+//! name = "ring"              # optional, else the file name
 //! dir = "~/giti/spidey"
-//! open_on_launch = false     # open it when Silk starts
+//! open_on_launch = false     # open it when Ringmaster starts
 //!
 //! [[tabs]]
 //! title = "agents"           # optional
@@ -146,7 +146,7 @@ pub fn save_in(folder: &Path, preset: &Preset) -> Result<PathBuf, String> {
         .map(|p| p.file)
         .unwrap_or_else(|| folder.join(format!("{}.toml", crate::worktree::slug(&preset.name))));
     let text = format!(
-        "# Space preset (Silk). Open it from the + menu or open_space:{}\n{}",
+        "# Space preset (Ringmaster). Open it from the + menu or open_space:{}\n{}",
         preset.name,
         toml::to_string(preset).map_err(|e| e.to_string())?
     );
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn lists_a_folder() {
-        let d = std::env::temp_dir().join(format!("silk-presets-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("ring-presets-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("b.toml"), "dir = \"/tmp\"\n").unwrap();
         std::fs::write(d.join("a.toml"), "name = \"Alpha\"\ndir = \"/tmp\"\n").unwrap();
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn saves_and_reads_back() {
-        let d = std::env::temp_dir().join(format!("silk-presave-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("ring-presave-{}", std::process::id()));
         let p = Preset {
             name: "My Work".into(),
             dir: "/tmp".into(),

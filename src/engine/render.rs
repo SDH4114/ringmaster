@@ -202,7 +202,7 @@ impl Renderer {
     /// `family` is a font family name ("JetBrains Mono", "Menlo") or a path.
     pub fn new(family: &str, font_size: f32, padding: f32, scale: f32) -> Result<Renderer, String> {
         let resolved = fonts::resolve(family).or_else(|e| {
-            eprintln!("silk: font: {e}; using {}", fonts::DEFAULT_FAMILY);
+            eprintln!("ring: font: {e}; using {}", fonts::DEFAULT_FAMILY);
             fonts::resolve(fonts::DEFAULT_FAMILY)
         })?;
         let main = to_font(&resolved.regular, &resolved.name)?;

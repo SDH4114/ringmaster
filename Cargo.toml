@@ -1,7 +1,12 @@
 [package]
-name = "silk"
-version = "1.16.0"
+name = "ringmaster"
+version = "1.17.0"
 edition = "2024"
+
+# The app is Ringmaster; its command (CLI, the binary in the bundle) is `ring`.
+[[bin]]
+name = "ring"
+path = "src/main.rs"
 
 [dependencies]
 dirs = "7.0.0"

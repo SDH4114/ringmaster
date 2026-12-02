@@ -1,4 +1,4 @@
-//! A small menu Silk draws itself (the "+" menu): rows with a logo, a
+//! A small menu Ringmaster draws itself (the "+" menu): rows with a logo, a
 //! label and keys, headings and separators. Drawn rather than a native
 //! menu so agent logos and number keys show the same everywhere.
 

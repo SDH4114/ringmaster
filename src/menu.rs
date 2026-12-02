@@ -1,4 +1,4 @@
-//! Native macOS menus: the menu bar (Silk / File / Edit / View / Window /
+//! Native macOS menus: the menu bar (Ringmaster / File / Edit / View / Window /
 //! Help) and the right-click menu of a pane. Items run the same Actions as
 //! keybinds, and their shortcuts are read from the current keybinds, so a
 //! rebound key shows up in the menu too.
@@ -197,7 +197,7 @@ struct Builder<'a> {
 impl Builder<'_> {
     fn id(&mut self, command: Command) -> MenuId {
         self.next += 1;
-        let id = MenuId::new(format!("silk.{}", self.next));
+        let id = MenuId::new(format!("ring.{}", self.next));
         self.commands.insert(id.clone(), command);
         id
     }
@@ -248,11 +248,11 @@ impl MenuBar {
             next: 0,
         };
 
-        // Silk
+        // Ringmaster
         let about = PredefinedMenuItem::about(
-            Some("About Silk"),
+            Some("About Ringmaster"),
             Some(AboutMetadata {
-                name: Some("Silk".into()),
+                name: Some("Ringmaster".into()),
                 version: Some(env!("CARGO_PKG_VERSION").into()),
                 comments: Some("A fast terminal for macOS".into()),
                 ..Default::default()
@@ -263,11 +263,11 @@ impl MenuBar {
         let open_file = b.action("Open Config File", Action::OpenConfig);
         let folder = b.command("Open Config Folder", Command::OpenConfigFolder);
         let secure_input = b.check("Secure Keyboard Entry", Command::ToggleSecureInput, false);
-        let install_cli = b.action("Install silk Command…", Action::InstallCli);
+        let install_cli = b.action("Install ring Command…", Action::InstallCli);
         let restart_core = b.action("Restart Core…", Action::RestartCore);
-        let quit = b.action("Quit Silk", Action::Quit);
+        let quit = b.action("Quit Ringmaster", Action::Quit);
         let app = submenu(
-            "Silk",
+            "Ringmaster",
             &[
                 &about,
                 &sep(),
@@ -282,7 +282,7 @@ impl MenuBar {
                 &sep(),
                 &PredefinedMenuItem::services(None),
                 &sep(),
-                &PredefinedMenuItem::hide(Some("Hide Silk")),
+                &PredefinedMenuItem::hide(Some("Hide Ringmaster")),
                 &PredefinedMenuItem::hide_others(None),
                 &PredefinedMenuItem::show_all(None),
                 &sep(),

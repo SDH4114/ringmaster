@@ -1,4 +1,4 @@
-//! The Silk core (terminals that outlive windows) and how to reach it.
+//! The Ringmaster core (terminals that outlive windows) and how to reach it.
 //! Like herdr-core: the core runs programs and keeps them alive; windows
 //! and the CLI are its clients.
 
@@ -21,14 +21,14 @@ use serde_json::{Value, json};
 
 use proto::{ErrorBody, Op, Req};
 
-/// `$SILK_SOCKET`, else `~/Library/Caches/silk/core.sock`.
+/// `$RING_SOCKET`, else `~/Library/Caches/ringmaster/core.sock`.
 pub fn socket_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("SILK_SOCKET").filter(|p| !p.is_empty()) {
+    if let Some(p) = std::env::var_os("RING_SOCKET").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("silk")
+        .join("ringmaster")
         .join("core.sock")
 }
 
@@ -41,7 +41,7 @@ pub fn prepare_dir(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Starts `silk core` in the background (its own session, so it outlives
+/// Starts `ring core` in the background (its own session, so it outlives
 /// whoever started it), logging to `core.log` beside the socket.
 fn start_core(socket: &Path) -> Result<(), String> {
     prepare_dir(socket)?;
@@ -55,9 +55,9 @@ fn start_core(socket: &Path) -> Result<(), String> {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("core")
         .arg("serve")
-        .env("SILK_SOCKET", socket)
+        .env("RING_SOCKET", socket)
         // Terminals started by the core shouldn't think they're nested.
-        .env_remove("SILK_TERMINAL_ID")
+        .env_remove("RING_TERMINAL_ID")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(log);
@@ -125,7 +125,7 @@ impl Client {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let replies = pending.clone();
         std::thread::Builder::new()
-            .name("silk-core-client".into())
+            .name("ring-core-client".into())
             .spawn(move || {
                 for line in BufReader::new(reader).lines() {
                     let Ok(line) = line else { break };
@@ -304,7 +304,7 @@ mod orphan_tests {
         let infos = vec![
             info("t1", true, 0, None, None),            // orphan
             info("t2", true, 1, None, None),            // shown somewhere
-            info("t3", false, 0, None, None),           // `silk run` background job
+            info("t3", false, 0, None, None),           // `ring run` background job
             info("t4", true, 0, Some("vim"), None),     // a program runs
             info("t5", true, 0, None, Some("working")), // an agent
             info("t6", true, 0, None, None),            // ours (just attached)
@@ -323,7 +323,7 @@ mod orphan_tests {
             info("t1", true, 0, None, None),            // a shell
             info("t2", true, 0, Some("claude"), None),  // agent in front
             info("t3", true, 1, Some("codex"), None),   // shown somewhere
-            info("t4", false, 0, Some("claude"), None), // `silk run` job
+            info("t4", false, 0, Some("claude"), None), // `ring run` job
             info("t5", true, 0, None, Some("working")), // reports a state
             info("t6", true, 0, Some("vim"), None),     // not an agent
             info("t7", true, 0, Some("codex"), None),   // ours

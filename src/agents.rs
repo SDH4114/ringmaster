@@ -1,5 +1,5 @@
 //! Coding agents the "+" menu can start (like herdr-app's "Start an
-//! agent"): a known list, and which of them are installed. Silk.app gets
+//! agent"): a known list, and which of them are installed. Ringmaster.app gets
 //! launchd's short PATH, so the check runs the user's login shell once.
 
 use std::process::{Command, Stdio};
@@ -35,9 +35,9 @@ pub fn is_agent(program: &str) -> bool {
     KNOWN.iter().any(|(_, c)| *c == name) || ALSO.contains(&name)
 }
 
-const MARK: &str = "silk-found:";
+const MARK: &str = "ring-found:";
 
-/// The shell script that prints `silk-found:<cmd>` for each installed one.
+/// The shell script that prints `ring-found:<cmd>` for each installed one.
 pub fn probe_script(commands: &[&str]) -> String {
     format!(
         "for c in {}; do command -v \"$c\" >/dev/null 2>&1 && echo \"{MARK}$c\"; done",
@@ -105,14 +105,14 @@ mod tests {
 
     #[test]
     fn parses_only_marked_lines() {
-        let out = "welcome to zsh\nsilk-found:claude\n  silk-found:codex \nnoise\n";
+        let out = "welcome to zsh\nring-found:claude\n  ring-found:codex \nnoise\n";
         assert_eq!(parse_found(out), ["claude", "codex"]);
     }
 
     #[test]
     fn probe_finds_real_commands() {
         // `sh` and `ls` exist everywhere; the made-up one doesn't.
-        let script = probe_script(&["sh", "silk-no-such-command", "ls"]);
+        let script = probe_script(&["sh", "ring-no-such-command", "ls"]);
         let out = Command::new("/bin/sh")
             .args(["-c", &script])
             .output()

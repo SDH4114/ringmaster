@@ -204,7 +204,7 @@ impl Pty {
     {
         let mut reader = self.master.try_clone()?;
         thread::Builder::new()
-            .name("silk-pty-reader".into())
+            .name("ring-pty-reader".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];
                 loop {
@@ -230,7 +230,7 @@ impl Pty {
         }
         trace(">>", bytes);
         if let Err(e) = self.master.write_all(bytes) {
-            eprintln!("silk: write to pty failed: {e}");
+            eprintln!("ring: write to pty failed: {e}");
         }
     }
 
@@ -268,12 +268,12 @@ pub fn cwd_of(pid: libc::pid_t) -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// Debug aid: with `SILK_TRACE=/path/file` every byte to (`>>`) and from
+/// Debug aid: with `RING_TRACE=/path/file` every byte to (`>>`) and from
 /// (`<<`) the shell is appended to that file, escaped.
 fn trace(dir: &str, bytes: &[u8]) {
     use std::sync::OnceLock;
     static PATH: OnceLock<Option<String>> = OnceLock::new();
-    let Some(path) = PATH.get_or_init(|| std::env::var("SILK_TRACE").ok()) else {
+    let Some(path) = PATH.get_or_init(|| std::env::var("RING_TRACE").ok()) else {
         return;
     };
     let line = format!("{dir} {}\n", bytes.escape_ascii());
@@ -314,7 +314,7 @@ mod tests {
             program: "/bin/sh".into(),
             argv: vec!["sh".into()],
             cwd: "/tmp".into(),
-            env: vec![("SILK_TEST_VAR".into(), "from_spec".into())],
+            env: vec![("RING_TEST_VAR".into(), "from_spec".into())],
         };
         let mut pty = Pty::spawn(&spec, 40, 5).expect("spawn");
         let (tx, rx) = mpsc::channel();
@@ -339,13 +339,13 @@ mod tests {
         parser.advance(&mut term, &first);
         let cwd = pty.cwd().expect("cwd");
         assert!(cwd.ends_with("tmp"), "{cwd:?}");
-        pty.write(b"printf 'silk_%s\\n' ok; tput cols; echo $SILK_TEST_VAR; exit\n");
+        pty.write(b"printf 'ring_%s\\n' ok; tput cols; echo $RING_TEST_VAR; exit\n");
 
         while let Ok(Some(bytes)) = rx.recv_timeout(Duration::from_secs(5)) {
             parser.advance(&mut term, &bytes);
         }
         let lines = term.lines_text();
-        assert!(lines.iter().any(|l| l == "silk_ok"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "ring_ok"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "40"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "from_spec"), "{lines:?}");
     }

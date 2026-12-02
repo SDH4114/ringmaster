@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn tree_lists_folders_first_and_expands() {
-        let dir = std::env::temp_dir().join(format!("silk-tree-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ring-tree-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src/deep")).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(dir.join("b.txt"), "").unwrap();

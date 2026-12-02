@@ -2,7 +2,7 @@
 //! terminal it is `idle`, `working`, `done`, `blocked` or in `error`.
 //! `ESC ] 7501 ; state=working:app=claude-code:progress=40 ST`; `title`
 //! and `msg` are base64; `id` names a child record; `state=clear` removes
-//! records. Silk stores what the program says and never guesses.
+//! records. Ringmaster stores what the program says and never guesses.
 
 use serde::{Deserialize, Serialize};
 

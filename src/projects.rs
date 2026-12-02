@@ -35,7 +35,7 @@ struct File {
     spaces: Vec<Project>,
 }
 
-/// `spaces.toml` in Silk's state folder (`$SILK_STATE_DIR` in tests).
+/// `spaces.toml` in Ringmaster's state folder (`$RING_STATE_DIR` in tests).
 pub fn path() -> PathBuf {
     crate::session::state_dir().join("spaces.toml")
 }
@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn saves_and_loads() {
-        let dir = std::env::temp_dir().join(format!("silk-projects-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ring-projects-{}", std::process::id()));
         let file = dir.join("spaces.toml");
         assert!(load(&file).is_empty(), "no file: no projects");
         let list = vec![

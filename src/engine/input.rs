@@ -313,7 +313,7 @@ fn encode_kitty(input: &KeyInput) -> Option<Vec<u8>> {
     }
     let binding = m & !consumed & (mods::SHIFT | mods::CTRL | mods::ALT | mods::SUPER);
     if binding & mods::SUPER != 0 && !all {
-        return None; // Cmd combos stay Silk's own.
+        return None; // Cmd combos stay Ringmaster's own.
     }
     let plain = match input.key_plain {
         Key::Character(s) => s.chars().next(),
@@ -321,7 +321,7 @@ fn encode_kitty(input: &KeyInput) -> Option<Vec<u8>> {
     };
     let entry = kitty_functional(input.key, input.location).or_else(|| {
         // Ctrl/Alt on a non-Latin layout: report the Latin key, so apps see
-        // ctrl+c, not ctrl+с (Silk does the same in legacy mode).
+        // ctrl+c, not ctrl+с (Ringmaster does the same in legacy mode).
         let base = plain?;
         let base = if binding & (mods::CTRL | mods::ALT) != 0 && !base.is_ascii() {
             input.physical.unwrap_or(base)

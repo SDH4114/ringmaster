@@ -134,6 +134,6 @@ mod tests {
         // The middle of a plus is inked, a corner isn't.
         assert!(m.data[16 * 32 + 16] > 100);
         assert_eq!(m.data[0], 0);
-        assert!(mask("no.such.symbol.silk", 32, Weight::Regular).is_none());
+        assert!(mask("no.such.symbol.ring", 32, Weight::Regular).is_none());
     }
 }

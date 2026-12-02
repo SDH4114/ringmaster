@@ -1,5 +1,5 @@
 //! Interface text in the system font (SF Pro), drawn by CoreText into an
-//! alpha mask. The terminal keeps its own monospaced font; only Silk's
+//! alpha mask. The terminal keeps its own monospaced font; only Ringmaster's
 //! interface (sidebar, tab row, menus, settings) uses this. CoreText picks
 //! fallback fonts for symbols SF Pro lacks.
 

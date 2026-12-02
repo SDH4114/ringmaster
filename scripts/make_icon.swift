@@ -1,5 +1,7 @@
-// Draws the Silk app icon: a red silk web on a dark rounded square, with
-// one dew drop. Usage: swift scripts/make_icon.swift <out.png> [size]
+// Draws the Ringmaster app icon: a glowing red ring under a spotlight on a
+// dark rounded square, agents orbiting it as dots, each held to the ring by
+// a thin line; one burns brighter (the agent that needs you).
+// Usage: swift scripts/make_icon.swift <out.png> [size]
 import AppKit
 import CoreGraphics
 import Foundation
@@ -23,8 +25,14 @@ guard
         space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
 else { fatalError("no context") }
 
-let s = size / 1024  // all coordinates below are on a 1024 grid
+let s = size / 1024  // all coordinates below are on a 1024 grid (y up)
 ctx.scaleBy(x: s, y: s)
+
+func gradient(_ stops: [(UInt32, CGFloat)], _ locations: [CGFloat]) -> CGGradient {
+    CGGradient(
+        colorsSpace: space, colors: stops.map { rgb($0.0, $0.1) } as CFArray,
+        locations: locations)!
+}
 
 // macOS icon grid: 824x824 body centered, corner radius ~185.
 let body = CGRect(x: 100, y: 100, width: 824, height: 824)
@@ -38,85 +46,139 @@ ctx.setFillColor(rgb(0x120d0f))
 ctx.fillPath()
 ctx.restoreGState()
 
-// Background gradient, clipped to the body.
 ctx.saveGState()
 ctx.addPath(shape)
 ctx.clip()
-let bg = CGGradient(
-    colorsSpace: space, colors: [rgb(0x24161a), rgb(0x0c0809)] as CFArray, locations: [0, 1])!
+
+// Background: deep red-black, lighter at the top.
 ctx.drawLinearGradient(
-    bg, start: CGPoint(x: 512, y: 924), end: CGPoint(x: 512, y: 100), options: [])
+    gradient([(0x2a171b, 1), (0x0b0708, 1)], [0, 1]),
+    start: CGPoint(x: 512, y: 924), end: CGPoint(x: 512, y: 100), options: [])
 
-// Faint red glow behind the web.
-let glow = CGGradient(
-    colorsSpace: space, colors: [rgb(0xe5383b, 0.28), rgb(0xe5383b, 0)] as CFArray,
-    locations: [0, 1])!
-let center = CGPoint(x: 512, y: 530)
-ctx.drawRadialGradient(
-    glow, startCenter: center, startRadius: 0, endCenter: center, endRadius: 420, options: [])
+let center = CGPoint(x: 512, y: 512)
 
-// The web: radial threads + rings that sag toward the center between
-// threads, like real silk.
-let spokes = 9
-let rings: [CGFloat] = [70, 135, 205, 280, 360]
-let outer: CGFloat = 400
-func point(_ angle: CGFloat, _ r: CGFloat) -> CGPoint {
-    CGPoint(x: center.x + cos(angle) * r, y: center.y + sin(angle) * r)
-}
-let angles = (0..<spokes).map { i -> CGFloat in
-    // Slightly irregular angles look hand-spun rather than mechanical.
-    let jitter: [CGFloat] = [0, 0.05, -0.04, 0.03, -0.02, 0.04, -0.05, 0.02, -0.03]
-    return CGFloat(i) / CGFloat(spokes) * 2 * .pi + .pi / 2 + jitter[i]
-}
-
-ctx.setLineCap(.round)
-ctx.setLineJoin(.round)
-ctx.setShadow(offset: .zero, blur: 14, color: rgb(0xff4d50, 0.55))
-
-ctx.setStrokeColor(rgb(0xe5383b, 0.95))
-ctx.setLineWidth(9)
-for a in angles {
-    ctx.move(to: center)
-    ctx.addLine(to: point(a, outer))
-}
-ctx.strokePath()
-
-for (n, r) in rings.enumerated() {
-    ctx.setLineWidth(max(5, 11 - CGFloat(n) * 1.2))
-    ctx.setStrokeColor(rgb(n == rings.count - 1 ? 0xff5c5f : 0xe5383b, 0.95))
-    for i in 0..<spokes {
-        let a0 = angles[i]
-        let a1 = angles[(i + 1) % spokes]
-        let p0 = point(a0, r)
-        let p1 = point(a1, r)
-        var mid = a0 + (a1 - a0) / 2
-        if a1 < a0 { mid += .pi }
-        let control = point(mid, r * 0.86)
-        if i == 0 { ctx.move(to: p0) }
-        ctx.addQuadCurve(to: p1, control: control)
-    }
-    ctx.closePath()
-    ctx.strokePath()
-}
-
-// Hub.
-ctx.setFillColor(rgb(0xff5c5f))
-ctx.fillEllipse(in: CGRect(x: center.x - 20, y: center.y - 20, width: 40, height: 40))
-
-// One dew drop on a thread, catching the light.
-ctx.setShadow(offset: .zero, blur: 22, color: rgb(0xffffff, 0.7))
-let drop = point(angles[7], 305)
-ctx.setFillColor(rgb(0xfff1f1))
-ctx.fillEllipse(in: CGRect(x: drop.x - 24, y: drop.y - 24, width: 48, height: 48))
-ctx.setShadow(offset: .zero, blur: 0, color: nil)
-ctx.setFillColor(rgb(0xffffff))
-ctx.fillEllipse(in: CGRect(x: drop.x - 12, y: drop.y + 2, width: 14, height: 14))
+// The spotlight: a cone of warm light from the top onto the ring.
+ctx.saveGState()
+let cone = CGMutablePath()
+cone.move(to: CGPoint(x: 452, y: 924))
+cone.addLine(to: CGPoint(x: 572, y: 924))
+cone.addLine(to: CGPoint(x: 760, y: 430))
+cone.addLine(to: CGPoint(x: 264, y: 430))
+cone.closeSubpath()
+ctx.addPath(cone)
+ctx.clip()
+ctx.drawLinearGradient(
+    gradient([(0xffe9d6, 0.16), (0xffe9d6, 0.0)], [0, 1]),
+    start: CGPoint(x: 512, y: 924), end: CGPoint(x: 512, y: 430), options: [])
 ctx.restoreGState()
 
-// Thin highlight on the body edge.
-ctx.addPath(shape)
-ctx.setStrokeColor(rgb(0xffffff, 0.08))
+// The lit floor inside the ring: a pool of warm light, brightest a
+// little above the middle (the spotlight comes from the top).
+let pool = CGPoint(x: 512, y: 540)
+ctx.drawRadialGradient(
+    gradient([(0xfff1e6, 0.95), (0xffb59e, 0.62), (0xe5383b, 0.30), (0x8e1218, 0.2)], [0, 0.3, 0.75, 1]),
+    startCenter: pool, startRadius: 0, endCenter: center, endRadius: 176, options: [])
+
+// Red glow around the ring.
+ctx.drawRadialGradient(
+    gradient([(0xe5383b, 0), (0xe5383b, 0.35), (0xe5383b, 0)], [0.45, 0.62, 1]),
+    startCenter: center, startRadius: 0, endCenter: center, endRadius: 380, options: [])
+
+// Agents on an orbit, each held to the ring by a thin line.
+let orbit: CGFloat = 330
+let ringRadius: CGFloat = 200
 ctx.setLineWidth(3)
+ctx.setStrokeColor(rgb(0xe5383b, 0.22))
+ctx.addEllipse(in: CGRect(x: 512 - orbit, y: 512 - orbit, width: 2 * orbit, height: 2 * orbit))
+ctx.strokePath()
+
+let angles: [CGFloat] = [90, 162, 234, 306, 18]
+for (i, deg) in angles.enumerated() {
+    let a = deg * .pi / 180
+    let dir = CGPoint(x: cos(a), y: sin(a))
+    let dot = CGPoint(x: 512 + dir.x * orbit, y: 512 + dir.y * orbit)
+    let edge = CGPoint(x: 512 + dir.x * (ringRadius + 44), y: 512 + dir.y * (ringRadius + 44))
+    let hot = i == 0
+    // The line.
+    ctx.setLineWidth(hot ? 6 : 4)
+    ctx.setLineCap(.round)
+    ctx.setStrokeColor(rgb(hot ? 0xff5a5f : 0xe5383b, hot ? 0.75 : 0.35))
+    ctx.move(to: edge)
+    ctx.addLine(to: dot)
+    ctx.strokePath()
+    // The dot: a halo, then a lit sphere.
+    let r: CGFloat = hot ? 38 : 26
+    ctx.drawRadialGradient(
+        gradient([(hot ? 0xff4d52 : 0xe5383b, hot ? 0.55 : 0.30), (0xe5383b, 0)], [0, 1]),
+        startCenter: dot, startRadius: 0, endCenter: dot, endRadius: r * 2.6, options: [])
+    ctx.saveGState()
+    ctx.addEllipse(in: CGRect(x: dot.x - r, y: dot.y - r, width: 2 * r, height: 2 * r))
+    ctx.clip()
+    let light = CGPoint(x: dot.x - r * 0.35, y: dot.y + r * 0.4)
+    ctx.drawRadialGradient(
+        hot
+            ? gradient([(0xffffff, 1), (0xff6b6b, 1), (0xb3171c, 1)], [0, 0.45, 1])
+            : gradient([(0xffe3e3, 1), (0xe5383b, 1), (0x6e1013, 1)], [0, 0.5, 1]),
+        startCenter: light, startRadius: 0, endCenter: dot, endRadius: r, options: [])
+    ctx.restoreGState()
+}
+
+// The ring: a thick band shaded like metal lit from above, with a glow.
+let band: CGFloat = 52
+let ringPath = CGPath(
+    ellipseIn: CGRect(
+        x: 512 - ringRadius, y: 512 - ringRadius, width: 2 * ringRadius, height: 2 * ringRadius),
+    transform: nil)
+ctx.saveGState()
+ctx.setShadow(offset: .zero, blur: 70, color: rgb(0xff3b3f, 0.9))
+ctx.addPath(ringPath)
+ctx.setLineWidth(band)
+ctx.setStrokeColor(rgb(0xc81d25))
+ctx.strokePath()
+ctx.restoreGState()
+
+ctx.saveGState()
+ctx.addPath(ringPath)
+ctx.setLineWidth(band)
+ctx.replacePathWithStrokedPath()
+ctx.clip()
+// Top bright, bottom deep.
+ctx.drawLinearGradient(
+    gradient([(0xff8a80, 1), (0xe5383b, 1), (0x8e1218, 1), (0x5a0a0e, 1)], [0, 0.35, 0.75, 1]),
+    start: CGPoint(x: 512, y: 512 + ringRadius + band / 2),
+    end: CGPoint(x: 512, y: 512 - ringRadius - band / 2), options: [])
+// Rounded look: darker at the band's inner and outer edges.
+ctx.drawRadialGradient(
+    gradient(
+        [(0x000000, 0.45), (0x000000, 0), (0x000000, 0), (0x000000, 0.5)],
+        [0, 0.3, 0.7, 1]),
+    startCenter: center, startRadius: ringRadius - band / 2,
+    endCenter: center, endRadius: ringRadius + band / 2, options: [])
+ctx.restoreGState()
+
+// A shine along the top of the band.
+ctx.saveGState()
+ctx.setLineCap(.round)
+ctx.setLineWidth(10)
+ctx.setStrokeColor(rgb(0xffffff, 0.55))
+ctx.addArc(
+    center: center, radius: ringRadius + 12, startAngle: .pi * 0.62, endAngle: .pi * 0.38,
+    clockwise: true)
+ctx.strokePath()
+ctx.setLineWidth(6)
+ctx.setStrokeColor(rgb(0xffffff, 0.25))
+ctx.addArc(
+    center: center, radius: ringRadius - 18, startAngle: .pi * 1.42, endAngle: .pi * 1.58,
+    clockwise: false)
+ctx.strokePath()
+ctx.restoreGState()
+
+ctx.restoreGState()  // body clip
+
+// A thin light edge on the body, like Apple's icons.
+ctx.addPath(shape)
+ctx.setLineWidth(2)
+ctx.setStrokeColor(rgb(0xffffff, 0.08))
 ctx.strokePath()
 
 guard let image = ctx.makeImage() else { fatalError("no image") }

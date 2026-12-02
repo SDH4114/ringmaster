@@ -1283,6 +1283,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ringmaster"
+version = "1.17.0"
+dependencies = [
+ "block2 0.6.2",
+ "dirs",
+ "fontdue",
+ "libc",
+ "miniz_oxide 0.8.9",
+ "muda",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-user-notifications 0.3.2",
+ "png",
+ "rustybuzz",
+ "serde",
+ "serde_json",
+ "toml",
+ "ttf-parser",
+ "unicode-width",
+ "winit",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1434,35 +1463,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "silk"
-version = "1.16.0"
-dependencies = [
- "block2 0.6.2",
- "dirs",
- "fontdue",
- "libc",
- "miniz_oxide 0.8.9",
- "muda",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-text",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "objc2-quartz-core 0.3.2",
- "objc2-user-notifications 0.3.2",
- "png",
- "rustybuzz",
- "serde",
- "serde_json",
- "toml",
- "ttf-parser",
- "unicode-width",
- "winit",
-]
 
 [[package]]
 name = "simd-adler32"

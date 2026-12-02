@@ -1,6 +1,6 @@
 //! Shows a CPU-drawn frame in a window: a CALayer on the window's view
 //! whose contents is a CGImage of our pixel buffer. Replaces softbuffer
-//! because softbuffer drops the alpha channel, and Silk needs it for
+//! because softbuffer drops the alpha channel, and Ringmaster needs it for
 //! `background_opacity` (Ghostty's background-opacity).
 
 use std::ffi::c_void;

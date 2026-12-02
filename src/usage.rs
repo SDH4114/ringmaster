@@ -1,13 +1,13 @@
 //! Plan usage limits of coding agents (5-hour and weekly windows), for the
 //! usage bar at the bottom of the window.
 //!
-//! Where the numbers come from (each agent writes them itself; Silk never
+//! Where the numbers come from (each agent writes them itself; Ringmaster never
 //! calls an API or reads credentials):
 //! - Claude Code passes `rate_limits.five_hour` / `seven_day`
 //!   (`used_percentage`, `resets_at` in epoch seconds) to its status line
-//!   command. `silk integration install claude` makes that command
-//!   `silk statusline`, which saves them to `<cache>/usage/claude.json`.
-//! - Codex: its own app server answers `account/rateLimits/read` (Silk
+//!   command. `ring integration install claude` makes that command
+//!   `ring statusline`, which saves them to `<cache>/usage/claude.json`.
+//! - Codex: its own app server answers `account/rateLimits/read` (Ringmaster
 //!   runs `codex app-server` and asks, like Codex's TUI does; Codex uses
 //!   its own login). Older Codex versions wrote the same `rate_limits`
 //!   into session logs under `$CODEX_HOME/sessions`: the fallback.
@@ -50,14 +50,14 @@ pub struct Usage {
     pub updated: i64,
 }
 
-/// `$SILK_USAGE_DIR`, else `~/Library/Caches/silk/usage`.
+/// `$RING_USAGE_DIR`, else `~/Library/Caches/ringmaster/usage`.
 pub fn cache_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("SILK_USAGE_DIR").filter(|d| !d.is_empty()) {
+    if let Some(d) = std::env::var_os("RING_USAGE_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
     }
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("silk")
+        .join("ringmaster")
         .join("usage")
 }
 
@@ -225,7 +225,7 @@ pub fn ask_codex(shell: &str, timeout: std::time::Duration) -> Option<Usage> {
         }
     });
     let requests = [
-        r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"silk","version":"1"}}}"#,
+        r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"ringmaster","version":"1"}}}"#,
         r#"{"method":"initialized"}"#,
         r#"{"id":2,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}}"#,
     ];
@@ -346,16 +346,16 @@ pub fn until(at: i64, now: i64) -> String {
     }
 }
 
-/// `silk statusline`: Claude Code's status line command. Saves the limits,
-/// then prints the user's own status line (the command Silk replaced, if
-/// any) or a short one of Silk's.
+/// `ring statusline`: Claude Code's status line command. Saves the limits,
+/// then prints the user's own status line (the command Ringmaster replaced, if
+/// any) or a short one of Ringmaster's.
 pub fn statusline(input: &str, original: Option<&str>) -> String {
     let v: Value = serde_json::from_str(input).unwrap_or(Value::Null);
     let now = now();
     if let Some(u) = from_claude_statusline(&v, now)
         && let Err(e) = save_claude(&cache_dir(), &u)
     {
-        eprintln!("silk statusline: {e}");
+        eprintln!("ring statusline: {e}");
     }
     if let Some(cmd) = original.filter(|c| !c.trim().is_empty()) {
         use std::io::Write;
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn finds_the_newest_codex_log() {
-        let d = std::env::temp_dir().join(format!("silk-codex-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("ring-codex-{}", std::process::id()));
         let old = d.join("sessions/2026/10/01");
         let new = d.join("sessions/2026/11/22");
         std::fs::create_dir_all(&old).unwrap();
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn claude_cache_round_trip() {
-        let d = std::env::temp_dir().join(format!("silk-usage-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("ring-usage-{}", std::process::id()));
         let u = Usage {
             five_hour: Some(Limit {
                 used: 12.0,

@@ -43,7 +43,7 @@ pub struct Keybinds {
     map: HashMap<Trigger, Binding>,
     /// Key sequences (`ctrl+a>n=...`), two keys or more.
     sequences: HashMap<Vec<Trigger>, Binding>,
-    /// `global:` bindings: work even when Silk is in the background.
+    /// `global:` bindings: work even when Ringmaster is in the background.
     globals: Vec<Trigger>,
     /// Key tables (`name/ctrl+a=...`), active only while activated.
     tables: HashMap<String, Keybinds>,
@@ -173,7 +173,7 @@ impl Keybinds {
     pub fn with_defaults() -> Keybinds {
         let mut kb = Keybinds::default();
         for err in kb.apply(GHOSTTY_DEFAULTS) {
-            eprintln!("silk: built-in keybind: {err}");
+            eprintln!("ring: built-in keybind: {err}");
         }
         kb
     }
@@ -239,7 +239,7 @@ impl Keybinds {
                 global = true;
                 value = rest;
             } else if let Some(rest) = value.strip_prefix("all:") {
-                // Silk has one app per user: `all:` is the same as plain.
+                // Ringmaster has one app per user: `all:` is the same as plain.
                 value = rest;
             } else {
                 break;
@@ -663,7 +663,7 @@ mod tests {
         let g = kb.globals();
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].1.action, Action::ToggleQuickTerminal);
-        // Also a normal binding while Silk is focused.
+        // Also a normal binding while Ringmaster is focused.
         assert!(kb.lookup(&g[0].0).is_some());
         assert!(!kb.apply("keybind = global:a>b=new_tab").is_empty());
         assert!(kb.apply("keybind = all:super+t=new_tab").is_empty());

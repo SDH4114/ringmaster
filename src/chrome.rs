@@ -1,4 +1,4 @@
-//! Silk's own interface around the terminals, like herdr-app's: the
+//! Ringmaster's own interface around the terminals, like herdr-app's: the
 //! sidebar, the tab row, pane headers, toasts, buttons. Every part draws
 //! into the frame and records what its clickable pieces do
 //! (`Painter::hits`), so everything drawn also works with the mouse.
@@ -1236,7 +1236,7 @@ pub fn usage_bar<H: Clone>(
     }
 }
 
-/// A menu Silk draws (the "+" menu): hangs from `anchor` (its top right
+/// A menu Ringmaster draws (the "+" menu): hangs from `anchor` (its top right
 /// corner, kept inside `area`). Rows run `row_hit(i)`; anywhere else
 /// closes it (`outside`).
 #[allow(clippy::too_many_arguments)]
@@ -2803,9 +2803,9 @@ pub mod tests {
     use super::*;
     use crate::sidebar::{self, AgentInfo, BackgroundInfo, SpaceInfo};
 
-    /// Writes a frame as PNG when SILK_SNAPSHOT_DIR is set, to look at.
+    /// Writes a frame as PNG when RING_SNAPSHOT_DIR is set, to look at.
     pub fn snapshot(name: &str, buf: &[u32], w: usize, h: usize) {
-        let Ok(dir) = std::env::var("SILK_SNAPSHOT_DIR") else {
+        let Ok(dir) = std::env::var("RING_SNAPSHOT_DIR") else {
             return;
         };
         let path = std::path::Path::new(&dir).join(format!("{name}.png"));
@@ -2833,7 +2833,7 @@ pub mod tests {
     fn rows() -> Vec<sidebar::Row<u8, u8>> {
         let spaces = vec![
             SpaceInfo {
-                name: "silk".into(),
+                name: "ring".into(),
                 detail: "feat/herdr".into(),
                 at: 1u8,
                 current: true,
@@ -2862,14 +2862,14 @@ pub mod tests {
             AgentInfo {
                 state: "working".into(),
                 app: "codex".into(),
-                place: "silk".into(),
+                place: "ring".into(),
                 progress: Some(40),
                 at: Click::Pane(1, 8),
             },
             AgentInfo {
                 state: "done".into(),
                 app: "pi".into(),
-                place: "silk".into(),
+                place: "ring".into(),
                 progress: None,
                 at: Click::Pane(1, 9),
             },
@@ -2882,10 +2882,10 @@ pub mod tests {
         sidebar::build(&spaces, &agents, &bg, &[])
     }
 
-    /// The theme snapshots use: `SILK_SNAPSHOT_THEME` (to look at light
-    /// themes), else silk.
+    /// The theme snapshots use: `RING_SNAPSHOT_THEME` (to look at light
+    /// themes), else ring.
     fn theme() -> Theme {
-        let name = std::env::var("SILK_SNAPSHOT_THEME").unwrap_or_else(|_| "silk".into());
+        let name = std::env::var("RING_SNAPSHOT_THEME").unwrap_or_else(|_| "ringmaster".into());
         crate::config::Theme::builtin(&name).unwrap()
     }
 
@@ -3281,7 +3281,7 @@ pub mod tests {
             &mut p,
             head,
             "claude",
-            "~/silk",
+            "~/ring",
             Some(("●", Tone::Alert, "needs you")),
             crate::icons::find("claude"),
             true,
@@ -3389,7 +3389,7 @@ pub mod tests {
             glass: false,
         };
         let b = Kind::Bool;
-        let ch = Kind::Choice(vec!["silk".into(), "ember".into()]);
+        let ch = Kind::Choice(vec!["ringmaster".into(), "ember".into()]);
         let n = Kind::Number {
             step: 1.0,
             min: 6.0,
@@ -3405,7 +3405,7 @@ pub mod tests {
             SettingRow {
                 title: "Theme",
                 help: "Colors",
-                value: "silk",
+                value: "ringmaster",
                 kind: &ch,
             },
             SettingRow {

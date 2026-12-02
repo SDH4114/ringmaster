@@ -140,7 +140,7 @@ pub fn resolve(family: &str) -> Result<FontFamily, String> {
         }
     }
     Err(format!(
-        "font family `{family}` not found (try `silk +list-fonts`)"
+        "font family `{family}` not found (try `ring +list-fonts`)"
     ))
 }
 
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn system_font_by_name() {
-        // Menlo ships with every macOS version Silk supports.
+        // Menlo ships with every macOS version Ringmaster supports.
         let f = resolve("Menlo").unwrap();
         assert_eq!(f.name, "Menlo");
         assert!(f.bold.is_some(), "Menlo.ttc has a bold face");

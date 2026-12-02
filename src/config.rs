@@ -1,6 +1,6 @@
-//! The user layer: `~/.config/silk/` with `config.toml`, `themes/*.toml`
+//! The user layer: `~/.config/ringmaster/` with `config.toml`, `themes/*.toml`
 //! and `keybinds`. Everything has a built-in default, so all files are
-//! optional and a broken file never stops Silk from starting.
+//! optional and a broken file never stops Ringmaster from starting.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,13 +10,13 @@ use serde::Deserialize;
 use crate::engine::grid::CursorShape;
 use crate::engine::keybind::Keybinds;
 
-pub const DEFAULT_CONFIG: &str = r##"# Silk config. Every line is optional: delete what you don't change.
+pub const DEFAULT_CONFIG: &str = r##"# Ringmaster config. Every line is optional: delete what you don't change.
 # Reload with Cmd+Shift+, (open this file with Cmd+,).
 
 # --- Font ------------------------------------------------------------
 # Built in: "JetBrains Mono", "Fira Code". Or any installed monospace
 # font ("Menlo", "SF Mono", "Monaco"...), or a path to a .ttf/.otf/.ttc.
-# List them with: silk +list-fonts
+# List them with: ring +list-fonts
 font_family = "JetBrains Mono"
 font_size = 14.0
 # Programming ligatures (-> != === ...) where the font has them
@@ -28,12 +28,12 @@ adjust_cell_width = ""
 adjust_cell_height = ""
 
 # --- Look --------------------------------------------------------------
-# Built in: "silk", "silk-light", "ember", "graphite", "gruvbox-dark",
+# Built in: "ringmaster", "ringmaster-light", "ember", "graphite", "gruvbox-dark",
 # "gruvbox-light", "catppuccin-mocha", "catppuccin-latte", "tokyonight",
 # "dracula", "nord", "rose-pine", "kanagawa", "everforest", "one-dark",
 # "solarized-dark", "solarized-light".
-# Your own: ~/.config/silk/themes/<name>.toml. List: silk +list-themes
-theme = "silk"
+# Your own: ~/.config/ringmaster/themes/<name>.toml. List: ring +list-themes
+theme = "ringmaster"
 # Space around the text in each pane, in points.
 padding = 10
 # "block", "bar" or "underline"
@@ -65,7 +65,7 @@ split_divider_color = ""
 shell = ""
 # Start the shell as a login shell (reads .zprofile / .bash_profile).
 shell_login = true
-# Where the first shell starts: "home", "inherit" (Silk's own folder)
+# Where the first shell starts: "home", "inherit" (Ringmaster's own folder)
 # or a path. New splits, tabs and windows open in the folder of the
 # focused pane when these are on.
 working_directory = "home"
@@ -74,7 +74,7 @@ tab_inherit_cwd = true
 window_inherit_cwd = true
 
 # --- Prompt (zsh and bash) -------------------------------------------
-# "" keeps your shell's own prompt. Presets: "silk", "minimal",
+# "" keeps your shell's own prompt. Presets: "ringmaster", "minimal",
 # "classic", "arrow". Anything else is used as-is in your shell's prompt
 # syntax, e.g. zsh: "%F{red}%~%f > "   bash: "\w > "
 prompt = ""
@@ -82,7 +82,7 @@ prompt = ""
 right_prompt = ""
 # zsh, bash, fish, elvish, nushell: mark prompts (Cmd+Up/Down jumps
 # between them), report the current folder and set the tab title. Like
-# Ghostty's shell-integration (elvish: add `use silk-integration` to rc.elv).
+# Ghostty's shell-integration (elvish: add `use ring-integration` to rc.elv).
 shell_integration = true
 # With shell integration: a bar cursor at the prompt, the normal cursor
 # while a command runs (Ghostty's shell-integration-features = cursor).
@@ -118,8 +118,8 @@ word_separators = " \t'\"│`|:;,()[]{}<>$"
 # Seconds a closed split, tab or window can come back with Cmd+Z (its
 # shell keeps running meanwhile). 0 = off. Cmd+Shift+Z closes it again.
 undo_timeout = 5.0
-# Run shells in the Silk core, so they keep running when a window closes
-# or Silk quits (`silk ls` lists them; relaunching reattaches). Off =
+# Run shells in the Ringmaster core, so they keep running when a window closes
+# or Ringmaster quits (`ring ls` lists them; relaunching reattaches). Off =
 # every shell belongs to its window.
 core = true
 # The sidebar: spaces and their tabs, agents with their status from
@@ -139,22 +139,22 @@ tab_bar_status = "zoom space time"
 tab_bar_command = ""
 tab_bar_command_interval = 5.0
 # Where "New Worktree" puts checkouts: <worktree_dir>/<repo>/<branch>.
-worktree_dir = "~/.silk/worktrees"
+worktree_dir = "~/.ring/worktrees"
 # Width of the Changes / Files panel, in columns.
 panel_width = 34
 # SSH machines in the sidebar (user@host or a Host from ~/.ssh/config).
 # A space on a machine starts `ssh -t <machine>` for its tabs and splits.
 machines = []
 # When an agent finishes or needs you while you look elsewhere: a toast in
-# the window (Silk in front) or a system notification (Silk behind), and
+# the window (Ringmaster in front) or a system notification (Ringmaster behind), and
 # a sound: a macOS sound name (Glass, Ping, Tink...), a file path, or "".
 agent_toasts = true
 sound_done = "Glass"
 sound_blocked = "Ping"
 # Usage bar at the bottom of the window: the 5-hour and weekly plan
-# limits of Claude Code and Codex (`silk usage` prints them).
+# limits of Claude Code and Codex (`ring usage` prints them).
 # usage_style: "bars" (meters and percents) or "text" (percents only).
-# Claude Code reports its limits after `silk integration install claude`.
+# Claude Code reports its limits after `ring integration install claude`.
 usage_bar = true
 usage_claude = true
 usage_codex = true
@@ -176,7 +176,7 @@ columns = 110
 rows = 32
 "##;
 
-pub const DEFAULT_KEYBINDS: &str = r#"# Silk keybinds, Ghostty syntax. Ghostty's default macOS keybinds are
+pub const DEFAULT_KEYBINDS: &str = r#"# Ringmaster keybinds, Ghostty syntax. Ghostty's default macOS keybinds are
 # already active; lines here override them (later lines win).
 #
 #   keybind = super+k=clear_screen
@@ -200,14 +200,14 @@ pub const DEFAULT_KEYBINDS: &str = r#"# Silk keybinds, Ghostty syntax. Ghostty's
 # copy_title_to_clipboard, prompt_surface_title, prompt_tab_title, set_tab_title:<t>,
 # toggle_readonly, toggle_secure_input, toggle_mouse_reporting.
 # Modifiers: shift, ctrl, alt (opt), super (cmd). Prefixes: performable:, unconsumed:,
-# global: (works while Silk is in the background, e.g.
+# global: (works while Ringmaster is in the background, e.g.
 #   keybind = global:ctrl+alt+grave=toggle_quick_terminal)
 # Sequences: keybind = ctrl+a>n=new_tab
 # More: toggle_command_palette, undo, redo, toggle_quick_terminal, paste_from_selection.
 "#;
 
 const THEME_EXAMPLE: &str = r##"# Copy this file to <name>.toml, edit it and set `theme = "<name>"` in config.toml.
-# Any key you leave out comes from the "silk" theme.
+# Any key you leave out comes from the "ringmaster" theme.
 background = "#120d0f"
 foreground = "#e8dcdc"
 cursor = "#e5383b"
@@ -299,7 +299,7 @@ impl Default for Config {
             font_ligatures: true,
             adjust_cell_width: String::new(),
             adjust_cell_height: String::new(),
-            theme: "silk".into(),
+            theme: "ringmaster".into(),
             colors: None,
             padding: 10.0,
             cursor_style: "block".into(),
@@ -333,7 +333,7 @@ impl Default for Config {
             tab_bar_status: "zoom space time".into(),
             tab_bar_command: String::new(),
             tab_bar_command_interval: 5.0,
-            worktree_dir: "~/.silk/worktrees".into(),
+            worktree_dir: "~/.ring/worktrees".into(),
             panel_width: 34,
             machines: Vec::new(),
             agent_toasts: true,
@@ -415,8 +415,8 @@ pub struct ThemeFile {
 }
 
 pub const BUILTIN_THEMES: &[&str] = &[
-    "silk",
-    "silk-light",
+    "ringmaster",
+    "ringmaster-light",
     "ember",
     "graphite",
     "gruvbox-dark",
@@ -435,8 +435,8 @@ pub const BUILTIN_THEMES: &[&str] = &[
 ];
 
 impl Theme {
-    /// Silk: red on near-black.
-    pub fn silk() -> Theme {
+    /// Ringmaster: red on near-black.
+    pub fn ringmaster() -> Theme {
         Theme {
             background: 0x120d0f,
             foreground: 0xe8dcdc,
@@ -454,8 +454,9 @@ impl Theme {
 
     pub fn builtin(name: &str) -> Option<Theme> {
         Some(match name {
-            "silk" => Theme::silk(),
-            "silk-light" => Theme {
+            // "silk"/"silk-light": the names from when the app was Silk.
+            "ringmaster" | "silk" => Theme::ringmaster(),
+            "ringmaster-light" | "silk-light" => Theme {
                 background: 0xfaf6f5,
                 foreground: 0x2a1f22,
                 cursor: 0xd62f33,
@@ -731,16 +732,16 @@ fn parse_hex(s: &str) -> Result<u32, String> {
     u32::from_str_radix(hex, 16).map_err(|_| format!("bad color `{s}` (want #rrggbb)"))
 }
 
-/// `~/.config/silk`, or `$SILK_CONFIG_DIR` if set (handy for testing a
+/// `~/.config/ringmaster`, or `$RING_CONFIG_DIR` if set (handy for testing a
 /// config without touching the real one).
 pub fn config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("SILK_CONFIG_DIR").filter(|d| !d.is_empty()) {
+    if let Some(dir) = std::env::var_os("RING_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/"))
         .join(".config")
-        .join("silk")
+        .join("ringmaster")
 }
 
 /// Loads a theme by name: built-in or `<dir>/themes/<name>.toml` (user
@@ -750,11 +751,11 @@ pub fn load_theme(dir: &Path, name: &str) -> Result<Theme, String> {
     if let Ok(text) = fs::read_to_string(&path) {
         let file: ThemeFile =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        return Theme::silk()
+        return Theme::ringmaster()
             .apply(&file)
             .map_err(|e| format!("{}: {e}", path.display()));
     }
-    Theme::builtin(name).ok_or_else(|| format!("unknown theme `{name}` (try `silk +list-themes`)"))
+    Theme::builtin(name).ok_or_else(|| format!("unknown theme `{name}` (try `ring +list-themes`)"))
 }
 
 /// Built-in themes plus the user's theme files.
@@ -775,31 +776,31 @@ pub fn list_themes(dir: &Path) -> Vec<String> {
     names
 }
 
-/// Errors in a theme file's text (unknown keys, bad colors), as Silk
+/// Errors in a theme file's text (unknown keys, bad colors), as Ringmaster
 /// would report them when loading it.
 #[cfg(test)]
 pub fn check_theme_file(text: &str) -> Result<Theme, String> {
     let file: ThemeFile = toml::from_str(text).map_err(|e| e.to_string())?;
-    Theme::silk().apply(&file)
+    Theme::ringmaster().apply(&file)
 }
 
 /// Theme `name` with the config's `[colors]` and `split_divider_color`
-/// applied on top. Falls back to "silk" (with a message) on errors.
+/// applied on top. Falls back to "ringmaster" (with a message) on errors.
 pub fn theme_with_overrides(dir: &Path, config: &Config, name: &str) -> Theme {
     let mut theme = load_theme(dir, name).unwrap_or_else(|e| {
-        eprintln!("silk: theme: {e}");
-        Theme::silk()
+        eprintln!("ring: theme: {e}");
+        Theme::ringmaster()
     });
     if let Some(colors) = &config.colors {
         match theme.clone().apply(colors) {
             Ok(t) => theme = t,
-            Err(e) => eprintln!("silk: [colors]: {e}"),
+            Err(e) => eprintln!("ring: [colors]: {e}"),
         }
     }
     if !config.split_divider_color.is_empty() {
         match parse_hex(&config.split_divider_color) {
             Ok(c) => theme.split_divider = c,
-            Err(e) => eprintln!("silk: split_divider_color: {e}"),
+            Err(e) => eprintln!("ring: split_divider_color: {e}"),
         }
     }
     theme
@@ -822,7 +823,7 @@ impl UserLayer {
     pub fn load_from(dir: &Path) -> UserLayer {
         let config = match fs::read_to_string(dir.join("config.toml")) {
             Ok(text) => toml::from_str::<Config>(&text).unwrap_or_else(|e| {
-                eprintln!("silk: config.toml: {e}");
+                eprintln!("ring: config.toml: {e}");
                 Config::default()
             }),
             Err(_) => Config::default(),
@@ -833,7 +834,7 @@ impl UserLayer {
         let mut keybinds = Keybinds::with_defaults();
         if let Ok(text) = fs::read_to_string(dir.join("keybinds")) {
             for err in keybinds.apply(&text) {
-                eprintln!("silk: keybinds {err}");
+                eprintln!("ring: keybinds {err}");
             }
         }
 
@@ -845,7 +846,7 @@ impl UserLayer {
     }
 }
 
-/// Creates `~/.config/silk/` with commented starter files, without
+/// Creates `~/.config/ringmaster/` with commented starter files, without
 /// overwriting anything that already exists.
 pub fn ensure_starter_files() -> std::io::Result<PathBuf> {
     let dir = config_dir();
@@ -868,7 +869,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("silk-test-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ring-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("themes")).unwrap();
         dir
@@ -894,7 +895,10 @@ mod tests {
     #[test]
     fn theme_example_parses() {
         let file: ThemeFile = toml::from_str(THEME_EXAMPLE).unwrap();
-        assert_eq!(Theme::silk().apply(&file).unwrap(), Theme::silk());
+        assert_eq!(
+            Theme::ringmaster().apply(&file).unwrap(),
+            Theme::ringmaster()
+        );
     }
 
     #[test]
@@ -906,7 +910,7 @@ mod tests {
 
     #[test]
     fn color_cube() {
-        let t = Theme::silk();
+        let t = Theme::ringmaster();
         assert_eq!(t.indexed(16), 0x000000);
         assert_eq!(t.indexed(231), 0xffffff);
         assert_eq!(t.indexed(232), 0x080808);
@@ -916,7 +920,9 @@ mod tests {
     fn partial_config() {
         let c: Config = toml::from_str("font_size = 18").unwrap();
         assert_eq!(c.font_size, 18.0);
-        assert_eq!(c.theme, "silk");
+        assert_eq!(c.theme, "ringmaster");
+        // Old names (from when the app was Silk) still load.
+        assert!(Theme::builtin("silk").is_some() && Theme::builtin("silk-light").is_some());
     }
 
     #[test]
@@ -932,7 +938,7 @@ mod tests {
         assert_eq!(user.theme.background, 0x000000);
         assert_eq!(user.theme.cursor, 0x00ff00);
         assert_eq!(user.theme.split_divider, 0x010203);
-        assert_eq!(user.theme.foreground, Theme::silk().foreground);
+        assert_eq!(user.theme.foreground, Theme::ringmaster().foreground);
         assert!(list_themes(&dir).contains(&"mine".to_string()));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -944,7 +950,7 @@ mod tests {
         fs::write(dir.join("keybinds"), "keybind = super+k=unbind").unwrap();
         let user = UserLayer::load_from(&dir);
         assert_eq!(user.config.font_size, 14.0);
-        assert_eq!(user.theme, Theme::silk());
+        assert_eq!(user.theme, Theme::ringmaster());
         let _ = fs::remove_dir_all(&dir);
     }
 

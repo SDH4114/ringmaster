@@ -1,7 +1,7 @@
-//! Agent integrations: make agents report their status to Silk without
-//! them knowing about OSC 7501. `silk integration install claude` adds
-//! Claude Code hooks that run `silk status <state>` for the terminal the
-//! agent runs in ($SILK_TERMINAL_ID). Outside Silk the hook does nothing.
+//! Agent integrations: make agents report their status to Ringmaster without
+//! them knowing about OSC 7501. `ring integration install claude` adds
+//! Claude Code hooks that run `ring status <state>` for the terminal the
+//! agent runs in ($RING_TERMINAL_ID). Outside Ringmaster the hook does nothing.
 //!
 //! Claude Code events → status:
 //!   SessionStart → idle, UserPromptSubmit / PreToolUse / PostToolUse →
@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-/// Every hook entry Silk writes runs this script (so uninstall finds them).
-pub const SCRIPT: &str = "silk-agent-state.sh";
+/// Every hook entry Ringmaster writes runs this script (so uninstall finds them).
+pub const SCRIPT: &str = "ring-agent-state.sh";
 
 const SCRIPT_BODY: &str = r#"#!/bin/sh
-# Installed by `silk integration install claude`. Reports Claude Code's
-# state to the Silk terminal it runs in; does nothing outside Silk.
-[ -n "$SILK_TERMINAL_ID" ] && [ -x "$SILK_BIN_PATH" ] || exit 0
+# Installed by `ring integration install claude`. Reports Claude Code's
+# state to the Ringmaster terminal it runs in; does nothing outside Ringmaster.
+[ -n "$RING_TERMINAL_ID" ] && [ -x "$RING_BIN_PATH" ] || exit 0
 state="$1"
 if [ "$state" = notification ]; then
   # Only prompts that wait for a person; "waiting for your input" is idle.
@@ -28,7 +28,7 @@ if [ "$state" = notification ]; then
     *) exit 0 ;;
   esac
 fi
-"$SILK_BIN_PATH" status "$state" --app claude >/dev/null 2>&1
+"$RING_BIN_PATH" status "$state" --app claude >/dev/null 2>&1
 exit 0
 "#;
 
@@ -46,40 +46,31 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
 pub const KNOWN: &[&str] = &["claude"];
 
 /// Claude Code's status line runs this script: it hands the status line
-/// input to `silk statusline` (plan limits for the usage bar), which prints
+/// input to `ring statusline` (plan limits for the usage bar), which prints
 /// the user's own status line command, kept in `STATUSLINE_ORIGINAL`.
-pub const STATUSLINE_SCRIPT: &str = "silk-statusline.sh";
-pub const STATUSLINE_ORIGINAL: &str = "silk-statusline-original";
+pub const STATUSLINE_SCRIPT: &str = "ring-statusline.sh";
+pub const STATUSLINE_ORIGINAL: &str = "ring-statusline-original";
+
+/// What the app installed while it was called Silk: still recognized as
+/// its own, and replaced on launch (`migrate_from_silk`).
+const LEGACY_SCRIPT: &str = "silk-agent-state.sh";
+const LEGACY_STATUSLINE: &str = "silk-statusline.sh";
+const LEGACY_ORIGINAL: &str = "silk-statusline-original";
+const LEGACY_BACKUP: &str = "settings.json.before-silk";
+const LEGACY_SKILLS: &[&str] = &["silk-theme", "silk-plugin", "silk-commands"];
 
 // The installed binary is a plain assignment: inside "${X:-'...'}" sh
 // keeps the single quotes, so the old script only worked where
-// $SILK_BIN_PATH was set (core terminals) and quietly saved nothing
+// $RING_BIN_PATH was set (core terminals) and quietly saved nothing
 // elsewhere.
-fn statusline_body(silk: &Path) -> String {
-    let quoted = format!("'{}'", silk.to_string_lossy().replace('\'', "'\\''"));
+fn statusline_body(ring: &Path) -> String {
+    let quoted = format!("'{}'", ring.to_string_lossy().replace('\'', "'\\''"));
     format!(
-        "#!/bin/sh\n# Installed by `silk integration install claude`: saves Claude Code's plan\n# limits for Silk's usage bar, then prints your status line.\nSILK=\"$SILK_BIN_PATH\"\n[ -x \"$SILK\" ] || SILK={quoted}\n[ -x \"$SILK\" ] || exit 0\nexec \"$SILK\" statusline\n"
+        "#!/bin/sh\n# Installed by `ring integration install claude`: saves Claude Code's plan\n# limits for Ringmaster's usage bar, then prints your status line.\nRING=\"$RING_BIN_PATH\"\n[ -x \"$RING\" ] || RING={quoted}\n[ -x \"$RING\" ] || exit 0\nexec \"$RING\" statusline\n"
     )
 }
 
-/// Rewrites a status line script made by an older Silk (the quoting bug
-/// above), keeping the binary it points to. Returns whether it changed.
-pub fn repair_statusline(hooks: &Path) -> bool {
-    let file = hooks.join(STATUSLINE_SCRIPT);
-    let Ok(old) = std::fs::read_to_string(&file) else {
-        return false;
-    };
-    let Some(rest) = old.split("${SILK_BIN_PATH:-'").nth(1) else {
-        return false;
-    };
-    let Some(path) = rest.split("'}\"").next() else {
-        return false;
-    };
-    let path = path.replace("'\\''", "'");
-    std::fs::write(&file, statusline_body(Path::new(&path))).is_ok()
-}
-
-/// The status line command Silk replaced, if any.
+/// The status line command Ringmaster replaced, if any.
 pub fn statusline_original() -> Option<String> {
     std::fs::read_to_string(claude_dir().join("hooks").join(STATUSLINE_ORIGINAL))
         .ok()
@@ -89,11 +80,11 @@ pub fn statusline_original() -> Option<String> {
 fn statusline_is_ours(settings: &Value) -> bool {
     settings["statusLine"]["command"]
         .as_str()
-        .is_some_and(|c| c.contains(STATUSLINE_SCRIPT))
+        .is_some_and(|c| c.contains(STATUSLINE_SCRIPT) || c.contains(LEGACY_STATUSLINE))
 }
 
-/// `settings` with Silk's status line, and the user's command it replaces
-/// (None when there was none or it already was Silk's).
+/// `settings` with Ringmaster's status line, and the user's command it replaces
+/// (None when there was none or it already was Ringmaster's).
 pub fn with_statusline(
     mut settings: Value,
     script: &Path,
@@ -118,7 +109,7 @@ pub fn with_statusline(
     Ok((settings, original))
 }
 
-/// `settings` with Silk's status line taken out: the user's `original`
+/// `settings` with Ringmaster's status line taken out: the user's `original`
 /// command back, or no status line.
 pub fn without_statusline(mut settings: Value, original: Option<&str>) -> Value {
     if !statusline_is_ours(&settings) {
@@ -145,12 +136,15 @@ pub fn claude_dir() -> PathBuf {
 
 fn is_ours(entry: &Value) -> bool {
     entry["hooks"].as_array().is_some_and(|hs| {
-        hs.iter()
-            .any(|h| h["command"].as_str().is_some_and(|c| c.contains(SCRIPT)))
+        hs.iter().any(|h| {
+            h["command"]
+                .as_str()
+                .is_some_and(|c| c.contains(SCRIPT) || c.contains(LEGACY_SCRIPT))
+        })
     })
 }
 
-/// `settings` with Silk's hook entries removed (others untouched).
+/// `settings` with Ringmaster's hook entries removed (others untouched).
 pub fn without_ours(mut settings: Value) -> Value {
     if let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) {
         for list in hooks.values_mut() {
@@ -168,7 +162,7 @@ pub fn without_ours(mut settings: Value) -> Value {
     settings
 }
 
-/// `settings` with Silk's hook entries (replacing older ones of ours).
+/// `settings` with Ringmaster's hook entries (replacing older ones of ours).
 pub fn with_ours(settings: Value, script: &Path) -> Result<Value, String> {
     let mut settings = without_ours(settings);
     let obj = settings
@@ -203,7 +197,7 @@ fn read_settings(path: &Path) -> Result<Value, String> {
 
 /// Writes through a temporary file, so a crash never leaves half a file.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("json.silk-tmp");
+    let tmp = path.with_extension("json.ringmaster-tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     if let Ok(meta) = std::fs::metadata(path) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
@@ -236,24 +230,24 @@ pub fn link_cli(link: &Path, target: &Path) -> Result<String, String> {
     Ok(format!("{} -> {}", link.display(), target.display()))
 }
 
-/// Skills that teach an agent to make Silk themes, plugins and commands
+/// Skills that teach an agent to make Ringmaster themes, plugins and commands
 /// (`skills/` in the repo), installed as `<dir>/skills/<name>/SKILL.md`.
 pub const SKILLS: &[(&str, &str)] = &[
     (
-        "silk-theme",
-        include_str!("../../skills/silk-theme/SKILL.md"),
+        "ringmaster-theme",
+        include_str!("../../skills/ringmaster-theme/SKILL.md"),
     ),
     (
-        "silk-plugin",
-        include_str!("../../skills/silk-plugin/SKILL.md"),
+        "ringmaster-plugin",
+        include_str!("../../skills/ringmaster-plugin/SKILL.md"),
     ),
     (
-        "silk-commands",
-        include_str!("../../skills/silk-commands/SKILL.md"),
+        "ringmaster-commands",
+        include_str!("../../skills/ringmaster-commands/SKILL.md"),
     ),
 ];
 
-/// Writes Silk's skills under `dir/skills`; returns their folders.
+/// Writes Ringmaster's skills under `dir/skills`; returns their folders.
 pub fn write_skills(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for (name, text) in SKILLS {
@@ -266,7 +260,7 @@ pub fn write_skills(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-/// Removes Silk's skills from `dir/skills` (only their SKILL.md, and the
+/// Removes Ringmaster's skills from `dir/skills` (only their SKILL.md, and the
 /// folder if nothing else is in it).
 pub fn remove_skills(dir: &Path) {
     for (name, _) in SKILLS {
@@ -283,7 +277,12 @@ pub fn install(agent: &str) -> Result<String, String> {
             KNOWN.join(", ")
         ));
     }
-    let dir = claude_dir();
+    install_claude(&claude_dir())
+}
+
+/// Claude Code's integration in its config folder `dir`.
+fn install_claude(dir: &Path) -> Result<String, String> {
+    let dir = dir.to_path_buf();
     if !dir.is_dir() {
         return Err(format!(
             "{} doesn't exist: run Claude Code once first",
@@ -298,17 +297,17 @@ pub fn install(agent: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let path = dir.join("settings.json");
     let old = read_settings(&path)?;
-    // Keep the user's original once, before Silk ever changed it.
-    let backup = dir.join("settings.json.before-silk");
+    // Keep the user's original once, before Ringmaster ever changed it.
+    let backup = dir.join("settings.json.before-ringmaster");
     if path.exists() && !backup.exists() {
         let _ = std::fs::copy(&path, &backup);
     }
     let new = with_ours(old, &script)?;
-    // The status line: Silk's script in front of the user's own command.
+    // The status line: Ringmaster's script in front of the user's own command.
     let hooks = script.parent().unwrap_or(&dir).to_path_buf();
     let line_script = hooks.join(STATUSLINE_SCRIPT);
-    let silk = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::fs::write(&line_script, statusline_body(&silk))
+    let ring = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::fs::write(&line_script, statusline_body(&ring))
         .map_err(|e| format!("{}: {e}", line_script.display()))?;
     std::fs::set_permissions(&line_script, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| e.to_string())?;
@@ -321,7 +320,7 @@ pub fn install(agent: &str) -> Result<String, String> {
     write_atomic(&path, &text)?;
     let skills = write_skills(&dir)?;
     Ok(format!(
-        "installed: {} and hooks in {}\nskills: {}\nNew Claude Code sessions in Silk now show their status and can make Silk themes, plugins and commands; the status line reports plan limits to Silk's usage bar.",
+        "installed: {} and hooks in {}\nskills: {}\nNew Claude Code sessions in Ringmaster now show their status and can make Ringmaster themes, plugins and commands; the status line reports plan limits to Ringmaster's usage bar.",
         script.display(),
         path.display(),
         skills
@@ -330,6 +329,63 @@ pub fn install(agent: &str) -> Result<String, String> {
             .collect::<Vec<_>>()
             .join(", ")
     ))
+}
+
+/// Whether `settings` still has hooks or a status line from when the app
+/// was called Silk.
+fn has_legacy(settings: &Value) -> bool {
+    let line = settings["statusLine"]["command"]
+        .as_str()
+        .is_some_and(|c| c.contains(LEGACY_STATUSLINE));
+    let hooks = settings["hooks"].as_object().is_some_and(|h| {
+        h.values()
+            .flat_map(|l| l.as_array().into_iter().flatten())
+            .flat_map(|e| e["hooks"].as_array().into_iter().flatten())
+            .any(|h| {
+                h["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(LEGACY_SCRIPT))
+            })
+    });
+    line || hooks
+}
+
+/// Moves a Claude Code integration installed by Silk (the app's old name)
+/// to Ringmaster's: new hooks and status line (the user's own status line
+/// command and the settings backup carried over), old scripts and skills
+/// removed. None when there was nothing of Silk's.
+pub fn migrate_from_silk() -> Result<Option<String>, String> {
+    migrate_in(&claude_dir())
+}
+
+fn migrate_in(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join("settings.json");
+    if !has_legacy(&read_settings(&path)?) {
+        return Ok(None);
+    }
+    let hooks = dir.join("hooks");
+    let carry = |old: &str, new: &Path| {
+        let old = new.with_file_name(old);
+        if old.exists() && !new.exists() {
+            let _ = std::fs::rename(&old, new);
+        }
+    };
+    carry(LEGACY_ORIGINAL, &hooks.join(STATUSLINE_ORIGINAL));
+    carry(LEGACY_BACKUP, &dir.join("settings.json.before-ringmaster"));
+    // Replaces every entry of ours, old names included.
+    install_claude(dir)?;
+    let _ = std::fs::remove_file(hooks.join(LEGACY_SCRIPT));
+    let _ = std::fs::remove_file(hooks.join(LEGACY_STATUSLINE));
+    let _ = std::fs::remove_file(hooks.join(LEGACY_ORIGINAL));
+    for name in LEGACY_SKILLS {
+        let folder = dir.join("skills").join(name);
+        let _ = std::fs::remove_file(folder.join("SKILL.md"));
+        let _ = std::fs::remove_dir(&folder);
+    }
+    Ok(Some(format!(
+        "moved Silk's Claude Code hooks, status line and skills in {} to Ringmaster",
+        dir.display()
+    )))
 }
 
 pub fn uninstall(agent: &str) -> Result<String, String> {
@@ -356,7 +412,7 @@ pub fn uninstall(agent: &str) -> Result<String, String> {
     let _ = std::fs::remove_file(&keep);
     remove_skills(&dir);
     Ok(format!(
-        "removed Silk's hooks and skills from {}",
+        "removed Ringmaster's hooks and skills from {}",
         path.display()
     ))
 }
@@ -379,8 +435,8 @@ mod tests {
 
     #[test]
     fn status_line_wraps_and_restores_the_users() {
-        let script = Path::new("/h/hooks/silk-statusline.sh");
-        // None before: Silk's, then none again.
+        let script = Path::new("/h/hooks/ring-statusline.sh");
+        // None before: Ringmaster's, then none again.
         let (with, orig) = with_statusline(json!({"model": "opus"}), script).unwrap();
         assert_eq!(orig, None);
         assert!(statusline_is_ours(&with));
@@ -400,12 +456,12 @@ mod tests {
     }
 
     #[test]
-    fn status_line_script_finds_silk_without_the_env() {
-        let dir = std::env::temp_dir().join(format!("silk-sl-{}", std::process::id()));
+    fn status_line_script_finds_ring_without_the_env() {
+        let dir = std::env::temp_dir().join(format!("ring-sl-{}", std::process::id()));
         let usage = dir.join("usage");
         std::fs::create_dir_all(&dir).unwrap();
-        // A stand-in silk: proves it ran by writing a file.
-        let fake = dir.join("silk it");
+        // A stand-in ring: proves it ran by writing a file.
+        let fake = dir.join("ring it");
         std::fs::write(
             &fake,
             format!("#!/bin/sh\ncat > '{}/got'\necho line\n", dir.display()),
@@ -418,8 +474,8 @@ mod tests {
             use std::io::Write;
             let mut c = std::process::Command::new("/bin/sh")
                 .arg(script)
-                .env_remove("SILK_BIN_PATH")
-                .env("SILK_USAGE_DIR", &usage)
+                .env_remove("RING_BIN_PATH")
+                .env("RING_USAGE_DIR", &usage)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
@@ -427,18 +483,49 @@ mod tests {
             c.stdin.take().unwrap().write_all(b"{}").unwrap();
             String::from_utf8_lossy(&c.wait_with_output().unwrap().stdout).into_owned()
         };
-        // The old, broken script: silk never runs without the env.
-        let quoted = format!("'{}'", fake.display());
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\nSILK=\"${{SILK_BIN_PATH:-{quoted}}}\"\n[ -x \"$SILK\" ] || exit 0\nexec \"$SILK\" statusline\n"),
-        )
-        .unwrap();
-        assert_eq!(run(&script), "", "the bug: nothing runs");
-        assert!(repair_statusline(&dir), "an old script is rewritten");
-        assert!(!repair_statusline(&dir), "a fixed one is left alone");
-        assert_eq!(run(&script), "line\n", "silk runs without the env");
+        std::fs::write(&script, statusline_body(&fake)).unwrap();
+        assert_eq!(run(&script), "line\n", "ring runs without the env");
         assert!(dir.join("got").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn moves_a_silk_install_to_ringmaster() {
+        let dir = std::env::temp_dir().join(format!("ring-migrate-{}", std::process::id()));
+        let hooks = dir.join("hooks");
+        std::fs::create_dir_all(dir.join("skills").join("silk-theme")).unwrap();
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(dir.join("skills/silk-theme/SKILL.md"), "old").unwrap();
+        std::fs::write(hooks.join(LEGACY_SCRIPT), "old").unwrap();
+        std::fs::write(hooks.join(LEGACY_STATUSLINE), "old").unwrap();
+        std::fs::write(hooks.join(LEGACY_ORIGINAL), "~/my-bar.sh").unwrap();
+        let old = json!({
+            "model": "opus",
+            "statusLine": {"type": "command", "command": format!("'{}'", hooks.join(LEGACY_STATUSLINE).display())},
+            "hooks": {
+                "Stop": [
+                    {"hooks": [{"type": "command", "command": "say done"}]},
+                    {"hooks": [{"type": "command", "command": format!("'{}' done", hooks.join(LEGACY_SCRIPT).display())}]}
+                ]
+            }
+        });
+        std::fs::write(dir.join("settings.json"), old.to_string()).unwrap();
+        assert!(migrate_in(&dir).unwrap().is_some());
+        let new = read_settings(&dir.join("settings.json")).unwrap();
+        let text = new.to_string();
+        assert!(!text.contains("silk"), "nothing of Silk's left: {text}");
+        assert!(text.contains(SCRIPT) && text.contains(STATUSLINE_SCRIPT));
+        assert!(text.contains("say done"), "the user's own hook stays");
+        assert_eq!(new["model"], "opus");
+        assert_eq!(
+            std::fs::read_to_string(hooks.join(STATUSLINE_ORIGINAL)).unwrap(),
+            "~/my-bar.sh",
+            "the user's status line is carried over"
+        );
+        assert!(!hooks.join(LEGACY_SCRIPT).exists() && !hooks.join(LEGACY_ORIGINAL).exists());
+        assert!(!dir.join("skills/silk-theme").exists());
+        assert!(dir.join("skills/ringmaster-theme/SKILL.md").exists());
+        assert!(migrate_in(&dir).unwrap().is_none(), "only once");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -448,7 +535,7 @@ mod tests {
             "model": "opus",
             "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}
         });
-        let script = Path::new("/h/.claude/hooks/silk-agent-state.sh");
+        let script = Path::new("/h/.claude/hooks/ring-agent-state.sh");
         let with = with_ours(mine.clone(), script).unwrap();
         let stop = with["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop.len(), 2, "the user's hook stays");
@@ -457,7 +544,7 @@ mod tests {
             stop[1]["hooks"][0]["command"]
                 .as_str()
                 .unwrap()
-                .ends_with("silk-agent-state.sh' done")
+                .ends_with("ring-agent-state.sh' done")
         );
         // Installing twice doesn't duplicate.
         let twice = with_ours(with.clone(), script).unwrap();
@@ -474,7 +561,7 @@ mod tests {
 
     #[test]
     fn skills_install_and_remove_only_ours() {
-        let dir = std::env::temp_dir().join(format!("silk-skills-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ring-skills-{}", std::process::id()));
         let theirs = dir.join("skills").join("other");
         std::fs::create_dir_all(&theirs).unwrap();
         std::fs::write(theirs.join("SKILL.md"), "x").unwrap();
@@ -505,19 +592,19 @@ mod tests {
 
     #[test]
     fn skill_examples_are_valid() {
-        let m = crate::daemon::plugins::parse(&toml_block("silk-plugin")).unwrap();
+        let m = crate::daemon::plugins::parse(&toml_block("ringmaster-plugin")).unwrap();
         assert_eq!(m.id, "me.tools");
         assert_eq!(m.actions.len(), 1);
         assert_eq!(m.events[0].on, "agent.blocked");
-        crate::config::check_theme_file(&toml_block("silk-theme")).unwrap();
-        let preset = crate::presets::parse(&toml_block("silk-commands"), "x").unwrap();
+        crate::config::check_theme_file(&toml_block("ringmaster-theme")).unwrap();
+        let preset = crate::presets::parse(&toml_block("ringmaster-commands"), "x").unwrap();
         assert_eq!(preset.tabs[0].panes, ["claude", "codex"]);
     }
 
     #[test]
     fn cli_link_replaces_links_not_files() {
-        let d = std::env::temp_dir().join(format!("silk-cli-{}", std::process::id()));
-        let link = d.join("bin").join("silk");
+        let d = std::env::temp_dir().join(format!("ring-cli-{}", std::process::id()));
+        let link = d.join("bin").join("ringmaster");
         let (a, b) = (d.join("a"), d.join("b"));
         assert!(link_cli(&link, &a).unwrap().contains("->"));
         assert_eq!(std::fs::read_link(&link).unwrap(), a);

@@ -1,4 +1,4 @@
-//! `silk run / ls / get / read / send / keys / wait / attach / ...`: the
+//! `ring run / ls / get / read / send / keys / wait / attach / ...`: the
 //! core from a shell, for people and for agents (like herdr-core's `hc`).
 //! Piped output is JSON (except `run` and `read`, which print text).
 
@@ -11,46 +11,46 @@ use serde_json::{Value, json};
 use super::proto::{self, Info, Op, Run};
 use super::{Client, connect, connect_existing, data_event, pretty};
 
-pub const HELP: &str = "Terminals that keep running (the Silk core):
+pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
 
-  silk run [--bg] [--name N] [--cwd DIR] [--rm] [--no-notify]
+  ring run [--bg] [--name N] [--cwd DIR] [--rm] [--no-notify]
            [--outlive-parent] [--timeout S] [--] [command...]
                          start a terminal (no command = your shell); without
                          --bg, stream its output and exit with its code
-  silk run --bg --name review reviewer \"task\"
-                         start an agent from a template (~/.config/silk/
+  ring run --bg --name review reviewer \"task\"
+                         start an agent from a template (~/.config/ringmaster/
                          templates/reviewer.md) and send it role + task
-  silk templates         list templates
-  silk status <state> [--app A] [--msg M]   report this terminal's agent status
-  silk integration install|uninstall|status [claude]
-                         Claude Code hooks that report its status to Silk
-  silk do <action> [--t T]  run a window action (keybind syntax) in the
+  ring templates         list templates
+  ring status <state> [--app A] [--msg M]   report this terminal's agent status
+  ring integration install|uninstall|status [claude]
+                         Claude Code hooks that report its status to Ringmaster
+  ring do <action> [--t T]  run a window action (keybind syntax) in the
                          open window, e.g. new_tab, open_space:work,
                          new_split:right, start_agent:claude, goto_space:2
-  silk skills [name]     how an agent makes Silk themes, plugins, commands
-  silk usage             5-hour and weekly plan limits of Claude Code and Codex
-  silk plugin list | run <id.action> | link <folder> | unlink <id>
-                         plugins in ~/.config/silk/plugins (silk-plugin.toml)
-  silk ls [--all]        live terminals (--all: finished ones too)
-  silk get <t>           one terminal's state and status
-  silk read <t> [--lines N]
+  ring skills [name]     how an agent makes Ringmaster themes, plugins, commands
+  ring usage             5-hour and weekly plan limits of Claude Code and Codex
+  ring plugin list | run <id.action> | link <folder> | unlink <id>
+                         plugins in ~/.config/ringmaster/plugins (ring-plugin.toml)
+  ring ls [--all]        live terminals (--all: finished ones too)
+  ring get <t>           one terminal's state and status
+  ring read <t> [--lines N]
                          its screen, plus N lines of history
-  silk send <t> <text> [--no-enter] [--force]
+  ring send <t> <text> [--no-enter] [--force]
                          type text into it (as a paste) and press Enter
-  silk keys <t> <key>... enter, tab, esc, up, down, ctrl-c, or text
-  silk wait [<t>] [--output TEXT] [--children all|any] [--timeout S]
+  ring keys <t> <key>... enter, tab, esc, up, down, ctrl-c, or text
+  ring wait [<t>] [--output TEXT] [--children all|any] [--timeout S]
                          until it stops working or exits / prints TEXT /
                          your children are done
-  silk attach <t>        take it over in this terminal (Ctrl+\\ detaches)
-  silk interrupt <t>     stop its current turn (Esc for agents, else Ctrl+C)
-  silk kill <t>          end it;  silk rm <t>  forget it
-  silk label <t> key=value | key=
-  silk rename <t> <name>
-  silk events            follow changes (JSON lines)
-  silk core start|stop|status
+  ring attach <t>        take it over in this terminal (Ctrl+\\ detaches)
+  ring interrupt <t>     stop its current turn (Esc for agents, else Ctrl+C)
+  ring kill <t>          end it;  ring rm <t>  forget it
+  ring label <t> key=value | key=
+  ring rename <t> <name>
+  ring events            follow changes (JSON lines)
+  ring core start|stop|status
 
-<t> is an id (t3), a name, or a number. Inside a Silk terminal,
-$SILK_TERMINAL_ID is your own id: terminals you start are your children.";
+<t> is an id (t3), a name, or a number. Inside a Ringmaster terminal,
+$RING_TERMINAL_ID is your own id: terminals you start are your children.";
 
 /// Handles a core command. None if `cmd` isn't one.
 pub fn run(args: &[String]) -> Option<i32> {
@@ -87,7 +87,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         Ok(code) => code,
         Err(e) => {
             if std::io::stdout().is_terminal() {
-                eprintln!("silk: {}", e.message);
+                eprintln!("ring: {}", e.message);
             } else {
                 eprintln!(
                     "{}",
@@ -132,12 +132,12 @@ fn plugin_cmd(rest: &[String]) -> Res {
         (Some("run"), Some(name)) => {
             let (p, action) = plugins::find_action(name)
                 .ok_or_else(|| not_found(format!("no plugin action {name}")))?;
-            let mut extra = vec![("SILK_PLUGIN_ACTION_ID", name.to_string())];
-            if let Ok(t) = std::env::var("SILK_TERMINAL_ID") {
-                extra.push(("SILK_PLUGIN_TERMINAL", t));
+            let mut extra = vec![("RING_PLUGIN_ACTION_ID", name.to_string())];
+            if let Ok(t) = std::env::var("RING_TERMINAL_ID") {
+                extra.push(("RING_PLUGIN_TERMINAL", t));
             }
             if let Ok(cwd) = std::env::current_dir() {
-                extra.push(("SILK_PLUGIN_CWD", cwd.to_string_lossy().into_owned()));
+                extra.push(("RING_PLUGIN_CWD", cwd.to_string_lossy().into_owned()));
             }
             let status = p
                 .command(&action.command, &p.env(&extra))
@@ -149,7 +149,7 @@ fn plugin_cmd(rest: &[String]) -> Res {
         (Some("link"), Some(folder)) => {
             let folder =
                 std::fs::canonicalize(folder).map_err(|e| bad(format!("{folder}: {e}")))?;
-            let text = std::fs::read_to_string(folder.join(plugins::MANIFEST))
+            let text = std::fs::read_to_string(plugins::manifest_in(&folder))
                 .map_err(|e| bad(format!("{}: {e}", plugins::MANIFEST)))?;
             let m = plugins::parse(&text).map_err(bad)?;
             let link = plugins::dir().join(&m.id);
@@ -174,7 +174,7 @@ fn plugin_cmd(rest: &[String]) -> Res {
             Ok(0)
         }
         _ => Err(bad(
-            "usage: silk plugin list | run <id.action> | link <folder> | unlink <id>",
+            "usage: ring plugin list | run <id.action> | link <folder> | unlink <id>",
         )),
     }
 }
@@ -259,7 +259,7 @@ impl Args {
 }
 
 fn me() -> Option<String> {
-    std::env::var("SILK_TERMINAL_ID")
+    std::env::var("RING_TERMINAL_ID")
         .ok()
         .filter(|v| !v.is_empty())
 }
@@ -308,7 +308,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             let t = a.target()?;
             let text = a.pos[1..].join(" ");
             if text.is_empty() {
-                return Err(bad("send what? silk send <t> <text>"));
+                return Err(bad("send what? ring send <t> <text>"));
             }
             client()?.call(Op::Send {
                 t,
@@ -330,19 +330,20 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
         }
         "wait" => wait_cmd(rest),
         "plugin" => plugin_cmd(rest),
-        // Run a window action (keybind syntax) in the open Silk window.
+        // Run a window action (keybind syntax) in the open Ringmaster window.
         "do" => {
             let a = Args::parse(rest, &["t"]);
             let Some(action) = a.pos.first().cloned() else {
                 return Err(bad(
-                    "usage: silk do <action> [--t T]   e.g. silk do new_tab, silk do open_space:work, silk do toggle_panel:changes",
+                    "usage: ring do <action> [--t T]   e.g. ring do new_tab, ring do open_space:work, ring do toggle_panel:changes",
                 ));
             };
             crate::engine::action::Action::parse(&action).map_err(bad)?;
-            // From inside a Silk terminal: that terminal's window.
+            // From inside a Ringmaster terminal: that terminal's window.
             let t = a.get("t").map(String::from).or_else(me);
             // No core means no window: don't start one.
-            let stream = connect_existing().ok_or_else(|| not_found("no Silk window is open"))?;
+            let stream =
+                connect_existing().ok_or_else(|| not_found("no Ringmaster window is open"))?;
             let c = Client::open(stream, |_| {}).map_err(bad)?;
             if let Err(e) = c.call(Op::Do { action, t }) {
                 if e.kind == "bad_request" && e.message.contains("unknown variant") {
@@ -352,7 +353,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
                         .and_then(|v| v["version"].as_str())
                         .unwrap_or("old");
                     return Err(bad(format!(
-                        "the running Silk core ({version}) is older than this silk ({}) and has no `do`: restart it (Restart Core in Silk's palette, or silk core stop; its terminals end)",
+                        "the running Ringmaster core ({version}) is older than this ring ({}) and has no `do`: restart it (Restart Core in Ringmaster's palette, or ring core stop; its terminals end)",
                         env!("CARGO_PKG_VERSION")
                     )));
                 }
@@ -369,7 +370,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             print!("{}", crate::usage::statusline(&input, original.as_deref()));
             Ok(0)
         }
-        // Plan limits Silk knows: what the usage bar shows.
+        // Plan limits Ringmaster knows: what the usage bar shows.
         "usage" => {
             let ids: Vec<String> = crate::usage::AGENTS
                 .iter()
@@ -379,7 +380,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             let all = crate::usage::read(&ids);
             if all.is_empty() {
                 println!(
-                    "no usage yet (Claude: `silk integration install claude`; Codex: run it once)"
+                    "no usage yet (Claude: `ring integration install claude`; Codex: run it once)"
                 );
             }
             for (id, u) in all {
@@ -401,7 +402,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             }
             Ok(0)
         }
-        // For any agent: how to make Silk themes, plugins and commands.
+        // For any agent: how to make Ringmaster themes, plugins and commands.
         "skills" => {
             use super::integration::SKILLS;
             match rest.first() {
@@ -414,7 +415,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
                             .trim_matches('"');
                         println!("{name:<14} {about}");
                     }
-                    println!("\nsilk skills <name> prints one.");
+                    println!("\nring skills <name> prints one.");
                     Ok(0)
                 }
                 Some(n) => match SKILLS.iter().find(|(name, _)| name == n) {
@@ -426,19 +427,19 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
                 },
             }
         }
-        // For agent hooks: quiet, never fails outside Silk, never starts a core.
+        // For agent hooks: quiet, never fails outside Ringmaster, never starts a core.
         "status" => {
             let a = Args::parse(rest, &["t", "app", "kind", "msg", "progress", "title"]);
             let Some(state) = a.pos.first().cloned() else {
                 return Err(bad(
-                    "usage: silk status <idle|working|done|blocked|error|clear> [--app A] [--kind K] [--msg M] [--progress N]",
+                    "usage: ring status <idle|working|done|blocked|error|clear> [--app A] [--kind K] [--msg M] [--progress N]",
                 ));
             };
             if !crate::engine::status::STATES.contains(&state.as_str()) {
                 return Err(bad(format!("unknown state {state:?}")));
             }
             let Some(t) = a.get("t").map(String::from).or_else(me) else {
-                return Ok(0); // not in a Silk terminal
+                return Ok(0); // not in a Ringmaster terminal
             };
             let Some(stream) = connect_existing() else {
                 return Ok(0);
@@ -550,7 +551,7 @@ fn core_cmd(rest: &[String]) -> Res {
         Some("serve") => match super::server::run() {
             Ok(()) => Ok(0),
             Err(e) => {
-                eprintln!("silk core: {e}");
+                eprintln!("ring core: {e}");
                 Ok(1)
             }
         },
@@ -595,7 +596,7 @@ fn core_cmd(rest: &[String]) -> Res {
             }
             Ok(0)
         }
-        Some(other) => Err(bad(format!("silk core {other}? (start, stop, status)"))),
+        Some(other) => Err(bad(format!("ring core {other}? (start, stop, status)"))),
     }
 }
 
@@ -607,7 +608,7 @@ fn run_cmd(rest: &[String]) -> Res {
             .map(|d| d.to_string_lossy().into_owned())
     });
     let size = tty_size().filter(|_| !a.has("bg"));
-    // `silk run reviewer "task"`: a template's command, role and task.
+    // `ring run reviewer "task"`: a template's command, role and task.
     let template = match a.pos.first().map(|n| super::templates::load(n)) {
         Some(Some(Ok(t))) => Some(t),
         Some(Some(Err(e))) => return Err(bad(format!("template {}: {e}", a.pos[0]))),
@@ -650,7 +651,7 @@ fn run_cmd(rest: &[String]) -> Res {
                 && first["sent"] == false
             {
                 eprintln!(
-                    "[silk] first message NOT sent: {}",
+                    "[ring] first message NOT sent: {}",
                     first["reason"].as_str().unwrap_or("?")
                 );
             }
@@ -694,7 +695,7 @@ fn run_cmd(rest: &[String]) -> Res {
             Ok(Some(ev)) => ev,
             Ok(None) => return Err(bad("the core went away")),
             Err(_) => {
-                eprintln!("[silk] still running as {}", info.id);
+                eprintln!("[ring] still running as {}", info.id);
                 return Ok(124);
             }
         };
@@ -889,8 +890,8 @@ fn attach(target: &str) -> Res {
     let _ = out.flush();
     drop(raw);
     match exit_code {
-        Some(code) => println!("[silk] {t} exited ({code})"),
-        None => println!("[silk] detached from {t}"),
+        Some(code) => println!("[ring] {t} exited ({code})"),
+        None => println!("[ring] detached from {t}"),
     }
     Ok(0)
 }

@@ -1,10 +1,12 @@
-<p align="center"><img src="assets/icon.png" width="160" alt="Silk icon"></p>
+<p align="center"><img src="assets/icon.png" width="160" alt="Ringmaster icon"></p>
 
-# Silk
+# Ringmaster
 
-A fast terminal for macOS, written in Rust, drawn on the GPU with Metal. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
+**One app to rule them all.** A terminal for macOS for delegating work to many coding agents (Claude Code, Codex, …) and controlling them from one place: spaces per project, agent status at a glance, a CLI (`ring`) agents and scripts use to start and steer each other. Written in Rust, drawn on the GPU with Metal.
 
-Status: 1.0. Windows, native tabs and splits in one process.
+Formerly Silk: on first launch your Silk settings, spaces and Claude Code integration move over by themselves. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
+
+Status: 1.17. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
 
 ## Requirements
 - macOS 11+
@@ -15,18 +17,18 @@ Status: 1.0. Windows, native tabs and splits in one process.
 cargo run --release
 ```
 
-App bundle with the icon (`target/release/Silk.app`):
+App bundle with the icon (`target/release/Ringmaster.app`):
 ```sh
 scripts/bundle.sh
-cp -R target/release/Silk.app /Applications/
+cp -R target/release/Ringmaster.app /Applications/
 ```
 
 ## Features
-- GPU rendering with Metal (falls back to the CPU where there is no GPU; `SILK_RENDERER=cpu` forces it)
+- GPU rendering with Metal (falls back to the CPU where there is no GPU; `RING_RENDERER=cpu` forces it)
 - Your shell (zsh, bash, fish, nu... by name) in a real PTY; 16/256/truecolor, bold/dim/underline/inverse/strikethrough
 - An Apple-style interface in your system accent color: SF Pro and SF Symbols, macOS-style menus, a Spotlight-like command palette, a Finder-like sidebar, settings laid out like System Settings, notification-style toasts; panels spring in (only fade with Reduce Motion); light themes get light glass; on macOS 26+ the sidebar, tab row, bottom bar and menus sit on Liquid Glass (`liquid_glass = false` in config.toml, or Settings > Look, turns it off). The terminal keeps your monospaced font.
 - The SPACES "+" opens a menu: make a new space (New Space… asks for folder, agent and panes; Empty Space opens a shell), or open a saved space. Saved spaces show their folder; the × (or Backspace) deletes one after asking. Bind it with `space_menu`.
-- Spaces are projects (like in Codex or Claude Code desktop) and are remembered in `spaces.toml`: they stay when their terminals close, when the window closes (Silk keeps running; the Dock icon brings the window back), after a relaunch or a crash. Close Space removes one.
+- Spaces are projects (like in Codex or Claude Code desktop) and are remembered in `spaces.toml`: they stay when their terminals close, when the window closes (Ringmaster keeps running; the Dock icon brings the window back), after a relaunch or a crash. Close Space removes one.
 - Spaces are project folders in the sidebar: each holds tabs; a space with no terminals stays (New Terminal, Start Agent, Close Space) until you close it (Cmd+W there, or × on its row). The SPACES "+" opens a New Space window (folder, agent, panes, save as preset)
 - Tabs (drawn in the tab row): Cmd+T new, Cmd+1…8 / Cmd+9 last, Ctrl+Tab and Cmd+Shift+[ ] to switch, Cmd+Alt+W close
 - Windows in one process: Cmd+N new window, Cmd+Shift+W close window
@@ -35,9 +37,9 @@ cp -R target/release/Silk.app /Applications/
 - Full-screen apps (vim, less, htop), scroll regions, bracketed paste
 - Mouse in apps (vim, htop, tmux: modes 1000/1002/1003, SGR 1006); hold Shift to select text anyway; focus events (1004)
 - Search in scrollback: Cmd+F, type, Enter / Shift+Enter or Cmd+G / Cmd+Shift+G, Escape to close; Cmd+E searches the selection
-- Shell integration (zsh, bash, fish, nushell; elvish with `use silk-integration` in rc.elv): Cmd+Up / Cmd+Down jump between prompts, new tabs and splits open in the shell's folder (OSC 7), automatic tab title, a bar cursor at the prompt (`shell_cursor`)
+- Shell integration (zsh, bash, fish, nushell; elvish with `use ring-integration` in rc.elv): Cmd+Up / Cmd+Down jump between prompts, new tabs and splits open in the shell's folder (OSC 7), automatic tab title, a bar cursor at the prompt (`shell_cursor`)
 - Links: Cmd+hover underlines a URL or a file path (`/abs`, `./rel`, `~/x`, `src/main.rs:12`), Cmd+click opens it
-- OSC 52 clipboard writes, notifications (OSC 9 / 777), bell bounces the Dock icon when Silk is in the background
+- OSC 52 clipboard writes, notifications (OSC 9 / 777), bell bounces the Dock icon when Ringmaster is in the background
 - Command palette: Cmd+Shift+P, type to filter, Enter runs
 - Undo close: Cmd+Z brings back a closed split, tab or window with its running shell (for `undo_timeout` seconds), Cmd+Shift+Z closes it again
 - Quick terminal: a dropdown terminal at the top of the screen (`toggle_quick_terminal`), best bound globally: `keybind = global:ctrl+alt+grave=toggle_quick_terminal`
@@ -56,16 +58,16 @@ cp -R target/release/Silk.app /Applications/
 - Save screen/scrollback/selection to a file (Cmd+Shift+J pastes its path, Cmd+Ctrl+Shift+J copies it, Cmd+Alt+Shift+J opens it)
 - Selection: drag, double-click word, triple-click line; Cmd+C/V; optional copy-on-select
 - Fonts: JetBrains Mono and Fira Code built in, plus any installed monospace font by name
-- Themes: `silk`, `silk-light`, `ember`, `graphite`, or your own
+- Themes: `ring`, `ring-light`, `ember`, `graphite`, or your own
 - Custom prompt for zsh and bash, without editing your dotfiles
-- Native macOS menu bar (Silk, File, Edit, View, Window, Help) and right-click menu; shortcuts shown in menus follow your keybinds
+- Native macOS menu bar (Ringmaster, File, Edit, View, Window, Help) and right-click menu; shortcuts shown in menus follow your keybinds
 - Per-pane read-only mode, custom terminal titles, Secure Keyboard Entry, theme switching from the View menu, light/dark window (`set_window_theme`)
 - Ghostty's default macOS keybinds; works with non-Latin keyboard layouts
 
 ## Configuration
-Press **Cmd+,** to create and open `~/.config/silk/`. **Cmd+Shift+,** reloads it.
+Press **Cmd+,** to create and open `~/.config/ringmaster/`. **Cmd+Shift+,** reloads it.
 
-- `config.toml`: font, theme, colors, shell, working directory, prompt, splits, mouse, window size. `silk +show-config` prints every option with comments.
+- `config.toml`: font, theme, colors, shell, working directory, prompt, splits, mouse, window size. `ring +show-config` prints every option with comments.
 - `themes/<name>.toml`: your own colors (see `themes/example.toml.txt`).
 - `keybinds`: Ghostty syntax, on top of the defaults:
   ```
@@ -77,11 +79,11 @@ Press **Cmd+,** to create and open `~/.config/silk/`. **Cmd+Shift+,** reloads it
 font_family = "Fira Code"
 theme = "ember"
 shell = "bash"
-prompt = "silk"          # presets: silk, minimal, classic, arrow; or your own
+prompt = "ring"          # presets: ring, minimal, classic, arrow; or your own
 working_directory = "~/projects"
 ```
 
-Commands: `silk +list-fonts`, `silk +list-themes`, `silk +show-config`, `silk +version`.
+Commands: `ring +list-fonts`, `ring +list-themes`, `ring +show-config`, `ring +version`.
 
 ## Tests
 ```sh
@@ -93,11 +95,11 @@ Bundled fonts are under the SIL Open Font License 1.1: JetBrains Mono (`assets/f
 
 ## Usage bar
 
-The bar at the bottom shows the 5-hour and weekly plan limits of Claude Code and Codex (Settings > Agents picks which and how). `silk usage` prints them.
+The bar at the bottom shows the 5-hour and weekly plan limits of Claude Code and Codex (Settings > Agents picks which and how). `ring usage` prints them.
 
-- Claude Code reports them to its status line: click "connect Claude Code" in the bar, or run `silk integration install claude` once (your own status line command, if any, keeps working).
-- Codex: Silk asks `codex app-server` every 5 minutes, using Codex's own login.
+- Claude Code reports them to its status line: click "connect Claude Code" in the bar, or run `ring integration install claude` once (your own status line command, if any, keeps working).
+- Codex: Ringmaster asks `codex app-server` every 5 minutes, using Codex's own login.
 
 ## Icons
 
-Agent and model logos in `assets/agents/` come from [LobeHub icons](https://github.com/lobehub/lobe-icons) (MIT, `assets/agents/LICENSE-LobeHub.txt`), rendered to PNG by `scripts/make_agent_icons.sh`. The brands are their owners' trademarks; Silk shows them only to name the program running in a terminal.
+Agent and model logos in `assets/agents/` come from [LobeHub icons](https://github.com/lobehub/lobe-icons) (MIT, `assets/agents/LICENSE-LobeHub.txt`), rendered to PNG by `scripts/make_agent_icons.sh`. The brands are their owners' trademarks; Ringmaster shows them only to name the program running in a terminal.

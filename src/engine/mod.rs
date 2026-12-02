@@ -1,4 +1,4 @@
-//! The Silk core. Fixed: the user layer configures it or calls Actions,
+//! The Ringmaster core. Fixed: the user layer configures it or calls Actions,
 //! but never changes it.
 
 pub mod action;

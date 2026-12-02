@@ -149,18 +149,18 @@ impl SavedNode {
     }
 }
 
-/// `~/Library/Application Support/silk/session.toml`, or under
-/// `$SILK_STATE_DIR` (for tests).
+/// `~/Library/Application Support/ringmaster/session.toml`, or under
+/// `$RING_STATE_DIR` (for tests).
 pub fn path() -> PathBuf {
     state_dir().join("session.toml")
 }
 
-/// `~/Library/Application Support/silk`, or `$SILK_STATE_DIR`.
+/// `~/Library/Application Support/ringmaster`, or `$RING_STATE_DIR`.
 pub fn state_dir() -> PathBuf {
-    std::env::var_os("SILK_STATE_DIR")
+    std::env::var_os("RING_STATE_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| dirs::data_dir().map(|d| d.join("silk")))
+        .or_else(|| dirs::data_dir().map(|d| d.join("ringmaster")))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -201,7 +201,7 @@ pub fn save(session: &Session) -> Result<(), String> {
 }
 
 /// Reads and removes the saved session (it's written again on quit, and
-/// a session that crashes Silk shouldn't come back forever).
+/// a session that crashes Ringmaster shouldn't come back forever).
 pub fn take() -> Option<Session> {
     let path = path();
     let text = std::fs::read_to_string(&path).ok()?;
@@ -210,7 +210,7 @@ pub fn take() -> Option<Session> {
         Ok(s) if !s.windows.is_empty() => Some(s),
         Ok(_) => None,
         Err(e) => {
-            eprintln!("silk: {}: {e}", path.display());
+            eprintln!("ring: {}: {e}", path.display());
             None
         }
     }
@@ -324,9 +324,9 @@ layout = { cwd = "/" }
 
     #[test]
     fn save_and_take_once() {
-        let dir = std::env::temp_dir().join(format!("silk-session-{}", std::process::id()));
-        // SAFETY: only this test reads SILK_STATE_DIR.
-        unsafe { std::env::set_var("SILK_STATE_DIR", &dir) };
+        let dir = std::env::temp_dir().join(format!("ring-session-{}", std::process::id()));
+        // SAFETY: only this test reads RING_STATE_DIR.
+        unsafe { std::env::set_var("RING_STATE_DIR", &dir) };
         save(&Session {
             windows: vec![SavedWindow {
                 x: 0.0,
@@ -343,6 +343,6 @@ layout = { cwd = "/" }
         assert!(take().is_some());
         assert!(take().is_none(), "taken sessions are gone");
         let _ = std::fs::remove_dir_all(dir);
-        unsafe { std::env::remove_var("SILK_STATE_DIR") };
+        unsafe { std::env::remove_var("RING_STATE_DIR") };
     }
 }

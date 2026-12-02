@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn add_list_remove_with_real_git() {
-        let base = std::env::temp_dir().join(format!("silk-wt-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("ring-wt-{}", std::process::id()));
         let repo = base.join("proj");
         std::fs::create_dir_all(&repo).unwrap();
         let run = |args: &[&str]| {

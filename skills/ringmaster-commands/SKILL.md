@@ -1,14 +1,14 @@
 ---
-name: silk-commands
-description: "Use when the user asks to add or change a command, shortcut or keybind in the Silk terminal (macOS), a space preset (a space that opens in a folder with set tabs and agents), a command palette entry, a reusable agent template (silk run <template>), or the tab row status command."
+name: ringmaster-commands
+description: "Use when the user asks to add or change a command, shortcut or keybind in the Ringmaster terminal (macOS), a space preset (a space that opens in a folder with set tabs and agents), a command palette entry, a reusable agent template (ring run <template>), or the tab row status command."
 ---
 
-# Silk commands, keybinds and agent templates
+# Ringmaster commands, keybinds and agent templates
 
-Everything lives in `~/.config/silk/` (or `$SILK_CONFIG_DIR`). After a
+Everything lives in `~/.config/ringmaster/` (or `$RING_CONFIG_DIR`). After a
 change the user reloads with Cmd+Shift+, (`reload_config`).
 
-## Keybinds: `~/.config/silk/keybinds`
+## Keybinds: `~/.config/ringmaster/keybinds`
 
 Ghostty syntax, one per line; later lines win; Ghostty's macOS defaults
 are already active.
@@ -28,7 +28,7 @@ for, append them, and keep the user's existing lines.
 
 ## Actions (what a keybind runs)
 
-Silk's own: `new_space`, `close_space`, `rename_space`,
+Ringmaster's own: `new_space`, `close_space`, `rename_space`,
 `next_space` / `previous_space`, `goto_space:N`, `move_space:N`,
 `next_agent` / `previous_agent`, `start_agent:<command>` (new tab that
 runs the command in its shell), `toggle_panel:changes|files`,
@@ -48,29 +48,29 @@ Most Ghostty actions also work: `new_tab`, `new_window`,
 `start_search`, `jump_to_prompt:<+-n>`, `text:<string>` (types it),
 `csi:<seq>`, `esc:<seq>`, `copy_to_clipboard`, `paste_from_clipboard`,
 `increase_font_size:<n>`, `toggle_fullscreen`, `reload_config`, `quit`.
-`keybind_help` (Cmd+/) in Silk shows every binding.
+`keybind_help` (Cmd+/) in Ringmaster shows every binding.
 
 ## Running an action from a shell or script
 
-`silk do <action>` runs any action above in the open window (inside a
-Silk terminal: that terminal's window and pane; `--t t5` picks another).
-Example: `silk do open_space:silk`, `silk do new_split:down`.
+`ring do <action>` runs any action above in the open window (inside a
+Ringmaster terminal: that terminal's window and pane; `--t t5` picks another).
+Example: `ring do open_space:ring`, `ring do new_split:down`.
 
 ## A palette command that runs a script
 
-The command palette (Cmd+Shift+P) lists Silk's actions and plugin
-actions. A custom command is a plugin action: see the `silk-plugin`
-skill (`[[actions]]` in `silk-plugin.toml`). Bind it with
+The command palette (Cmd+Shift+P) lists Ringmaster's actions and plugin
+actions. A custom command is a plugin action: see the `ringmaster-plugin`
+skill (`[[actions]]` in `ring-plugin.toml`). Bind it with
 `keybind = <keys>=plugin:<id>.<action>`.
 
-## Space presets: `~/.config/silk/spaces/<name>.toml`
+## Space presets: `~/.config/ringmaster/spaces/<name>.toml`
 
 A space that opens in a folder with set tabs, splits and programs. Open
 it from the "+" menu, the palette ("Open Space: <name>") or a keybind
-`open_space:<name>`; `open_on_launch = true` opens it when Silk starts.
+`open_space:<name>`; `open_on_launch = true` opens it when Ringmaster starts.
 
 ```toml
-name = "silk"              # optional, else the file name
+name = "ring"              # optional, else the file name
 dir = "~/giti/spidey"
 open_on_launch = false
 [[tabs]]
@@ -83,7 +83,7 @@ panes = [""]               # "" = a plain shell
 
 Unknown keys are an error; `dir` must exist.
 
-## Agent templates: `~/.config/silk/templates/<name>.md`
+## Agent templates: `~/.config/ringmaster/templates/<name>.md`
 
 A saved agent: its command and the role it gets first.
 
@@ -98,8 +98,8 @@ paste_gap_ms: 100     (optional pause before submitting)
 You are a focused review agent. Read the diff, report problems, change nothing.
 ```
 
-Run it: `silk run --bg --name review <name> "the task"` (always `--bg`
-from scripts: without it `run` attaches and blocks). `silk templates`
+Run it: `ring run --bg --name review <name> "the task"` (always `--bg`
+from scripts: without it `run` attaches and blocks). `ring templates`
 lists them and shows broken ones.
 
 ## Tab row status command (config.toml)

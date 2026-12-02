@@ -49,7 +49,7 @@ pub enum Op {
         /// Send even if the terminal is blocked on the user.
         #[serde(default)]
         force: bool,
-        /// Who is sending (`t7`), for the `<silk from=...>` tag.
+        /// Who is sending (`t7`), for the `<ring from=...>` tag.
         #[serde(default)]
         from: Option<String>,
     },
@@ -126,7 +126,7 @@ pub enum Op {
     },
     /// Subscribe to lifecycle events (created, exited, status, title...).
     Events,
-    /// A Silk window app says it takes `do` commands (and gets events).
+    /// A Ringmaster window app says it takes `do` commands (and gets events).
     WindowApp,
     /// Run a window action (Action syntax, e.g. `new_tab`, `open_space:x`)
     /// in the window showing terminal `t`, else the frontmost one.
@@ -168,7 +168,7 @@ pub struct Run {
     pub cols: Option<u16>,
     #[serde(default)]
     pub rows: Option<u16>,
-    /// The terminal that started it (`$SILK_TERMINAL_ID`).
+    /// The terminal that started it (`$RING_TERMINAL_ID`).
     #[serde(default)]
     pub parent: Option<String>,
     /// Keep running after the parent ends.

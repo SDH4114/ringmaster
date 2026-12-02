@@ -1,26 +1,26 @@
 ---
-name: silk-theme
-description: "Use when the user asks to make, change or install a color theme for the Silk terminal (macOS): a theme file in ~/.config/silk/themes, the `theme` setting, or `[colors]` overrides in config.toml."
+name: ringmaster-theme
+description: "Use when the user asks to make, change or install a color theme for the Ringmaster terminal (macOS): a theme file in ~/.config/ringmaster/themes, the `theme` setting, or `[colors]` overrides in config.toml."
 ---
 
-# Silk themes
+# Ringmaster themes
 
-Silk is a terminal for macOS. A theme is a TOML file of colors.
+Ringmaster is a terminal for macOS. A theme is a TOML file of colors.
 
 ## Where things live
 
-- Config folder: `~/.config/silk/` (or `$SILK_CONFIG_DIR` if set).
-- Your themes: `~/.config/silk/themes/<name>.toml`.
-- The active theme: `theme = "<name>"` in `~/.config/silk/config.toml`.
-- Built-in themes: `silk`, `silk-light`, `ember`, `graphite`, `gruvbox-dark`,
+- Config folder: `~/.config/ringmaster/` (or `$RING_CONFIG_DIR` if set).
+- Your themes: `~/.config/ringmaster/themes/<name>.toml`.
+- The active theme: `theme = "<name>"` in `~/.config/ringmaster/config.toml`.
+- Built-in themes: `ring`, `ring-light`, `ember`, `graphite`, `gruvbox-dark`,
   `gruvbox-light`, `catppuccin-mocha`, `catppuccin-latte`, `tokyonight`,
   `dracula`, `nord`, `rose-pine`, `kanagawa`, `everforest`, `one-dark`,
   `solarized-dark`, `solarized-light`.
-- `silk +list-themes` lists built-in themes and the user's own.
+- `ring +list-themes` lists built-in themes and the user's own.
 
 ## Theme file
 
-Every key is optional; a missing key comes from the `silk` theme. Colors
+Every key is optional; a missing key comes from the `ring` theme. Colors
 are `#rrggbb`. `palette` is the 16 ANSI colors: 0-7 normal (black, red,
 green, yellow, blue, magenta, cyan, white), 8-15 bright.
 
@@ -38,7 +38,7 @@ palette = [
 ]
 ```
 
-Unknown keys are an error (the theme then falls back to `silk`), so use
+Unknown keys are an error (the theme then falls back to `ring`), so use
 only the keys above.
 
 The sidebar, tab row and agent marks take their colors from the theme:
@@ -60,7 +60,7 @@ cursor = "#ff5c5f"
 ## Steps
 
 1. Pick a short lowercase name (`my-dusk`), not one of the built-ins.
-2. Write `~/.config/silk/themes/<name>.toml`. Check that it parses
+2. Write `~/.config/ringmaster/themes/<name>.toml`. Check that it parses
    (for example `python3 -c 'import tomllib,sys; tomllib.load(open(sys.argv[1],"rb"))' <file>`)
    and that `palette` has exactly 16 entries.
 3. Only if the user wants it active: set `theme = "<name>"` in

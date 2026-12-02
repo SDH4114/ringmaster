@@ -1,7 +1,7 @@
-//! Plugins (as in Herdr): a folder in `~/.config/silk/plugins/` with a
-//! `silk-plugin.toml` manifest and commands in any language. Silk runs
+//! Plugins (as in Herdr): a folder in `~/.config/ringmaster/plugins/` with a
+//! `ring-plugin.toml` manifest and commands in any language. Ringmaster runs
 //! them with context in the environment; they call back through the
-//! `silk` CLI (`$SILK_BIN_PATH`), which is the whole plugin API.
+//! `ring` CLI (`$RING_BIN_PATH`), which is the whole plugin API.
 //!
 //! ```toml
 //! id = "me.tools"
@@ -33,7 +33,18 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
-pub const MANIFEST: &str = "silk-plugin.toml";
+pub const MANIFEST: &str = "ring-plugin.toml";
+/// The manifest's name from when the app was Silk (still read).
+pub const LEGACY_MANIFEST: &str = "silk-plugin.toml";
+
+/// A plugin folder's manifest file: the current name, else the old one.
+pub fn manifest_in(root: &Path) -> PathBuf {
+    let file = root.join(MANIFEST);
+    if !file.exists() && root.join(LEGACY_MANIFEST).exists() {
+        return root.join(LEGACY_MANIFEST);
+    }
+    file
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -147,7 +158,7 @@ pub fn discover() -> (Vec<Plugin>, Vec<(PathBuf, String)>) {
     let mut broken = Vec::new();
     for entry in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
         let root = entry.path();
-        let file = root.join(MANIFEST);
+        let file = manifest_in(&root);
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
@@ -208,24 +219,24 @@ impl Plugin {
     pub fn env(&self, extra: &[(&str, String)]) -> Vec<(String, String)> {
         let _ = std::fs::create_dir_all(self.config_dir());
         let _ = std::fs::create_dir_all(self.state_dir());
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("silk"));
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ring"));
         let mut env = vec![
-            ("SILK_BIN_PATH".into(), exe.to_string_lossy().into_owned()),
+            ("RING_BIN_PATH".into(), exe.to_string_lossy().into_owned()),
             (
-                "SILK_SOCKET".into(),
+                "RING_SOCKET".into(),
                 super::socket_path().to_string_lossy().into_owned(),
             ),
-            ("SILK_PLUGIN_ID".into(), self.manifest.id.clone()),
+            ("RING_PLUGIN_ID".into(), self.manifest.id.clone()),
             (
-                "SILK_PLUGIN_ROOT".into(),
+                "RING_PLUGIN_ROOT".into(),
                 self.root.to_string_lossy().into_owned(),
             ),
             (
-                "SILK_PLUGIN_CONFIG_DIR".into(),
+                "RING_PLUGIN_CONFIG_DIR".into(),
                 self.config_dir().to_string_lossy().into_owned(),
             ),
             (
-                "SILK_PLUGIN_STATE_DIR".into(),
+                "RING_PLUGIN_STATE_DIR".into(),
                 self.state_dir().to_string_lossy().into_owned(),
             ),
         ];
@@ -266,7 +277,7 @@ impl Plugin {
         cmd.args(&argv[1..])
             .current_dir(&self.root)
             .envs(env.iter().map(|(k, v)| (k, v)))
-            .env_remove("SILK_TERMINAL_ID");
+            .env_remove("RING_TERMINAL_ID");
         Ok(cmd)
     }
 }
@@ -308,14 +319,14 @@ pub fn fire(ev: &serde_json::Value) {
     for p in plugins {
         for hook in p.manifest.events.iter().filter(|h| names.contains(&h.on)) {
             let mut extra = vec![
-                ("SILK_PLUGIN_EVENT", hook.on.clone()),
-                ("SILK_PLUGIN_EVENT_JSON", ev.to_string()),
+                ("RING_PLUGIN_EVENT", hook.on.clone()),
+                ("RING_PLUGIN_EVENT_JSON", ev.to_string()),
             ];
             if let Some(t) = ev["t"].as_str() {
-                extra.push(("SILK_PLUGIN_TERMINAL", t.to_string()));
+                extra.push(("RING_PLUGIN_TERMINAL", t.to_string()));
             }
             if let Err(e) = p.spawn(&hook.command, &p.env(&extra)) {
-                eprintln!("silk: plugin {}: {e}", p.manifest.id);
+                eprintln!("ring: plugin {}: {e}", p.manifest.id);
             }
         }
     }
@@ -325,13 +336,13 @@ pub fn fire(ev: &serde_json::Value) {
 pub fn startup() {
     let (plugins, broken) = discover();
     for (root, e) in broken {
-        eprintln!("silk: plugin {}: {e}", root.display());
+        eprintln!("ring: plugin {}: {e}", root.display());
     }
     for p in plugins {
         for s in &p.manifest.startup {
-            let env = p.env(&[("SILK_PLUGIN_EVENT", "startup".into())]);
+            let env = p.env(&[("RING_PLUGIN_EVENT", "startup".into())]);
             if let Err(e) = p.spawn(&s.command, &env) {
-                eprintln!("silk: plugin {}: {e}", p.manifest.id);
+                eprintln!("ring: plugin {}: {e}", p.manifest.id);
             }
         }
     }
@@ -340,6 +351,22 @@ pub fn startup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_old_manifest_name() {
+        let root = std::env::temp_dir().join(format!("ring-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(
+            manifest_in(&root),
+            root.join(MANIFEST),
+            "neither: the new name"
+        );
+        std::fs::write(root.join(LEGACY_MANIFEST), "").unwrap();
+        assert_eq!(manifest_in(&root), root.join(LEGACY_MANIFEST));
+        std::fs::write(root.join(MANIFEST), "").unwrap();
+        assert_eq!(manifest_in(&root), root.join(MANIFEST), "the new one wins");
+        let _ = std::fs::remove_dir_all(root);
+    }
     use serde_json::json;
 
     #[test]

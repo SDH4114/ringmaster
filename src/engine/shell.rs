@@ -1,6 +1,6 @@
 //! What to run in a new pane: which shell, with which arguments,
 //! environment and folder. Also the optional prompt integration for zsh
-//! and bash (a small startup file that sets the prompt from Silk's config
+//! and bash (a small startup file that sets the prompt from Ringmaster's config
 //! AFTER the user's own config has run), and shell integration for zsh,
 //! bash, fish, elvish and nushell (Ghostty's way: ZDOTDIR, --rcfile, or
 //! files found through XDG_DATA_DIRS).
@@ -14,7 +14,7 @@ pub struct SpawnSpec {
     /// argv, including argv[0].
     pub argv: Vec<String>,
     pub cwd: PathBuf,
-    /// Variables to set (on top of Silk's own environment).
+    /// Variables to set (on top of Ringmaster's own environment).
     pub env: Vec<(String, String)>,
 }
 
@@ -67,7 +67,7 @@ pub fn resolve_shell(name: &str) -> PathBuf {
             }
         }
     }
-    eprintln!("silk: shell `{name}` not found, using $SHELL");
+    eprintln!("ring: shell `{name}` not found, using $SHELL");
     from_env().unwrap_or_else(|| PathBuf::from("/bin/zsh"))
 }
 
@@ -101,7 +101,8 @@ pub fn prompt_cursor(cfg: &crate::config::Config) -> Option<u8> {
 /// Built-in prompt presets: (zsh, bash).
 fn preset(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
-        "silk" => (
+        // "silk": its name from when the app was Silk.
+        "ringmaster" | "silk" => (
             "%F{red}%~%f %F{red}❯%f ",
             "\\[\\e[31m\\]\\w\\[\\e[0m\\] \\[\\e[31m\\]❯\\[\\e[0m\\] ",
         ),
@@ -115,51 +116,51 @@ fn preset(name: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-const ZSH_INTEGRATION: &str = r#"# Silk prompt integration (generated, safe to delete).
-# Silk points ZDOTDIR here so this file runs first. Put ZDOTDIR back so
+const ZSH_INTEGRATION: &str = r#"# Ringmaster prompt integration (generated, safe to delete).
+# Ringmaster points ZDOTDIR here so this file runs first. Put ZDOTDIR back so
 # zsh reads the user's own files, then set the prompt after they ran.
-if [[ -n "$SILK_ORIG_ZDOTDIR" ]]; then ZDOTDIR="$SILK_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi
-unset SILK_ORIG_ZDOTDIR
+if [[ -n "$RING_ORIG_ZDOTDIR" ]]; then ZDOTDIR="$RING_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi
+unset RING_ORIG_ZDOTDIR
 [[ -f "${ZDOTDIR:-$HOME}/.zshenv" ]] && source "${ZDOTDIR:-$HOME}/.zshenv"
-_silk_prompt() {
-  [[ -n "$SILK_PROMPT" ]] && PROMPT="$SILK_PROMPT"
-  [[ -n "$SILK_RPROMPT" ]] && RPROMPT="$SILK_RPROMPT"
+_ring_prompt() {
+  [[ -n "$RING_PROMPT" ]] && PROMPT="$RING_PROMPT"
+  [[ -n "$RING_RPROMPT" ]] && RPROMPT="$RING_RPROMPT"
 }
 # Runs once at the first prompt (after .zshrc), then moves the real hook
 # to the end of precmd_functions so prompt frameworks don't override it.
-_silk_prompt_init() {
-  # After .zshrc set PATH: the `silk` command of this Silk, if missing.
-  [[ -n "$SILK_BIN_DIR" && ":$PATH:" != *":$SILK_BIN_DIR:"* ]] && PATH="$PATH:$SILK_BIN_DIR"
-  precmd_functions=(${precmd_functions:#_silk_prompt_init})
-  precmd_functions+=(_silk_prompt)
-  _silk_prompt
+_ring_prompt_init() {
+  # After .zshrc set PATH: the `ring` command of this Ringmaster, if missing.
+  [[ -n "$RING_BIN_DIR" && ":$PATH:" != *":$RING_BIN_DIR:"* ]] && PATH="$PATH:$RING_BIN_DIR"
+  precmd_functions=(${precmd_functions:#_ring_prompt_init})
+  precmd_functions+=(_ring_prompt)
+  _ring_prompt
 }
 typeset -ga precmd_functions
-precmd_functions+=(_silk_prompt_init)
-# Shell integration: tell Silk where prompts start (OSC 133), the current
+precmd_functions+=(_ring_prompt_init)
+# Shell integration: tell Ringmaster where prompts start (OSC 133), the current
 # folder (OSC 7) and a title (cwd at the prompt, the command while it runs).
-if [[ -n "$SILK_INTEGRATION" ]]; then
+if [[ -n "$RING_INTEGRATION" ]]; then
   # A bar cursor at the prompt, the normal one for commands.
-  _silk_cursor="$SILK_CURSOR"
-  _silk_marks_precmd() {
+  _ring_cursor="$RING_CURSOR"
+  _ring_marks_precmd() {
     print -rn -- $'\e]133;D\a\e]133;A\a\e]7;file://'"${HOST}${PWD}"$'\a'
     print -Pn -- '\e]2;%~\a'
-    [[ -n "$_silk_cursor" ]] && print -rn -- $'\e['"$_silk_cursor"' q'
+    [[ -n "$_ring_cursor" ]] && print -rn -- $'\e['"$_ring_cursor"' q'
   }
-  _silk_marks_preexec() {
-    [[ -n "$_silk_cursor" ]] && print -rn -- $'\e[0 q'
+  _ring_marks_preexec() {
+    [[ -n "$_ring_cursor" ]] && print -rn -- $'\e[0 q'
     print -rn -- $'\e]133;C\a\e]2;'"${1//[[:cntrl:]]/}"$'\a'
   }
   typeset -ga preexec_functions
-  precmd_functions+=(_silk_marks_precmd)
-  preexec_functions+=(_silk_marks_preexec)
+  precmd_functions+=(_ring_marks_precmd)
+  preexec_functions+=(_ring_marks_preexec)
 fi
-unset SILK_INTEGRATION SILK_CURSOR
+unset RING_INTEGRATION RING_CURSOR
 "#;
 
-const BASH_INTEGRATION: &str = r#"# Silk prompt integration (generated, safe to delete).
+const BASH_INTEGRATION: &str = r#"# Ringmaster prompt integration (generated, safe to delete).
 # bash runs this instead of ~/.bashrc, so load the usual files first.
-if [ -n "$SILK_LOGIN" ]; then
+if [ -n "$RING_LOGIN" ]; then
   [ -f /etc/profile ] && . /etc/profile
   if [ -f ~/.bash_profile ]; then . ~/.bash_profile
   elif [ -f ~/.bash_login ]; then . ~/.bash_login
@@ -168,35 +169,35 @@ if [ -n "$SILK_LOGIN" ]; then
 else
   [ -f ~/.bashrc ] && . ~/.bashrc
 fi
-unset SILK_LOGIN
-# The `silk` command of this Silk, if PATH lacks it.
-case ":$PATH:" in *":$SILK_BIN_DIR:"*) ;; *) [ -n "$SILK_BIN_DIR" ] && PATH="$PATH:$SILK_BIN_DIR" ;; esac
-_silk_prompt() {
-  [ -n "$SILK_PROMPT" ] && PS1="$SILK_PROMPT"
-  if [ -n "$_SILK_MARKS" ]; then
+unset RING_LOGIN
+# The `ring` command of this Ringmaster, if PATH lacks it.
+case ":$PATH:" in *":$RING_BIN_DIR:"*) ;; *) [ -n "$RING_BIN_DIR" ] && PATH="$PATH:$RING_BIN_DIR" ;; esac
+_ring_prompt() {
+  [ -n "$RING_PROMPT" ] && PS1="$RING_PROMPT"
+  if [ -n "$_RING_MARKS" ]; then
     printf '\e]133;D\a\e]133;A\a\e]7;file://%s%s\a\e]2;%s\a' "$HOSTNAME" "$PWD" "${PWD/#$HOME/\~}"
-    [ -n "$_SILK_CURSOR" ] && printf '\e[%s q' "$_SILK_CURSOR"
+    [ -n "$_RING_CURSOR" ] && printf '\e[%s q' "$_RING_CURSOR"
   fi
 }
-_SILK_MARKS="$SILK_INTEGRATION"
-_SILK_CURSOR=
+_RING_MARKS="$RING_INTEGRATION"
+_RING_CURSOR=
 # bash 4.4+ prints PS0 before each command: output starts there, and the
 # prompt's bar cursor goes back to normal (older bash has no hook for it).
-if [ -n "$_SILK_MARKS" ] && { [ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }; }; then
-  _SILK_CURSOR="$SILK_CURSOR"
+if [ -n "$_RING_MARKS" ] && { [ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }; }; then
+  _RING_CURSOR="$RING_CURSOR"
   PS0="${PS0}"'\e]133;C\a'
-  [ -n "$_SILK_CURSOR" ] && PS0="${PS0}"'\e[0 q'
+  [ -n "$_RING_CURSOR" ] && PS0="${PS0}"'\e[0 q'
 fi
-unset SILK_INTEGRATION SILK_CURSOR
-PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND; }_silk_prompt"
+unset RING_INTEGRATION RING_CURSOR
+PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND; }_ring_prompt"
 "#;
 
-const FISH_INTEGRATION: &str = r#"# Silk shell integration for fish (generated, safe to delete).
-# Silk put its folder first in XDG_DATA_DIRS so fish finds this file; take
+const FISH_INTEGRATION: &str = r#"# Ringmaster shell integration for fish (generated, safe to delete).
+# Ringmaster put its folder first in XDG_DATA_DIRS so fish finds this file; take
 # it out again so other programs don't see it.
-if set -q SILK_XDG_DIR; and set -q XDG_DATA_DIRS
+if set -q RING_XDG_DIR; and set -q XDG_DATA_DIRS
     set --local dirs (string split : -- $XDG_DATA_DIRS)
-    if set --local i (contains --index -- $SILK_XDG_DIR $dirs)
+    if set --local i (contains --index -- $RING_XDG_DIR $dirs)
         set --erase dirs[$i]
     end
     if set -q dirs[1]
@@ -205,65 +206,65 @@ if set -q SILK_XDG_DIR; and set -q XDG_DATA_DIRS
         set --erase XDG_DATA_DIRS
     end
 end
-set --erase SILK_XDG_DIR
+set --erase RING_XDG_DIR
 status --is-interactive; or exit 0
 
-set --global __silk_cursor "$SILK_CURSOR"
-set --erase SILK_CURSOR
+set --global __ring_cursor "$RING_CURSOR"
+set --erase RING_CURSOR
 
 # At the first prompt, after config.fish.
-function __silk_setup --on-event fish_prompt
-    functions --erase __silk_setup
-    if test -n "$SILK_BIN_DIR"; and not contains -- $SILK_BIN_DIR $PATH
-        set --global --export --append PATH $SILK_BIN_DIR
+function __ring_setup --on-event fish_prompt
+    functions --erase __ring_setup
+    if test -n "$RING_BIN_DIR"; and not contains -- $RING_BIN_DIR $PATH
+        set --global --export --append PATH $RING_BIN_DIR
     end
 
-    function __silk_prompt_start --on-event fish_prompt --on-event fish_posterror
-        if test "$__silk_state" != prompt
+    function __ring_prompt_start --on-event fish_prompt --on-event fish_posterror
+        if test "$__ring_state" != prompt
             printf '\e]133;D\a'
         end
-        set --global __silk_state prompt
+        set --global __ring_state prompt
         printf '\e]133;A\a'
-        if test -n "$__silk_cursor"; and not functions -q fish_vi_cursor_handle
-            printf '\e[%s q' $__silk_cursor
+        if test -n "$__ring_cursor"; and not functions -q fish_vi_cursor_handle
+            printf '\e[%s q' $__ring_cursor
         end
     end
 
-    function __silk_output_start --on-event fish_preexec
-        set --global __silk_state exec
-        if test -n "$__silk_cursor"; and not functions -q fish_vi_cursor_handle
+    function __ring_output_start --on-event fish_preexec
+        set --global __ring_state exec
+        if test -n "$__ring_cursor"; and not functions -q fish_vi_cursor_handle
             printf '\e[0 q'
         end
         printf '\e]133;C\a'
     end
 
-    function __silk_output_end --on-event fish_postexec
-        set --global __silk_state done
+    function __ring_output_end --on-event fish_postexec
+        set --global __ring_state done
         printf '\e]133;D;%s\a' $status
     end
 
-    function __silk_report_cwd --on-variable PWD
+    function __ring_report_cwd --on-variable PWD
         status --is-command-substitution; and return
         printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD)
     end
 
-    __silk_prompt_start
-    __silk_report_cwd
+    __ring_prompt_start
+    __ring_report_cwd
 end
 "#;
 
-const ELVISH_INTEGRATION: &str = r#"# Silk shell integration for elvish (generated, safe to delete).
+const ELVISH_INTEGRATION: &str = r#"# Ringmaster shell integration for elvish (generated, safe to delete).
 # Elvish finds this module through XDG_DATA_DIRS; load it from rc.elv:
-#   if (eq $E:TERM_PROGRAM Silk) { use silk-integration }
+#   if (eq $E:TERM_PROGRAM Ringmaster) { use ring-integration }
 use str
 use platform
 
-if (and (has-env SILK_XDG_DIR) (has-env XDG_DATA_DIRS)) {
-  set-env XDG_DATA_DIRS (str:replace $E:SILK_XDG_DIR":" "" $E:XDG_DATA_DIRS)
+if (and (has-env RING_XDG_DIR) (has-env XDG_DATA_DIRS)) {
+  set-env XDG_DATA_DIRS (str:replace $E:RING_XDG_DIR":" "" $E:XDG_DATA_DIRS)
 }
-unset-env SILK_XDG_DIR
-var cursor = $E:SILK_CURSOR
-unset-env SILK_CURSOR
+unset-env RING_XDG_DIR
+var cursor = $E:RING_CURSOR
+unset-env RING_CURSOR
 var state = ''
 
 fn prompt-start {
@@ -294,21 +295,21 @@ set edit:after-command = (conj $edit:after-command $output-end~)
 set after-chdir = (conj $after-chdir {|_| report-pwd })
 report-pwd
 
-if (and (has-env SILK_BIN_DIR) (not (has-value $paths $E:SILK_BIN_DIR))) {
-  set paths = [$@paths $E:SILK_BIN_DIR]
+if (and (has-env RING_BIN_DIR) (not (has-value $paths $E:RING_BIN_DIR))) {
+  set paths = [$@paths $E:RING_BIN_DIR]
 }
 "#;
 
-const NU_INTEGRATION: &str = r#"# Silk shell integration for nushell (generated, safe to delete).
+const NU_INTEGRATION: &str = r#"# Ringmaster shell integration for nushell (generated, safe to delete).
 # Nushell marks prompts (OSC 133), reports its folder (OSC 7) and sets the
-# title by itself; Silk adds its `silk` command to PATH and takes its
+# title by itself; Ringmaster adds its `ring` command to PATH and takes its
 # folder out of XDG_DATA_DIRS again.
-if ($env.SILK_XDG_DIR? | is-not-empty) and ($env.XDG_DATA_DIRS? | is-not-empty) {
-    $env.XDG_DATA_DIRS = ($env.XDG_DATA_DIRS | split row ':' | where {|d| $d != $env.SILK_XDG_DIR } | str join ':')
+if ($env.RING_XDG_DIR? | is-not-empty) and ($env.XDG_DATA_DIRS? | is-not-empty) {
+    $env.XDG_DATA_DIRS = ($env.XDG_DATA_DIRS | split row ':' | where {|d| $d != $env.RING_XDG_DIR } | str join ':')
 }
-hide-env -i SILK_XDG_DIR
-if ($env.SILK_BIN_DIR? | is-not-empty) and ($env.SILK_BIN_DIR not-in $env.PATH) {
-    $env.PATH = ($env.PATH | append $env.SILK_BIN_DIR)
+hide-env -i RING_XDG_DIR
+if ($env.RING_BIN_DIR? | is-not-empty) and ($env.RING_BIN_DIR not-in $env.PATH) {
+    $env.PATH = ($env.PATH | append $env.RING_BIN_DIR)
 }
 "#;
 
@@ -327,7 +328,7 @@ fn base_env() -> Vec<(String, String)> {
     let mut env = vec![
         ("TERM".into(), "xterm-256color".into()),
         ("COLORTERM".into(), "truecolor".into()),
-        ("TERM_PROGRAM".into(), "Silk".into()),
+        ("TERM_PROGRAM".into(), "Ringmaster".into()),
         (
             "TERM_PROGRAM_VERSION".into(),
             env!("CARGO_PKG_VERSION").into(),
@@ -338,13 +339,13 @@ fn base_env() -> Vec<(String, String)> {
         env.push(("LANG".into(), "en_US.UTF-8".into()));
     }
     if let Some(dir) = bin_dir() {
-        env.push(("SILK_BIN_DIR".into(), dir));
+        env.push(("RING_BIN_DIR".into(), dir));
     }
     env
 }
 
-/// The folder of the running `silk` binary (inside Silk.app when bundled):
-/// shell integration adds it to PATH so `silk` works in Silk terminals.
+/// The folder of the running `ring` binary (inside Ringmaster.app when bundled):
+/// shell integration adds it to PATH so `ring` works in Ringmaster terminals.
 pub fn bin_dir() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.to_string_lossy().into_owned())
@@ -382,9 +383,9 @@ pub fn build(opts: &ShellOptions, integration_dir: &Path) -> SpawnSpec {
         return spec;
     }
     if opts.integration {
-        spec.env.push(("SILK_INTEGRATION".into(), "1".into()));
+        spec.env.push(("RING_INTEGRATION".into(), "1".into()));
         if let Some(c) = opts.cursor {
-            spec.env.push(("SILK_CURSOR".into(), c.to_string()));
+            spec.env.push(("RING_CURSOR".into(), c.to_string()));
         }
     }
 
@@ -394,17 +395,17 @@ pub fn build(opts: &ShellOptions, integration_dir: &Path) -> SpawnSpec {
             match write_if_changed(&dir.join(".zshenv"), ZSH_INTEGRATION) {
                 Ok(()) => {
                     let orig = std::env::var("ZDOTDIR").unwrap_or_default();
-                    spec.env.push(("SILK_ORIG_ZDOTDIR".into(), orig));
+                    spec.env.push(("RING_ORIG_ZDOTDIR".into(), orig));
                     spec.env
                         .push(("ZDOTDIR".into(), dir.to_string_lossy().into_owned()));
-                    spec.env.push(("SILK_PROMPT".into(), prompt));
-                    spec.env.push(("SILK_RPROMPT".into(), right));
+                    spec.env.push(("RING_PROMPT".into(), prompt));
+                    spec.env.push(("RING_RPROMPT".into(), right));
                 }
-                Err(e) => eprintln!("silk: prompt integration: {e}"),
+                Err(e) => eprintln!("ring: prompt integration: {e}"),
             }
         }
         Kind::Bash => {
-            let file = integration_dir.join("bash").join("silk.bash");
+            let file = integration_dir.join("bash").join("ring.bash");
             match write_if_changed(&file, BASH_INTEGRATION) {
                 Ok(()) => {
                     // --rcfile only works for non-login shells, so login is
@@ -416,11 +417,11 @@ pub fn build(opts: &ShellOptions, integration_dir: &Path) -> SpawnSpec {
                         "-i".into(),
                     ];
                     if opts.login {
-                        spec.env.push(("SILK_LOGIN".into(), "1".into()));
+                        spec.env.push(("RING_LOGIN".into(), "1".into()));
                     }
-                    spec.env.push(("SILK_PROMPT".into(), prompt));
+                    spec.env.push(("RING_PROMPT".into(), prompt));
                 }
-                Err(e) => eprintln!("silk: prompt integration: {e}"),
+                Err(e) => eprintln!("ring: prompt integration: {e}"),
             }
         }
         Kind::Fish | Kind::Elvish | Kind::Nu if opts.integration => {
@@ -428,11 +429,11 @@ pub fn build(opts: &ShellOptions, integration_dir: &Path) -> SpawnSpec {
             // (fish/vendor_conf.d, elvish/lib, nushell/vendor/autoload).
             let files = [
                 (
-                    "fish/vendor_conf.d/silk-shell-integration.fish",
+                    "fish/vendor_conf.d/ring-shell-integration.fish",
                     FISH_INTEGRATION,
                 ),
-                ("elvish/lib/silk-integration.elv", ELVISH_INTEGRATION),
-                ("nushell/vendor/autoload/silk.nu", NU_INTEGRATION),
+                ("elvish/lib/ring-integration.elv", ELVISH_INTEGRATION),
+                ("nushell/vendor/autoload/ring.nu", NU_INTEGRATION),
             ];
             match files
                 .iter()
@@ -446,16 +447,16 @@ pub fn build(opts: &ShellOptions, integration_dir: &Path) -> SpawnSpec {
                         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
                     spec.env
                         .push(("XDG_DATA_DIRS".into(), format!("{dir}:{old}")));
-                    spec.env.push(("SILK_XDG_DIR".into(), dir));
+                    spec.env.push(("RING_XDG_DIR".into(), dir));
                 }
-                Err(e) => eprintln!("silk: shell integration: {e}"),
+                Err(e) => eprintln!("ring: shell integration: {e}"),
             }
             if !prompt.is_empty() || !right.is_empty() {
-                eprintln!("silk: `prompt` is supported for zsh and bash only")
+                eprintln!("ring: `prompt` is supported for zsh and bash only")
             }
         }
         _ if !prompt.is_empty() || !right.is_empty() => {
-            eprintln!("silk: `prompt` is supported for zsh and bash only")
+            eprintln!("ring: `prompt` is supported for zsh and bash only")
         }
         _ => {}
     }
@@ -465,7 +466,7 @@ pub fn build(opts: &ShellOptions, integration_dir: &Path) -> SpawnSpec {
 pub fn integration_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("silk")
+        .join("ringmaster")
         .join("shell")
 }
 
@@ -486,7 +487,7 @@ mod tests {
     }
 
     fn tmp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("silk-shell-{name}-{}", std::process::id()))
+        std::env::temp_dir().join(format!("ring-shell-{name}-{}", std::process::id()))
     }
 
     #[test]
@@ -522,7 +523,7 @@ mod tests {
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
         };
-        assert_eq!(get("SILK_PROMPT").as_deref(), Some("%~ ❯ "));
+        assert_eq!(get("RING_PROMPT").as_deref(), Some("%~ ❯ "));
         assert_eq!(
             get("ZDOTDIR"),
             Some(dir.join("zsh").to_string_lossy().into_owned())
@@ -537,7 +538,7 @@ mod tests {
         let spec = build(&opts("bash", "\\w > "), &dir);
         assert_eq!(spec.argv[1], "--rcfile");
         assert_eq!(spec.argv[3], "-i");
-        assert!(spec.env.contains(&("SILK_LOGIN".into(), "1".into())));
+        assert!(spec.env.contains(&("RING_LOGIN".into(), "1".into())));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -566,17 +567,17 @@ mod tests {
                 "{name}: {xdg}"
             );
             assert_eq!(
-                get("SILK_XDG_DIR"),
+                get("RING_XDG_DIR"),
                 Some(dir.to_string_lossy().into_owned())
             );
-            assert_eq!(get("SILK_CURSOR").as_deref(), Some("5"));
+            assert_eq!(get("RING_CURSOR").as_deref(), Some("5"));
         }
         assert!(
-            dir.join("fish/vendor_conf.d/silk-shell-integration.fish")
+            dir.join("fish/vendor_conf.d/ring-shell-integration.fish")
                 .is_file()
         );
-        assert!(dir.join("elvish/lib/silk-integration.elv").is_file());
-        assert!(dir.join("nushell/vendor/autoload/silk.nu").is_file());
+        assert!(dir.join("elvish/lib/ring-integration.elv").is_file());
+        assert!(dir.join("nushell/vendor/autoload/ring.nu").is_file());
         // Without integration nothing is added.
         let spec = build(&opts(bin.join("fish").to_str().unwrap(), ""), &dir);
         assert!(!spec.env.iter().any(|(k, _)| k == "XDG_DATA_DIRS"));
@@ -594,7 +595,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let dir = tmp("cursor");
-        let mut o = opts("zsh", "SILKC> ");
+        let mut o = opts("zsh", "RINGC> ");
         o.integration = true;
         o.cursor = Some(6);
         let spec = build(&o, &dir);
@@ -619,7 +620,7 @@ mod tests {
             false
         };
         let at_prompt = wait(&mut pty, &mut term, &|t| {
-            t.lines_text().iter().any(|l| l.starts_with("SILKC>"))
+            t.lines_text().iter().any(|l| l.starts_with("RINGC>"))
                 && t.cursor_shape == Some(CursorShape::Bar)
         });
         assert!(at_prompt, "bar at the prompt: {:?}", term.cursor_shape);
@@ -631,7 +632,7 @@ mod tests {
     }
 
     /// Runs the real shell (with the user's own dotfiles) and waits until
-    /// Silk's prompt shows up.
+    /// Ringmaster's prompt shows up.
     fn prompt_appears(shell: &str, prompt: &str, expect: &str) {
         use crate::engine::grid::Term;
         use crate::engine::parser::Parser;
@@ -664,13 +665,13 @@ mod tests {
     }
 
     #[test]
-    fn zsh_shows_silk_prompt() {
-        prompt_appears("zsh", "SILKZ> ", "SILKZ>");
+    fn zsh_shows_ring_prompt() {
+        prompt_appears("zsh", "RINGZ> ", "RINGZ>");
     }
 
     #[test]
-    fn bash_shows_silk_prompt() {
-        prompt_appears("bash", "SILKB> ", "SILKB>");
+    fn bash_shows_ring_prompt() {
+        prompt_appears("bash", "RINGB> ", "RINGB>");
     }
 
     #[test]
@@ -680,7 +681,7 @@ mod tests {
         prompt_appears("zsh", "classic", &format!("{user}@"));
     }
 
-    /// A real shell with integration puts SILK_BIN_DIR on PATH after the
+    /// A real shell with integration puts RING_BIN_DIR on PATH after the
     /// user's own files ran.
     fn bin_dir_on_path(shell: &str) {
         use crate::engine::grid::Term;
@@ -690,12 +691,12 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let dir = tmp(&format!("path-{shell}"));
-        let mut o = opts(shell, "SILKP> ");
+        let mut o = opts(shell, "RINGP> ");
         o.integration = true;
         let mut spec = build(&o, &dir);
-        spec.env.retain(|(k, _)| k != "SILK_BIN_DIR");
+        spec.env.retain(|(k, _)| k != "RING_BIN_DIR");
         spec.env
-            .push(("SILK_BIN_DIR".into(), "/silk-test-bin".into()));
+            .push(("RING_BIN_DIR".into(), "/ring-test-bin".into()));
         let mut pty = Pty::spawn(&spec, 120, 10).expect("spawn");
         let (tx, rx) = mpsc::channel();
         pty.spawn_reader(move |b| drop(tx.send(b)), || {})
@@ -712,8 +713,8 @@ mod tests {
                 pty.write(&replies);
             }
             let lines = term.lines_text();
-            if !asked && lines.iter().any(|l| l.starts_with("SILKP>")) {
-                pty.write(b"case :$PATH: in *:/silk-test-bin:*) echo ON''PATH;; esac\n");
+            if !asked && lines.iter().any(|l| l.starts_with("RINGP>")) {
+                pty.write(b"case :$PATH: in *:/ring-test-bin:*) echo ON''PATH;; esac\n");
                 asked = true;
             }
             found = lines.iter().any(|l| l.trim() == "ONPATH");
@@ -724,12 +725,12 @@ mod tests {
     }
 
     #[test]
-    fn zsh_gets_silk_on_path() {
+    fn zsh_gets_ring_on_path() {
         bin_dir_on_path("zsh");
     }
 
     #[test]
-    fn bash_gets_silk_on_path() {
+    fn bash_gets_ring_on_path() {
         bin_dir_on_path("bash");
     }
 }

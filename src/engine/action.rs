@@ -67,7 +67,7 @@ pub enum Adjust {
 pub enum Action {
     CopyToClipboard,
     PasteFromClipboard,
-    /// Paste the last mouse selection (Silk's own selection clipboard).
+    /// Paste the last mouse selection (Ringmaster's own selection clipboard).
     PasteFromSelection,
     SelectAll,
     IncreaseFontSize(f32),
@@ -185,12 +185,12 @@ pub enum Action {
     StopBackground,
     /// A new tab that starts a program in its shell: `start_agent:claude`.
     StartAgent(String),
-    /// Show or open a space preset (`~/.config/silk/spaces/<name>.toml`).
+    /// Show or open a space preset (`~/.config/ringmaster/spaces/<name>.toml`).
     OpenSpace(String),
     /// Stop the core and start the current version (asks first: its
     /// terminals end).
     RestartCore,
-    /// Link `~/.local/bin/silk` to this Silk's binary (for other terminals).
+    /// Link `~/.local/bin/ring` to this Ringmaster's binary (for other terminals).
     InstallCli,
     /// The New Space window: folder, agent, panes; or an empty space.
     NewSpaceDialog,
@@ -199,7 +199,7 @@ pub enum Action {
     /// The spaces menu (the sidebar's SPACES "+"): make a space, open or
     /// delete a saved one.
     SpaceMenu,
-    /// Connect an agent to Silk (`silk integration install`; asks first):
+    /// Connect an agent to Ringmaster (`ring integration install`; asks first):
     /// `connect_agent:claude`.
     ConnectAgent(String),
     /// Save the current space (folder, tabs, splits, programs) as a preset.
@@ -240,10 +240,10 @@ pub enum Action {
     /// sheets) for this session: `config`/`system` follow macOS, or
     /// `light`/`dark`. The config file is untouched.
     SetWindowTheme(Option<WindowTheme>),
-    /// Says which version this is; Silk has no update source to ask.
+    /// Says which version this is; Ringmaster has no update source to ask.
     CheckForUpdates,
     /// Crash on purpose (`main`, `io`, `render`), to test crash handling.
-    /// Silk draws and reads terminals on the main thread, so all three
+    /// Ringmaster draws and reads terminals on the main thread, so all three
     /// panic there.
     Crash,
     /// A Ghostty action that exists only on Linux/GTK
@@ -308,7 +308,7 @@ impl Action {
             "toggle_fullscreen" => Action::ToggleFullscreen,
             "new_split" => {
                 let p = param.unwrap_or("auto").trim();
-                // "auto" splits along the longer side; Silk picks right.
+                // "auto" splits along the longer side; Ringmaster picks right.
                 let dir = if p == "auto" {
                     Some(Direction::Right)
                 } else {

@@ -1,5 +1,5 @@
 //! The core: a background process that owns terminals (PTY + parsed
-//! screen) so they outlive windows. `silk core` runs it; clients start it
+//! screen) so they outlive windows. `ring core` runs it; clients start it
 //! on demand (see `daemon::connect`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -121,7 +121,7 @@ struct Core {
     conns: HashMap<ConnId, Sender<String>>,
     /// Connections that asked for lifecycle events.
     subscribers: HashSet<ConnId>,
-    /// Connections of Silk window apps (they run `do` actions).
+    /// Connections of Ringmaster window apps (they run `do` actions).
     apps: HashSet<ConnId>,
     next_waiter: u64,
     user: UserLayer,
@@ -218,7 +218,7 @@ pub fn run() -> Result<(), String> {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
     eprintln!(
-        "silk core {} listening on {}",
+        "ring core {} listening on {}",
         env!("CARGO_PKG_VERSION"),
         socket.display()
     );
@@ -244,7 +244,7 @@ pub fn run() -> Result<(), String> {
         next_conn += 1;
         let shared = shared.clone();
         let _ = thread::Builder::new()
-            .name(format!("silk-core-conn-{conn}"))
+            .name(format!("ring-core-conn-{conn}"))
             .spawn(move || serve(shared, conn, stream));
     }
     Ok(())
@@ -254,7 +254,7 @@ pub fn run() -> Result<(), String> {
 fn start_plugins() -> Sender<Value> {
     let (tx, rx) = mpsc::channel::<Value>();
     let _ = thread::Builder::new()
-        .name("silk-core-plugins".into())
+        .name("ring-core-plugins".into())
         .spawn(move || {
             super::plugins::startup();
             for ev in rx {
@@ -496,7 +496,7 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             if target.is_none() && (children.is_none() || parent.is_none()) {
                 return Reply::Now(Err(err(
                     "needs_target",
-                    "wait needs a terminal, or --children from inside a Silk terminal",
+                    "wait needs a terminal, or --children from inside a Ringmaster terminal",
                 )));
             }
             let waiter = core.next_waiter;
@@ -573,7 +573,7 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             if core.apps.is_empty() {
                 Err(ErrorBody {
                     kind: "not_found".into(),
-                    message: "no Silk window is open".into(),
+                    message: "no Ringmaster window is open".into(),
                 })
             } else {
                 let t = match t.as_deref().map(|t| core.resolve(t)).transpose() {
@@ -629,7 +629,7 @@ fn send(
         ));
     }
     let body = match sender {
-        Some(s) => format!("<silk from=\"{s}\">{text}</silk>"),
+        Some(s) => format!("<ring from=\"{s}\">{text}</ring>"),
         None => text.to_string(),
     };
     let submit: &[u8] = if no_enter { b"" } else { b"\r" };
@@ -794,7 +794,7 @@ fn stop(shared: &Arc<Shared>) -> ! {
         t.pty.signal(libc::SIGHUP);
     }
     let _ = std::fs::remove_file(&core.socket);
-    eprintln!("silk core: stopped");
+    eprintln!("ring core: stopped");
     std::process::exit(0);
 }
 
@@ -828,15 +828,15 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         run.argv.join(" ")
     };
     spec.env
-        .retain(|(k, _)| k != "SILK_TERMINAL_ID" && k != "SILK_SOCKET" && k != "SILK_BIN_PATH");
-    spec.env.push(("SILK_TERMINAL_ID".into(), format!("t{id}")));
-    // So hooks and scripts reach this Silk even when `silk` isn't on PATH.
+        .retain(|(k, _)| k != "RING_TERMINAL_ID" && k != "RING_SOCKET" && k != "RING_BIN_PATH");
+    spec.env.push(("RING_TERMINAL_ID".into(), format!("t{id}")));
+    // So hooks and scripts reach this Ringmaster even when `ring` isn't on PATH.
     if let Ok(exe) = std::env::current_exe() {
         spec.env
-            .push(("SILK_BIN_PATH".into(), exe.to_string_lossy().into_owned()));
+            .push(("RING_BIN_PATH".into(), exe.to_string_lossy().into_owned()));
     }
     spec.env.push((
-        "SILK_SOCKET".into(),
+        "RING_SOCKET".into(),
         core.socket.to_string_lossy().into_owned(),
     ));
     let (cols, rows) = (
@@ -948,7 +948,7 @@ pub fn default_spec(user: &UserLayer, argv: &[String], cwd: PathBuf) -> SpawnSpe
         args.push(one.clone());
     } else {
         args.push("exec \"$@\"".into());
-        args.push("silk".into());
+        args.push("ring".into());
         args.extend(argv.iter().cloned());
     }
     SpawnSpec {
@@ -959,14 +959,14 @@ pub fn default_spec(user: &UserLayer, argv: &[String], cwd: PathBuf) -> SpawnSpe
             let mut env = vec![
                 ("TERM".into(), "xterm-256color".into()),
                 ("COLORTERM".into(), "truecolor".into()),
-                ("TERM_PROGRAM".into(), "Silk".into()),
+                ("TERM_PROGRAM".into(), "Ringmaster".into()),
                 (
                     "TERM_PROGRAM_VERSION".into(),
                     env!("CARGO_PKG_VERSION").into(),
                 ),
             ];
             if let Some(dir) = crate::engine::shell::bin_dir() {
-                env.push(("SILK_BIN_DIR".into(), dir));
+                env.push(("RING_BIN_DIR".into(), dir));
             }
             env
         },
@@ -1309,9 +1309,9 @@ mod live {
 
     #[test]
     fn run_wait_send_read_status_kill() {
-        let sock = format!("/tmp/silk-test-{}.sock", std::process::id());
-        // SAFETY: the only test that sets SILK_SOCKET.
-        unsafe { std::env::set_var("SILK_SOCKET", &sock) };
+        let sock = format!("/tmp/ring-test-{}.sock", std::process::id());
+        // SAFETY: the only test that sets RING_SOCKET.
+        unsafe { std::env::set_var("RING_SOCKET", &sock) };
         std::thread::spawn(|| {
             let _ = super::run();
         });
@@ -1420,7 +1420,7 @@ mod live {
         assert!(!ls.to_string().contains("\"agent\""), "{ls}");
         let err = c.call(Op::Get { t: "nope".into() }).unwrap_err();
         assert_eq!(err.kind, "not_found");
-        // `silk do`: needs a window app; the app gets the action.
+        // `ring do`: needs a window app; the app gets the action.
         let err = c
             .call(Op::Do {
                 action: "new_tab".into(),

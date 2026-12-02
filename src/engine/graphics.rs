@@ -351,7 +351,7 @@ impl Graphics {
             Image {
                 w,
                 h,
-                // `N` is Silk's own key: a snapshot restoring a number
+                // `N` is Ringmaster's own key: a snapshot restoring a number
                 // together with the id (`i` with `I` is an error).
                 number: cmd.num('I').max(cmd.num('N')),
                 frames: vec![Frame { pixels, gap: 0 }],
@@ -1600,7 +1600,7 @@ mod tests {
         assert_eq!(e.reply.as_deref(), Some("\x1b_Gi=3;OK\x1b\\"));
         assert_eq!(g.images[&3].pixels()[1], 0xff010203);
         // A file with an offset and size.
-        let dir = std::env::temp_dir().join(format!("silk-gfx-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ring-gfx-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("img.bin");
         std::fs::write(&file, [0xee, 0xee, 5, 6, 7, 0xee]).unwrap();
@@ -1621,7 +1621,7 @@ mod tests {
 
     #[test]
     fn shared_memory() {
-        let name = format!("/silk-test-{}", std::process::id());
+        let name = format!("/ring-test-{}", std::process::id());
         let cname = std::ffi::CString::new(name.clone()).unwrap();
         // SAFETY: test-only shm object, written and closed here.
         unsafe {
@@ -1784,7 +1784,7 @@ mod tests {
 
     #[test]
     fn inliner_turns_files_into_data_across_chunks() {
-        let dir = std::env::temp_dir().join(format!("silk-inline-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ring-inline-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tmp = dir.join("tty-graphics-protocol-y");
         std::fs::write(&tmp, [1, 2, 3]).unwrap();

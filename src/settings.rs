@@ -169,7 +169,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "desktop_notifications",
                     "System notifications",
-                    "When Silk is in the background",
+                    "When Ringmaster is in the background",
                     Kind::Bool,
                 ),
                 item(
@@ -193,7 +193,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "usage_claude",
                     "Usage: Claude Code",
-                    "Needs `silk integration install claude` (its status line)",
+                    "Needs `ring integration install claude` (its status line)",
                     Kind::Bool,
                 ),
                 item(
@@ -217,7 +217,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "core",
                     "Keep terminals running",
-                    "Shells live in the Silk core and survive closing windows",
+                    "Shells live in the Ringmaster core and survive closing windows",
                     Kind::Bool,
                 ),
             ],
@@ -426,16 +426,16 @@ mod tests {
 
     #[test]
     fn upsert_replaces_only_the_option_line() {
-        let text = "# Silk\n# font_size = 10\nfont_size = 14\ntheme = \"silk\"\n\n[colors]\nfont_size = 1\n";
+        let text = "# Ringmaster\n# font_size = 10\nfont_size = 14\ntheme = \"ring\"\n\n[colors]\nfont_size = 1\n";
         let out = upsert(text, "font_size", "16");
         assert_eq!(
             out,
-            "# Silk\n# font_size = 10\nfont_size = 16\ntheme = \"silk\"\n\n[colors]\nfont_size = 1\n"
+            "# Ringmaster\n# font_size = 10\nfont_size = 16\ntheme = \"ring\"\n\n[colors]\nfont_size = 1\n"
         );
         // A missing option goes before the first table.
         let out = upsert(text, "sidebar", "false");
         assert!(
-            out.contains("theme = \"silk\"\n\nsidebar = false\n[colors]"),
+            out.contains("theme = \"ring\"\n\nsidebar = false\n[colors]"),
             "{out}"
         );
         assert_eq!(upsert("", "core", "true"), "core = true\n");
@@ -469,7 +469,7 @@ mod tests {
     fn every_option_has_a_current_value_and_is_valid_toml() {
         let cfg = Config::default();
         for s in sections(
-            vec!["silk".into()],
+            vec!["ringmaster".into()],
             vec!["JetBrains Mono".into()],
             vec!["Glass".into()],
         ) {

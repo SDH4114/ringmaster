@@ -2,7 +2,7 @@
 //! cards, tabs, pane headers, toasts, lists and the "+" menu. The PNGs in assets/agents
 //! come from LobeHub icons (MIT; see assets/agents/LICENSE-LobeHub.txt),
 //! made by scripts/make_agent_icons.sh. The brands are their owners'
-//! trademarks; Silk only uses them to name the program that runs.
+//! trademarks; Ringmaster only uses them to name the program that runs.
 
 use std::sync::OnceLock;
 
@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn contact_sheet() {
-        // SILK_SNAPSHOT_DIR=dir cargo test icons: every icon on a dark tile.
+        // RING_SNAPSHOT_DIR=dir cargo test icons: every icon on a dark tile.
         let (cell, cols) = (56, 8);
         let rows = ICONS.len().div_ceil(cols);
         let (w, h) = (cell * cols, cell * rows);

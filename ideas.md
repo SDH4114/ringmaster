@@ -1,19 +1,19 @@
 # Ideas and what's left
 
-Silk = fixed core + user layer. Users change everything outside the core
-through plain files in `~/.config/silk/`. Done features are listed in
+Ringmaster = fixed core + user layer. Users change everything outside the core
+through plain files in `~/.config/ringmaster/`. Done features are listed in
 AGENTS.md (Status); this file is what is still open.
 
 ## From Herdr / herdr-app (not ported yet)
-- **Silk core on the remote machine.** Today a machine space runs plain
+- **Ringmaster core on the remote machine.** Today a machine space runs plain
   `ssh -t`: its shells end when the connection or the window goes.
   herdr-core keeps remote terminals alive in a core on that machine
   (`hc machine`). Biggest missing piece.
-- **Window state for scripts**: `silk do` runs actions; a `silk window`
+- **Window state for scripts**: `ring do` runs actions; a `ring window`
   query (spaces, tabs, panes as JSON) is still missing.
 - **Drag panes and tabs with the mouse** to rearrange them; floating panes.
 - **Program icons beyond agents** (herdr-app `programs.json` has git,
-  node, cargo...): Silk shows logos of agents and model makers only.
+  node, cargo...): Ringmaster shows logos of agents and model makers only.
 - **Sidebar row layouts** (tokens: which fields a row shows).
 - **What's New / welcome screens** after an update or on first launch.
 - **Window place**: remember display, maximized and full screen state
@@ -23,7 +23,7 @@ AGENTS.md (Status); this file is what is still open.
 ## Interface
 - Two "+" in the tab row (new tab after the tabs, the menu at the right):
   decide whether the left one stays.
-- Agent templates (`~/.config/silk/templates`) in the "+" menu next to the
+- Agent templates (`~/.config/ringmaster/templates`) in the "+" menu next to the
   known agents.
 - A narrow sidebar drops footer buttons that don't fit: could switch to
   short labels or icons instead.
@@ -41,24 +41,24 @@ AGENTS.md (Status); this file is what is still open.
   in-process language (Lua via `mlua`).
 - **Theme**: switch light/dark with the macOS appearance; a theme gallery
   with previews in Settings.
-- Skills for more agents than Claude Code (`silk integration install` for
-  Codex and others; `silk skills` already prints them for anyone).
+- Skills for more agents than Claude Code (`ring integration install` for
+  Codex and others; `ring skills` already prints them for anyone).
 
 ## Core and agents
 - Notifications when a long (non-agent) command finishes.
 - Usage bar for more agents: only Claude Code (status line) and Codex
-  (`account/rateLimits/read`) report plan limits Silk can read today.
+  (`account/rateLimits/read`) report plan limits Ringmaster can read today.
   Gemini CLI, OpenCode, Cursor... need a verified source first.
 - The New Space window: more than one tab, recent folders, worktree
   as the folder.
 
 ## Terminal features
-- A wgpu backend for Linux and Windows: render the same `scene::Scene` as `metal.rs` (the rest of Silk is macOS-only today: AppKit, CoreText, muda, PTY details).
+- A wgpu backend for Linux and Windows: render the same `scene::Scene` as `metal.rs` (the rest of Ringmaster is macOS-only today: AppKit, CoreText, muda, PTY details).
 - Render on a separate thread (Ghostty does): today `draw()` builds the scene and Metal waits until the frame is scheduled on the main thread.
 - An ssh wrapper like Ghostty's `ssh-env`/`ssh-terminfo`: not needed while
-  TERM is `xterm-256color` (every remote has it); needed if Silk ever
+  TERM is `xterm-256color` (every remote has it); needed if Ringmaster ever
   gets its own terminfo entry.
-- `check_for_updates` only says the version: Silk has no update feed.
+- `check_for_updates` only says the version: Ringmaster has no update feed.
 - Not verified live (the shells aren't installed here): the fish, elvish
   and nushell integration files, and the bash 4.4+ PS0 path (macOS ships
   bash 3.2).

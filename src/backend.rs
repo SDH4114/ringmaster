@@ -1,5 +1,5 @@
-//! What a pane talks to: a shell Silk started itself (local PTY), or a
-//! terminal that lives in the Silk core and survives the window.
+//! What a pane talks to: a shell Ringmaster started itself (local PTY), or a
+//! terminal that lives in the Ringmaster core and survives the window.
 
 use std::cell::Cell;
 use std::collections::HashMap;
