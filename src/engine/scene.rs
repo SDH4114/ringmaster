@@ -72,7 +72,7 @@ pub enum Prim {
         color: u32,
         alpha: u8,
     },
-    /// Part of a mask, tinted `color`.
+    /// Part of a mask, tinted `color`, at `alpha` (a fading panel).
     Mask {
         x: u32,
         y: u32,
@@ -81,8 +81,9 @@ pub enum Prim {
         mask: Rc<Mask>,
         src: (u32, u32),
         color: u32,
+        alpha: u8,
     },
-    /// Part of a picture, over what is there.
+    /// Part of a picture, over what is there, at `alpha`.
     Pic {
         x: u32,
         y: u32,
@@ -90,6 +91,7 @@ pub enum Prim {
         h: u32,
         pic: Rc<Pic>,
         src: (u32, u32),
+        alpha: u8,
     },
 }
 
@@ -119,6 +121,8 @@ pub struct Glass {
     pub radius: usize,
     /// 1: under `over` (bars), 2: under `top` (floating panels).
     pub level: u8,
+    /// 255 = shown; less while it fades in.
+    pub alpha: u8,
 }
 
 impl Scene {
@@ -152,6 +156,10 @@ pub struct Frame<'a> {
     pub width: usize,
     pub height: usize,
     target: Target<'a>,
+    /// Everything drawn is this see-through (255 = solid) and moved by
+    /// `shift` pixels: a panel that appears (see `set_motion`).
+    fade: u8,
+    shift: (isize, isize),
 }
 
 /// The part of a `w`×`h` box at (x, y) inside `clip` (and the frame):
@@ -190,6 +198,8 @@ impl<'a> Frame<'a> {
             width,
             height,
             target: Target::Pixels(buf),
+            fade: 255,
+            shift: (0, 0),
         }
     }
 
@@ -198,6 +208,8 @@ impl<'a> Frame<'a> {
             width: scene.width,
             height: scene.height,
             target: Target::Scene(scene),
+            fade: 255,
+            shift: (0, 0),
         }
     }
 
@@ -211,6 +223,34 @@ impl<'a> Frame<'a> {
 
     /// From now on, draw in layer 0 (terminals), 1 (on the bars' glass)
     /// or 2 (on floating panels' glass). GPU only: the CPU frame has one.
+    /// Draws what follows at `fade` (255 = solid) moved by `shift`
+    /// pixels, clips and glass included: a panel's appear animation.
+    /// `set_motion(255, (0, 0))` ends it.
+    pub fn set_motion(&mut self, fade: u8, shift: (isize, isize)) {
+        self.fade = fade;
+        self.shift = shift;
+    }
+
+    /// The current motion's shift (hits move with it).
+    pub fn shift(&self) -> (isize, isize) {
+        self.shift
+    }
+
+    /// `clip` and (x, y) moved by the current shift.
+    fn moved(&self, clip: Rect, x: isize, y: isize) -> (Rect, isize, isize) {
+        let (dx, dy) = self.shift;
+        if (dx, dy) == (0, 0) {
+            return (clip, x, y);
+        }
+        let mv = |v: usize, d: isize| (v as isize + d).max(0) as usize;
+        let clip = Rect {
+            x: mv(clip.x, dx),
+            y: mv(clip.y, dy),
+            ..clip
+        };
+        (clip, x + dx, y + dy)
+    }
+
     pub fn set_layer(&mut self, layer: u8) {
         if let Target::Scene(s) = &mut self.target {
             s.layer = layer.min(2);
@@ -228,6 +268,13 @@ impl<'a> Frame<'a> {
     /// Asks for a Liquid Glass panel under what is drawn on top; false on
     /// the CPU (no glass there: draw a solid panel instead).
     pub fn glass(&mut self, g: Glass) -> bool {
+        let (dx, dy) = self.shift;
+        let g = Glass {
+            x: (g.x as isize + dx).max(0) as usize,
+            y: (g.y as isize + dy).max(0) as usize,
+            alpha: (u32::from(g.alpha) * u32::from(self.fade) / 255) as u8,
+            ..g
+        };
         match &mut self.target {
             Target::Scene(s) => {
                 s.glass.push(g);
@@ -259,11 +306,12 @@ impl<'a> Frame<'a> {
         color: u32,
         alpha: u8,
     ) {
+        let alpha = (u32::from(alpha) * u32::from(self.fade) / 255) as u8;
         if alpha == 0 {
             return;
         }
-        let Some((x, y, w, h, _, _)) = cut(clip, self.size(), (x as isize, y as isize), (w, h))
-        else {
+        let (clip, x, y) = self.moved(clip, x as isize, y as isize);
+        let Some((x, y, w, h, _, _)) = cut(clip, self.size(), (x, y), (w, h)) else {
             return;
         };
         let stride = self.width;
@@ -293,6 +341,11 @@ impl<'a> Frame<'a> {
 
     /// A mask with its top-left at (x, y), tinted `color`, cut to `clip`.
     pub fn mask(&mut self, clip: Rect, mask: &Rc<Mask>, x: isize, y: isize, color: u32) {
+        let fade = self.fade;
+        if fade == 0 {
+            return;
+        }
+        let (clip, x, y) = self.moved(clip, x, y);
         let Some((x, y, w, h, sx, sy)) = cut(clip, self.size(), (x, y), (mask.w, mask.h)) else {
             return;
         };
@@ -304,6 +357,7 @@ impl<'a> Frame<'a> {
                     let dst = &mut buf[(y + row) * stride + x..][..w];
                     for (d, &a) in dst.iter_mut().zip(src) {
                         if a != 0 {
+                            let a = (u32::from(a) * u32::from(fade) / 255) as u8;
                             *d = blend(*d, color, a);
                         }
                     }
@@ -317,6 +371,7 @@ impl<'a> Frame<'a> {
                 mask: mask.clone(),
                 src: (sx as u32, sy as u32),
                 color: color & 0xff_ffff,
+                alpha: fade,
             }),
         }
     }
@@ -331,6 +386,11 @@ impl<'a> Frame<'a> {
         x: isize,
         y: isize,
     ) {
+        let fade = self.fade;
+        if fade == 0 {
+            return;
+        }
+        let (clip, x, y) = self.moved(clip, x, y);
         let (px, py, pw, ph) = src;
         let pw = pw.min(pic.w.saturating_sub(px));
         let ph = ph.min(pic.h.saturating_sub(py));
@@ -346,7 +406,7 @@ impl<'a> Frame<'a> {
                     let dst = &mut buf[(y + row) * stride + x..][..w];
                     for (d, &p) in dst.iter_mut().zip(src) {
                         if p >> 24 != 0 {
-                            *d = over_premultiplied(*d, p);
+                            *d = over_premultiplied(*d, scale_premultiplied(p, fade));
                         }
                     }
                 }
@@ -358,6 +418,7 @@ impl<'a> Frame<'a> {
                 h: h as u32,
                 pic: pic.clone(),
                 src: (sx as u32, sy as u32),
+                alpha: fade,
             }),
         }
     }
@@ -375,6 +436,16 @@ pub fn blend(under: u32, top: u32, a: u8) -> u32 {
 }
 
 /// Premultiplied 0xAARRGGBB `top` over opaque 0x00RRGGBB `under`.
+/// A premultiplied pixel at `alpha` (every channel scaled).
+pub fn scale_premultiplied(p: u32, alpha: u8) -> u32 {
+    if alpha == 255 {
+        return p;
+    }
+    let a = u32::from(alpha);
+    let ch = |shift: u32| ((((p >> shift) & 0xff) * a) / 255) << shift;
+    ch(24) | ch(16) | ch(8) | ch(0)
+}
+
 pub fn over_premultiplied(under: u32, top: u32) -> u32 {
     let a = top >> 24;
     let mix = |shift: u32| {
@@ -409,7 +480,8 @@ mod tests {
                 w: 5,
                 h: 5,
                 radius: 2,
-                level: 1
+                level: 1,
+                alpha: 255,
             }));
             f.fill(all, 0, 0, 2, 2, 2);
             f.set_layer(2);
@@ -436,7 +508,8 @@ mod tests {
                 w: 1,
                 h: 1,
                 radius: 0,
-                level: 1
+                level: 1,
+                alpha: 255,
             }),
             "no glass on the CPU"
         );
@@ -479,6 +552,37 @@ mod tests {
                 assert_eq!((*x, *y, *w, *h), (1, 1, 1, 2));
                 assert_eq!(*src, (2, 1), "cut from the mask's right part");
             }
+            _ => panic!("a mask"),
+        }
+    }
+
+    #[test]
+    fn motion_fades_and_moves_what_follows() {
+        let mut buf = vec![0u32; 4];
+        let all = Rect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 1,
+        };
+        let mut f = Frame::pixels(&mut buf, 4, 1);
+        f.set_motion(128, (2, 0));
+        f.fill(all, 0, 0, 1, 1, 0xff_ffff);
+        let mask = Mask::new(1, 1, vec![255]);
+        f.mask(all, &mask, 1, 0, 0xff_ffff);
+        f.set_motion(255, (0, 0));
+        f.fill(all, 0, 0, 1, 1, 0x00_00ff);
+        assert_eq!(buf[0], 0xff, "after the motion: in place, solid");
+        assert_eq!(buf[1], 0, "the moved box left its place");
+        assert_eq!(buf[2], 0x80_8080, "half see-through, two pixels on");
+        assert_eq!(buf[3], 0x80_8080, "the mask too");
+        let mut scene = Scene::default();
+        scene.reset(4, 1);
+        let mut f = Frame::scene(&mut scene);
+        f.set_motion(64, (0, 0));
+        f.mask(all, &mask, 0, 0, 1);
+        match &scene.prims[0] {
+            Prim::Mask { alpha, .. } => assert_eq!(*alpha, 64),
             _ => panic!("a mask"),
         }
     }

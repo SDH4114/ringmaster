@@ -45,7 +45,8 @@ bold_is_bright = false
 # Window background transparency (1.0 = opaque). Only the default
 # background is see-through; colored cells and text stay solid.
 background_opacity = 0.9
-# Blur behind a transparent background, in points (0 = none).
+# Blur behind a transparent background, in points (0 = none). With
+# liquid_glass the blur is the glass's own: 20 and up is full, less is weaker.
 background_blur = 20
 # Sidebar, tab row and menus on Liquid Glass (macOS 26+, GPU drawing).
 liquid_glass = true

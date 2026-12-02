@@ -13,6 +13,7 @@ mod machines;
 mod macos;
 mod menu;
 mod metal;
+mod motion;
 mod palette;
 mod panels;
 mod popup;
@@ -365,6 +366,10 @@ struct Win {
     retired: bool,
     /// Its Liquid Glass views.
     glass: glass::Panels,
+    /// When each panel drawn over the window opened (appear animations).
+    appear: motion::Appear,
+    /// When to draw the next frame of a panel coming in.
+    appear_next: Option<Instant>,
     /// The right-hand panel (Changes or Files) and what it shows.
     panel: Option<panels::Kind>,
     panel_rows: Vec<panels::Row>,
@@ -1703,6 +1708,8 @@ impl App {
             empty: false,
             retired: false,
             glass: glass::Panels::default(),
+            appear: motion::Appear::default(),
+            appear_next: None,
             panel: None,
             panel_rows: Vec::new(),
             panel_root: None,
@@ -3145,6 +3152,11 @@ impl App {
         };
         let mouse = (self.mouse.x, self.mouse.y);
         let tick = self.tick();
+        let now = Instant::now();
+        let calm = macos::reduce_motion();
+        // Points to pixels, for how far panels move in.
+        let scale = self.wins.get(&wid).map_or(1.0, |w| w.window.scale_factor());
+        let pt = |v: f64| (v * scale).round() as isize;
         let status_items = tabstatus::parse(&self.user.config.tab_bar_status);
         let status_command = self.status_command.clone();
         let status_host = self.host.clone();
@@ -3676,7 +3688,15 @@ impl App {
                     })
                     .collect();
                 let ids: Vec<u64> = toast_list.iter().map(|t| t.0).collect();
-                chrome::toasts(&mut p, pane_area, &views, &|i, close| {
+                // Each slides in from the right as it comes.
+                let looks: Vec<motion::Look> = ids
+                    .iter()
+                    .map(|id| {
+                        w.appear
+                            .look(&format!("toast{id}"), now, (pt(48.0), 0), calm)
+                    })
+                    .collect();
+                chrome::toasts(&mut p, pane_area, &views, &looks, &|i, close| {
                     Ui::Toast(ids[i], close)
                 });
             }
@@ -3687,7 +3707,11 @@ impl App {
                     w: width,
                     h: height,
                 };
+                // Rises a little, like a sheet.
+                let l = w.appear.look("form", now, (0, pt(16.0)), calm);
+                p.frame.set_motion(l.fade, l.shift);
                 chrome::space_form(&mut p, whole, form, &Ui::Form, Ui::FormClose, Ui::None);
+                p.frame.set_motion(255, (0, 0));
             }
             if let Some(pop) = &w.popup {
                 let whole = Rect {
@@ -3696,6 +3720,9 @@ impl App {
                     w: width,
                     h: height,
                 };
+                // Drops down from its button.
+                let l = w.appear.look("popup", now, (0, -pt(8.0)), calm);
+                p.frame.set_motion(l.fade, l.shift);
                 chrome::popup(
                     &mut p,
                     whole,
@@ -3708,6 +3735,7 @@ impl App {
                     Ui::PopupClose,
                     Ui::None,
                 );
+                p.frame.set_motion(255, (0, 0));
             }
             w.hits = p.hits;
         }
@@ -3794,6 +3822,9 @@ impl App {
                 hits: std::mem::take(&mut w.hits),
                 glass: glass_on,
             };
+            // Comes down a little into place, like Spotlight.
+            let l = w.appear.look("palette", now, (0, -pt(12.0)), calm);
+            p.frame.set_motion(l.fade, l.shift);
             chrome::palette(
                 &mut p,
                 full,
@@ -3815,6 +3846,7 @@ impl App {
                 Ui::PaletteClose,
                 Ui::None,
             );
+            p.frame.set_motion(255, (0, 0));
             w.hits = p.hits;
         }
         if let (Some((section, selected)), Some((titles, rows))) = (w.settings, &settings_view) {
@@ -3841,6 +3873,8 @@ impl App {
                 ("Open Config File", Ui::Act(Action::OpenConfig)),
                 ("Done", Ui::SettingsClose),
             ];
+            let l = w.appear.look("settings", now, (0, pt(16.0)), calm);
+            p.frame.set_motion(l.fade, l.shift);
             chrome::settings(
                 &mut p,
                 full,
@@ -3853,6 +3887,7 @@ impl App {
                 Ui::SettingsClose,
                 Ui::None,
             );
+            p.frame.set_motion(255, (0, 0));
             w.hits = p.hits;
         }
         let opacity = if self.opaque_override {
@@ -3886,11 +3921,23 @@ impl App {
                 let view: &objc2::runtime::AnyObject = unsafe { a.ns_view.cast().as_ref() };
                 w.glass
                     .sync(view, &panels, w.window.scale_factor(), chrome_bg);
-                w.glass
-                    .set_backdrop(view, glass_on && opacity < 1.0 && cfg.background_blur > 0);
+                // background_blur 20 (Ghostty's `true`) and up is the
+                // glass's full blur; less fades it toward none.
+                let blur = if glass_on && opacity < 1.0 {
+                    f64::from(cfg.background_blur.min(20)) / 20.0
+                } else {
+                    0.0
+                };
+                w.glass.set_backdrop(view, blur);
             }
         }
         w.scene = scene;
+        // A panel still coming in: draw again in a display frame (120 Hz;
+        // asking right away would draw faster than the screen shows).
+        w.appear_next = w
+            .appear
+            .end_frame(now)
+            .then(|| now + Duration::from_millis(8));
         if std::env::var_os("SILK_FRAME_TIMES").is_some() {
             let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
@@ -8542,6 +8589,14 @@ fn set_window_look(
 ) {
     let opacity = if opaque { 1.0 } else { cfg.background_opacity };
     window.set_transparent(opacity < 1.0);
+    // The window's appearance follows the theme, not the system: glass,
+    // title bar buttons and sheets are dark under a dark theme and light
+    // under a light one (else a light theme gets dark glass in Dark Mode).
+    window.set_theme(Some(if is_dark(theme.background) {
+        winit::window::Theme::Dark
+    } else {
+        winit::window::Theme::Light
+    }));
     macos::set_titlebar_background(window, theme.background, opacity);
     macos::set_blur(
         window,
@@ -8551,6 +8606,13 @@ fn set_window_look(
             0
         },
     );
+}
+
+/// Whether a color (0xRRGGBB) is dark: relative luminance under the
+/// middle (sRGB weights).
+fn is_dark(rgb: u32) -> bool {
+    let ch = |shift: u32| f64::from((rgb >> shift) & 0xff) / 255.0;
+    0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0) < 0.5
 }
 
 /// The logo of what runs in a pane: its agent (status report), else the
@@ -9078,7 +9140,20 @@ impl ApplicationHandler<UserEvent> for App {
                 self.core_refresh_at = Some(now + Duration::from_secs(3));
             }
         }
+        // Panels coming in (appear animations).
+        let mut appear_wake: Option<Instant> = None;
+        for w in self.wins.values_mut() {
+            match w.appear_next {
+                Some(t) if t <= now => {
+                    w.appear_next = None;
+                    w.window.request_redraw();
+                }
+                Some(t) => appear_wake = Some(appear_wake.map_or(t, |a| a.min(t))),
+                None => {}
+            }
+        }
         let wake = [
+            appear_wake,
             self.resize_deadline,
             blinking.map(|_| self.blink_at),
             expiry,
@@ -9178,5 +9253,25 @@ fn main() {
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("silk: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_backgrounds_pick_the_window_appearance() {
+        assert!(is_dark(0x000000) && !is_dark(0xffffff));
+        for (name, dark) in [
+            ("silk", true),
+            ("silk-light", false),
+            ("catppuccin-latte", false),
+            ("solarized-light", false),
+            ("gruvbox-dark", true),
+        ] {
+            let t = config::Theme::builtin(name).unwrap();
+            assert_eq!(is_dark(t.background), dark, "{name}");
+        }
     }
 }

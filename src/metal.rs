@@ -80,7 +80,8 @@ fragment float4 fmain(VOut in [[stage_in]],
         float a = masks.read(t).r * in.color.a;
         return float4(in.color.rgb * a, a);
     }
-    return pics.read(t);
+    // Premultiplied: a fading picture scales every channel.
+    return pics.read(t) * in.color.a;
 }
 "#;
 
@@ -374,6 +375,7 @@ impl Gpu {
                     mask,
                     src,
                     color,
+                    alpha,
                 } => {
                     let Some((ax, ay)) = self.masks.place(mask.id, mask.w, mask.h, &mask.data)
                     else {
@@ -388,7 +390,7 @@ impl Gpu {
                         size: [*w as f32, *h as f32],
                         src: [ax + src.0, ay + src.1],
                         kind: 1,
-                        color: 0xff00_0000 | color,
+                        color: u32::from(*alpha) << 24 | color,
                     }
                 }
                 Prim::Pic {
@@ -398,6 +400,7 @@ impl Gpu {
                     h,
                     pic,
                     src,
+                    alpha,
                 } => {
                     let bytes = as_bytes(&pic.data);
                     let (tex, at) = if pic.w <= ATLAS_PIC_MAX && pic.h <= ATLAS_PIC_MAX {
@@ -444,7 +447,7 @@ impl Gpu {
                         size: [*w as f32, *h as f32],
                         src: [at.0 + src.0, at.1 + src.1],
                         kind: 2,
-                        color: 0,
+                        color: u32::from(*alpha) << 24,
                     }
                 }
             };

@@ -561,6 +561,22 @@ pub fn on_reopen(f: impl Fn() + Send + Sync + 'static) {
 
 /// The accent color the user picked in System Settings (0xRRGGBB), as
 /// sRGB; None if AppKit can't say.
+/// Whether Reduce Motion is on (System Settings > Accessibility >
+/// Display): panels then fade in without moving.
+pub fn reduce_motion() -> bool {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    let Some(ws) = AnyClass::get(c"NSWorkspace") else {
+        return false;
+    };
+    // SAFETY: NSWorkspace's shared instance and a BOOL getter (10.12+).
+    unsafe {
+        let shared: Option<Retained<AnyObject>> = msg_send![ws, sharedWorkspace];
+        shared.is_some_and(|w| msg_send![&*w, accessibilityDisplayShouldReduceMotion])
+    }
+}
+
 pub fn system_accent() -> Option<u32> {
     use objc2::msg_send;
     use objc2::rc::Retained;

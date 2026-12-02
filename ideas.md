@@ -29,9 +29,8 @@ AGENTS.md (Status); this file is what is still open.
   short labels or icons instead.
 - Icons for Files / Changes like herdr-app (SF Symbols: sidebar.right,
   arrow.triangle.branch).
-- Liquid Glass: animate panels in (spring) and use NSGlassEffectContainerView
-  so neighbouring glass merges; pane headers and the Changes/Files panel on
-  glass too.
+- Liquid Glass: pane headers and the Changes/Files panel on glass too; a
+  close animation for panels (they only animate in).
 - Older interface code still lays out by cells: move widths to measured SF
   text everywhere (footers, hint rows) for tighter spacing.
 - CPU renderer: the usage bar's meter tracks are almost invisible there.

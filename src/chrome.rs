@@ -304,6 +304,7 @@ impl<H: Clone> Painter<'_, '_, H> {
                 h: r.h,
                 radius,
                 level,
+                alpha: 255,
             })
     }
 
@@ -469,6 +470,14 @@ impl<H: Clone> Painter<'_, '_, H> {
     }
 
     pub fn hit(&mut self, r: Rect, h: H) {
+        // A panel that is still moving in: its parts are where they show.
+        let (dx, dy) = self.frame.shift();
+        let mv = |v: usize, d: isize| (v as isize + d).max(0) as usize;
+        let r = Rect {
+            x: mv(r.x, dx),
+            y: mv(r.y, dy),
+            ..r
+        };
         self.hits.push((r, h));
     }
 
@@ -2138,6 +2147,7 @@ pub fn toasts<H: Clone>(
     p: &mut Painter<H>,
     area: Rect,
     items: &[Toast],
+    looks: &[crate::motion::Look],
     toast_hit: &dyn Fn(usize, bool) -> H,
 ) {
     let c = p.c;
@@ -2155,6 +2165,8 @@ pub fn toasts<H: Clone>(
             w,
             h,
         };
+        let look = looks.get(i).copied().unwrap_or(crate::motion::Look::STILL);
+        p.frame.set_motion(look.fade, look.shift);
         let color = c.tone(t.tone);
         let bg = mix(c.chrome, c.fg, 0.05);
         p.panel_radius(r, bg, px * 18);
@@ -2240,6 +2252,7 @@ pub fn toasts<H: Clone>(
             );
             p.hit(close, toast_hit(i, true));
         }
+        p.frame.set_motion(255, (0, 0));
         y += h + px * 10;
     }
 }
@@ -2385,7 +2398,8 @@ pub fn palette<H: Clone>(
     let caret_h = ch * 13 / 10;
     p.fill(
         Rect {
-            x: cx,
+            // In the gap before the next letter, not on it.
+            x: cx.saturating_sub(px),
             y: r.y + (field_h - caret_h) / 2,
             w: px * 2,
             h: caret_h,
@@ -2868,8 +2882,11 @@ pub mod tests {
         sidebar::build(&spaces, &agents, &bg, &[])
     }
 
+    /// The theme snapshots use: `SILK_SNAPSHOT_THEME` (to look at light
+    /// themes), else silk.
     fn theme() -> Theme {
-        crate::config::Theme::builtin("silk").unwrap()
+        let name = std::env::var("SILK_SNAPSHOT_THEME").unwrap_or_else(|_| "silk".into());
+        crate::config::Theme::builtin(&name).unwrap()
     }
 
     #[test]
@@ -3289,6 +3306,7 @@ pub mod tests {
                 tone: Tone::Alert,
                 icon: crate::icons::find("claude"),
             }],
+            &[],
             &|i, c| T::Tab(i, c),
         );
         let hits = std::mem::take(&mut p.hits);
