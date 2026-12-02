@@ -30,6 +30,54 @@ pub struct Colors {
     pub alert: u32,
     pub done: u32,
     pub working: u32,
+    /// The system accent color (System Settings > Appearance): menu and
+    /// list selection, primary buttons, switches, the focused field.
+    pub tint: u32,
+}
+
+static SYSTEM_ACCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x0a84ff);
+
+/// Sets the accent color the interface uses (read from macOS at launch).
+pub fn set_system_accent(rgb: u32) {
+    SYSTEM_ACCENT.store(rgb & 0xffffff, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Sizes and weights of interface text, like Apple's text styles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Style {
+    /// Ordinary text (13 pt next to a 14 pt terminal font).
+    Body,
+    /// The current or important item.
+    Emphasis,
+    /// A panel's title (Settings, New Space).
+    Title,
+    /// Big text of an empty state.
+    Large,
+    /// What the user types in a large field (Spotlight's query).
+    Input,
+    /// Section names in sidebars and groups.
+    Heading,
+    /// Secondary lines, hints, folders.
+    Caption,
+}
+
+impl Style {
+    fn scale(self) -> f64 {
+        match self {
+            Style::Body | Style::Emphasis => 1.0,
+            Style::Title | Style::Input => 1.3,
+            Style::Large => 1.6,
+            Style::Heading => 0.84,
+            Style::Caption => 0.88,
+        }
+    }
+
+    fn weight(self) -> uifont::Weight {
+        match self {
+            Style::Body | Style::Caption | Style::Input => uifont::Weight::Regular,
+            _ => uifont::Weight::Bold,
+        }
+    }
 }
 
 impl Colors {
@@ -49,6 +97,7 @@ impl Colors {
             alert: theme.palette[9],
             done: theme.palette[10],
             working: theme.palette[11],
+            tint: SYSTEM_ACCENT.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -152,7 +201,13 @@ impl<H: Clone> Painter<'_, '_, H> {
     /// A floating panel (menus, palette, settings): a soft shadow, a thin
     /// light edge and rounded corners, like a macOS popover.
     pub fn panel(&mut self, r: Rect, bg: u32) {
-        let (px, rad) = (self.px(), self.radius() * 2);
+        let rad = self.radius() * 2;
+        self.panel_radius(r, bg, rad);
+    }
+
+    /// `panel` with its own corner radius.
+    pub fn panel_radius(&mut self, r: Rect, bg: u32, rad: usize) {
+        let px = self.px();
         if self.glass {
             // Floating panels (and all drawn after them) sit above the
             // bars and their content.
@@ -190,7 +245,7 @@ impl<H: Clone> Painter<'_, '_, H> {
     pub fn switch(&mut self, r: Rect, on: bool) {
         let c = self.c;
         let track = if on {
-            c.done
+            c.tint
         } else {
             mix(c.chrome, c.fg, 0.22)
         };
@@ -339,6 +394,39 @@ impl<H: Clone> Painter<'_, '_, H> {
         pt * self.r.scale() as f64
     }
 
+    /// Text in `style`, vertically centered in the line box `[y, y +
+    /// line_h)`, cut with "…" to `max_w` px. Returns its width in px.
+    #[allow(clippy::too_many_arguments)]
+    pub fn label(
+        &mut self,
+        x: usize,
+        y: usize,
+        line_h: usize,
+        s: &str,
+        color: u32,
+        style: Style,
+        max_w: usize,
+    ) -> usize {
+        let px = self.ui_px() * style.scale();
+        let weight = style.weight();
+        let shown = uifont::fit(s, px, weight, max_w);
+        let Some(line) = uifont::line(&shown, px, weight) else {
+            return 0;
+        };
+        // Center the font's ascent+descent box (the mask is that plus a
+        // pixel each side) in the line.
+        let top = y as isize + (line_h as isize - line.mask.h as isize) / 2;
+        let clip = self.whole();
+        self.frame
+            .mask(clip, &line.mask, x as isize - 1, top, color);
+        line.width
+    }
+
+    /// Width of `s` in `style`, px.
+    pub fn label_w(&self, s: &str, style: Style) -> usize {
+        uifont::width(s, self.ui_px() * style.scale(), style.weight())
+    }
+
     /// How many pixels `s` takes in the interface font.
     pub fn text_w(&self, s: &str, bold: bool) -> usize {
         let weight = if bold {
@@ -474,7 +562,8 @@ impl<H: Clone> Painter<'_, '_, H> {
         };
         let tint = mix(under, color, 0.22);
         self.round(r, r.h / 2, tint);
-        self.text(x, y, s, color, true, n);
+        let line = self.ch();
+        self.label(x, y, line, s, color, Style::Heading, r.w);
         r.x
     }
 }
@@ -583,7 +672,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
         let h = match row.kind {
             Kind::Heading => ch + ch / 2,
             Kind::Agent => ch * 2 + ch / 2,
-            _ => ch + ch / 3,
+            _ => ch + ch / 2,
         };
         if row.kind == Kind::Heading && i > 0 {
             y += ch / 2;
@@ -600,22 +689,23 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
         let ty = y + (h.saturating_sub(ch)) / 2;
         match row.kind {
             Kind::Heading => {
-                let used = p.text_in(inner, r.x + cw / 2, ty, &row.text, c.dim, true, cells);
+                let hx = r.x + px * 8;
+                let used = p.label(hx, y, h, &row.text, c.dim, Style::Heading, r.w);
                 if !row.detail.is_empty() {
                     let color = if row.tone == Tone::Alert {
                         c.alert
                     } else {
                         c.dim
                     };
-                    let x = r.x + cw / 2 + (used + 1) * cw;
-                    p.text_in(
-                        inner,
+                    let x = hx + used + cw;
+                    p.label(
                         x,
-                        ty,
+                        y,
+                        h,
                         &row.detail,
                         color,
-                        true,
-                        cells.saturating_sub(used + 1),
+                        Style::Heading,
+                        (r.x + r.w).saturating_sub(x + cw * 3),
                     );
                 }
                 if let Some((label, click)) = &row.button {
@@ -697,64 +787,120 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 );
             }
             Kind::Space | Kind::Tab | Kind::Background => {
+                // Finder's sidebar: an SF Symbol, the name, a dim detail;
+                // the current row a rounded pill with its icon in the
+                // accent color.
                 let current = row.tone == Tone::Current;
+                let placeholder = row.click.is_none() && row.kind != Kind::Space;
                 let rad = p.radius();
                 if current {
                     p.round(r, rad, c.selected);
                 } else if row.click.is_some() && p.hovered(r) {
                     p.round(r, rad, c.hover);
                 }
-                let mut x = r.x + cw + row.indent * 2 * cw;
-                if !row.mark.trim().is_empty() {
-                    // The mark's own color (a current space keeps its red
-                    // dot when an agent there needs you).
-                    let color = match row.kind {
-                        Kind::Background => c.dim,
-                        _ if row.mark == "⇄" => c.dim,
-                        _ => c.tone(crate::sidebar::mark_tone(&row.mark)),
+                let mut x = r.x + px * 8 + row.indent * (p.symbol_px() + px * 6);
+                let mark = row.mark.trim();
+                let machine = mark == "⇄";
+                let agent_mark = !mark.is_empty() && !machine && mark != "›" && mark != "▸";
+                if !placeholder {
+                    let sym = match row.kind {
+                        Kind::Space if machine => "server.rack",
+                        Kind::Space if current => "folder.fill",
+                        Kind::Space => "folder",
+                        Kind::Tab => "terminal",
+                        _ => "play.rectangle",
                     };
-                    let tone = if row.mark == "◌" {
-                        Tone::Working
+                    let s = p.symbol_px();
+                    let sy = y + h.saturating_sub(s) / 2;
+                    let tint = if current {
+                        c.tint
+                    } else if row.tone == Tone::Dim || row.kind == Kind::Background {
+                        c.dim
                     } else {
-                        row.tone
+                        mix(c.dim, c.fg, 0.35)
                     };
-                    let mark = mark_glyph(&row.mark, tone, p.tick);
-                    p.text_in(inner, x, ty, &mark, color, true, 1);
-                    x += 2 * cw;
-                } else if row.kind == Kind::Tab {
-                    x += 2 * cw;
+                    if !p.symbol(sym, x, sy, s, tint, crate::symbols::Weight::Regular) {
+                        p.text_in(inner, x, ty, "•", tint, false, 1);
+                    }
+                    // An agent's state: a small colored badge on the icon
+                    // (a spinner while it works).
+                    if agent_mark {
+                        let tone = crate::sidebar::mark_tone(mark);
+                        let color = c.tone(tone);
+                        let d = s * 9 / 20;
+                        let badge = Rect {
+                            x: x + s - d * 2 / 3,
+                            y: sy + s - d * 2 / 3,
+                            w: d,
+                            h: d,
+                        };
+                        let ring = Painter::<H>::inset(badge, 0);
+                        p.round(
+                            Rect {
+                                x: ring.x.saturating_sub(px),
+                                y: ring.y.saturating_sub(px),
+                                w: ring.w + 2 * px,
+                                h: ring.h + 2 * px,
+                            },
+                            (d + 2 * px) / 2,
+                            c.chrome,
+                        );
+                        p.round(badge, d / 2, color);
+                    }
+                    x += s + px * 8;
                 }
-                // A row's own button (stop a background terminal) shows
-                // under the mouse, in place of the detail. Its hit is
-                // added below, after the row's own (on top of it).
+                let style = if current {
+                    Style::Emphasis
+                } else {
+                    Style::Body
+                };
+                let color = match row.kind {
+                    _ if placeholder => c.dim,
+                    Kind::Tab if !current => mix(c.dim, c.fg, 0.4),
+                    _ if row.tone == Tone::Dim => c.dim,
+                    _ => c.fg,
+                };
+                let right = r.x + r.w - px * 8;
+                // A row's own button (close a space, stop a background
+                // terminal) shows under the mouse, in place of the detail.
+                // Its hit is added below, after the row's own (on top).
                 if let Some((label, _)) = &row.button
                     && p.hovered(r)
                 {
                     let bw = (label.chars().count() + 2) * cw;
                     let bx = (r.x + r.w).saturating_sub(bw);
-                    let room = bx.saturating_sub(x) / cw;
-                    p.text_in(inner, x, ty, &row.text, c.fg, false, room);
-                    let tc = if p.hovered(Rect { x: bx, w: bw, ..r }) {
-                        c.fg
+                    p.label(x, y, h, &row.text, color, style, bx.saturating_sub(x));
+                    let over = p.hovered(Rect { x: bx, w: bw, ..r });
+                    let tc = if over { c.fg } else { c.dim };
+                    let s = p.symbol_px() * 4 / 5;
+                    let sym = if over {
+                        "xmark.circle.fill"
                     } else {
-                        c.dim
+                        "xmark.circle"
                     };
-                    p.text(bx + cw, ty, label, tc, false, label.chars().count());
+                    if !p.symbol(
+                        sym,
+                        bx + (bw - s) / 2,
+                        y + h.saturating_sub(s) / 2,
+                        s,
+                        tc,
+                        crate::symbols::Weight::Regular,
+                    ) {
+                        p.text(bx + cw, ty, label, tc, false, 1);
+                    }
                 } else {
-                    let left = (r.x + r.w - x) / cw;
-                    let detail = row.detail.chars().count();
-                    let (name_room, show_detail) = if detail > 0 && left > detail + 4 {
-                        (left - detail - 2, true)
+                    let dw = if row.detail.is_empty() {
+                        0
                     } else {
-                        (left.saturating_sub(1), false)
+                        p.label_w(&row.detail, Style::Caption)
                     };
-                    let color = match row.kind {
-                        Kind::Tab if !current => c.dim,
-                        _ => c.fg,
-                    };
-                    p.text_in(inner, x, ty, &row.text, color, current, name_room);
-                    if show_detail {
-                        p.text_right(r.x + r.w - cw / 2, ty, &row.detail, c.dim, detail);
+                    let name_w = p.label_w(&row.text, style);
+                    let room = right.saturating_sub(x);
+                    if dw > 0 && name_w + dw + cw * 2 <= room {
+                        p.label(x, y, h, &row.text, color, style, room);
+                        p.label(right - dw, y, h, &row.detail, c.dim, Style::Caption, dw + 1);
+                    } else {
+                        p.label(x, y, h, &row.text, color, style, room);
                     }
                 }
             }
@@ -837,47 +983,79 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
     }
 }
 
-/// The screen of a window with nothing open: a line of text and buttons,
-/// centered in `area`.
+/// The screen of a window or space with nothing open, like an empty
+/// state in a macOS app: a large symbol, a title, a line of help, and
+/// capsule buttons (the first one the default, in the accent color).
 pub fn empty_screen<H: Clone>(
     p: &mut Painter<'_, '_, H>,
     area: Rect,
     text: &str,
     buttons: &[(&str, H)],
 ) {
-    let (cw, ch) = (p.cw(), p.ch());
-    let bg = p.c.bg;
-    p.fill(area, bg);
-    let cy = area.y + area.h / 2;
-    let tw = p.text_w(text, false);
-    let dim = p.c.dim;
-    p.text(
-        area.x + area.w.saturating_sub(tw) / 2,
-        cy.saturating_sub(ch * 2),
-        text,
-        dim,
-        false,
-        text.chars().count(),
+    let c = p.c;
+    let (ch, px) = (p.ch(), p.px());
+    p.fill(area, c.bg);
+    let white = 0xffffff;
+    let big = ch * 3;
+    let title_h = ch * 2;
+    let sub_h = ch + ch / 2;
+    let bh = ch + ch / 2;
+    let block = big + px * 16 + title_h + sub_h + px * 20 + bh;
+    let mut y = area.y + area.h.saturating_sub(block) / 2;
+    let cx = area.x + area.w / 2;
+    p.symbol(
+        "terminal",
+        cx.saturating_sub(big / 2),
+        y,
+        big,
+        mix(c.bg, c.dim, 0.7),
+        crate::symbols::Weight::Regular,
     );
-    let total: usize = buttons
+    y += big + px * 16;
+    let tw = p.label_w(text, Style::Large).min(area.w);
+    p.label(
+        cx.saturating_sub(tw / 2),
+        y,
+        title_h,
+        text,
+        c.fg,
+        Style::Large,
+        area.w,
+    );
+    y += title_h;
+    let sub = "Open a terminal here, or start an agent in this folder.";
+    let sw = p.label_w(sub, Style::Body).min(area.w);
+    p.label(
+        cx.saturating_sub(sw / 2),
+        y,
+        sub_h,
+        sub,
+        c.dim,
+        Style::Body,
+        area.w,
+    );
+    y += sub_h + px * 20;
+    let widths: Vec<usize> = buttons
         .iter()
-        .map(|(l, _)| (l.chars().count() + 2) * cw)
-        .sum::<usize>()
-        + buttons.len().saturating_sub(1) * cw;
-    let mut x = area.x + area.w.saturating_sub(total) / 2;
-    let fg = p.c.fg;
-    let sel = p.c.selected;
-    for (label, h) in buttons {
-        let w = (label.chars().count() + 2) * cw;
-        let b = Rect {
-            x,
-            y: cy,
-            w,
-            h: ch * 3 / 2,
+        .map(|(l, _)| p.label_w(l, Style::Body) + px * 32)
+        .collect();
+    let total = widths.iter().sum::<usize>() + buttons.len().saturating_sub(1) * px * 10;
+    let mut x = cx.saturating_sub(total / 2);
+    for (n, ((label, h), bw)) in buttons.iter().zip(widths).enumerate() {
+        let b = Rect { x, y, w: bw, h: bh };
+        let primary = n == 0;
+        let over = p.hovered(b);
+        let fill = match (primary, over) {
+            (true, false) => c.tint,
+            (true, true) => mix(c.tint, white, 0.15),
+            (false, false) => mix(c.bg, c.fg, 0.1),
+            (false, true) => mix(c.bg, c.fg, 0.17),
         };
-        p.round(b, b.h / 2, sel);
-        p.button(x, cy, ch * 3 / 2, label, fg, h.clone());
-        x += w + cw;
+        p.round(b, bh / 2, fill);
+        let tc = if primary { white } else { c.fg };
+        p.label(x + px * 16, y, bh, label, tc, Style::Body, bw);
+        p.hit(b, h.clone());
+        x += bw + px * 10;
     }
 }
 
@@ -1022,14 +1200,16 @@ pub fn usage_bar<H: Clone>(
                     w: meter * cw,
                     h,
                 };
-                p.fill(track, mix(c.chrome, c.fg, 0.12));
+                // A capsule gauge, like macOS's level indicators.
+                p.round(track, h / 2, mix(c.chrome, c.fg, 0.14));
                 let filled = (track.w as f64 * l.used / 100.0).round() as usize;
                 if filled > 0 {
-                    p.fill(
+                    p.round(
                         Rect {
-                            w: filled.min(track.w),
+                            w: filled.clamp(h, track.w),
                             ..track
                         },
+                        h / 2,
                         color,
                     );
                 }
@@ -1066,32 +1246,49 @@ pub fn popup<H: Clone>(
     use crate::popup::Kind;
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
-    let item_h = ch + ch / 2;
-    let head_h = ch + ch / 4;
-    let sep_h = ch / 2;
+    // A macOS menu: 22 pt rows, 6 pt padding, rounded highlight inset by
+    // 5 pt, a column for icons, shortcuts and details at the right.
+    let item_h = ch + ch / 4;
+    let head_h = ch + ch / 8;
+    let sep_h = px * 9;
+    let pad = px * 6;
+    let inner = px * 10;
     let height = |e: &crate::popup::Entry| match e.kind {
         Kind::Item => item_h,
         Kind::Heading | Kind::Hint => head_h,
         Kind::Separator => sep_h,
     };
-    let any_icon = entries.iter().any(|e| e.icon.is_some());
-    let cells = entries
+    let icon_s = p.icon_px();
+    let lead = if entries
         .iter()
-        .map(|e| {
-            let keys = e.keys.chars().count();
-            let detail = e.detail.chars().count();
-            usize::from(any_icon) * 3
-                + e.label.chars().count()
-                + if keys > 0 { keys + 4 } else { 0 }
-                + if detail > 0 { detail + 3 } else { 0 }
-                + if e.remove.is_some() { 3 } else { 0 }
+        .any(|e| e.icon.is_some() || e.symbol.is_some())
+    {
+        icon_s + px * 8
+    } else {
+        0
+    };
+    let x_w = item_h;
+    let want = entries
+        .iter()
+        .map(|e| match e.kind {
+            Kind::Item => {
+                let keys = p.label_w(&e.keys, Style::Body);
+                let detail = p.label_w(&e.detail, Style::Caption);
+                lead + p.label_w(&e.label, Style::Body)
+                    + if keys > 0 { keys + cw * 3 } else { 0 }
+                    + if detail > 0 { detail + cw * 3 } else { 0 }
+                    + if e.remove.is_some() { x_w } else { 0 }
+            }
+            Kind::Heading => p.label_w(&e.label, Style::Heading),
+            Kind::Hint => p.label_w(&e.label, Style::Caption),
+            Kind::Separator => 0,
         })
         .max()
-        .unwrap_or(0)
-        .max(22)
-        + 4;
-    let w = (cells * cw).min(area.w.saturating_sub(2 * cw));
-    let h = entries.iter().map(height).sum::<usize>() + ch / 2;
+        .unwrap_or(0);
+    let w = (want + 2 * (pad + inner))
+        .max(cw * 24)
+        .min(area.w.saturating_sub(2 * cw));
+    let h = entries.iter().map(height).sum::<usize>() + 2 * pad;
     let left = if from_left {
         anchor.0
     } else {
@@ -1110,106 +1307,150 @@ pub fn popup<H: Clone>(
     let bg = mix(c.chrome, c.fg, 0.05);
     p.panel(r, bg);
     p.hit(r, inside);
-    let mut ry = r.y + ch / 4;
+    let white = 0xffffff;
+    let mut ry = r.y + pad;
     for (i, e) in entries.iter().enumerate() {
         let eh = height(e);
         let row = Rect {
-            x: r.x + px * 3,
+            x: r.x + pad,
             y: ry,
-            w: r.w.saturating_sub(px * 6),
+            w: r.w.saturating_sub(2 * pad),
             h: eh,
         };
+        let tx = row.x + inner;
+        let text_right = row.x + row.w - inner;
         match e.kind {
             Kind::Separator => {
                 p.fill(
                     Rect {
-                        x: row.x + cw / 2,
+                        x: tx,
                         y: ry + eh / 2,
-                        w: row.w.saturating_sub(cw),
+                        w: row.w.saturating_sub(2 * inner),
                         h: px,
                     },
                     mix(bg, c.fg, 0.14),
                 );
             }
             Kind::Heading => {
-                let ty = ry + eh.saturating_sub(ch);
-                p.text(row.x + cw, ty, &e.label, c.dim, false, cells);
+                p.label(tx, ry, eh, &e.label, c.dim, Style::Heading, row.w);
             }
             Kind::Hint => {
-                let ty = ry + eh.saturating_sub(ch) / 2;
-                let faint = mix(bg, c.dim, 0.75);
-                p.text(row.x + cw, ty, &e.label, faint, false, cells);
+                let faint = mix(bg, c.dim, 0.8);
+                p.label(tx, ry, eh, &e.label, faint, Style::Caption, row.w);
             }
             Kind::Item => {
                 let pickable = e.enabled && e.action.is_some();
-                let lit = selected == Some(i) || p.hovered(row);
-                if pickable && lit {
+                let lit = pickable && (selected == Some(i) || p.hovered(row));
+                // The highlight is the system accent, its text white.
+                if lit {
                     let rad = p.radius();
-                    p.round(row, rad, c.selected);
+                    p.round(row, rad, c.tint);
                 }
-                let ty = ry + eh.saturating_sub(ch) / 2;
-                let color = if pickable { c.fg } else { c.dim };
-                let mut tx = row.x + cw;
+                let (color, second) = match (pickable, lit) {
+                    (_, true) => (white, mix(c.tint, white, 0.8)),
+                    (true, false) => (c.fg, c.dim),
+                    (false, false) => (c.dim, mix(bg, c.dim, 0.7)),
+                };
+                let mut x = tx;
+                let iy = ry + eh.saturating_sub(icon_s) / 2;
                 if let Some(icon) = e.icon {
-                    let s = p.icon_px();
-                    // Not installed: the logo is drawn fainter (dim tint
-                    // for marks; colored ones still show, a bit lighter).
-                    p.icon(tx, ry + eh.saturating_sub(s) / 2, s, icon, color);
+                    p.icon(x, iy, icon_s, icon, color);
                     if !pickable {
+                        // Not installed: a fainter logo.
                         p.fill_alpha(
                             Rect {
-                                x: tx,
-                                y: ry + eh.saturating_sub(s) / 2,
-                                w: s,
-                                h: s,
+                                x,
+                                y: iy,
+                                w: icon_s,
+                                h: icon_s,
                             },
                             bg,
                             150,
                         );
                     }
+                } else if let Some(sym) = e.symbol {
+                    let s = p.symbol_px();
+                    let sy = ry + eh.saturating_sub(s) / 2;
+                    p.symbol(
+                        sym,
+                        x + (icon_s - s.min(icon_s)) / 2,
+                        sy,
+                        s,
+                        color,
+                        crate::symbols::Weight::Regular,
+                    );
                 }
-                if any_icon {
-                    tx += 3 * cw;
-                }
-                let keys = e.keys.chars().count();
-                let detail = e.detail.chars().count();
-                // Right edge for keys/detail: the × sits beyond it.
-                let mut right = row.x + row.w - cw;
+                x += lead;
                 let remove = e.remove.is_some() && pickable;
+                let mut right = text_right;
                 if remove {
-                    right = right.saturating_sub(3 * cw);
+                    right = right.saturating_sub(x_w);
                 }
-                let label_room = cells.saturating_sub(
-                    keys + 6 + if detail > 0 { detail + 3 } else { 0 } + 3 * usize::from(remove),
+                if !e.keys.is_empty() {
+                    let kw = p.label_w(&e.keys, Style::Body);
+                    p.label(
+                        right.saturating_sub(kw),
+                        ry,
+                        eh,
+                        &e.keys,
+                        second,
+                        Style::Body,
+                        kw + 1,
+                    );
+                    right = right.saturating_sub(kw + cw * 2);
+                }
+                if !e.detail.is_empty() {
+                    let dw = p
+                        .label_w(&e.detail, Style::Caption)
+                        .min(right.saturating_sub(x) / 2);
+                    p.label(
+                        right.saturating_sub(dw),
+                        ry,
+                        eh,
+                        &e.detail,
+                        second,
+                        Style::Caption,
+                        dw,
+                    );
+                    right = right.saturating_sub(dw + cw * 2);
+                }
+                p.label(
+                    x,
+                    ry,
+                    eh,
+                    &e.label,
+                    color,
+                    Style::Body,
+                    right.saturating_sub(x),
                 );
-                p.text(tx, ty, &e.label, color, false, label_room.max(4));
-                if keys > 0 {
-                    right = p
-                        .text_right(right, ty, &e.keys, c.dim, keys)
-                        .saturating_sub(2 * cw);
-                }
-                if detail > 0 {
-                    p.text_right(right, ty, &e.detail, c.dim, detail);
-                }
                 if pickable {
                     p.hit(row, row_hit(i));
                 }
-                // The ×: faint on the lit row, red under the mouse; its
-                // hit comes after the row's, so it wins there.
+                // The × to delete: on the lit row; red under the mouse.
+                // Its hit comes after the row's, so it wins there.
                 if remove && lit {
                     let bx = Rect {
-                        x: row.x + row.w - 3 * cw,
+                        x: text_right + inner - x_w,
                         y: row.y + px * 2,
-                        w: 3 * cw - px * 2,
+                        w: x_w - px * 2,
                         h: eh.saturating_sub(px * 4),
                     };
                     let over = p.hovered(bx);
                     if over {
                         let rad = p.radius();
-                        p.round(bx, rad, mix(c.selected, c.alert, 0.45));
+                        p.round(bx, rad, c.alert);
                     }
-                    let tint = if over { c.fg } else { c.dim };
-                    p.text(bx.x + cw, ty, "×", tint, false, 1);
+                    let s = p.symbol_px() * 4 / 5;
+                    if !p.symbol(
+                        "xmark",
+                        bx.x + (bx.w - s) / 2,
+                        bx.y + (bx.h - s) / 2,
+                        s,
+                        white,
+                        crate::symbols::Weight::Medium,
+                    ) {
+                        p.label(bx.x + bx.w / 3, bx.y, bx.h, "×", white, Style::Body, bx.w);
+                    }
                     p.hit(bx, remove_hit(i));
                 }
             }
@@ -1267,7 +1508,15 @@ pub fn space_form<H: Clone>(
     let bg = mix(c.chrome, c.fg, 0.04);
     p.panel(r, bg);
     p.hit(r, inside);
-    p.text(r.x + 2 * cw, r.y + ch, "New Space", c.fg, true, cells);
+    p.label(
+        r.x + 2 * cw,
+        r.y + ch / 2,
+        ch * 2,
+        "New Space",
+        c.fg,
+        Style::Title,
+        r.w,
+    );
     let label_w = 16 * cw;
     let cx = r.x + 2 * cw + label_w;
     let cwide = r.w.saturating_sub(label_w + 4 * cw);
@@ -1286,11 +1535,7 @@ pub fn space_form<H: Clone>(
             w,
             h: ch + ch / 2,
         };
-        let edge = if focused {
-            c.accent
-        } else {
-            mix(bg, c.fg, 0.2)
-        };
+        let edge = if focused { c.tint } else { mix(bg, c.fg, 0.2) };
         let t = if focused { px * 2 } else { px };
         let rad = p.radius();
         p.ring(bx, rad, t, edge, mix(c.bg, c.fg, 0.03));
@@ -1412,15 +1657,29 @@ pub fn space_form<H: Clone>(
                     focused,
                     "~/path",
                 );
-                let b = p.button(
-                    cx + cwide - bw,
-                    y + ch / 4,
-                    ch + ch / 2,
+                let b = Rect {
+                    x: cx + cwide - bw + px * 8,
+                    y: y + ch / 4,
+                    w: bw - px * 8,
+                    h: ch + ch / 2,
+                };
+                let fill = if p.hovered(b) {
+                    mix(bg, c.fg, 0.17)
+                } else {
+                    mix(bg, c.fg, 0.1)
+                };
+                p.round(b, b.h / 2, fill);
+                let tw = p.label_w("Choose…", Style::Body);
+                p.label(
+                    b.x + b.w.saturating_sub(tw) / 2,
+                    b.y,
+                    b.h,
                     "Choose…",
                     c.fg,
-                    hit(FormHit::Choose),
+                    Style::Body,
+                    b.w,
                 );
-                let _ = b;
+                p.hit(b, hit(FormHit::Choose));
             }
             Field::Agent => {
                 let (name, cmd) = &f.agents[f.agent];
@@ -1489,20 +1748,17 @@ pub fn space_form<H: Clone>(
     }
     y += ch * 2;
     // Buttons: Empty Space at the left; Cancel and Create at the right.
-    let bh = ch + ch;
+    // macOS push buttons: 28 pt capsules, the default one in the accent.
+    let bh = ch + ch / 2;
+    let width = |p: &Painter<H>, label: &str| p.label_w(label, Style::Body) + px * 36;
     let button = |p: &mut Painter<H>, x: usize, label: &str, field: Field, primary: bool| {
-        let n = label.chars().count() + 4;
         let b = Rect {
             x,
             y,
-            w: n * cw,
+            w: width(p, label),
             h: bh,
         };
-        let fill = if primary {
-            c.accent
-        } else {
-            mix(bg, c.fg, 0.08)
-        };
+        let fill = if primary { c.tint } else { mix(bg, c.fg, 0.1) };
         let fill = if p.hovered(b) {
             mix(fill, c.fg, 0.12)
         } else {
@@ -1513,30 +1769,37 @@ pub fn space_form<H: Clone>(
         } else {
             p.round(b, b.h / 2, fill);
         }
-        let tc = if primary { c.bg } else { c.fg };
-        p.text(b.x + 2 * cw, y + (bh - ch) / 2, label, tc, primary, n);
+        let tc = if primary { 0xffffff } else { c.fg };
+        let style = if primary {
+            Style::Emphasis
+        } else {
+            Style::Body
+        };
+        let tw = p.label_w(label, style);
+        p.label(b.x + (b.w - tw) / 2, y, bh, label, tc, style, b.w);
         p.hit(b, hit(FormHit::Focus(field)));
         b
     };
     button(p, r.x + 2 * cw, "Empty Space", Field::Empty, false);
-    let create_w = ("Create".len() + 4) * cw;
-    let cancel_w = ("Cancel".len() + 4) * cw;
+    let create_w = width(p, "Create");
+    let cancel_w = width(p, "Cancel");
     let right = r.x + r.w - 2 * cw;
     button(p, right - create_w, "Create", Field::Create, true);
     button(
         p,
-        right - create_w - cw - cancel_w,
+        right - create_w - px * 10 - cancel_w,
         "Cancel",
         Field::Cancel,
         false,
     );
-    p.text(
+    p.label(
         r.x + 2 * cw,
-        y + bh + ch / 2,
+        y + bh + ch / 4,
+        ch + ch / 2,
         "Tab next\u{2003} ←→ change\u{2003} ↵ create\u{2003} esc cancel",
-        c.dim,
-        false,
-        cells - 4,
+        mix(bg, c.dim, 0.8),
+        Style::Caption,
+        r.w,
     );
 }
 
@@ -1647,40 +1910,58 @@ pub fn tab_bar<H: Clone>(
         p.icon_button(x + cw / 2, y, size, "plus", "+", c.dim, new);
         x += size + cw / 2;
     }
-    // Toggle buttons at the right end (Changes, Files), then the status.
-    let mut right_edge = area.x + area.w;
-    let bh = area.h.saturating_sub(px);
+    // Toolbar buttons at the right end (the + menu, Files, Changes): an
+    // SF Symbol and the label in a capsule when on, then the status.
+    let mut right_edge = area.x + area.w - px * 6;
+    let bh = area.h.saturating_sub(px * 10).max(ch);
+    let by = area.y + area.h.saturating_sub(bh) / 2;
     for (label, on, h) in buttons.iter().rev() {
-        let bw = (label.chars().count() + 2) * cw;
+        let sym = match *label {
+            "+" => Some("plus"),
+            "Files" => Some("folder"),
+            "Changes" => Some("arrow.triangle.branch"),
+            _ => None,
+        };
+        if *label == "+" {
+            if right_edge < x + 4 * cw + bh {
+                break;
+            }
+            right_edge -= bh + px * 2;
+            p.icon_button(right_edge, by, bh, "plus", "+", c.dim, h.clone());
+            continue;
+        }
+        let s = p.symbol_px() * 9 / 10;
+        let lead = if sym.is_some() { s + px * 6 } else { 0 };
+        let bw = lead + p.label_w(label, Style::Body) + px * 20;
         if right_edge < x + 4 * cw + bw {
             break;
         }
-        right_edge -= bw;
-        let r = Rect {
+        right_edge -= bw + px * 2;
+        let b = Rect {
             x: right_edge,
-            y: area.y,
+            y: by,
             w: bw,
             h: bh,
         };
+        let over = p.hovered(b);
         if *on {
-            let inset = (area.h / 7).max(px);
-            let chip = Rect {
-                x: r.x + inset,
-                y: r.y + inset,
-                w: r.w.saturating_sub(2 * inset),
-                h: r.h.saturating_sub(2 * inset),
-            };
-            let rad = p.radius() + inset;
-            p.round(chip, rad, c.selected);
+            p.round(b, bh / 2, c.selected);
+        } else if over {
+            p.round(b, bh / 2, c.hover);
         }
-        p.button(
-            right_edge,
-            area.y,
-            bh,
-            label,
-            if *on { c.fg } else { c.dim },
-            h.clone(),
-        );
+        let tint = if *on || over { c.fg } else { c.dim };
+        if let Some(sym) = sym {
+            p.symbol(
+                sym,
+                b.x + px * 10,
+                b.y + (bh - s) / 2,
+                s,
+                tint,
+                crate::symbols::Weight::Regular,
+            );
+        }
+        p.label(b.x + px * 10 + lead, b.y, bh, label, tint, Style::Body, bw);
+        p.hit(b, h.clone());
     }
     if right_cells > 0 && x + 4 * cw + (right_cells + 1) * cw < right_edge {
         p.text_right(right_edge - cw, ty, &right_text, c.dim, right_cells);
@@ -1789,11 +2070,29 @@ pub fn pane_header<H: Clone>(
     p.hit(r, focus);
     let ty = r.y + r.h.saturating_sub(ch) / 2;
     // Buttons first (right to left) so we know the room left for text.
-    let mut right = r.x + r.w;
+    let mut right = r.x + r.w - px * 4;
+    let size = r.h.saturating_sub(px * 6).max(ch);
     for (label, h) in buttons.iter().rev() {
-        let bw = (label.chars().count() + 2) * cw;
-        right = right.saturating_sub(bw);
-        p.button(right, r.y, r.h.saturating_sub(px), label, c.dim, h.clone());
+        let sym = match *label {
+            "◧" => Some("rectangle.split.2x1"),
+            "⬒" => Some("rectangle.split.1x2"),
+            "□" => Some("arrow.up.left.and.arrow.down.right"),
+            "▣" => Some("arrow.down.right.and.arrow.up.left"),
+            "×" => Some("xmark"),
+            _ => None,
+        };
+        match sym {
+            Some(sym) => {
+                right = right.saturating_sub(size + px * 2);
+                let by = r.y + r.h.saturating_sub(size) / 2;
+                p.icon_button(right, by, size, sym, label, c.dim, h.clone());
+            }
+            None => {
+                let bw = p.label_w(label, Style::Body) + 2 * cw;
+                right = right.saturating_sub(bw);
+                p.button(right, r.y, r.h.saturating_sub(px), label, c.dim, h.clone());
+            }
+        }
     }
     let mut x = r.x + cw;
     if let Some(icon) = icon {
@@ -1831,7 +2130,9 @@ pub struct Toast<'a> {
     pub icon: Option<&'static crate::icons::Icon>,
 }
 
-/// Toasts stacked at the top right of `area`, newest first.
+/// Toasts stacked at the top right of `area`, newest first, like macOS
+/// notifications: a rounded banner, the agent's logo (or a state symbol
+/// in a colored circle), a bold title and a line of text; × on hover.
 /// `toast_hit(i, close)`.
 pub fn toasts<H: Clone>(
     p: &mut Painter<H>,
@@ -1840,70 +2141,106 @@ pub fn toasts<H: Clone>(
     toast_hit: &dyn Fn(usize, bool) -> H,
 ) {
     let c = p.c;
-    let (cw, ch) = (p.cw(), p.ch());
-    let w = (40 * cw).min(area.w.saturating_sub(2 * cw));
-    let h = ch * 2 + ch;
-    let mut y = area.y + ch / 2;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let w = (px * 340).min(area.w.saturating_sub(2 * cw));
+    let h = ch * 3 + ch / 2;
+    let mut y = area.y + px * 12;
     for (i, t) in items.iter().enumerate() {
         if y + h > area.y + area.h {
             break;
         }
         let r = Rect {
-            x: (area.x + area.w).saturating_sub(w + cw),
+            x: (area.x + area.w).saturating_sub(w + px * 12),
             y,
             w,
             h,
         };
         let color = c.tone(t.tone);
-        let bg = if p.hovered(r) {
-            mix(c.chrome, c.fg, 0.10)
-        } else {
-            mix(c.chrome, c.fg, 0.04)
-        };
-        p.panel(r, bg);
+        let bg = mix(c.chrome, c.fg, 0.05);
+        p.panel_radius(r, bg, px * 18);
         p.hit(r, toast_hit(i, false));
-        let (mark, _) = crate::sidebar::mark_for(match t.tone {
-            Tone::Alert => "blocked",
-            Tone::Done => "done",
-            _ => "working",
-        });
-        let cells = w / cw;
-        p.text(r.x + cw, r.y + ch / 2, mark, color, true, 1);
-        let mut tx = r.x + 3 * cw;
-        if let Some(icon) = t.icon {
-            let s = p.icon_px();
-            p.icon(tx, r.y + ch / 2 + ch.saturating_sub(s) / 2, s, icon, c.fg);
-            tx += s + cw / 2 + cw / 4;
+        let icon_s = ch * 2;
+        let ix = r.x + px * 14;
+        let iy = r.y + (h - icon_s) / 2;
+        match t.icon {
+            Some(icon) => p.icon(ix, iy, icon_s, icon, c.fg),
+            None => {
+                let ir = Rect {
+                    x: ix,
+                    y: iy,
+                    w: icon_s,
+                    h: icon_s,
+                };
+                p.round(ir, icon_s / 2, color);
+                let sym = match t.tone {
+                    Tone::Alert => "exclamationmark",
+                    Tone::Done => "checkmark",
+                    _ => "ellipsis",
+                };
+                let s = icon_s * 11 / 20;
+                p.symbol(
+                    sym,
+                    ix + (icon_s - s) / 2,
+                    iy + (icon_s - s) / 2,
+                    s,
+                    0xffffff,
+                    crate::symbols::Weight::Semibold,
+                );
+            }
         }
-        p.text(
-            tx,
-            r.y + ch / 2,
+        let tx = ix + icon_s + px * 12;
+        let room = (r.x + r.w).saturating_sub(tx + px * 14);
+        let line = ch + ch / 4;
+        let top = r.y + (h - 2 * line) / 2;
+        // A state dot before the title (an agent's logo shows no state).
+        let mut title_x = tx;
+        if t.icon.is_some() {
+            let d = ch / 2;
+            p.round(
+                Rect {
+                    x: tx,
+                    y: top + (line - d) / 2,
+                    w: d,
+                    h: d,
+                },
+                d / 2,
+                color,
+            );
+            title_x += d + px * 6;
+        }
+        p.label(
+            title_x,
+            top,
+            line,
             t.title,
             c.fg,
-            true,
-            cells.saturating_sub(7 + (tx - r.x - 3 * cw) / cw),
+            Style::Emphasis,
+            room.saturating_sub(title_x - tx),
         );
-        p.text(
-            r.x + 3 * cw,
-            r.y + ch / 2 + ch,
-            t.body,
-            c.dim,
-            false,
-            cells.saturating_sub(5),
-        );
-        let close = Rect {
-            x: r.x + r.w - 3 * cw,
-            y: r.y,
-            w: 3 * cw,
-            h: ch + ch / 2,
-        };
-        if p.hovered(close) {
-            let hc = mix(bg, c.fg, 0.12);
-            p.fill(close, hc);
+        p.label(tx, top + line, line, t.body, c.dim, Style::Body, room);
+        // The close button, at the top left corner like Notification
+        // Center's, on hover.
+        if p.hovered(r) {
+            let d = ch + ch / 6;
+            let close = Rect {
+                x: r.x.saturating_sub(d / 3),
+                y: r.y.saturating_sub(d / 3),
+                w: d,
+                h: d,
+            };
+            p.round(close, d / 2, mix(bg, c.fg, 0.2));
+            let s = d / 2;
+            p.symbol(
+                "xmark",
+                close.x + (d - s) / 2,
+                close.y + (d - s) / 2,
+                s,
+                c.fg,
+                crate::symbols::Weight::Semibold,
+            );
+            p.hit(close, toast_hit(i, true));
         }
-        p.text(close.x + cw, r.y + ch / 4, "×", c.dim, false, 1);
-        p.hit(close, toast_hit(i, true));
-        y += h + ch / 2;
+        y += h + px * 10;
     }
 }
 
@@ -1911,6 +2248,58 @@ pub fn toasts<H: Clone>(
 /// over a list of (title, keys or detail) rows. `label`: a question
 /// shown instead of rows. Clicking a row: `row_hit(i)`; beside the box:
 /// `outside`.
+#[allow(clippy::too_many_arguments)]
+/// What the palette lists: its placeholder and the icon of rows that have
+/// none of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PaletteMode {
+    Commands,
+    Places,
+    Keys,
+    Ask,
+}
+
+/// An SF Symbol for a command palette title (by its words).
+pub fn command_symbol(title: &str) -> &'static str {
+    let t = title.to_lowercase();
+    let has = |w: &str| t.contains(w);
+    match () {
+        _ if has("split right") || has("split left") => "rectangle.split.2x1",
+        _ if has("split") => "rectangle.split.1x2",
+        _ if has("new window") => "macwindow.badge.plus",
+        _ if has("new tab") || has("terminal") => "plus.square.on.square",
+        _ if has("space") && has("new") => "plus.rectangle.on.folder",
+        _ if has("space") => "square.stack",
+        _ if has("worktree") => "arrow.triangle.branch",
+        _ if has("undo") => "arrow.uturn.backward",
+        _ if has("redo") => "arrow.uturn.forward",
+        _ if has("close") || has("quit") => "xmark.square",
+        _ if has("copy") => "doc.on.doc",
+        _ if has("paste") => "doc.on.clipboard",
+        _ if has("search") || has("find") || has("go to") => "magnifyingglass",
+        _ if has("setting") || has("config") => "gearshape",
+        _ if has("theme") || has("color") => "paintpalette",
+        _ if has("font") || has("size") => "textformat.size",
+        _ if has("zoom") || has("full screen") || has("fullscreen") => {
+            "arrow.up.left.and.arrow.down.right"
+        }
+        _ if has("reload") || has("restart") => "arrow.clockwise",
+        _ if has("agent") || has("claude") || has("codex") => "sparkles",
+        _ if has("sidebar") => "sidebar.left",
+        _ if has("tab") => "square.on.square",
+        _ if has("scroll") || has("prompt") => "arrow.up.and.down",
+        _ if has("clear") => "eraser",
+        _ if has("keyboard") || has("shortcut") || has("key") => "keyboard",
+        _ if has("window") => "macwindow",
+        _ if has("plugin") => "puzzlepiece.extension",
+        _ if has("machine") || has("ssh") => "server.rack",
+        _ => "command",
+    }
+}
+
+/// The command palette, like Spotlight: a large field with a magnifying
+/// glass, then rows with an icon, the title and keys at the right; the
+/// chosen row in the accent color.
 #[allow(clippy::too_many_arguments)]
 pub fn palette<H: Clone>(
     p: &mut Painter<H>,
@@ -1920,6 +2309,7 @@ pub fn palette<H: Clone>(
     label: Option<&str>,
     rows: &[(String, String, Option<&'static crate::icons::Icon>)],
     selected: usize,
+    mode: PaletteMode,
     row_hit: &dyn Fn(usize) -> H,
     outside: H,
     inside: H,
@@ -1927,97 +2317,149 @@ pub fn palette<H: Clone>(
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
     p.hit(area, outside);
-    let cells = (area.w / cw).saturating_sub(4).clamp(10, 72);
-    let visible = rows.len().min(14);
-    let row_h = ch + ch / 3;
-    let field_h = ch * 2;
+    let visible = rows.len().min(10);
+    let field_h = ch * 2 + ch / 2;
+    let row_h = ch + ch * 2 / 3;
+    let pad = px * 8;
     let label_h = if label.is_some() { row_h } else { 0 };
-    let box_w = cells * cw;
-    let box_h = field_h + label_h + visible * row_h + if visible > 0 { ch / 2 } else { 0 };
+    let list_h = if visible > 0 {
+        visible * row_h + 2 * pad
+    } else {
+        0
+    };
+    let box_w = (area.w * 62 / 100).clamp((cw * 40).min(area.w), (px * 680).max(cw * 40));
+    let box_w = box_w.min(area.w.saturating_sub(2 * cw));
     let r = Rect {
         x: area.x + area.w.saturating_sub(box_w) / 2,
-        y: area.y + (area.h / 8).min(ch * 6),
+        y: area.y + (area.h * 16 / 100).min(ch * 8),
         w: box_w,
-        h: box_h,
+        h: field_h + label_h + list_h,
     };
     let bg = mix(c.chrome, c.fg, 0.03);
-    p.panel(r, bg);
+    p.panel_radius(r, bg, (field_h / 2).min(px * 24));
     p.hit(r, inside);
-    // The field: text scrolled so the cursor shows, and a bar cursor.
-    let text_cells = cells.saturating_sub(4);
-    let before = query[..cursor.min(query.len())].chars().count();
-    let skip = before.saturating_sub(text_cells.saturating_sub(1));
-    let shown: String = query.chars().skip(skip).take(text_cells).collect();
-    let fy = r.y + (field_h - ch) / 2;
-    p.text(r.x + cw, fy, "›", c.dim, true, 1);
-    p.text(r.x + 3 * cw, fy, &shown, c.fg, false, text_cells);
-    let typed: String = query[..cursor.min(query.len())]
-        .chars()
-        .skip(skip)
-        .collect();
-    let cx = r.x + 3 * cw + p.text_w(&typed, false);
+    // The field.
+    let gs = ch;
+    let gx = r.x + px * 18;
+    p.symbol(
+        "magnifyingglass",
+        gx,
+        r.y + (field_h - gs) / 2,
+        gs,
+        c.dim,
+        crate::symbols::Weight::Medium,
+    );
+    let tx = gx + gs + px * 12;
+    let room = (r.x + r.w).saturating_sub(tx + px * 18);
+    // Long text shows its end around the cursor.
+    let before: String = query[..cursor.min(query.len())].to_string();
+    let mut skip = 0;
+    let chars: Vec<char> = query.chars().collect();
+    while skip < chars.len()
+        && p.label_w(&before.chars().skip(skip).collect::<String>(), Style::Input) > room
+    {
+        skip += 1;
+    }
+    let shown: String = chars.iter().skip(skip).collect();
+    if shown.is_empty() {
+        let hint = match mode {
+            PaletteMode::Commands => "Search commands",
+            PaletteMode::Places => "Go to a space, tab or agent",
+            PaletteMode::Keys => "Search keyboard shortcuts",
+            PaletteMode::Ask => "",
+        };
+        p.label(
+            tx,
+            r.y,
+            field_h,
+            hint,
+            mix(bg, c.dim, 0.75),
+            Style::Input,
+            room,
+        );
+    } else {
+        p.label(tx, r.y, field_h, &shown, c.fg, Style::Input, room);
+    }
+    let typed: String = before.chars().skip(skip).collect();
+    let cx = tx + p.label_w(&typed, Style::Input);
+    let caret_h = ch * 13 / 10;
     p.fill(
         Rect {
             x: cx,
-            y: fy,
+            y: r.y + (field_h - caret_h) / 2,
             w: px * 2,
-            h: ch,
+            h: caret_h,
         },
-        c.fg,
-    );
-    p.fill(
-        Rect {
-            x: r.x,
-            y: r.y + field_h - px,
-            w: r.w,
-            h: px,
-        },
-        c.line,
+        c.tint,
     );
     let mut y = r.y + field_h;
-    if let Some(label) = label {
-        p.text(
-            r.x + cw,
-            y + (row_h - ch) / 2,
-            label,
-            c.dim,
-            false,
-            cells - 2,
+    if visible > 0 || label.is_some() {
+        p.fill(
+            Rect {
+                x: r.x + px * 16,
+                y: y.saturating_sub(px),
+                w: r.w.saturating_sub(px * 32),
+                h: px,
+            },
+            mix(bg, c.fg, 0.12),
         );
+    }
+    if let Some(label) = label {
+        p.label(r.x + px * 18, y, row_h, label, c.dim, Style::Caption, r.w);
         y += row_h;
     }
+    y += pad;
     let first = selected.saturating_sub(visible.saturating_sub(1));
+    let white = 0xffffff;
+    let icon_s = p.icon_px();
     for (i, (title, keys, icon)) in rows.iter().enumerate().skip(first).take(visible) {
         let row = Rect {
-            x: r.x + px,
+            x: r.x + pad,
             y,
-            w: r.w.saturating_sub(2 * px),
+            w: r.w.saturating_sub(2 * pad),
             h: row_h,
         };
-        let row = Rect {
-            x: row.x + px * 4,
-            w: row.w.saturating_sub(px * 8),
-            ..row
-        };
-        let rad = p.radius();
-        if i == selected {
-            p.round(row, rad, c.selected);
+        let on = i == selected;
+        let rad = p.radius() + px * 2;
+        if on {
+            p.round(row, rad, c.tint);
         } else if p.hovered(row) {
             p.round(row, rad, c.hover);
         }
-        let ty = y + (row_h - ch) / 2;
-        let key_cells = keys.chars().count().min(cells / 2);
-        let mut tx = r.x + 2 * cw;
+        let (fg, second) = if on {
+            (white, mix(c.tint, white, 0.8))
+        } else {
+            (c.fg, c.dim)
+        };
+        let ix = row.x + px * 10;
         if let Some(icon) = icon {
-            let s = p.icon_px();
-            p.icon(tx, y + row_h.saturating_sub(s) / 2, s, icon, c.fg);
-            tx += 3 * cw;
+            p.icon(ix, y + row_h.saturating_sub(icon_s) / 2, icon_s, icon, fg);
+        } else {
+            let sym = match mode {
+                PaletteMode::Commands => command_symbol(title),
+                PaletteMode::Places => "square.stack",
+                PaletteMode::Keys => "keyboard",
+                PaletteMode::Ask => "text.cursor",
+            };
+            let s = p.symbol_px();
+            p.symbol(
+                sym,
+                ix + icon_s.saturating_sub(s) / 2,
+                y + row_h.saturating_sub(s) / 2,
+                s,
+                if on { white } else { c.dim },
+                crate::symbols::Weight::Regular,
+            );
         }
-        let room = cells.saturating_sub(key_cells + 4 + (tx - r.x - 2 * cw) / cw);
-        p.text(tx, ty, title, c.fg, i == selected, room);
-        if key_cells > 0 {
-            p.text_right(r.x + r.w - cw, ty, keys, c.dim, key_cells);
+        let lx = ix + icon_s + px * 10;
+        let mut right = row.x + row.w - px * 10;
+        if !keys.is_empty() {
+            let kw = p.label_w(keys, Style::Body).min(row.w / 3);
+            p.label(right - kw, y, row_h, keys, second, Style::Body, kw + 1);
+            right = right.saturating_sub(kw + cw * 2);
         }
+        let style = if on { Style::Emphasis } else { Style::Body };
+        p.label(lx, y, row_h, title, fg, style, right.saturating_sub(lx));
         p.hit(row, row_hit(i));
         y += row_h;
     }
@@ -2061,8 +2503,10 @@ pub fn settings<H: Clone>(
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
     p.hit(area, outside);
-    let w = (area.w * 9 / 10).min(cw * 96).max(cw * 40).min(area.w);
-    let h = (area.h * 9 / 10).min(ch * 34).min(area.h);
+    // Like System Settings: a sidebar of colored icon tiles, the section's
+    // title, then its options in a rounded group with separators.
+    let w = (area.w * 9 / 10).min(px * 820).max(cw * 40).min(area.w);
+    let h = (area.h * 9 / 10).min(px * 620).min(area.h);
     let r = Rect {
         x: area.x + area.w.saturating_sub(w) / 2,
         y: area.y + area.h.saturating_sub(h) / 2,
@@ -2070,166 +2514,274 @@ pub fn settings<H: Clone>(
         h,
     };
     let bg = mix(c.chrome, c.fg, 0.02);
-    p.panel(r, bg);
+    p.panel_radius(r, bg, px * 18);
     p.hit(r, inside);
-    // Title.
-    p.text(r.x + 2 * cw, r.y + ch / 2, "Settings", c.fg, true, 20);
-    let top = r.y + ch * 2;
-    let foot_h = ch * 2;
-    // Sections.
-    let left_w = 18 * cw;
-    p.fill(
-        Rect {
-            x: r.x + left_w,
-            y: top,
-            w: px,
-            h: r.h.saturating_sub(top - r.y + foot_h),
-        },
-        c.line,
-    );
+    let white = 0xffffff;
+    // Sidebar.
+    let side_w = (px * 200).min(w / 3);
+    let side = Rect {
+        x: r.x + px * 8,
+        y: r.y + px * 8,
+        w: side_w - px * 8,
+        h: r.h.saturating_sub(px * 16),
+    };
+    p.round(side, px * 12, mix(bg, c.fg, 0.035));
+    let item_h = ch + ch / 2;
+    let tile = ch + ch / 8;
+    let mut sy = side.y + px * 12;
     for (i, title) in sections.iter().enumerate() {
         let row = Rect {
-            x: r.x + px,
-            y: top + i * (ch + ch / 2),
-            w: left_w - px,
-            h: ch + ch / 2,
+            x: side.x + px * 6,
+            y: sy,
+            w: side.w.saturating_sub(px * 12),
+            h: item_h,
         };
-        let row = Rect {
-            x: row.x + px * 6,
-            w: row.w.saturating_sub(px * 12),
-            ..row
-        };
+        let on = i == section;
         let rad = p.radius();
-        if i == section {
-            p.round(row, rad, c.selected);
+        if on {
+            p.round(row, rad, c.tint);
         } else if p.hovered(row) {
             p.round(row, rad, c.hover);
         }
-        p.text(
-            row.x + 2 * cw,
-            row.y + ch / 4,
+        let (sym, color) = section_icon(title);
+        let tr = Rect {
+            x: row.x + px * 6,
+            y: row.y + (item_h - tile) / 2,
+            w: tile,
+            h: tile,
+        };
+        p.round(tr, tile / 4, color);
+        let s = tile * 7 / 10;
+        p.symbol(
+            sym,
+            tr.x + (tile - s) / 2,
+            tr.y + (tile - s) / 2,
+            s,
+            white,
+            crate::symbols::Weight::Medium,
+        );
+        let tx = tr.x + tile + px * 8;
+        p.label(
+            tx,
+            row.y,
+            item_h,
             title,
-            c.fg,
-            i == section,
-            15,
+            if on { white } else { c.fg },
+            Style::Body,
+            row.x + row.w - tx,
         );
         p.hit(row, hit(SetHit::Section(i)));
+        sy += item_h + px * 2;
     }
-    // Options.
-    let x0 = r.x + left_w + 2 * cw;
-    let right = r.x + r.w - 2 * cw;
+    // Content.
+    let cx = side.x + side.w + px * 20;
+    let right = r.x + r.w - px * 20;
+    let foot_h = ch * 2 + ch / 2;
+    let title_h = ch * 2 + ch / 2;
+    let name = sections.get(section).copied().unwrap_or("");
+    p.label(
+        cx,
+        r.y + px * 8,
+        title_h,
+        name,
+        c.fg,
+        Style::Title,
+        right.saturating_sub(cx),
+    );
+    let group_top = r.y + px * 8 + title_h;
+    let group_bottom = (r.y + r.h).saturating_sub(foot_h);
     let row_h = ch * 2 + ch / 2;
-    let list_h = r.h.saturating_sub(top - r.y + foot_h);
-    let visible = (list_h / row_h).max(1);
+    let visible = (group_bottom.saturating_sub(group_top) / row_h).max(1);
     let first = selected.saturating_sub(visible - 1);
-    let mut y = top;
-    for (i, row) in rows.iter().enumerate().skip(first).take(visible) {
+    let shown = rows.len().saturating_sub(first).min(visible);
+    let group = Rect {
+        x: cx,
+        y: group_top,
+        w: right.saturating_sub(cx),
+        h: shown * row_h,
+    };
+    let card = mix(bg, c.fg, 0.05);
+    p.round(group, px * 10, card);
+    let inner_l = group.x + px * 14;
+    let inner_r = group.x + group.w - px * 14;
+    let mut y = group.y;
+    for (n, (i, row)) in rows
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(visible)
+        .enumerate()
+    {
         let rr = Rect {
-            x: x0 - cw,
+            x: group.x,
             y,
-            w: right + cw - (x0 - cw),
+            w: group.w,
             h: row_h,
         };
-        let rad = p.radius();
+        let rad = px * 10;
         if i == selected {
-            p.round(rr, rad, c.selected);
+            p.round_alpha(rr, rad, c.fg, 16);
         } else if p.hovered(rr) {
-            p.round(rr, rad, c.hover);
+            p.round_alpha(rr, rad, c.fg, 9);
+        }
+        if n > 0 {
+            p.fill(
+                Rect {
+                    x: inner_l,
+                    y,
+                    w: inner_r - inner_l,
+                    h: px,
+                },
+                mix(card, c.fg, 0.1),
+            );
         }
         p.hit(rr, hit(SetHit::Row(i)));
         // The control, right-aligned.
-        let cy = y + (row_h - ch) / 2;
         let ctrl_left = match row.kind {
             K::Bool => {
                 let on = row.value == "on";
+                let sw_h = ch + ch / 8;
                 let sw = Rect {
-                    x: right - (ch * 2 - ch / 4),
-                    y: cy,
-                    w: ch * 2 - ch / 4,
-                    h: ch,
+                    x: inner_r - (sw_h * 2 - sw_h / 4),
+                    y: y + (row_h - sw_h) / 2,
+                    w: sw_h * 2 - sw_h / 4,
+                    h: sw_h,
                 };
                 p.switch(sw, on);
                 p.hit(sw, hit(SetHit::Step(i, 1)));
                 sw.x
             }
             K::Choice(_) | K::Number { .. } => {
+                // A pop-up-like capsule: ‹ value › (or − value +).
                 let (minus, plus) = match row.kind {
-                    K::Choice(_) => ("‹", "›"),
-                    _ => ("−", "+"),
+                    K::Choice(_) => ("chevron.left", "chevron.right"),
+                    _ => ("minus", "plus"),
                 };
                 let value = if row.value.is_empty() {
-                    "none"
+                    "None"
                 } else {
                     row.value
                 };
-                let vn = value.chars().count().min(22);
-                let total = vn + 6;
-                let x = right - total * cw;
+                let vw = p.label_w(value, Style::Body).min(px * 180);
+                let bh = ch + ch / 3;
+                let bw = bh + px * 4;
+                let total = vw + 2 * bw + px * 20;
+                let capsule = Rect {
+                    x: inner_r.saturating_sub(total),
+                    y: y + (row_h - bh) / 2,
+                    w: total,
+                    h: bh,
+                };
+                p.round(capsule, bh / 2, mix(card, c.fg, 0.1));
                 let less = Rect {
-                    x,
-                    y: cy - ch / 4,
-                    w: 2 * cw,
-                    h: ch + ch / 2,
+                    x: capsule.x,
+                    w: bw,
+                    ..capsule
                 };
                 let more = Rect {
-                    x: right - 2 * cw,
-                    ..less
+                    x: capsule.x + capsule.w - bw,
+                    w: bw,
+                    ..capsule
                 };
-                for (b, label, d) in [(less, minus, -1), (more, plus, 1)] {
-                    let hb = if p.hovered(b) {
-                        mix(bg, c.fg, 0.15)
-                    } else {
-                        mix(bg, c.fg, 0.07)
-                    };
-                    let rad = p.radius();
-                    p.round(b, rad, hb);
-                    let sym = match label {
-                        "‹" => "chevron.left",
-                        "›" => "chevron.right",
-                        "−" => "minus",
-                        _ => "plus",
-                    };
-                    let sz = p.symbol_px() * 3 / 4;
-                    let (sx, sy) = (b.x + (b.w - sz) / 2, b.y + (b.h - sz) / 2);
-                    if !p.symbol(sym, sx, sy, sz, c.fg, crate::symbols::Weight::Medium) {
-                        p.text(b.x + cw / 2, cy, label, c.fg, true, 1);
+                for (b, sym, d) in [(less, minus, -1), (more, plus, 1)] {
+                    if p.hovered(b) {
+                        p.round(b, bh / 2, mix(card, c.fg, 0.2));
                     }
+                    let sz = p.symbol_px() * 3 / 4;
+                    p.symbol(
+                        sym,
+                        b.x + (b.w - sz) / 2,
+                        b.y + (b.h - sz) / 2,
+                        sz,
+                        c.fg,
+                        crate::symbols::Weight::Semibold,
+                    );
                     p.hit(b, hit(SetHit::Step(i, d)));
                 }
-                p.text(x + 3 * cw, cy, value, c.fg, false, vn);
-                x
+                let vx = capsule.x + bw + px * 10;
+                p.label(vx, capsule.y, bh, value, c.fg, Style::Body, vw + 1);
+                capsule.x
             }
         };
-        let room = ctrl_left.saturating_sub(x0 + cw) / cw;
-        p.text(x0, y + ch / 4, row.title, c.fg, true, room);
-        p.text(x0, y + ch / 4 + ch, row.help, c.dim, false, room);
+        let room = ctrl_left.saturating_sub(inner_l + cw);
+        let line = row_h / 2;
+        if row.help.is_empty() {
+            p.label(inner_l, y, row_h, row.title, c.fg, Style::Body, room);
+        } else {
+            p.label(
+                inner_l,
+                y + row_h / 2 - line + px * 3,
+                line,
+                row.title,
+                c.fg,
+                Style::Body,
+                room,
+            );
+            p.label(
+                inner_l,
+                y + row_h / 2 - px,
+                line,
+                row.help,
+                c.dim,
+                Style::Caption,
+                room,
+            );
+        }
         y += row_h;
     }
-    // Footer buttons, right-aligned.
-    let fy = r.y + r.h - foot_h;
-    p.fill(
-        Rect {
-            x: r.x,
-            y: fy,
-            w: r.w,
-            h: px,
-        },
-        c.line,
-    );
-    let mut x = r.x + r.w - cw;
-    for (label, h) in footer.iter().rev() {
-        x -= (label.chars().count() + 2) * cw;
-        p.button(x, fy + ch / 2, ch, label, c.fg, h.clone());
-        x -= cw;
+    // Footer: key hints, then buttons (the last one the default).
+    let fy = (r.y + r.h).saturating_sub(foot_h);
+    let bh = ch + ch / 3;
+    let by = fy + (foot_h - bh) / 2;
+    let mut x = right;
+    for (n, (label, h)) in footer.iter().rev().enumerate() {
+        let bw = p.label_w(label, Style::Body) + px * 28;
+        x = x.saturating_sub(bw);
+        let b = Rect {
+            x,
+            y: by,
+            w: bw,
+            h: bh,
+        };
+        let primary = n == 0;
+        let over = p.hovered(b);
+        let fill = match (primary, over) {
+            (true, false) => c.tint,
+            (true, true) => mix(c.tint, white, 0.15),
+            (false, false) => mix(bg, c.fg, 0.1),
+            (false, true) => mix(bg, c.fg, 0.17),
+        };
+        p.round(b, bh / 2, fill);
+        let tc = if primary { white } else { c.fg };
+        p.label(b.x + px * 14, b.y, bh, label, tc, Style::Body, bw);
+        p.hit(b, h.clone());
+        x = x.saturating_sub(px * 8);
     }
-    p.text(
-        r.x + 2 * cw,
-        fy + ch / 2,
-        "↑↓ choose\u{2003} ←→ change\u{2003} Tab section\u{2003} esc close",
-        c.dim,
-        false,
-        (x.saturating_sub(r.x) / cw).saturating_sub(3),
-    );
+    // Key hints only when they fit whole (a cut hint helps nobody).
+    let hints = "↑↓ choose\u{2003} ←→ change\u{2003} ⇥ section\u{2003} esc close";
+    let room = x.saturating_sub(cx + cw);
+    if p.label_w(hints, Style::Caption) <= room {
+        p.label(
+            cx,
+            fy,
+            foot_h,
+            hints,
+            mix(bg, c.dim, 0.8),
+            Style::Caption,
+            room,
+        );
+    }
+}
+
+/// The colored icon tile of a settings section (System Settings style).
+fn section_icon(title: &str) -> (&'static str, u32) {
+    match title {
+        "Look" => ("paintbrush.fill", 0xbf5af2),
+        "Window" => ("macwindow", 0x0a84ff),
+        "Agents" => ("sparkles", 0xff9f0a),
+        "Terminal" => ("terminal.fill", 0x636366),
+        _ => ("gearshape.fill", 0x8e8e93),
+    }
 }
 
 #[cfg(test)]
@@ -2725,6 +3277,9 @@ pub mod tests {
             w,
             h: h - head.h,
         };
+        // The mouse over the toast: its × shows (only then, like
+        // Notification Center).
+        p.hover = Some(((w - p.cw() * 4) as f64, (head.h + p.ch() * 2) as f64));
         toasts(
             &mut p,
             area,
@@ -2740,9 +3295,9 @@ pub mod tests {
         let kinds: Vec<&T> = hits.iter().map(|h| &h.1).collect();
         assert!(kinds.contains(&&T::Foot("close")));
         assert!(kinds.contains(&&T::Tab(0, false)) && kinds.contains(&&T::Tab(0, true)));
-        // The header's close button is at the right end.
+        // The header's close button is at the right end (a small margin).
         let close = hits.iter().find(|h| h.1 == T::Foot("close")).unwrap().0;
-        assert_eq!(close.x + close.w, w);
+        assert!(close.x + close.w <= w && close.x + close.w + p.px() * 8 >= w);
         snapshot("header_toast", &buf, w, h);
     }
 
@@ -2778,6 +3333,7 @@ pub mod tests {
             None,
             &rows,
             17,
+            PaletteMode::Commands,
             &|i| T::Tab(i, false),
             T::None,
             T::New,
@@ -2792,7 +3348,7 @@ pub mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(shown.len(), 14);
+        assert_eq!(shown.len(), 10, "ten rows, like Spotlight");
         assert_eq!(*shown.last().unwrap(), 17, "the selection is in view");
         snapshot("palette", &buf, w, h);
     }

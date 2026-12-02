@@ -558,3 +558,25 @@ pub fn on_reopen(f: impl Fn() + Send + Sync + 'static) {
         eprintln!("silk: the app delegate already handles reopen; Dock clicks won't reopen");
     }
 }
+
+/// The accent color the user picked in System Settings (0xRRGGBB), as
+/// sRGB; None if AppKit can't say.
+pub fn system_accent() -> Option<u32> {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    let color_class = AnyClass::get(c"NSColor")?;
+    let space_class = AnyClass::get(c"NSColorSpace")?;
+    // SAFETY: class methods and getters of NSColor / NSColorSpace.
+    unsafe {
+        let accent: Option<Retained<AnyObject>> = msg_send![color_class, controlAccentColor];
+        let srgb: Option<Retained<AnyObject>> = msg_send![space_class, sRGBColorSpace];
+        let c: Option<Retained<AnyObject>> = msg_send![&*accent?, colorUsingColorSpace: &*srgb?];
+        let c = c?;
+        let r: f64 = msg_send![&*c, redComponent];
+        let g: f64 = msg_send![&*c, greenComponent];
+        let b: f64 = msg_send![&*c, blueComponent];
+        let ch = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        Some(ch(r) << 16 | ch(g) << 8 | ch(b))
+    }
+}

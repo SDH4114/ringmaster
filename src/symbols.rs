@@ -24,6 +24,7 @@ use crate::engine::scene::Mask;
 pub enum Weight {
     Regular,
     Medium,
+    Semibold,
 }
 
 impl Weight {
@@ -31,6 +32,7 @@ impl Weight {
         match self {
             Weight::Regular => 0.0,
             Weight::Medium => 0.23,
+            Weight::Semibold => 0.3,
         }
     }
 }

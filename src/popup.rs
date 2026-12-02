@@ -29,6 +29,8 @@ pub struct Entry {
     pub detail: String,
     /// A × on the row runs this (Backspace too, when highlighted).
     pub remove: Option<Action>,
+    /// An SF Symbol before the label (when there is no logo).
+    pub symbol: Option<&'static str>,
 }
 
 impl Entry {
@@ -43,6 +45,7 @@ impl Entry {
             digit: None,
             detail: String::new(),
             remove: None,
+            symbol: None,
         }
     }
 

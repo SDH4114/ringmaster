@@ -1230,7 +1230,12 @@ impl App {
                     .inspect_err(|e| eprintln!("silk: {e}; drawing on the CPU"))
                     .ok()
             },
-            glass_ok: glass::available(),
+            glass_ok: {
+                if let Some(rgb) = macos::system_accent() {
+                    chrome::set_system_accent(rgb);
+                }
+                glass::available()
+            },
             history_next: None,
             machine_next: None,
             pending_type: HashMap::new(),
@@ -3797,6 +3802,15 @@ impl App {
                 label.as_deref(),
                 &rows,
                 pal.selected,
+                if pal.places.is_some() {
+                    chrome::PaletteMode::Places
+                } else if pal.keys.is_some() {
+                    chrome::PaletteMode::Keys
+                } else if pal.ask.is_some() {
+                    chrome::PaletteMode::Ask
+                } else {
+                    chrome::PaletteMode::Commands
+                },
                 &Ui::PaletteRow,
                 Ui::PaletteClose,
                 Ui::None,
@@ -3823,9 +3837,9 @@ impl App {
                 glass: glass_on,
             };
             let footer = [
-                ("Keyboard shortcuts", Ui::Act(Action::KeybindHelp)),
-                ("Open config file", Ui::Act(Action::OpenConfig)),
-                ("Close", Ui::SettingsClose),
+                ("Keyboard Shortcuts", Ui::Act(Action::KeybindHelp)),
+                ("Open Config File", Ui::Act(Action::OpenConfig)),
+                ("Done", Ui::SettingsClose),
             ];
             chrome::settings(
                 &mut p,
@@ -6594,7 +6608,10 @@ impl App {
             ..Entry::item(label, a)
         };
         let mut entries = vec![
-            item("Terminal", Action::NewTab),
+            Entry {
+                symbol: Some("terminal"),
+                ..item("Terminal", Action::NewTab)
+            },
             Entry::separator(),
             Entry::heading("Start an agent"),
         ];
@@ -6635,7 +6652,8 @@ impl App {
     /// few words what it does.
     fn make_space_entries(&self, all: bool) -> Vec<popup::Entry> {
         use popup::Entry;
-        let item = |label: &str, detail: &str, a: Action| Entry {
+        let item = |label: &str, detail: &str, sym: &'static str, a: Action| Entry {
+            symbol: Some(sym),
             keys: self
                 .user
                 .keybinds
@@ -6650,16 +6668,31 @@ impl App {
             .space_folder()
             .is_some_and(|d| worktree::toplevel(&d).is_ok());
         let mut out = vec![
-            item("New Space…", "folder, agent, panes", Action::NewSpaceDialog),
-            item("Empty Space", "a shell, same folder", Action::NewSpace),
+            item(
+                "New Space…",
+                "folder, agent, panes",
+                "plus.rectangle.on.folder",
+                Action::NewSpaceDialog,
+            ),
+            item(
+                "Empty Space",
+                "a shell, same folder",
+                "rectangle.dashed",
+                Action::NewSpace,
+            ),
         ];
         if repo || all {
-            let mut wt = item("New Worktree…", "new branch", Action::NewWorktree);
+            let mut wt = item(
+                "New Worktree…",
+                "new branch",
+                "arrow.triangle.branch",
+                Action::NewWorktree,
+            );
             wt.enabled = repo;
             out.push(wt);
         }
         if all {
-            let mut open = item("Open Worktree…", "", Action::OpenWorktree);
+            let mut open = item("Open Worktree…", "", "folder", Action::OpenWorktree);
             open.enabled = repo;
             out.push(open);
         }
@@ -6678,6 +6711,7 @@ impl App {
                     spaceform::tilde(&dir, &home)
                 },
                 remove: Some(Action::DeleteSpacePreset(p.name.clone())),
+                symbol: Some("folder"),
                 ..popup::Entry::item(p.name.clone(), Action::OpenSpace(p.name))
             })
             .collect()
