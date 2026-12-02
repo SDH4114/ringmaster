@@ -8612,6 +8612,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.place_saved_projects();
                 self.open_launch_presets(event_loop, restored);
                 self.check_core_after_launch(event_loop);
+                // A status line script from an older Silk saved no limits
+                // outside core terminals; fix it in place.
+                let hooks = daemon::integration::claude_dir().join("hooks");
+                if daemon::integration::repair_statusline(&hooks) {
+                    eprintln!("silk: repaired {}", hooks.display());
+                }
             }
             Err(e) => {
                 eprintln!("silk: {e}");

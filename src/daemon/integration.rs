@@ -51,11 +51,32 @@ pub const KNOWN: &[&str] = &["claude"];
 pub const STATUSLINE_SCRIPT: &str = "silk-statusline.sh";
 pub const STATUSLINE_ORIGINAL: &str = "silk-statusline-original";
 
+// The installed binary is a plain assignment: inside "${X:-'...'}" sh
+// keeps the single quotes, so the old script only worked where
+// $SILK_BIN_PATH was set (core terminals) and quietly saved nothing
+// elsewhere.
 fn statusline_body(silk: &Path) -> String {
     let quoted = format!("'{}'", silk.to_string_lossy().replace('\'', "'\\''"));
     format!(
-        "#!/bin/sh\n# Installed by `silk integration install claude`: saves Claude Code's plan\n# limits for Silk's usage bar, then prints your status line.\nSILK=\"${{SILK_BIN_PATH:-{quoted}}}\"\n[ -x \"$SILK\" ] || exit 0\nexec \"$SILK\" statusline\n"
+        "#!/bin/sh\n# Installed by `silk integration install claude`: saves Claude Code's plan\n# limits for Silk's usage bar, then prints your status line.\nSILK=\"$SILK_BIN_PATH\"\n[ -x \"$SILK\" ] || SILK={quoted}\n[ -x \"$SILK\" ] || exit 0\nexec \"$SILK\" statusline\n"
     )
+}
+
+/// Rewrites a status line script made by an older Silk (the quoting bug
+/// above), keeping the binary it points to. Returns whether it changed.
+pub fn repair_statusline(hooks: &Path) -> bool {
+    let file = hooks.join(STATUSLINE_SCRIPT);
+    let Ok(old) = std::fs::read_to_string(&file) else {
+        return false;
+    };
+    let Some(rest) = old.split("${SILK_BIN_PATH:-'").nth(1) else {
+        return false;
+    };
+    let Some(path) = rest.split("'}\"").next() else {
+        return false;
+    };
+    let path = path.replace("'\\''", "'");
+    std::fs::write(&file, statusline_body(Path::new(&path))).is_ok()
 }
 
 /// The status line command Silk replaced, if any.
@@ -376,6 +397,49 @@ mod tests {
         assert_eq!(without_statusline(with, Some("~/bar.sh")), mine);
         // Someone else's status line is never removed.
         assert_eq!(without_statusline(mine.clone(), None), mine);
+    }
+
+    #[test]
+    fn status_line_script_finds_silk_without_the_env() {
+        let dir = std::env::temp_dir().join(format!("silk-sl-{}", std::process::id()));
+        let usage = dir.join("usage");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A stand-in silk: proves it ran by writing a file.
+        let fake = dir.join("silk it");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\ncat > '{}/got'\necho line\n", dir.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.join(STATUSLINE_SCRIPT);
+        let run = |script: &Path| {
+            use std::io::Write;
+            let mut c = std::process::Command::new("/bin/sh")
+                .arg(script)
+                .env_remove("SILK_BIN_PATH")
+                .env("SILK_USAGE_DIR", &usage)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(b"{}").unwrap();
+            String::from_utf8_lossy(&c.wait_with_output().unwrap().stdout).into_owned()
+        };
+        // The old, broken script: silk never runs without the env.
+        let quoted = format!("'{}'", fake.display());
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nSILK=\"${{SILK_BIN_PATH:-{quoted}}}\"\n[ -x \"$SILK\" ] || exit 0\nexec \"$SILK\" statusline\n"),
+        )
+        .unwrap();
+        assert_eq!(run(&script), "", "the bug: nothing runs");
+        assert!(repair_statusline(&dir), "an old script is rewritten");
+        assert!(!repair_statusline(&dir), "a fixed one is left alone");
+        assert_eq!(run(&script), "line\n", "silk runs without the env");
+        assert!(dir.join("got").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
