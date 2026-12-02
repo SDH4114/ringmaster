@@ -1,0 +1,398 @@
+//! What a frame draws. The renderer and the interface draw through a
+//! `Frame`, which either writes pixels right away (CPU: tests, and the
+//! fallback when there is no GPU) or records a `Scene`: a list of
+//! rectangles, glyph masks and color pictures in drawing order that a GPU
+//! backend renders (Metal on macOS, `metal.rs`; a wgpu backend for Linux
+//! and Windows would render the same list).
+//!
+//! Everything is already clipped and placed 1:1 in window pixels, so a
+//! backend only copies texels: no scaling, no clip rectangles.
+
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::layout::Rect;
+
+/// A fresh id for a mask or picture (GPU caches key their textures by it).
+pub fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Coverage 0..=255 (a glyph), tinted when drawn.
+pub struct Mask {
+    pub id: u64,
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<u8>,
+}
+
+impl Mask {
+    pub fn new(w: usize, h: usize, data: Vec<u8>) -> Rc<Mask> {
+        debug_assert_eq!(data.len(), w * h);
+        Rc::new(Mask {
+            id: next_id(),
+            w,
+            h,
+            data,
+        })
+    }
+}
+
+/// A color picture: premultiplied 0xAARRGGBB (emoji, logos, images).
+pub struct Pic {
+    pub id: u64,
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<u32>,
+}
+
+impl Pic {
+    pub fn new(w: usize, h: usize, data: Vec<u32>) -> Rc<Pic> {
+        debug_assert_eq!(data.len(), w * h);
+        Rc::new(Pic {
+            id: next_id(),
+            w,
+            h,
+            data,
+        })
+    }
+}
+
+/// One drawing step, in window pixels. `src` is (x, y) inside the mask or
+/// picture; the size is the step's `w`×`h`.
+#[derive(Clone)]
+pub enum Prim {
+    /// `color` (0x00RRGGBB) at `alpha` over what is there.
+    Rect {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        color: u32,
+        alpha: u8,
+    },
+    /// Part of a mask, tinted `color`.
+    Mask {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        mask: Rc<Mask>,
+        src: (u32, u32),
+        color: u32,
+    },
+    /// Part of a picture, over what is there.
+    Pic {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        pic: Rc<Pic>,
+        src: (u32, u32),
+    },
+}
+
+#[derive(Default)]
+pub struct Scene {
+    pub width: usize,
+    pub height: usize,
+    pub prims: Vec<Prim>,
+}
+
+impl Scene {
+    /// Empties it for a new frame of this size (keeps the allocation).
+    pub fn reset(&mut self, width: usize, height: usize) {
+        self.width = width;
+        self.height = height;
+        self.prims.clear();
+    }
+}
+
+enum Target<'a> {
+    Pixels(&'a mut [u32]),
+    Scene(&'a mut Scene),
+}
+
+/// Where a frame is drawn: 0x00RRGGBB pixels, or a scene for the GPU.
+pub struct Frame<'a> {
+    pub width: usize,
+    pub height: usize,
+    target: Target<'a>,
+}
+
+/// The part of a `w`×`h` box at (x, y) inside `clip` (and the frame):
+/// (x, y, w, h) in the frame and the offset into the box.
+fn cut(
+    clip: Rect,
+    (fw, fh): (usize, usize),
+    (x, y): (isize, isize),
+    (w, h): (usize, usize),
+) -> Option<(usize, usize, usize, usize, usize, usize)> {
+    let cx0 = clip.x.min(fw) as isize;
+    let cy0 = clip.y.min(fh) as isize;
+    let cx1 = (clip.x + clip.w).min(fw) as isize;
+    let cy1 = (clip.y + clip.h).min(fh) as isize;
+    let x0 = x.max(cx0);
+    let y0 = y.max(cy0);
+    let x1 = (x + w as isize).min(cx1);
+    let y1 = (y + h as isize).min(cy1);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    Some((
+        x0 as usize,
+        y0 as usize,
+        (x1 - x0) as usize,
+        (y1 - y0) as usize,
+        (x0 - x) as usize,
+        (y0 - y) as usize,
+    ))
+}
+
+impl<'a> Frame<'a> {
+    pub fn pixels(buf: &'a mut [u32], width: usize, height: usize) -> Frame<'a> {
+        debug_assert!(buf.len() >= width * height);
+        Frame {
+            width,
+            height,
+            target: Target::Pixels(buf),
+        }
+    }
+
+    pub fn scene(scene: &'a mut Scene) -> Frame<'a> {
+        Frame {
+            width: scene.width,
+            height: scene.height,
+            target: Target::Scene(scene),
+        }
+    }
+
+    /// The pixels, when drawing on the CPU.
+    pub fn buf_mut(&mut self) -> Option<&mut [u32]> {
+        match &mut self.target {
+            Target::Pixels(buf) => Some(buf),
+            Target::Scene(_) => None,
+        }
+    }
+
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// Fills a box with `color`, cut to `clip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill(&mut self, clip: Rect, x: usize, y: usize, w: usize, h: usize, color: u32) {
+        self.shade(clip, x, y, w, h, color, 255);
+    }
+
+    /// `color` at `alpha` over a box, cut to `clip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shade(
+        &mut self,
+        clip: Rect,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        color: u32,
+        alpha: u8,
+    ) {
+        if alpha == 0 {
+            return;
+        }
+        let Some((x, y, w, h, _, _)) = cut(clip, self.size(), (x as isize, y as isize), (w, h))
+        else {
+            return;
+        };
+        let stride = self.width;
+        match &mut self.target {
+            Target::Pixels(buf) => {
+                for row in y..y + h {
+                    let line = &mut buf[row * stride + x..row * stride + x + w];
+                    if alpha == 255 {
+                        line.fill(color);
+                    } else {
+                        for px in line {
+                            *px = blend(*px, color, alpha);
+                        }
+                    }
+                }
+            }
+            Target::Scene(s) => s.prims.push(Prim::Rect {
+                x: x as u32,
+                y: y as u32,
+                w: w as u32,
+                h: h as u32,
+                color: color & 0xff_ffff,
+                alpha,
+            }),
+        }
+    }
+
+    /// A mask with its top-left at (x, y), tinted `color`, cut to `clip`.
+    pub fn mask(&mut self, clip: Rect, mask: &Rc<Mask>, x: isize, y: isize, color: u32) {
+        let Some((x, y, w, h, sx, sy)) = cut(clip, self.size(), (x, y), (mask.w, mask.h)) else {
+            return;
+        };
+        let stride = self.width;
+        match &mut self.target {
+            Target::Pixels(buf) => {
+                for row in 0..h {
+                    let src = &mask.data[(sy + row) * mask.w + sx..][..w];
+                    let dst = &mut buf[(y + row) * stride + x..][..w];
+                    for (d, &a) in dst.iter_mut().zip(src) {
+                        if a != 0 {
+                            *d = blend(*d, color, a);
+                        }
+                    }
+                }
+            }
+            Target::Scene(s) => s.prims.push(Prim::Mask {
+                x: x as u32,
+                y: y as u32,
+                w: w as u32,
+                h: h as u32,
+                mask: mask.clone(),
+                src: (sx as u32, sy as u32),
+                color: color & 0xff_ffff,
+            }),
+        }
+    }
+
+    /// Part `src` (x, y, w, h) of a picture with its top-left at (x, y),
+    /// cut to `clip`.
+    pub fn pic(
+        &mut self,
+        clip: Rect,
+        pic: &Rc<Pic>,
+        src: (usize, usize, usize, usize),
+        x: isize,
+        y: isize,
+    ) {
+        let (px, py, pw, ph) = src;
+        let pw = pw.min(pic.w.saturating_sub(px));
+        let ph = ph.min(pic.h.saturating_sub(py));
+        let Some((x, y, w, h, sx, sy)) = cut(clip, self.size(), (x, y), (pw, ph)) else {
+            return;
+        };
+        let (sx, sy) = (px + sx, py + sy);
+        let stride = self.width;
+        match &mut self.target {
+            Target::Pixels(buf) => {
+                for row in 0..h {
+                    let src = &pic.data[(sy + row) * pic.w + sx..][..w];
+                    let dst = &mut buf[(y + row) * stride + x..][..w];
+                    for (d, &p) in dst.iter_mut().zip(src) {
+                        if p >> 24 != 0 {
+                            *d = over_premultiplied(*d, p);
+                        }
+                    }
+                }
+            }
+            Target::Scene(s) => s.prims.push(Prim::Pic {
+                x: x as u32,
+                y: y as u32,
+                w: w as u32,
+                h: h as u32,
+                pic: pic.clone(),
+                src: (sx as u32, sy as u32),
+            }),
+        }
+    }
+}
+
+/// Mix `top` over `under` with coverage `a` (0..=255).
+pub fn blend(under: u32, top: u32, a: u8) -> u32 {
+    let a = a as u32;
+    let mix = |shift: u32| {
+        let u = (under >> shift) & 0xff;
+        let t = (top >> shift) & 0xff;
+        ((t * a + u * (255 - a)) / 255) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
+/// Premultiplied 0xAARRGGBB `top` over opaque 0x00RRGGBB `under`.
+pub fn over_premultiplied(under: u32, top: u32) -> u32 {
+    let a = top >> 24;
+    let mix = |shift: u32| {
+        let u = (under >> shift) & 0xff;
+        let t = (top >> shift) & 0xff;
+        (t + u * (255 - a) / 255).min(255) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whole(w: usize, h: usize) -> Rect {
+        Rect { x: 0, y: 0, w, h }
+    }
+
+    #[test]
+    fn pixels_and_scene_cut_the_same() {
+        let clip = Rect {
+            x: 1,
+            y: 1,
+            w: 3,
+            h: 2,
+        };
+        let mut buf = vec![0u32; 5 * 4];
+        let mut f = Frame::pixels(&mut buf, 5, 4);
+        f.fill(clip, 0, 0, 10, 10, 7);
+        assert_eq!(&buf[5..10], &[0, 7, 7, 7, 0]);
+        assert_eq!(&buf[15..20], &[0; 5], "row 3 is outside the clip");
+
+        let mut s = Scene::default();
+        s.reset(5, 4);
+        let mut f = Frame::scene(&mut s);
+        f.fill(clip, 0, 0, 10, 10, 7);
+        let m = Mask::new(3, 3, vec![255; 9]);
+        f.mask(clip, &m, -1, 0, 0xff0000);
+        f.mask(whole(5, 4), &m, 10, 10, 0xff0000);
+        assert_eq!(s.prims.len(), 2, "the box off the frame is dropped");
+        match &s.prims[0] {
+            Prim::Rect { x, y, w, h, .. } => assert_eq!((*x, *y, *w, *h), (1, 1, 3, 2)),
+            _ => panic!("a rect"),
+        }
+        match &s.prims[1] {
+            Prim::Mask {
+                x, y, w, h, src, ..
+            } => {
+                assert_eq!((*x, *y, *w, *h), (1, 1, 1, 2));
+                assert_eq!(*src, (2, 1), "cut from the mask's right part");
+            }
+            _ => panic!("a mask"),
+        }
+    }
+
+    #[test]
+    fn pictures_draw_their_part() {
+        let pic = Pic::new(2, 2, vec![0xff_000001, 0xff_000002, 0xff_000003, 0]);
+        let mut buf = vec![9u32; 3 * 3];
+        let mut f = Frame::pixels(&mut buf, 3, 3);
+        f.pic(whole(3, 3), &pic, (1, 0, 1, 2), 0, 0);
+        assert_eq!(
+            buf,
+            [2, 9, 9, 9, 9, 9, 9, 9, 9],
+            "a clear pixel keeps what is under it"
+        );
+        let mut buf = vec![0u32; 3 * 3];
+        let mut f = Frame::pixels(&mut buf, 3, 3);
+        f.shade(whole(3, 3), 0, 0, 1, 1, 0xffffff, 255);
+        f.shade(whole(3, 3), 1, 0, 1, 1, 0xffffff, 0);
+        assert_eq!(&buf[..2], &[0xffffff, 0]);
+    }
+
+    #[test]
+    fn blend_endpoints() {
+        assert_eq!(blend(0x000000, 0xffffff, 255), 0xffffff);
+        assert_eq!(blend(0x123456, 0xffffff, 0), 0x123456);
+        assert_eq!(over_premultiplied(0x123456, 0xff_ff0000), 0xff0000);
+        assert_eq!(over_premultiplied(0x123456, 0), 0x123456);
+        assert_eq!(over_premultiplied(0x000000, 0x80_800000), 0x800000);
+    }
+}

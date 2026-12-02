@@ -108,13 +108,8 @@ impl<H: Clone> Painter<'_, '_, H> {
 
     /// `color` over what is drawn, `alpha` 0..=255 (clipped to the frame).
     pub fn fill_alpha(&mut self, r: Rect, color: u32, alpha: u8) {
-        let (w, h) = (self.frame.width, self.frame.height);
-        for y in r.y..(r.y + r.h).min(h) {
-            for x in r.x..(r.x + r.w).min(w) {
-                let i = y * w + x;
-                self.frame.buf[i] = render::blend(self.frame.buf[i], color, alpha);
-            }
-        }
+        let clip = self.whole();
+        self.frame.shade(clip, r.x, r.y, r.w, r.h, color, alpha);
     }
 
     pub fn outline(&mut self, r: Rect, t: usize, color: u32) {
@@ -153,7 +148,13 @@ impl<H: Clone> Painter<'_, '_, H> {
     /// A program's logo, `size` px square at (x, y); mono marks in `tint`.
     pub fn icon(&mut self, x: usize, y: usize, size: usize, icon: &crate::icons::Icon, tint: u32) {
         let w = self.frame.width;
-        crate::icons::draw(self.frame.buf, w, x, y, size, icon, tint);
+        if let Some(buf) = self.frame.buf_mut() {
+            crate::icons::draw(buf, w, x, y, size, icon, tint);
+        } else if let Some(pic) = crate::icons::pic(icon, size, tint) {
+            let clip = self.whole();
+            self.frame
+                .pic(clip, &pic, (0, 0, size, size), x as isize, y as isize);
+        }
     }
 
     /// Logo size for a line of text: a bit under the cell height, and no
@@ -1959,11 +1960,7 @@ pub mod tests {
         let mut buf = vec![0u32; w * h];
         let theme = theme();
         let c = Colors::of(&theme);
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let rows = rows();
         let mut p = Painter {
             r: &mut r,
@@ -2010,11 +2007,7 @@ pub mod tests {
         let (w, h) = (r.cell_w * 32, r.cell_h * 30);
         let mut buf = vec![0u32; w * h];
         let c = Colors::of(&theme());
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let rows = rows();
         let to_hit = |c: &Click<u8, u8>| T::Row(format!("{c:?}"));
         let area = Rect { x: 0, y: 0, w, h };
@@ -2093,11 +2086,7 @@ pub mod tests {
         for cells in [120, 46] {
             let (w, h) = (r.cell_w * cells, r.cell_h * 2);
             let mut buf = vec![0u32; w * h];
-            let mut frame = Frame {
-                buf: &mut buf,
-                width: w,
-                height: h,
-            };
+            let mut frame = Frame::pixels(&mut buf, w, h);
             let c = Colors::of(&theme());
             let mut p = Painter {
                 r: &mut r,
@@ -2142,11 +2131,7 @@ pub mod tests {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
         let (w, h) = (r.cell_w * cells_w, r.cell_h * cells_h);
         let mut buf = vec![0u32; w * h];
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
             r: &mut r,
             frame: &mut frame,
@@ -2255,11 +2240,7 @@ pub mod tests {
         let (w, h) = (r.cell_w * 80, r.cell_h * 2);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let tabs = [
             TabChip {
                 title: "zsh",
@@ -2322,11 +2303,7 @@ pub mod tests {
         let (w, h) = (r.cell_w * 70, r.cell_h * 12);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
             r: &mut r,
             frame: &mut frame,
@@ -2386,11 +2363,7 @@ pub mod tests {
         let (w, h) = (r.cell_w * 90, r.cell_h * 30);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
             r: &mut r,
             frame: &mut frame,
@@ -2441,11 +2414,7 @@ pub mod tests {
         let (w, h) = (r.cell_w * 100, r.cell_h * 36);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
             r: &mut r,
             frame: &mut frame,
@@ -2518,11 +2487,7 @@ pub mod tests {
         let (w, h) = (r.cell_w * 34, r.cell_h * 10);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
             r: &mut r,
             frame: &mut frame,
@@ -2574,11 +2539,7 @@ pub mod tests {
         let (w, h) = (r.cell_w * 14, r.cell_h * 10);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
             r: &mut r,
             frame: &mut frame,
@@ -2619,11 +2580,7 @@ pub mod tests {
         let (w, h) = (r.cell_w * 60, r.cell_h * 20);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
-        let mut frame = Frame {
-            buf: &mut buf,
-            width: w,
-            height: h,
-        };
+        let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
             r: &mut r,
             frame: &mut frame,

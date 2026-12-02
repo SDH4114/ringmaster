@@ -11,6 +11,7 @@ mod icons;
 mod machines;
 mod macos;
 mod menu;
+mod metal;
 mod palette;
 mod panels;
 mod popup;
@@ -64,7 +65,7 @@ use engine::input::{self, KeyInput, MouseAction, mouse_button};
 use engine::layout::{Layout, PaneId, Rect, Tree};
 use engine::parser::Parser;
 use engine::pty::Pty;
-use engine::render::{self, DrawOptions, Frame, Renderer};
+use engine::render::{DrawOptions, Frame, Renderer};
 use engine::search::{self, Span};
 use engine::shell::{self, ShellOptions};
 
@@ -293,9 +294,19 @@ impl Pane {
 }
 
 /// The window and everything in it.
+/// How a window shows its frames.
+enum Presenter {
+    /// Metal draws the frame's scene (`metal.rs`).
+    Gpu(metal::Surface),
+    /// The CPU draws pixels, shown as an image (`present.rs`).
+    Cpu(present::Presenter),
+}
+
 struct Win {
     window: Rc<Window>,
-    presenter: present::Presenter,
+    presenter: Presenter,
+    /// The frame as a scene, when the GPU draws it.
+    scene: engine::scene::Scene,
     /// The frame being drawn (0x00RRGGBB).
     pixels: Vec<u32>,
     renderer: Renderer,
@@ -1050,6 +1061,8 @@ struct App {
     taken_keys: std::collections::HashSet<winit::keyboard::PhysicalKey>,
     /// set_window_theme for this session (None = follow macOS).
     window_theme: Option<winit::window::Theme>,
+    /// Metal, shared by all windows; None = draw on the CPU.
+    gpu: Option<metal::Gpu>,
     /// Scrollback to show in the next new shell (a restored pane whose
     /// terminal is gone; `scrollback_restore`).
     history_next: Option<Vec<u8>>,
@@ -1164,6 +1177,13 @@ impl App {
             attach_next: None,
             taken_keys: Default::default(),
             window_theme: None,
+            gpu: if std::env::var("SILK_RENDERER").is_ok_and(|r| r == "cpu") {
+                None
+            } else {
+                metal::Gpu::new()
+                    .inspect_err(|e| eprintln!("silk: {e}; drawing on the CPU"))
+                    .ok()
+            },
             history_next: None,
             machine_next: None,
             pending_type: HashMap::new(),
@@ -1560,7 +1580,16 @@ impl App {
                 (cfg.rows as usize * renderer.cell_h + pad) as u32,
             ));
         }
-        let presenter = present::Presenter::new(&window)?;
+        let presenter = match &self.gpu {
+            Some(gpu) => match gpu.surface(&window) {
+                Ok(s) => Presenter::Gpu(s),
+                Err(e) => {
+                    eprintln!("silk: {e}; drawing on the CPU");
+                    Presenter::Cpu(present::Presenter::new(&window)?)
+                }
+            },
+            None => Presenter::Cpu(present::Presenter::new(&window)?),
+        };
         set_window_look(&window, &cfg, &self.user.theme, self.opaque_override);
 
         let size = window.inner_size();
@@ -1587,6 +1616,7 @@ impl App {
         let mut win = Win {
             window,
             presenter,
+            scene: Default::default(),
             pixels: Vec::new(),
             renderer,
             layout: state.layout,
@@ -2909,6 +2939,7 @@ impl App {
 
     fn draw(&mut self) {
         let Some(wid) = self.active else { return };
+        let started = Instant::now();
         // Logos of what runs in each pane of this window.
         let pane_icons: HashMap<PaneId, &'static icons::Icon> = self
             .wins
@@ -2987,7 +3018,10 @@ impl App {
         if width == 0 || height == 0 {
             return;
         }
-        w.pixels.resize(width * height, 0);
+        let gpu = matches!(w.presenter, Presenter::Gpu(_));
+        if !gpu {
+            w.pixels.resize(width * height, 0);
+        }
         let rects = w.rects();
         let focused_rect = w.rect_of(w.focused);
         let side_rect = w.sidebar_rect();
@@ -3114,10 +3148,12 @@ impl App {
         };
         let theme = &self.user.theme;
         let cfg = &self.user.config;
-        let mut frame = Frame {
-            buf: &mut w.pixels[..],
-            width,
-            height,
+        let mut scene = std::mem::take(&mut w.scene);
+        scene.reset(width, height);
+        let mut frame = if gpu {
+            Frame::scene(&mut scene)
+        } else {
+            Frame::pixels(&mut w.pixels[..], width, height)
         };
         let full = Rect {
             x: 0,
@@ -3125,27 +3161,9 @@ impl App {
             w: frame.width,
             h: frame.height,
         };
-        render::fill_rect(
-            frame.buf,
-            frame.width,
-            full,
-            0,
-            0,
-            frame.width,
-            frame.height,
-            theme.background,
-        );
+        frame.fill(full, 0, 0, frame.width, frame.height, theme.background);
         for d in dividers {
-            render::fill_rect(
-                frame.buf,
-                frame.width,
-                full,
-                d.x,
-                d.y,
-                d.w,
-                d.h,
-                theme.split_divider,
-            );
+            frame.fill(full, d.x, d.y, d.w, d.h, theme.split_divider);
         }
         for (id, rect) in &under {
             let Some(pane) = w.panes.get(id) else {
@@ -3641,13 +3659,27 @@ impl App {
         };
         // The sidebar and tab row are see-through like the terminal.
         let chrome_bg = chrome::Colors::of(theme).chrome;
-        w.presenter.present(
-            &w.pixels,
-            width,
-            height,
-            &[theme.background, chrome_bg],
-            opacity,
-        );
+        // `frame` (which borrows `scene` or the pixels) ends here.
+        let t_render = Instant::now();
+        let backgrounds = [theme.background, chrome_bg];
+        match &w.presenter {
+            Presenter::Gpu(surface) => {
+                if let Some(g) = &mut self.gpu {
+                    g.render(surface, &scene, &backgrounds, opacity);
+                }
+            }
+            Presenter::Cpu(p) => p.present(&w.pixels, width, height, &backgrounds, opacity),
+        }
+        w.scene = scene;
+        if std::env::var_os("SILK_FRAME_TIMES").is_some() {
+            let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "silk: frame {:.2} ms (present {:.2} ms, {})",
+                ms(started),
+                ms(t_render),
+                if gpu { "metal" } else { "cpu" }
+            );
+        }
     }
 
     /// The focused window, if its focused pane has a blinking cursor.

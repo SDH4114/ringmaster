@@ -47,7 +47,8 @@ AGENTS.md (Status); this file is what is still open.
   as the folder.
 
 ## Terminal features
-- GPU rendering with `wgpu`: a rewrite of the renderer, not a feature.
+- A wgpu backend for Linux and Windows: render the same `scene::Scene` as `metal.rs` (the rest of Silk is macOS-only today: AppKit, CoreText, muda, PTY details).
+- Render on a separate thread (Ghostty does): today `draw()` builds the scene and Metal waits until the frame is scheduled on the main thread.
 - An ssh wrapper like Ghostty's `ssh-env`/`ssh-terminfo`: not needed while
   TERM is `xterm-256color` (every remote has it); needed if Silk ever
   gets its own terminfo entry.

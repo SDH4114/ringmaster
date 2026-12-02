@@ -14,6 +14,7 @@ pub mod layout;
 pub mod parser;
 pub mod pty;
 pub mod render;
+pub mod scene;
 pub mod search;
 pub mod shell;
 pub mod status;

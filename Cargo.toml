@@ -1,6 +1,6 @@
 [package]
 name = "silk"
-version = "1.10.0"
+version = "1.11.0"
 edition = "2024"
 
 [dependencies]
@@ -16,7 +16,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFString", "CFAttributedString", "CFDictionary", "CFArray"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CGColorSpace", "CGDataProvider", "CGImage", "CGContext", "CGBitmapContext", "CGColor"] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-graphics", "CTFont", "CTFontDescriptor", "CTLine", "CTStringAttributes"] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "CALayer", "CATransaction"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "CALayer", "CATransaction", "CAMetalLayer", "objc2-metal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.1"
 ttf-parser = "0.25"
@@ -27,6 +27,7 @@ png = "0.18.1"
 # zlib for kitty graphics (`o=z`); already in the tree through png.
 miniz_oxide = "0.8.9"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLRenderCommandEncoder", "MTLRenderPipeline", "MTLRenderPass", "MTLTexture", "MTLResource", "MTLBuffer", "MTLLibrary", "MTLPixelFormat", "MTLTypes", "MTLDrawable", "MTLAllocation"] }
 
 # Our own code: light optimizations so the CPU renderer is smooth in debug builds.
 [profile.dev]

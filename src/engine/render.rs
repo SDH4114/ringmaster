@@ -1,5 +1,6 @@
-//! CPU renderer: draws a terminal pane into a 0x00RRGGBB pixel buffer
-//! (softbuffer) using glyphs rasterized by fontdue.
+//! Renderer: draws a terminal pane (and the interface's text) into a
+//! `Frame`, using glyphs rasterized by fontdue. The frame either writes
+//! pixels (CPU) or records a scene for the GPU (`scene.rs`).
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,6 +14,8 @@ use super::grapheme;
 use super::graphics;
 use super::grid::{Cell, Color, CursorShape, Point, Row, Term, flags};
 use super::layout::Rect;
+pub use super::scene::{Frame, blend};
+use super::scene::{Mask, Pic};
 use super::search::{self, Span};
 use crate::config::Theme;
 
@@ -25,7 +28,16 @@ const FALLBACK_FONTS: &[&str] = &[
 
 struct Glyph {
     metrics: Metrics,
-    bitmap: Vec<u8>,
+    mask: Rc<Mask>,
+}
+
+impl Glyph {
+    fn new(metrics: Metrics, bitmap: Vec<u8>) -> Glyph {
+        Glyph {
+            mask: Mask::new(metrics.width, metrics.height, bitmap),
+            metrics,
+        }
+    }
 }
 
 /// A change to the cell size: points or percent of the font's own size.
@@ -73,11 +85,9 @@ enum CellGlyph {
     Hidden,
 }
 
-/// Copies an alpha bitmap glyph onto the frame in color `fg`.
-#[allow(clippy::too_many_arguments)]
+/// Draws an alpha glyph onto the frame in color `fg`.
 fn blit(
-    buf: &mut [u32],
-    stride: usize,
+    frame: &mut Frame,
     clip: Rect,
     glyph: &Glyph,
     baseline: i32,
@@ -89,24 +99,7 @@ fn blit(
     let gx = left as i32 + m.xmin;
     // fontdue: ymin is the bitmap's bottom edge relative to the baseline.
     let gy = top as i32 + baseline - m.height as i32 - m.ymin;
-    for row in 0..m.height {
-        let py = gy + row as i32;
-        if py < clip.y as i32 || py >= (clip.y + clip.h) as i32 {
-            continue;
-        }
-        for col in 0..m.width {
-            let px = gx + col as i32;
-            if px < clip.x as i32 || px >= (clip.x + clip.w) as i32 {
-                continue;
-            }
-            let a = glyph.bitmap[row * m.width + col];
-            if a == 0 {
-                continue;
-            }
-            let i = py as usize * stride + px as usize;
-            buf[i] = blend(buf[i], fg, a);
-        }
-    }
+    frame.mask(clip, &glyph.mask, gx as isize, gy as isize, fg);
 }
 
 pub struct Renderer {
@@ -136,11 +129,11 @@ pub struct Renderer {
     shape_cache: HashMap<u64, Rc<Vec<CellGlyph>>>,
     /// Color emoji (loaded on first use) and drawn emoji by (char, width).
     emoji: Option<emoji::Emoji>,
-    emoji_cache: HashMap<(char, usize), Option<emoji::Bitmap>>,
+    emoji_cache: HashMap<(char, usize), Option<Rc<Pic>>>,
     /// Emoji sequences drawn by (text, width).
-    cluster_cache: HashMap<(String, usize), Option<emoji::Bitmap>>,
+    cluster_cache: HashMap<(String, usize), Option<Rc<Pic>>>,
     /// Kitty images cut and scaled for a placement.
-    image_cache: HashMap<ImageKey, Rc<Vec<u32>>>,
+    image_cache: HashMap<ImageKey, Rc<Pic>>,
 }
 
 /// (image, serial, frame, source rect, width, height).
@@ -167,13 +160,6 @@ impl Layer {
             Layer::OverText
         }
     }
-}
-
-/// The window's pixel buffer.
-pub struct Frame<'a> {
-    pub buf: &'a mut [u32],
-    pub width: usize,
-    pub height: usize,
 }
 
 pub struct DrawOptions<'a> {
@@ -358,16 +344,16 @@ impl Renderer {
                     baseline,
                 )
             {
-                return Glyph {
-                    metrics: Metrics {
+                return Glyph::new(
+                    Metrics {
                         xmin: 0,
                         ymin: baseline as i32 - m.h as i32,
                         width: m.w,
                         height: m.h,
                         ..Metrics::default()
                     },
-                    bitmap: m.alpha,
-                };
+                    m.alpha,
+                );
             }
             let (font, real_bold, real_italic) = face.unwrap_or_else(|| {
                 let f = fonts.iter().find(|f| f.has_glyph(c)).unwrap_or(&fonts[0]);
@@ -391,7 +377,7 @@ impl Renderer {
                 metrics.width = w + 1;
                 bitmap = wide;
             }
-            Glyph { metrics, bitmap }
+            Glyph::new(metrics, bitmap)
         })
     }
 
@@ -399,31 +385,20 @@ impl Renderer {
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, term: &Term, opts: &DrawOptions) {
         let theme = opts.theme;
         let (width, height) = (frame.width, frame.height);
-        let buf = &mut *frame.buf;
         // Nothing may spill into a neighboring pane.
         let clip = Rect {
             w: area.w.min(width.saturating_sub(area.x)),
             h: area.h.min(height.saturating_sub(area.y)),
             ..area
         };
-        let stride = width;
-        fill_rect(
-            buf,
-            stride,
-            clip,
-            area.x,
-            area.y,
-            area.w,
-            area.h,
-            theme.background,
-        );
+        frame.fill(clip, area.x, area.y, area.w, area.h, theme.background);
 
         let pad = self.padding_px();
         let (cw, ch) = (self.cell_w, self.cell_h);
         let cursor = term.cursor_on_screen();
         let shape = term.cursor_shape.unwrap_or(opts.cursor_shape);
 
-        self.draw_images(buf, stride, clip, area, term, Layer::UnderColors);
+        self.draw_images(frame, clip, area, term, Layer::UnderColors);
         // Images between cell colors and text need two passes over the
         // cells: colors first, then text.
         let under_text = term.graphics.placements.iter().any(|p| {
@@ -432,7 +407,7 @@ impl Renderer {
         let passes: &[u8] = if under_text { &[0, 1] } else { &[2] };
         for &pass in passes {
             if pass == 1 {
-                self.draw_images(buf, stride, clip, area, term, Layer::UnderText);
+                self.draw_images(frame, clip, area, term, Layer::UnderText);
             }
             for y in 0..term.rows() {
                 // The placeholder cell to the left (kitty images shown
@@ -482,7 +457,7 @@ impl Renderer {
                     }
 
                     if bg != theme.background && pass != 1 {
-                        fill_rect(buf, stride, clip, left, top, cell_px_w, ch, bg);
+                        frame.fill(clip, left, top, cell_px_w, ch, bg);
                     }
                     if pass == 0 {
                         continue;
@@ -516,15 +491,7 @@ impl Renderer {
                     if let Some(ph) = placeholder {
                         let (r, c) = ph.after(left_ph);
                         left_ph = Some((ph, r, c));
-                        self.draw_placeholder(
-                            buf,
-                            stride,
-                            clip,
-                            term,
-                            ph.image,
-                            (r, c),
-                            (left, top),
-                        );
+                        self.draw_placeholder(frame, clip, term, ph.image, (r, c), (left, top));
                     } else {
                         left_ph = None;
                     }
@@ -533,8 +500,7 @@ impl Renderer {
                     } else if let Some(text) = &cluster {
                         if visible && !text.starts_with(grapheme::PLACEHOLDER) {
                             self.draw_cluster(
-                                buf,
-                                stride,
+                                frame,
                                 clip,
                                 text,
                                 style,
@@ -545,55 +511,29 @@ impl Renderer {
                         }
                     } else if visible
                         && self.wants_color_emoji(cell.c)
-                        && self.draw_emoji(
-                            buf,
-                            stride,
-                            clip,
-                            cell.c,
-                            left,
-                            top,
-                            if wide { 2 } else { 1 },
-                        )
+                        && self.draw_emoji(frame, clip, cell.c, left, top, if wide { 2 } else { 1 })
                     {
                         // Drawn in color.
                     } else if visible
-                        && !draw_special(buf, stride, clip, cell.c, cell_rect, line_px, fg, bg)
+                        && !draw_special(frame, clip, cell.c, cell_rect, line_px, fg, bg)
                     {
                         match glyph_kind {
                             CellGlyph::Normal => {
-                                self.draw_glyph(buf, stride, clip, cell.c, style, left, top, fg)
+                                self.draw_glyph(frame, clip, cell.c, style, left, top, fg)
                             }
                             CellGlyph::Glyph(id) => {
-                                self.draw_glyph_id(buf, stride, clip, id, style, left, top, fg)
+                                self.draw_glyph_id(frame, clip, id, style, left, top, fg)
                             }
                             CellGlyph::Hidden => {}
                         }
                     }
                     if cell.flags & flags::UNDERLINE != 0 || link {
                         let uy = (top + self.baseline + 1 + self.scale as usize).min(top + ch - 1);
-                        fill_rect(
-                            buf,
-                            stride,
-                            clip,
-                            left,
-                            uy,
-                            cell_px_w,
-                            self.scale.max(1.0) as usize,
-                            fg,
-                        );
+                        frame.fill(clip, left, uy, cell_px_w, self.scale.max(1.0) as usize, fg);
                     }
                     if cell.flags & flags::STRIKE != 0 {
                         let sy = top + ch / 2;
-                        fill_rect(
-                            buf,
-                            stride,
-                            clip,
-                            left,
-                            sy,
-                            cell_px_w,
-                            self.scale.max(1.0) as usize,
-                            fg,
-                        );
+                        frame.fill(clip, left, sy, cell_px_w, self.scale.max(1.0) as usize, fg);
                     }
 
                     if is_cursor {
@@ -601,11 +541,9 @@ impl Renderer {
                         match (shape, opts.focused) {
                             (CursorShape::Block, true) => {}
                             (CursorShape::Bar, _) => {
-                                fill_rect(buf, stride, clip, left, top, thick, ch, theme.cursor)
+                                frame.fill(clip, left, top, thick, ch, theme.cursor)
                             }
-                            (CursorShape::Underline, _) => fill_rect(
-                                buf,
-                                stride,
+                            (CursorShape::Underline, _) => frame.fill(
                                 clip,
                                 left,
                                 top + ch - thick,
@@ -616,49 +554,35 @@ impl Renderer {
                             (CursorShape::Block, false) => {
                                 // Hollow box when the window is not focused.
                                 let t = self.scale.max(1.0) as usize;
-                                fill_rect(buf, stride, clip, left, top, cell_px_w, t, theme.cursor);
-                                fill_rect(
-                                    buf,
-                                    stride,
-                                    clip,
-                                    left,
-                                    top + ch - t,
-                                    cell_px_w,
-                                    t,
-                                    theme.cursor,
-                                );
-                                fill_rect(buf, stride, clip, left, top, t, ch, theme.cursor);
-                                fill_rect(
-                                    buf,
-                                    stride,
-                                    clip,
-                                    left + cell_px_w - t,
-                                    top,
-                                    t,
-                                    ch,
-                                    theme.cursor,
-                                );
+                                frame.fill(clip, left, top, cell_px_w, t, theme.cursor);
+                                frame.fill(clip, left, top + ch - t, cell_px_w, t, theme.cursor);
+                                frame.fill(clip, left, top, t, ch, theme.cursor);
+                                frame.fill(clip, left + cell_px_w - t, top, t, ch, theme.cursor);
                             }
                         }
                     }
                 }
             }
         }
-        self.draw_images(buf, stride, clip, area, term, Layer::OverText);
+        self.draw_images(frame, clip, area, term, Layer::OverText);
         if opts.opacity < 1.0 {
+            // Toward the background: the background color over it.
             let keep = (opts.opacity.clamp(0.0, 1.0) * 255.0) as u8;
-            for y in clip.y..clip.y + clip.h {
-                for px in &mut buf[y * stride + clip.x..y * stride + clip.x + clip.w] {
-                    *px = blend(theme.background, *px, keep);
-                }
-            }
+            frame.shade(
+                clip,
+                clip.x,
+                clip.y,
+                clip.w,
+                clip.h,
+                theme.background,
+                255 - keep,
+            );
         }
     }
 
     /// A one-line box in the top-right corner of `area` (the search bar).
     pub fn draw_overlay(&mut self, frame: &mut Frame, area: Rect, text: &str, theme: &Theme) {
         let (width, height) = (frame.width, frame.height);
-        let buf = &mut *frame.buf;
         let clip = Rect {
             w: area.w.min(width.saturating_sub(area.x)),
             h: area.h.min(height.saturating_sub(area.y)),
@@ -675,10 +599,8 @@ impl Renderer {
         let left = (area.x + area.w).saturating_sub(box_w + pad);
         let top = area.y + pad / 2;
         let edge = self.scale.round().max(1.0) as usize;
-        fill_rect(buf, width, clip, left, top, box_w, box_h, theme.cursor);
-        fill_rect(
-            buf,
-            width,
+        frame.fill(clip, left, top, box_w, box_h, theme.cursor);
+        frame.fill(
             clip,
             left + edge,
             top + edge,
@@ -689,10 +611,10 @@ impl Renderer {
         let ty = top + (box_h - ch) / 2;
         for (i, c) in shown.iter().enumerate() {
             let x = left + cw + i * cw;
-            self.draw_glyph(buf, width, clip, *c, 0, x, ty, theme.foreground);
+            self.draw_glyph(frame, clip, *c, 0, x, ty, theme.foreground);
         }
         let cx = left + cw + shown.len() * cw;
-        fill_rect(buf, width, clip, cx, ty, edge * 2, ch, theme.cursor);
+        frame.fill(clip, cx, ty, edge * 2, ch, theme.cursor);
     }
 
     /// Draws `text` with its top-left at (x, y), at most `max_cells` cells
@@ -709,7 +631,6 @@ impl Renderer {
         bold: bool,
         max_cells: usize,
     ) -> usize {
-        let clip = clip_to(clip, frame.width, frame.height);
         let style = if bold { flags::BOLD } else { 0 };
         let chars: Vec<char> = text.chars().collect();
         let shown: Vec<char> = if chars.len() > max_cells {
@@ -724,18 +645,8 @@ impl Renderer {
         } else {
             chars
         };
-        let stride = frame.width;
         for (i, c) in shown.iter().enumerate() {
-            self.draw_glyph(
-                frame.buf,
-                stride,
-                clip,
-                *c,
-                style,
-                x + i * self.cell_w,
-                y,
-                color,
-            );
+            self.draw_glyph(frame, clip, *c, style, x + i * self.cell_w, y, color);
         }
         shown.len()
     }
@@ -744,7 +655,6 @@ impl Renderer {
     /// copy mode cursor, which must not hide the text under it).
     pub fn draw_cell_box(&self, frame: &mut Frame, area: Rect, col: usize, row: usize, color: u32) {
         let (width, height) = (frame.width, frame.height);
-        let buf = &mut *frame.buf;
         let clip = Rect {
             w: area.w.min(width.saturating_sub(area.x)),
             h: area.h.min(height.saturating_sub(area.y)),
@@ -754,16 +664,15 @@ impl Renderer {
         let (cw, ch) = (self.cell_w, self.cell_h);
         let (x, y) = (area.x + pad + col * cw, area.y + pad + row * ch);
         let t = self.scale.round().max(1.0) as usize * 2;
-        fill_rect(buf, width, clip, x, y, cw, t, color);
-        fill_rect(buf, width, clip, x, y + ch - t, cw, t, color);
-        fill_rect(buf, width, clip, x, y, t, ch, color);
-        fill_rect(buf, width, clip, x + cw - t, y, t, ch, color);
+        frame.fill(clip, x, y, cw, t, color);
+        frame.fill(clip, x, y + ch - t, cw, t, color);
+        frame.fill(clip, x, y, t, ch, color);
+        frame.fill(clip, x + cw - t, y, t, ch, color);
     }
 
     /// A box of text lines in the bottom part of `area` (the inspector).
     pub fn draw_panel(&mut self, frame: &mut Frame, area: Rect, lines: &[String], theme: &Theme) {
         let (width, height) = (frame.width, frame.height);
-        let buf = &mut *frame.buf;
         let clip = Rect {
             w: area.w.min(width.saturating_sub(area.x)),
             h: area.h.min(height.saturating_sub(area.y)),
@@ -778,10 +687,8 @@ impl Renderer {
         let box_h = (shown.len() + 1) * ch;
         let left = area.x + pad;
         let top = (area.y + area.h).saturating_sub(box_h + pad);
-        fill_rect(buf, width, clip, left, top, box_w, box_h, theme.cursor);
-        fill_rect(
-            buf,
-            width,
+        frame.fill(clip, left, top, box_w, box_h, theme.cursor);
+        frame.fill(
             clip,
             left + edge,
             top + edge,
@@ -793,16 +700,7 @@ impl Renderer {
         for (i, line) in shown.iter().enumerate() {
             let y = top + ch / 2 + i * ch;
             for (j, c) in line.chars().take(cells).enumerate() {
-                self.draw_glyph(
-                    buf,
-                    width,
-                    clip,
-                    c,
-                    0,
-                    left + cw + j * cw,
-                    y,
-                    theme.foreground,
-                );
+                self.draw_glyph(frame, clip, c, 0, left + cw + j * cw, y, theme.foreground);
             }
         }
     }
@@ -810,8 +708,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_glyph(
         &mut self,
-        buf: &mut [u32],
-        stride: usize,
+        frame: &mut Frame,
         clip: Rect,
         c: char,
         style: u8,
@@ -821,15 +718,14 @@ impl Renderer {
     ) {
         let baseline = self.baseline as i32;
         let glyph = self.glyph(c, style);
-        blit(buf, stride, clip, glyph, baseline, left, top, fg);
+        blit(frame, clip, glyph, baseline, left, top, fg);
     }
 
     /// Draws glyph `id` of the face for `style` (a shaped ligature glyph).
     #[allow(clippy::too_many_arguments)]
     fn draw_glyph_id(
         &mut self,
-        buf: &mut [u32],
-        stride: usize,
+        frame: &mut Frame,
         clip: Rect,
         id: u16,
         style: u8,
@@ -844,18 +740,18 @@ impl Renderer {
                 return;
             };
             let (metrics, bitmap) = font.rasterize_indexed(id, px);
-            self.id_cache.insert((id, style), Glyph { metrics, bitmap });
+            self.id_cache
+                .insert((id, style), Glyph::new(metrics, bitmap));
         }
         let glyph = &self.id_cache[&(id, style)];
-        blit(buf, stride, clip, glyph, baseline, left, top, fg);
+        blit(frame, clip, glyph, baseline, left, top, fg);
     }
 
     /// Kitty graphics placements of one layer in view: cut to their
     /// source rectangle, scaled, offset inside their first cell.
     fn draw_images(
         &mut self,
-        buf: &mut [u32],
-        stride: usize,
+        frame: &mut Frame,
         clip: Rect,
         area: Rect,
         term: &Term,
@@ -908,27 +804,10 @@ impl Renderer {
                             .copied()
                             .collect()
                     };
-                    Rc::new(scale_image(&cut, src.2, src.3, w, h))
+                    Pic::new(w, h, scale_image(&cut, src.2, src.3, w, h))
                 })
                 .clone();
-            for y in 0..h {
-                let py = top + y as isize;
-                if py < clip.y as isize || py >= (clip.y + clip.h) as isize {
-                    continue;
-                }
-                for x in 0..w {
-                    let px = left + x as isize;
-                    if px < clip.x as isize || px >= (clip.x + clip.w) as isize {
-                        continue;
-                    }
-                    let src = scaled[y * w + x];
-                    if src >> 24 == 0 {
-                        continue;
-                    }
-                    let i = py as usize * stride + px as usize;
-                    buf[i] = over_premultiplied(buf[i], src);
-                }
-            }
+            frame.pic(clip, &scaled, (0, 0, w, h), left, top);
         }
         // Scaled copies of images that are gone, resized or animated on.
         if self.image_cache.len() > 128 {
@@ -942,8 +821,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_placeholder(
         &mut self,
-        buf: &mut [u32],
-        stride: usize,
+        frame: &mut Frame,
         clip: Rect,
         term: &Term,
         image: u32,
@@ -981,26 +859,16 @@ impl Renderer {
                     out[(oy + y) * gw + ox..(oy + y) * gw + ox + w]
                         .copy_from_slice(&scaled[y * w..(y + 1) * w]);
                 }
-                Rc::new(out)
+                Pic::new(gw, gh, out)
             })
             .clone();
-        for y in 0..ch {
-            let py = top + y;
-            if py < clip.y || py >= clip.y + clip.h {
-                continue;
-            }
-            for x in 0..cw {
-                let px = left + x;
-                if px < clip.x || px >= clip.x + clip.w {
-                    continue;
-                }
-                let src = canvas[(row * ch + y) * gw + col * cw + x];
-                if src >> 24 != 0 {
-                    let i = py * stride + px;
-                    buf[i] = over_premultiplied(buf[i], src);
-                }
-            }
-        }
+        frame.pic(
+            clip,
+            &canvas,
+            (col * cw, row * ch, cw, ch),
+            left as isize,
+            top as isize,
+        );
     }
 
     /// A grapheme cluster: an emoji sequence as one color picture, else
@@ -1008,8 +876,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_cluster(
         &mut self,
-        buf: &mut [u32],
-        stride: usize,
+        frame: &mut Frame,
         clip: Rect,
         text: &str,
         style: u8,
@@ -1026,26 +893,11 @@ impl Renderer {
             if !self.cluster_cache.contains_key(&key) {
                 let emoji = self.emoji.get_or_insert_with(emoji::Emoji::new);
                 let bmp = emoji.rasterize_text(text, w, h);
-                self.cluster_cache.insert(key.clone(), bmp);
+                self.cluster_cache
+                    .insert(key.clone(), bmp.map(|b| Pic::new(b.w, b.h, b.pixels)));
             }
-            if let Some(bmp) = &self.cluster_cache[&key] {
-                for y in 0..bmp.h {
-                    let py = top + y;
-                    if py < clip.y || py >= clip.y + clip.h {
-                        continue;
-                    }
-                    for x in 0..bmp.w {
-                        let px = left + x;
-                        if px < clip.x || px >= clip.x + clip.w {
-                            continue;
-                        }
-                        let src = bmp.pixels[y * bmp.w + x];
-                        if src >> 24 != 0 {
-                            let i = py * stride + px;
-                            buf[i] = over_premultiplied(buf[i], src);
-                        }
-                    }
-                }
+            if let Some(pic) = &self.cluster_cache[&key] {
+                frame.pic(clip, pic, (0, 0, pic.w, pic.h), left as isize, top as isize);
                 return;
             }
         }
@@ -1053,12 +905,12 @@ impl Renderer {
         // back over the letter before it, so its pen starts after the base.
         let mut chars = text.chars();
         if let Some(base) = chars.next() {
-            self.draw_glyph(buf, stride, clip, base, style, left, top, fg);
+            self.draw_glyph(frame, clip, base, style, left, top, fg);
         }
         let after = left + self.cell_w * cells;
         for c in chars {
             if c != '\u{200D}' && !('\u{FE00}'..='\u{FE0F}').contains(&c) {
-                self.draw_glyph(buf, stride, clip, c, style, after, top, fg);
+                self.draw_glyph(frame, clip, c, style, after, top, fg);
             }
         }
     }
@@ -1074,8 +926,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_emoji(
         &mut self,
-        buf: &mut [u32],
-        stride: usize,
+        frame: &mut Frame,
         clip: Rect,
         c: char,
         left: usize,
@@ -1084,29 +935,13 @@ impl Renderer {
     ) -> bool {
         let (w, h) = (self.cell_w * cells, self.cell_h);
         let emoji = self.emoji.get_or_insert_with(emoji::Emoji::new);
-        let bmp = self
-            .emoji_cache
-            .entry((c, cells))
-            .or_insert_with(|| emoji.rasterize(c, w, h));
-        let Some(bmp) = bmp else { return false };
-        for y in 0..bmp.h {
-            let py = top + y;
-            if py < clip.y || py >= clip.y + clip.h {
-                continue;
-            }
-            for x in 0..bmp.w {
-                let px = left + x;
-                if px < clip.x || px >= clip.x + clip.w {
-                    continue;
-                }
-                let src = bmp.pixels[y * bmp.w + x];
-                if src >> 24 == 0 {
-                    continue;
-                }
-                let i = py * stride + px;
-                buf[i] = over_premultiplied(buf[i], src);
-            }
-        }
+        let bmp = self.emoji_cache.entry((c, cells)).or_insert_with(|| {
+            emoji
+                .rasterize(c, w, h)
+                .map(|b| Pic::new(b.w, b.h, b.pixels))
+        });
+        let Some(pic) = bmp else { return false };
+        frame.pic(clip, pic, (0, 0, pic.w, pic.h), left as isize, top as isize);
         true
     }
 
@@ -1242,8 +1077,7 @@ fn box_lines(c: char) -> Option<[u8; 4]> {
 /// Returns false if `c` isn't one of them.
 #[allow(clippy::too_many_arguments)]
 fn draw_special(
-    buf: &mut [u32],
-    stride: usize,
+    frame: &mut Frame,
     clip: Rect,
     c: char,
     r: Rect,
@@ -1251,9 +1085,8 @@ fn draw_special(
     fg: u32,
     bg: u32,
 ) -> bool {
-    let mut fill = |x: usize, y: usize, w: usize, h: usize, color: u32| {
-        fill_rect(buf, stride, clip, x, y, w, h, color)
-    };
+    let mut fill =
+        |x: usize, y: usize, w: usize, h: usize, color: u32| frame.fill(clip, x, y, w, h, color);
     if let Some([up, down, left, right]) = box_lines(c) {
         let t = |weight: u8| line_px * weight as usize;
         let thick = t(up.max(down).max(left).max(right));
@@ -1405,94 +1238,17 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     blend(a, b, (t.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-/// Premultiplied 0xAARRGGBB `top` over opaque 0x00RRGGBB `under`.
-fn over_premultiplied(under: u32, top: u32) -> u32 {
-    let a = top >> 24;
-    let mix = |shift: u32| {
-        let u = (under >> shift) & 0xff;
-        let t = (top >> shift) & 0xff;
-        (t + u * (255 - a) / 255).min(255) << shift
-    };
-    mix(16) | mix(8) | mix(0)
-}
-
-pub fn blend(under: u32, top: u32, a: u8) -> u32 {
-    let a = a as u32;
-    let mix = |shift: u32| {
-        let u = (under >> shift) & 0xff;
-        let t = (top >> shift) & 0xff;
-        ((t * a + u * (255 - a)) / 255) << shift
-    };
-    mix(16) | mix(8) | mix(0)
-}
-
-fn clip_to(clip: Rect, width: usize, height: usize) -> Rect {
-    let x = clip.x.min(width);
-    let y = clip.y.min(height);
-    Rect {
-        x,
-        y,
-        w: clip.w.min(width - x),
-        h: clip.h.min(height - y),
-    }
-}
-
 /// Fills `r` (clipped to `clip` and the frame).
 pub fn fill(frame: &mut Frame, clip: Rect, r: Rect, color: u32) {
-    let clip = clip_to(clip, frame.width, frame.height);
-    fill_rect(frame.buf, frame.width, clip, r.x, r.y, r.w, r.h, color);
+    frame.fill(clip, r.x, r.y, r.w, r.h, color);
 }
 
 /// A `t`-pixel frame just inside `r`.
 pub fn outline(frame: &mut Frame, clip: Rect, r: Rect, t: usize, color: u32) {
-    let clip = clip_to(clip, frame.width, frame.height);
-    let b = frame.width;
-    fill_rect(frame.buf, b, clip, r.x, r.y, r.w, t, color);
-    fill_rect(
-        frame.buf,
-        b,
-        clip,
-        r.x,
-        (r.y + r.h).saturating_sub(t),
-        r.w,
-        t,
-        color,
-    );
-    fill_rect(frame.buf, b, clip, r.x, r.y, t, r.h, color);
-    fill_rect(
-        frame.buf,
-        b,
-        clip,
-        (r.x + r.w).saturating_sub(t),
-        r.y,
-        t,
-        r.h,
-        color,
-    );
-}
-
-/// Fills a rectangle, cut to `clip`. `stride` is the buffer's row width.
-#[allow(clippy::too_many_arguments)]
-pub fn fill_rect(
-    buf: &mut [u32],
-    stride: usize,
-    clip: Rect,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    color: u32,
-) {
-    let x0 = x.max(clip.x);
-    let y0 = y.max(clip.y);
-    let x1 = (x + w).min(clip.x + clip.w);
-    let y1 = (y + h).min(clip.y + clip.h);
-    if x0 >= x1 {
-        return;
-    }
-    for row in y0..y1 {
-        buf[row * stride + x0..row * stride + x1].fill(color);
-    }
+    frame.fill(clip, r.x, r.y, r.w, t, color);
+    frame.fill(clip, r.x, (r.y + r.h).saturating_sub(t), r.w, t, color);
+    frame.fill(clip, r.x, r.y, t, r.h, color);
+    frame.fill(clip, (r.x + r.w).saturating_sub(t), r.y, t, r.h, color);
 }
 
 #[cfg(test)]
@@ -1529,34 +1285,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn over_premultiplied_endpoints() {
-        assert_eq!(over_premultiplied(0x123456, 0xff_ff0000), 0xff0000);
-        assert_eq!(over_premultiplied(0x123456, 0), 0x123456);
-        assert_eq!(over_premultiplied(0x000000, 0x80_800000), 0x800000);
-    }
-
-    #[test]
-    fn blend_endpoints() {
-        assert_eq!(blend(0x000000, 0xffffff, 255), 0xffffff);
-        assert_eq!(blend(0x123456, 0xffffff, 0), 0x123456);
-    }
-
-    #[test]
-    fn fill_rect_clips() {
-        let mut buf = vec![0u32; 4 * 3];
-        let clip = Rect {
-            x: 0,
-            y: 0,
-            w: 4,
-            h: 3,
-        };
-        fill_rect(&mut buf, 4, clip, 2, 1, 10, 10, 7);
-        assert_eq!(buf, [0, 0, 0, 0, 0, 0, 7, 7, 0, 0, 7, 7]);
-    }
-
-    /// JetBrains Mono's `->` becomes ligature glyphs; plain text and the
-    /// cell under the cursor stay as they are.
     #[test]
     fn shapes_ligatures() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 1.0).expect("font");

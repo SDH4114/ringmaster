@@ -177,6 +177,51 @@ pub fn draw(buf: &mut [u32], w: usize, x: usize, y: usize, size: usize, icon: &I
     }
 }
 
+/// `icon` drawn `size` px square as a premultiplied picture (mono marks
+/// in `tint`), for the GPU; made once per icon, size and tint.
+pub fn pic(icon: &Icon, size: usize, tint: u32) -> Option<std::rc::Rc<crate::engine::scene::Pic>> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    type Key = (&'static str, usize, u32);
+    thread_local! {
+        static CACHE: RefCell<HashMap<Key, Rc<crate::engine::scene::Pic>>> =
+            RefCell::new(HashMap::new());
+    }
+    let px = icon.pixels()?;
+    let tint = if icon.mono { tint & 0xffffff } else { 0 };
+    let key = (icon.id, size, tint);
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(hit);
+    }
+    let mut data = vec![0u32; size * size];
+    for ty in 0..size {
+        for tx in 0..size {
+            let [r, g, b, a] = sample(px, tx, ty, size);
+            if a == 0 {
+                continue;
+            }
+            let rgb = if icon.mono {
+                tint
+            } else {
+                (r as u32) << 16 | (g as u32) << 8 | b as u32
+            };
+            let a32 = a as u32;
+            let pre = |shift: u32| (((rgb >> shift) & 0xff) * a32 / 255) << shift;
+            data[ty * size + tx] = a32 << 24 | pre(16) | pre(8) | pre(0);
+        }
+    }
+    let pic = crate::engine::scene::Pic::new(size, size, data);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 256 {
+            c.clear();
+        }
+        c.insert(key, pic.clone());
+    });
+    Some(pic)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

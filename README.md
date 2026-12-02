@@ -2,7 +2,7 @@
 
 # Silk
 
-A fast terminal for macOS, written in Rust. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
+A fast terminal for macOS, written in Rust, drawn on the GPU with Metal. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
 
 Status: 1.0. Windows, native tabs and splits in one process.
 
@@ -22,6 +22,7 @@ cp -R target/release/Silk.app /Applications/
 ```
 
 ## Features
+- GPU rendering with Metal (falls back to the CPU where there is no GPU; `SILK_RENDERER=cpu` forces it)
 - Your shell (zsh, bash, fish, nu... by name) in a real PTY; 16/256/truecolor, bold/dim/underline/inverse/strikethrough
 - Spaces are project folders in the sidebar: each holds tabs; a space with no terminals stays (New Terminal, Start Agent, Close Space) until you close it (Cmd+W there, or × on its row). The SPACES "+" opens a New Space window (folder, agent, panes, save as preset)
 - Tabs (drawn in the tab row): Cmd+T new, Cmd+1…8 / Cmd+9 last, Ctrl+Tab and Cmd+Shift+[ ] to switch, Cmd+Alt+W close
