@@ -35,6 +35,9 @@ struct Terminal {
     pty: Pty,
     term: Term,
     parser: Parser,
+    /// Graphics sent as a file, temp file or shared memory become data
+    /// here, so windows parsing the same output get the image too.
+    inliner: crate::engine::graphics::Inliner,
     exit: Option<i32>,
     /// The program's own status (OSC 7501, record without id).
     status: Option<Report>,
@@ -867,6 +870,7 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         pty,
         term,
         parser,
+        inliner: Default::default(),
         exit: None,
         status: None,
         records: BTreeMap::new(),
@@ -1001,6 +1005,11 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
     let Some(t) = core.terms.get_mut(&id) else {
         return;
     };
+    let inlined = t.inliner.feed(bytes);
+    let bytes = &inlined[..];
+    if bytes.is_empty() {
+        return;
+    }
     t.parser.advance(&mut t.term, bytes);
     t.last_output = Some(Instant::now());
     let responses = std::mem::take(&mut t.term.responses);

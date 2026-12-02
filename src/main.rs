@@ -8510,6 +8510,32 @@ impl ApplicationHandler<UserEvent> for App {
             }
             self.spin_drawn.unwrap_or(next)
         });
+        // Kitty animations play in the panes shown (hidden tabs wait).
+        let anim_wake = {
+            let ms = self.started.elapsed().as_millis() as u64;
+            let mut next: Option<u64> = None;
+            for w in self.wins.values_mut() {
+                let shown: Vec<PaneId> = w.rects().into_iter().map(|(id, _)| id).collect();
+                let mut redraw = false;
+                for id in shown {
+                    let Some(p) = w.panes.get_mut(&id) else {
+                        continue;
+                    };
+                    if !p.term.graphics.animating() {
+                        continue;
+                    }
+                    let (changed, due) = p.term.graphics.tick(ms);
+                    redraw |= changed;
+                    if let Some(d) = due {
+                        next = Some(next.map_or(d, |n| n.min(d)));
+                    }
+                }
+                if redraw {
+                    w.window.request_redraw();
+                }
+            }
+            next.map(|d| self.started + Duration::from_millis(d.max(ms + 1)))
+        };
         // The sidebar's view of the core: on events, and every few seconds
         // while shown (folders change without events).
         let sidebar_shown = self.wins.values().any(|w| w.sidebar_cols > 0);
@@ -8532,6 +8558,7 @@ impl ApplicationHandler<UserEvent> for App {
             clock_wake,
             panel_wake,
             typed_wake,
+            anim_wake,
         ]
         .into_iter()
         .flatten()

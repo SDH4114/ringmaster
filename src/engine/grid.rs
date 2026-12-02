@@ -1,7 +1,7 @@
 //! Terminal state: screen grid, cursor, scrollback, alternate screen,
 //! selection. Implements [`Perform`], so the parser drives it directly.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use unicode_width::UnicodeWidthChar;
 
 use super::action::Adjust;
@@ -421,12 +421,32 @@ impl Term {
             (&self.screen, None)
         };
         let lines: Vec<&Row> = self.scrollback.iter().chain(primary.iter()).collect();
-        write_rows(&mut out, &lines);
+        // Images first, then each placement where its row is drawn.
+        out.extend(self.graphics.snapshot_images());
+        let places = |alt: bool, base: usize| {
+            move |i: usize| -> Vec<u8> {
+                let mut v = Vec::new();
+                for p in self
+                    .graphics
+                    .placements
+                    .iter()
+                    .filter(|p| p.alt == alt && p.line == base + i)
+                {
+                    if p.col > 0 {
+                        v.extend(format!("\x1b[{}C", p.col).into_bytes());
+                    }
+                    v.extend(graphics::placement_command(p));
+                    v.push(b'\r');
+                }
+                v
+            }
+        };
+        write_rows(&mut out, &lines, &places(false, 0));
         if let Some(alt) = alt {
             // The primary screen's cursor is lost; apps redraw anyway.
             out.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
             let rows: Vec<&Row> = alt.iter().collect();
-            write_rows(&mut out, &rows);
+            write_rows(&mut out, &rows, &places(true, self.scrollback.len()));
         }
         let on = |b: bool| if b { 'h' } else { 'l' };
         let mut modes = format!(
@@ -498,7 +518,7 @@ impl Term {
         if lines.is_empty() {
             return out;
         }
-        write_rows(&mut out, &lines);
+        write_rows(&mut out, &lines, &|_| Vec::new());
         out.extend_from_slice(b"\r\n");
         out
     }
@@ -845,7 +865,23 @@ impl Term {
         let mut all: Vec<Row> = self.scrollback.drain(..).collect();
         all.extend(self.screen.drain(..).take(last + 1));
         let cursor_x = self.cursor.x + self.cursor.pending_wrap as usize;
-        let (mut wrapped, (cy, cx)) = reflow(all, (sb_len + self.cursor.y, cursor_x), cols);
+        // Images on the primary screen move with their text.
+        let anchors: Vec<(usize, usize)> = self
+            .graphics
+            .placements
+            .iter()
+            .filter(|p| !p.alt && !p.virtual_ && p.parent.is_none())
+            .map(|p| (p.line, p.col))
+            .collect();
+        let (mut wrapped, (cy, cx), moved) =
+            reflow_marks(all, (sb_len + self.cursor.y, cursor_x), &anchors, cols);
+        let moved: HashMap<(usize, usize), (usize, usize)> = anchors
+            .iter()
+            .zip(&moved)
+            .filter_map(|(a, m)| Some((*a, (*m)?)))
+            .collect();
+        self.graphics
+            .reflow(&|line, col| moved.get(&(line, col)).copied());
 
         let start = wrapped.len().saturating_sub(rows).min(cy);
         let mut screen = wrapped.split_off(start);
@@ -853,6 +889,9 @@ impl Term {
         screen.resize(rows, Row::new(cols, blank));
         let overflow = wrapped.len().saturating_sub(self.scrollback_limit);
         self.scrollback = wrapped.into_iter().skip(overflow).collect();
+        if overflow > 0 {
+            self.graphics.drop_lines(overflow);
+        }
         self.screen = screen;
         self.cursor.x = cx.min(cols - 1);
         self.cursor.y = cy - start;
@@ -1152,16 +1191,36 @@ fn row_is_blank(row: &Row) -> bool {
 /// Joins soft-wrapped rows into logical lines and wraps them again at
 /// `cols`. `cursor` is (row index into `rows`, column); returns the new
 /// rows and where the cursor ends up.
-fn reflow(rows: Vec<Row>, cursor: (usize, usize), cols: usize) -> (Vec<Row>, (usize, usize)) {
+/// Joins soft-wrapped rows into logical lines and wraps them again at
+/// `cols`. `cursor` is (row index into `rows`, column). Also maps `marks`
+/// ((line, col) points, e.g. where images are anchored) to the new rows. A mark past the end of its
+/// line stays on the line's last row.
+/// New rows, the cursor, and where each mark went.
+type Reflowed = (Vec<Row>, (usize, usize), Vec<Option<(usize, usize)>>);
+
+fn reflow_marks(
+    rows: Vec<Row>,
+    cursor: (usize, usize),
+    marks: &[(usize, usize)],
+    cols: usize,
+) -> Reflowed {
     let mut out = Vec::with_capacity(rows.len());
     let mut new_cursor = (0, 0);
+    let mut mapped = vec![None; marks.len()];
     let mut line: Vec<Cell> = Vec::new();
     let mut cursor_offset = None;
+    // (mark index, offset into the logical line).
+    let mut in_line: Vec<(usize, usize)> = Vec::new();
     let mut prompt = false;
     let count = rows.len();
     for (i, row) in rows.into_iter().enumerate() {
         if i == cursor.0 {
             cursor_offset = Some(line.len() + cursor.1);
+        }
+        for (m, &(l, c)) in marks.iter().enumerate() {
+            if l == i {
+                in_line.push((m, line.len() + c));
+            }
         }
         if line.is_empty() {
             prompt = row.prompt;
@@ -1170,13 +1229,20 @@ fn reflow(rows: Vec<Row>, cursor: (usize, usize), cols: usize) -> (Vec<Row>, (us
         line.extend(row.cells);
         if ends {
             let first = out.len();
-            if let Some(pos) = wrap_line(
-                std::mem::take(&mut line),
-                cursor_offset.take(),
-                cols,
-                &mut out,
-            ) {
+            let line = std::mem::take(&mut line);
+            if let Some(pos) = wrap_line(line, cursor_offset.take(), cols, &mut out) {
                 new_cursor = pos;
+            }
+            for (m, offset) in in_line.drain(..) {
+                // Same walk as wrap_line for plain cells: offset / cols,
+                // kept inside the rows the line got.
+                let last = out.len() - 1;
+                let (row, col) = (first + offset / cols, offset % cols);
+                mapped[m] = Some(if row <= last {
+                    (row, col)
+                } else {
+                    (last, (offset - (last - first) * cols).min(cols - 1))
+                });
             }
             if let Some(r) = out.get_mut(first) {
                 r.prompt = prompt;
@@ -1187,7 +1253,7 @@ fn reflow(rows: Vec<Row>, cursor: (usize, usize), cols: usize) -> (Vec<Row>, (us
         out.push(Row::new(cols, Cell::default()));
         new_cursor = (out.len() - 1, 0);
     }
-    (out, new_cursor)
+    (out, new_cursor, mapped)
 }
 
 /// Appends one logical line to `out`, wrapped at `cols`. Returns the
@@ -1320,10 +1386,17 @@ fn sgr(cell: &Cell) -> String {
 /// Rows as printable bytes. A soft-wrapped row is printed full so the
 /// next one wraps onto a new row; other rows drop trailing blanks and end
 /// with CR LF (except the last).
-fn write_rows(out: &mut Vec<u8>, rows: &[&Row]) {
+/// `before(i)`: bytes to send at the start of row `i` (the cursor is at
+/// its first column), e.g. image placements anchored there. Rows that
+/// continue a wrapped line get none (the cursor is still on the row
+/// above).
+fn write_rows(out: &mut Vec<u8>, rows: &[&Row], before: &dyn Fn(usize) -> Vec<u8>) {
     let mut last = Cell::default();
     out.extend_from_slice(b"\x1b[0m");
     for (i, row) in rows.iter().enumerate() {
+        if i == 0 || !rows[i - 1].wrapped {
+            out.extend(before(i));
+        }
         if row.prompt {
             out.extend_from_slice(b"\x1b]133;A\x1b\\");
         }
@@ -1356,6 +1429,25 @@ fn write_rows(out: &mut Vec<u8>, rows: &[&Row]) {
         }
     }
     out.extend_from_slice(b"\x1b[0m");
+}
+
+/// Standard base64 with padding.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
 }
 
 /// Standard base64 (OSC 52). None on bad input.
@@ -1689,6 +1781,8 @@ impl Perform for Term {
         let at = graphics::Cursor {
             line: self.scrollback_len() + self.cursor.y,
             col: self.cursor.x,
+            screen_top: self.scrollback_len(),
+            rows: self.rows,
             cell_w: self.cell_px.0,
             cell_h: self.cell_px.1,
             alt: self.alt_active,
@@ -2062,6 +2156,46 @@ mod tests {
         assert!(!back.alt_active);
         assert_eq!(back.cursor.y, 3, "the new shell starts on a fresh line");
         assert!(Term::new(5, 3, 10).history().is_empty());
+    }
+
+    #[test]
+    fn snapshot_keeps_images_and_where_they_are() {
+        let img = base64_encode(&[1, 2, 3]);
+        let mut t = term_with(10, 3, b"a\r\n  ");
+        t.cell_px = (10, 20);
+        Parser::new().advance(
+            &mut t,
+            format!("\x1b_Ga=T,f=24,s=1,v=1,i=5,q=2;{img}\x1b\\\r\nb\r\nc\r\nd").as_bytes(),
+        );
+        assert_eq!(t.scrollback_len(), 2);
+        let p = t.graphics.placements[0];
+        assert_eq!((p.line, p.col), (1, 2));
+        let mut back = Term::new(10, 3, 100);
+        back.cell_px = (10, 20);
+        Parser::new().advance(&mut back, &t.snapshot());
+        assert!(back.responses.is_empty(), "quiet");
+        assert_eq!(back.graphics.images[&5].pixels()[0], 0xff010203);
+        let q = back.graphics.placements[0];
+        assert_eq!((q.line, q.col), (1, 2), "in the scrollback, same cell");
+        assert_eq!(back.screen_text(), t.screen_text());
+    }
+
+    #[test]
+    fn images_move_with_reflowed_text() {
+        let img = base64_encode(&[1, 2, 3]);
+        let mut t = term_with(10, 4, b"");
+        t.cell_px = (10, 20);
+        // An image after 8 characters of a 10-column line.
+        let input = format!("abcdefgh\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1,q=2;{img}\x1b\\");
+        Parser::new().advance(&mut t, input.as_bytes());
+        assert_eq!(t.graphics.placements[0].col, 8);
+        // At 5 columns, offset 8 is row 1, column 3.
+        t.resize(5, 4);
+        let p = t.graphics.placements[0];
+        assert_eq!((p.line, p.col), (1, 3));
+        t.resize(10, 4);
+        let p = t.graphics.placements[0];
+        assert_eq!((p.line, p.col), (0, 8));
     }
 
     #[test]

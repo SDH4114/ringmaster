@@ -24,6 +24,8 @@ unicode-width = "0.2.3"
 winit = "0.30.13"
 rustybuzz = "0.20.1"
 png = "0.18.1"
+# zlib for kitty graphics (`o=z`); already in the tree through png.
+miniz_oxide = "0.8.9"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 
 # Our own code: light optimizations so the CPU renderer is smooth in debug builds.

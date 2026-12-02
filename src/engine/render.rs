@@ -9,6 +9,7 @@ use fontdue::{Font, FontSettings, Metrics};
 
 use super::emoji;
 use super::fonts::{self, FontData};
+use super::graphics;
 use super::grid::{Cell, Color, CursorShape, Point, Row, Term, flags};
 use super::layout::Rect;
 use super::search::{self, Span};
@@ -135,8 +136,34 @@ pub struct Renderer {
     /// Color emoji (loaded on first use) and drawn emoji by (char, width).
     emoji: Option<emoji::Emoji>,
     emoji_cache: HashMap<(char, usize), Option<emoji::Bitmap>>,
-    /// Kitty images scaled to their placement: (id, serial, w, h).
-    image_cache: HashMap<(u32, u64, usize, usize), Rc<Vec<u32>>>,
+    /// Kitty images cut and scaled for a placement.
+    image_cache: HashMap<ImageKey, Rc<Vec<u32>>>,
+}
+
+/// (image, serial, frame, source rect, width, height).
+type ImageKey = (u32, u64, usize, (usize, usize, usize, usize), usize, usize);
+
+/// Where kitty images go relative to cell colors and text (`z`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Layer {
+    /// z < -1073741824: under cell background colors too.
+    UnderColors,
+    /// z < 0: over cell colors, under text.
+    UnderText,
+    /// z >= 0: over text.
+    OverText,
+}
+
+impl Layer {
+    fn of(z: i32) -> Layer {
+        if z < graphics::BELOW_BACKGROUND {
+            Layer::UnderColors
+        } else if z < 0 {
+            Layer::UnderText
+        } else {
+            Layer::OverText
+        }
+    }
 }
 
 /// The window's pixel buffer.
@@ -392,170 +419,186 @@ impl Renderer {
         let cursor = term.cursor_on_screen();
         let shape = term.cursor_shape.unwrap_or(opts.cursor_shape);
 
-        for y in 0..term.rows() {
-            let row = term.view_row(y);
-            let line = term.view_to_line(y);
-            let top = area.y + pad + y * ch;
-            let shaped = opts.ligatures.then(|| {
-                // No ligature under the cursor, so editing stays readable.
-                let cursor_col = cursor.filter(|c| c.1 == y).map(|c| c.0);
-                self.shape_row(row, cursor_col)
-            });
-            for x in 0..term.cols() {
-                let cell = row.cells.get(x).copied().unwrap_or_default();
-                if cell.flags & flags::WIDE_SPACER != 0 {
-                    continue;
-                }
-                let left = area.x + pad + x * cw;
-                let wide = row
-                    .cells
-                    .get(x + 1)
-                    .is_some_and(|c| c.flags & flags::WIDE_SPACER != 0);
-                let cell_px_w = if wide { cw * 2 } else { cw };
-
-                let (mut fg, mut bg) = resolve_colors(&cell, theme, opts.bold_is_bright);
-                let here = Point { line, col: x };
-                if !opts.matches.is_empty() && search::match_at(opts.matches, here).is_some() {
-                    // Search hits: yellow; the selected one: cursor color.
-                    fg = theme.background;
-                    bg = if opts.current_match.is_some_and(|m| m.contains(here)) {
-                        theme.cursor
-                    } else {
-                        theme.palette[3]
-                    };
-                }
-                if term.is_selected(line, x) {
-                    fg = theme.selection_foreground;
-                    bg = theme.selection_background;
-                }
-                let link = opts.link.is_some_and(|l| l.contains(here));
-                let is_cursor = cursor == Some((x, y)) && !(opts.focused && opts.cursor_blink_off);
-                if is_cursor && shape == CursorShape::Block && opts.focused {
-                    fg = theme.cursor_text;
-                    bg = theme.cursor;
-                }
-
-                if bg != theme.background {
-                    fill_rect(buf, stride, clip, left, top, cell_px_w, ch, bg);
-                }
-                let visible = cell.c != ' ' && cell.flags & flags::HIDDEN == 0;
-                let cell_rect = Rect {
-                    x: left,
-                    y: top,
-                    w: cw,
-                    h: ch,
-                };
-                let line_px = self.scale.round().max(1.0) as usize;
-                let style = cell.flags & (flags::BOLD | flags::ITALIC);
-                let glyph_kind = shaped
-                    .as_ref()
-                    .and_then(|s| s.get(x).copied())
-                    .unwrap_or(CellGlyph::Normal);
-                let wide = row
-                    .cells
-                    .get(x + 1)
-                    .is_some_and(|n| n.flags & flags::WIDE_SPACER != 0);
-                if visible
-                    && self.wants_color_emoji(cell.c)
-                    && self.draw_emoji(
-                        buf,
-                        stride,
-                        clip,
-                        cell.c,
-                        left,
-                        top,
-                        if wide { 2 } else { 1 },
-                    )
-                {
-                    // Drawn in color.
-                } else if visible
-                    && !draw_special(buf, stride, clip, cell.c, cell_rect, line_px, fg, bg)
-                {
-                    match glyph_kind {
-                        CellGlyph::Normal => {
-                            self.draw_glyph(buf, stride, clip, cell.c, style, left, top, fg)
-                        }
-                        CellGlyph::Glyph(id) => {
-                            self.draw_glyph_id(buf, stride, clip, id, style, left, top, fg)
-                        }
-                        CellGlyph::Hidden => {}
+        self.draw_images(buf, stride, clip, area, term, Layer::UnderColors);
+        // Images between cell colors and text need two passes over the
+        // cells: colors first, then text.
+        let under_text = term.graphics.placements.iter().any(|p| {
+            !p.virtual_ && p.alt == term.alt_active() && Layer::of(p.z) == Layer::UnderText
+        });
+        let passes: &[u8] = if under_text { &[0, 1] } else { &[2] };
+        for &pass in passes {
+            if pass == 1 {
+                self.draw_images(buf, stride, clip, area, term, Layer::UnderText);
+            }
+            for y in 0..term.rows() {
+                let row = term.view_row(y);
+                let line = term.view_to_line(y);
+                let top = area.y + pad + y * ch;
+                let shaped = opts.ligatures.then(|| {
+                    // No ligature under the cursor, so editing stays readable.
+                    let cursor_col = cursor.filter(|c| c.1 == y).map(|c| c.0);
+                    self.shape_row(row, cursor_col)
+                });
+                for x in 0..term.cols() {
+                    let cell = row.cells.get(x).copied().unwrap_or_default();
+                    if cell.flags & flags::WIDE_SPACER != 0 {
+                        continue;
                     }
-                }
-                if cell.flags & flags::UNDERLINE != 0 || link {
-                    let uy = (top + self.baseline + 1 + self.scale as usize).min(top + ch - 1);
-                    fill_rect(
-                        buf,
-                        stride,
-                        clip,
-                        left,
-                        uy,
-                        cell_px_w,
-                        self.scale.max(1.0) as usize,
-                        fg,
-                    );
-                }
-                if cell.flags & flags::STRIKE != 0 {
-                    let sy = top + ch / 2;
-                    fill_rect(
-                        buf,
-                        stride,
-                        clip,
-                        left,
-                        sy,
-                        cell_px_w,
-                        self.scale.max(1.0) as usize,
-                        fg,
-                    );
-                }
+                    let left = area.x + pad + x * cw;
+                    let wide = row
+                        .cells
+                        .get(x + 1)
+                        .is_some_and(|c| c.flags & flags::WIDE_SPACER != 0);
+                    let cell_px_w = if wide { cw * 2 } else { cw };
 
-                if is_cursor {
-                    let thick = (2.0 * self.scale).round().max(1.0) as usize;
-                    match (shape, opts.focused) {
-                        (CursorShape::Block, true) => {}
-                        (CursorShape::Bar, _) => {
-                            fill_rect(buf, stride, clip, left, top, thick, ch, theme.cursor)
+                    let (mut fg, mut bg) = resolve_colors(&cell, theme, opts.bold_is_bright);
+                    let here = Point { line, col: x };
+                    if !opts.matches.is_empty() && search::match_at(opts.matches, here).is_some() {
+                        // Search hits: yellow; the selected one: cursor color.
+                        fg = theme.background;
+                        bg = if opts.current_match.is_some_and(|m| m.contains(here)) {
+                            theme.cursor
+                        } else {
+                            theme.palette[3]
+                        };
+                    }
+                    if term.is_selected(line, x) {
+                        fg = theme.selection_foreground;
+                        bg = theme.selection_background;
+                    }
+                    let link = opts.link.is_some_and(|l| l.contains(here));
+                    let is_cursor =
+                        cursor == Some((x, y)) && !(opts.focused && opts.cursor_blink_off);
+                    if is_cursor && shape == CursorShape::Block && opts.focused {
+                        fg = theme.cursor_text;
+                        bg = theme.cursor;
+                    }
+
+                    if bg != theme.background && pass != 1 {
+                        fill_rect(buf, stride, clip, left, top, cell_px_w, ch, bg);
+                    }
+                    if pass == 0 {
+                        continue;
+                    }
+                    let visible = cell.c != ' ' && cell.flags & flags::HIDDEN == 0;
+                    let cell_rect = Rect {
+                        x: left,
+                        y: top,
+                        w: cw,
+                        h: ch,
+                    };
+                    let line_px = self.scale.round().max(1.0) as usize;
+                    let style = cell.flags & (flags::BOLD | flags::ITALIC);
+                    let glyph_kind = shaped
+                        .as_ref()
+                        .and_then(|s| s.get(x).copied())
+                        .unwrap_or(CellGlyph::Normal);
+                    let wide = row
+                        .cells
+                        .get(x + 1)
+                        .is_some_and(|n| n.flags & flags::WIDE_SPACER != 0);
+                    if visible
+                        && self.wants_color_emoji(cell.c)
+                        && self.draw_emoji(
+                            buf,
+                            stride,
+                            clip,
+                            cell.c,
+                            left,
+                            top,
+                            if wide { 2 } else { 1 },
+                        )
+                    {
+                        // Drawn in color.
+                    } else if visible
+                        && !draw_special(buf, stride, clip, cell.c, cell_rect, line_px, fg, bg)
+                    {
+                        match glyph_kind {
+                            CellGlyph::Normal => {
+                                self.draw_glyph(buf, stride, clip, cell.c, style, left, top, fg)
+                            }
+                            CellGlyph::Glyph(id) => {
+                                self.draw_glyph_id(buf, stride, clip, id, style, left, top, fg)
+                            }
+                            CellGlyph::Hidden => {}
                         }
-                        (CursorShape::Underline, _) => fill_rect(
+                    }
+                    if cell.flags & flags::UNDERLINE != 0 || link {
+                        let uy = (top + self.baseline + 1 + self.scale as usize).min(top + ch - 1);
+                        fill_rect(
                             buf,
                             stride,
                             clip,
                             left,
-                            top + ch - thick,
+                            uy,
                             cell_px_w,
-                            thick,
-                            theme.cursor,
-                        ),
-                        (CursorShape::Block, false) => {
-                            // Hollow box when the window is not focused.
-                            let t = self.scale.max(1.0) as usize;
-                            fill_rect(buf, stride, clip, left, top, cell_px_w, t, theme.cursor);
-                            fill_rect(
+                            self.scale.max(1.0) as usize,
+                            fg,
+                        );
+                    }
+                    if cell.flags & flags::STRIKE != 0 {
+                        let sy = top + ch / 2;
+                        fill_rect(
+                            buf,
+                            stride,
+                            clip,
+                            left,
+                            sy,
+                            cell_px_w,
+                            self.scale.max(1.0) as usize,
+                            fg,
+                        );
+                    }
+
+                    if is_cursor {
+                        let thick = (2.0 * self.scale).round().max(1.0) as usize;
+                        match (shape, opts.focused) {
+                            (CursorShape::Block, true) => {}
+                            (CursorShape::Bar, _) => {
+                                fill_rect(buf, stride, clip, left, top, thick, ch, theme.cursor)
+                            }
+                            (CursorShape::Underline, _) => fill_rect(
                                 buf,
                                 stride,
                                 clip,
                                 left,
-                                top + ch - t,
+                                top + ch - thick,
                                 cell_px_w,
-                                t,
+                                thick,
                                 theme.cursor,
-                            );
-                            fill_rect(buf, stride, clip, left, top, t, ch, theme.cursor);
-                            fill_rect(
-                                buf,
-                                stride,
-                                clip,
-                                left + cell_px_w - t,
-                                top,
-                                t,
-                                ch,
-                                theme.cursor,
-                            );
+                            ),
+                            (CursorShape::Block, false) => {
+                                // Hollow box when the window is not focused.
+                                let t = self.scale.max(1.0) as usize;
+                                fill_rect(buf, stride, clip, left, top, cell_px_w, t, theme.cursor);
+                                fill_rect(
+                                    buf,
+                                    stride,
+                                    clip,
+                                    left,
+                                    top + ch - t,
+                                    cell_px_w,
+                                    t,
+                                    theme.cursor,
+                                );
+                                fill_rect(buf, stride, clip, left, top, t, ch, theme.cursor);
+                                fill_rect(
+                                    buf,
+                                    stride,
+                                    clip,
+                                    left + cell_px_w - t,
+                                    top,
+                                    t,
+                                    ch,
+                                    theme.cursor,
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-        self.draw_images(buf, stride, clip, area, term);
+        self.draw_images(buf, stride, clip, area, term, Layer::OverText);
         if opts.opacity < 1.0 {
             let keep = (opts.opacity.clamp(0.0, 1.0) * 255.0) as u8;
             for y in clip.y..clip.y + clip.h {
@@ -761,32 +804,67 @@ impl Renderer {
         blit(buf, stride, clip, glyph, baseline, left, top, fg);
     }
 
-    /// Kitty graphics placements in view, scaled to their cells.
-    fn draw_images(&mut self, buf: &mut [u32], stride: usize, clip: Rect, area: Rect, term: &Term) {
+    /// Kitty graphics placements of one layer in view: cut to their
+    /// source rectangle, scaled, offset inside their first cell.
+    fn draw_images(
+        &mut self,
+        buf: &mut [u32],
+        stride: usize,
+        clip: Rect,
+        area: Rect,
+        term: &Term,
+        layer: Layer,
+    ) {
         let g = &term.graphics;
         if g.placements.is_empty() {
             return;
         }
         let pad = self.padding_px();
-        let (cw, ch) = (self.cell_w, self.cell_h);
+        let (cw, ch) = (self.cell_w.max(1), self.cell_h.max(1));
         let view_top = term.view_to_line(0) as isize;
-        for p in g.placements.iter().filter(|p| p.alt == term.alt_active()) {
-            let rel = p.line as isize - view_top;
-            if rel + p.rows as isize <= 0 || rel >= term.rows() as isize {
-                continue;
-            }
+        // Lower z first, so higher z ends on top.
+        let mut shown: Vec<&graphics::Placement> = g
+            .placements
+            .iter()
+            .filter(|p| !p.virtual_ && p.alt == term.alt_active() && Layer::of(p.z) == layer)
+            .collect();
+        shown.sort_by_key(|p| p.z);
+        for p in shown {
             let Some(img) = g.images.get(&p.image) else {
                 continue;
             };
-            let (w, h) = (p.cols * cw, p.rows * ch);
-            let key = (p.image, img.serial, w, h);
+            let Some((line, col)) = g.position(p) else {
+                continue;
+            };
+            let src = p.source(img.w, img.h);
+            let (w, h) = p.size_px(src.2, src.3, cw, ch);
+            if w == 0 || h == 0 || src.2 == 0 || src.3 == 0 {
+                continue;
+            }
+            let left = (area.x + pad + col * cw + p.offset.0 as usize) as isize;
+            let top = (area.y + pad) as isize
+                + (line as isize - view_top) * ch as isize
+                + p.offset.1 as isize;
+            if top + h as isize <= clip.y as isize || top >= (clip.y + clip.h) as isize {
+                continue;
+            }
+            let key = (p.image, img.serial, img.current, src, w, h);
             let scaled = self
                 .image_cache
                 .entry(key)
-                .or_insert_with(|| Rc::new(scale_image(&img.pixels, img.w, img.h, w, h)))
+                .or_insert_with(|| {
+                    let pixels = img.pixels();
+                    let cut: Vec<u32> = if src == (0, 0, img.w, img.h) {
+                        pixels.to_vec()
+                    } else {
+                        (src.1..src.1 + src.3)
+                            .flat_map(|y| &pixels[y * img.w + src.0..y * img.w + src.0 + src.2])
+                            .copied()
+                            .collect()
+                    };
+                    Rc::new(scale_image(&cut, src.2, src.3, w, h))
+                })
                 .clone();
-            let left = (area.x + pad + p.col * cw) as isize;
-            let top = (area.y + pad) as isize + rel * ch as isize;
             for y in 0..h {
                 let py = top + y as isize;
                 if py < clip.y as isize || py >= (clip.y + clip.h) as isize {
@@ -806,8 +884,8 @@ impl Renderer {
                 }
             }
         }
-        // Scaled copies of images that are gone or resized.
-        if self.image_cache.len() > 64 {
+        // Scaled copies of images that are gone, resized or animated on.
+        if self.image_cache.len() > 128 {
             self.image_cache.clear();
         }
     }
