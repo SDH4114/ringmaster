@@ -8,11 +8,25 @@ Formerly Silk: on first launch your Silk settings, spaces and Claude Code integr
 
 Status: 1.0.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
 
-## Requirements
-- macOS 11+
-- Rust (stable, edition 2024)
+![Ringmaster: spaces, three agents and their status, the gold theme](docs/screenshots/main.png)
 
-## Build & run
+| New menu | Command palette | Settings |
+|---|---|---|
+| ![The + menu: terminal, agents, spaces](docs/screenshots/new-menu.png) | ![The command palette](docs/screenshots/palette.png) | ![Settings](docs/screenshots/settings.png) |
+
+## Install
+
+Download `Ringmaster-<version>-macos-arm64.zip` from the [latest release](https://github.com/SDH4114/ringmaster/releases/latest) (Apple Silicon), unzip it and move `Ringmaster.app` to `/Applications`.
+
+The app is signed ad hoc, not notarized by Apple, so macOS blocks the first launch. Open it once with right-click > Open, or run:
+```sh
+xattr -dr com.apple.quarantine /Applications/Ringmaster.app
+```
+
+## Build from source
+
+Requirements: macOS 11+ (Liquid Glass needs macOS 26), Rust (stable, edition 2024), Xcode Command Line Tools.
+
 ```sh
 cargo run --release
 ```
@@ -103,3 +117,7 @@ The bar at the bottom shows the 5-hour and weekly plan limits of Claude Code and
 ## Icons
 
 Agent and model logos in `assets/agents/` come from [LobeHub icons](https://github.com/lobehub/lobe-icons) (MIT, `assets/agents/LICENSE-LobeHub.txt`), rendered to PNG by `scripts/make_agent_icons.sh`. The brands are their owners' trademarks; Ringmaster shows them only to name the program running in a terminal.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Bundled fonts (JetBrains Mono, Fira Code) are under the SIL Open Font License; agent logos come from LobeHub icons (MIT), see `assets/`.
