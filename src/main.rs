@@ -1046,6 +1046,9 @@ struct App {
     resize_cursor: Option<CursorIcon>,
     /// The core terminal the next `open_window` shows (session restore).
     attach_next: Option<String>,
+    /// Scrollback to show in the next new shell (a restored pane whose
+    /// terminal is gone; `scrollback_restore`).
+    history_next: Option<Vec<u8>>,
     /// The next pane runs on this SSH machine (opening a machine space).
     machine_next: Option<String>,
     /// Commands to type into new panes once their shell is ready.
@@ -1155,6 +1158,7 @@ impl App {
             split_drag: None,
             resize_cursor: None,
             attach_next: None,
+            history_next: None,
             machine_next: None,
             pending_type: HashMap::new(),
             restart_after_core: false,
@@ -1248,8 +1252,20 @@ impl App {
         };
         let id = self.next_id;
         self.next_id += 1;
+        let history = if existing.is_none() {
+            self.history_next.take()
+        } else {
+            None
+        };
         if self.user.config.core || existing.is_some() {
-            match self.core_pane(id, cols, rows, spec.clone(), existing.clone()) {
+            match self.core_pane(
+                id,
+                cols,
+                rows,
+                spec.clone(),
+                existing.clone(),
+                history.as_deref(),
+            ) {
                 Ok(pane) => return Ok((id, pane)),
                 Err(e) if existing.is_some() => return Err(e),
                 Err(e) => eprintln!("silk: core: {e}; starting the shell in this window"),
@@ -1268,9 +1284,17 @@ impl App {
             },
         )
         .map_err(|e| format!("pty reader: {e}"))?;
+        let mut term = Term::new(cols, rows, cfg.scrollback_lines);
+        term.clear_to_scrollback = cfg.clear_to_scrollback;
+        let mut parser = Parser::new();
+        if let Some(h) = &history {
+            parser.advance(&mut term, h);
+            term.responses.clear();
+            term.requests.clear();
+        }
         let pane = Pane {
-            term: Term::new(cols, rows, cfg.scrollback_lines),
-            parser: Parser::new(),
+            term,
+            parser,
             pty: Backend::Local(pty),
             read_only: false,
             title_override: None,
@@ -1307,7 +1331,11 @@ impl App {
     ) -> Result<(PaneId, Pane), String> {
         if attach.is_some() {
             match self.open_pane(cols, rows, cwd.clone(), attach) {
-                Ok(p) => return Ok(p),
+                Ok(p) => {
+                    // The terminal still runs: it has its own scrollback.
+                    self.history_next = None;
+                    return Ok(p);
+                }
                 Err(e) => eprintln!("silk: reattach: {e}; starting a new shell"),
             }
         }
@@ -1372,6 +1400,7 @@ impl App {
         rows: usize,
         spec: shell::SpawnSpec,
         existing: Option<String>,
+        history: Option<&[u8]>,
     ) -> Result<Pane, String> {
         use daemon::proto::{Display, Op, Run};
         let client = self.core_client()?;
@@ -1390,6 +1419,7 @@ impl App {
                         parent: None,
                         window: true,
                         notify: false,
+                        history: history.map(daemon::proto::b64),
                         ..Run::default()
                     }))
                     .map_err(fail)?;
@@ -1445,6 +1475,7 @@ impl App {
             size("rows", rows),
             self.user.config.scrollback_lines,
         );
+        term.clear_to_scrollback = self.user.config.clear_to_scrollback;
         let mut parser = Parser::new();
         if let Some(snap) = v["snapshot"].as_str().and_then(engine::grid::base64_decode) {
             parser.advance(&mut term, &snap);
@@ -2523,7 +2554,13 @@ impl App {
                 .map(|p| p.to_logical::<f64>(scale))
                 .unwrap_or(LogicalPosition::new(100.0, 100.0));
             let size = w.window.inner_size().to_logical::<f64>(scale);
+            let keep_history = self.user.config.scrollback_restore;
             let leaf = |pid: PaneId| session::Leaf {
+                history: w
+                    .panes
+                    .get(&pid)
+                    .filter(|_| keep_history)
+                    .and_then(|p| session::save_history(&format!("p{pid}"), &p.term.history())),
                 cwd: w
                     .panes
                     .get(&pid)
@@ -2614,10 +2651,11 @@ impl App {
                 let tree = tab
                     .layout
                     .to_tree()
-                    .map(&mut |l| (folder(l.cwd), l.terminal));
-                let leaves: Vec<(PathBuf, Option<String>)> =
+                    .map(&mut |l| (folder(l.cwd), l.terminal, l.history));
+                let leaves: Vec<(PathBuf, Option<String>, Option<String>)> =
                     tree.leaves().into_iter().cloned().collect();
-                let (cwd, attach) = leaves[0].clone();
+                let (cwd, attach, history) = leaves[0].clone();
+                self.history_next = history.as_deref().and_then(session::read_history);
                 // Panes of a machine space start ssh again (unless their
                 // core terminal still runs).
                 let machine = saved.spaces.get(tab.space).and_then(|s| s.machine.clone());
@@ -2740,6 +2778,9 @@ impl App {
             }
         }
         self.machine_next = None;
+        // Saved scrollbacks are shown once; the next Quit saves them anew.
+        self.history_next = None;
+        session::clear_history();
         any
     }
 
@@ -2748,7 +2789,7 @@ impl App {
     fn fill_layout(
         &mut self,
         wid: WindowId,
-        tree: &Tree<(PathBuf, Option<String>)>,
+        tree: &Tree<(PathBuf, Option<String>, Option<String>)>,
         focused: usize,
     ) -> Result<(), String> {
         let leaves = tree.leaves();
@@ -2765,7 +2806,8 @@ impl App {
         };
         let mut ids = vec![first];
         let mut panes = Vec::new();
-        for (cwd, terminal) in &leaves[1..] {
+        for (cwd, terminal, history) in &leaves[1..] {
+            self.history_next = history.as_deref().and_then(session::read_history);
             let (id, pane) = self.pane_or_shell(cols, rows, cwd.clone(), terminal.clone())?;
             ids.push(id);
             panes.push((id, pane));
@@ -5570,6 +5612,7 @@ impl App {
                     }
                 }
                 if saving {
+                    session::clear_history();
                     if let Err(e) = session::save(&self.session()) {
                         eprintln!("silk: saving windows: {e}");
                     }
@@ -7067,8 +7110,14 @@ impl App {
         self.theme_name = self.user.config.theme.clone();
         self.install_menu_bar();
         self.register_globals();
+        if let Some(core) = &self.core {
+            let _ = core.call(daemon::proto::Op::Reload);
+        }
         let cfg = &self.user.config;
         for w in self.wins.values_mut() {
+            for p in w.panes.values_mut() {
+                p.term.clear_to_scrollback = cfg.clear_to_scrollback;
+            }
             set_window_look(&w.window, cfg, &self.user.theme, self.opaque_override);
             match make_renderer(cfg, w.window.scale_factor() as f32) {
                 Ok(r) => w.renderer = r,

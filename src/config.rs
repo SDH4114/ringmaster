@@ -83,6 +83,11 @@ shell_integration = true
 
 # --- Behavior ---------------------------------------------------------
 scrollback_lines = 10000
+# Clearing the screen at a prompt (Ctrl+L, `clear`) moves what was on it
+# up into the scrollback instead of erasing it (Ghostty's behavior).
+clear_to_scrollback = false
+# Save each pane's scrollback on Quit and show it again after relaunch.
+scrollback_restore = false
 # Option key sends Alt (ESC prefix) instead of typing special characters.
 option_as_alt = false
 # Copy to the clipboard as soon as you select with the mouse.
@@ -268,6 +273,8 @@ pub struct Config {
     pub scrollback_lines: usize,
     pub option_as_alt: bool,
     pub copy_on_select: bool,
+    pub clear_to_scrollback: bool,
+    pub scrollback_restore: bool,
     pub mouse_hide_while_typing: bool,
     pub mouse_scroll_multiplier: f64,
     pub word_separators: String,
@@ -332,6 +339,8 @@ impl Default for Config {
             scrollback_lines: 10_000,
             option_as_alt: false,
             copy_on_select: false,
+            clear_to_scrollback: false,
+            scrollback_restore: false,
             mouse_hide_while_typing: false,
             mouse_scroll_multiplier: 1.0,
             word_separators: " \t'\"│`|:;,()[]{}<>$".into(),

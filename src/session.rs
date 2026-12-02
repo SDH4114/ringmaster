@@ -79,6 +79,10 @@ pub struct SavedNode {
     /// The core terminal it showed (`t3`): reattached if still running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
+    /// Its scrollback, saved beside the session (`scrollback_restore`):
+    /// a file name in `history_dir()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<Box<SavedSplit>>,
 }
@@ -88,6 +92,7 @@ pub struct SavedNode {
 pub struct Leaf {
     pub cwd: String,
     pub terminal: Option<String>,
+    pub history: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +109,7 @@ impl SavedNode {
             Tree::Leaf(leaf) => SavedNode {
                 cwd: Some(leaf.cwd.clone()),
                 terminal: leaf.terminal.clone(),
+                history: leaf.history.clone(),
                 split: None,
             },
             Tree::Split {
@@ -114,6 +120,7 @@ impl SavedNode {
             } => SavedNode {
                 cwd: None,
                 terminal: None,
+                history: None,
                 split: Some(Box::new(SavedSplit {
                     horizontal: *horizontal,
                     ratio: *ratio,
@@ -136,6 +143,7 @@ impl SavedNode {
             None => Tree::Leaf(Leaf {
                 cwd: self.cwd.clone().unwrap_or_default(),
                 terminal: self.terminal.clone(),
+                history: self.history.clone(),
             }),
         }
     }
@@ -154,6 +162,33 @@ pub fn state_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| dirs::data_dir().map(|d| d.join("silk")))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Where saved scrollbacks go (`scrollback_restore`), one file a pane.
+pub fn history_dir() -> PathBuf {
+    state_dir().join("scrollback")
+}
+
+/// Saves a pane's scrollback as `<name>.vt`; returns the file name.
+pub fn save_history(name: &str, bytes: &[u8]) -> Option<String> {
+    let dir = history_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = format!("{name}.vt");
+    std::fs::write(dir.join(&file), bytes).ok()?;
+    Some(file)
+}
+
+/// A saved scrollback (a plain file name only: never a path).
+pub fn read_history(file: &str) -> Option<Vec<u8>> {
+    if file.is_empty() || file.contains('/') || file.starts_with('.') {
+        return None;
+    }
+    std::fs::read(history_dir().join(file)).ok()
+}
+
+/// Removes every saved scrollback.
+pub fn clear_history() {
+    let _ = std::fs::remove_dir_all(history_dir());
 }
 
 pub fn save(session: &Session) -> Result<(), String> {
@@ -211,10 +246,12 @@ mod tests {
             a: Box::new(Tree::Leaf(Leaf {
                 cwd: "/tmp".into(),
                 terminal: Some("t4".into()),
+                history: Some("p3.vt".into()),
             })),
             b: Box::new(Tree::Leaf(Leaf {
                 cwd: "/Users/x/my dir".into(),
                 terminal: None,
+                history: None,
             })),
         };
         let s = Session {
@@ -236,6 +273,7 @@ mod tests {
                         layout: SavedNode::from_tree(&Tree::Leaf(Leaf {
                             cwd: "/".into(),
                             terminal: None,
+                            history: None,
                         })),
                         focused: 0,
                         space: 1,

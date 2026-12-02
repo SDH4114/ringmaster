@@ -339,6 +339,14 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
         })),
+        Op::Reload => {
+            core.user = UserLayer::load();
+            let clear = core.user.config.clear_to_scrollback;
+            for t in core.terms.values_mut() {
+                t.term.clear_to_scrollback = clear;
+            }
+            Ok(json!(true))
+        }
         Op::Run(run) => {
             drop(core);
             let info = match spawn(shared, run.clone()) {
@@ -840,6 +848,17 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         core.user.config.scrollback_lines,
     );
     term.cell_px = (10, 20);
+    term.clear_to_scrollback = core.user.config.clear_to_scrollback;
+    let mut parser = Parser::new();
+    if let Some(h) = run
+        .history
+        .as_deref()
+        .and_then(crate::engine::grid::base64_decode)
+    {
+        parser.advance(&mut term, &h);
+        term.responses.clear();
+        term.requests.clear();
+    }
     let terminal = Terminal {
         id,
         name: run.name.filter(|n| !n.is_empty()),
@@ -847,7 +866,7 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         cwd: spec.cwd.clone(),
         pty,
         term,
-        parser: Parser::new(),
+        parser,
         exit: None,
         status: None,
         records: BTreeMap::new(),

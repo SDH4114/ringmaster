@@ -233,6 +233,18 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 ),
                 item("copy_on_select", "Copy on select", "", Kind::Bool),
                 item(
+                    "clear_to_scrollback",
+                    "Clear keeps history",
+                    "clear at a prompt moves the screen up",
+                    Kind::Bool,
+                ),
+                item(
+                    "scrollback_restore",
+                    "Restore scrollback",
+                    "after Quit and relaunch",
+                    Kind::Bool,
+                ),
+                item(
                     "option_as_alt",
                     "Option as Alt",
                     "Option+key sends Esc+key",
@@ -303,6 +315,8 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "scrollback_lines" => n(cfg.scrollback_lines as f64),
         "mouse_scroll_multiplier" => n(cfg.mouse_scroll_multiplier),
         "copy_on_select" => b(cfg.copy_on_select),
+        "clear_to_scrollback" => b(cfg.clear_to_scrollback),
+        "scrollback_restore" => b(cfg.scrollback_restore),
         "option_as_alt" => b(cfg.option_as_alt),
         "mouse_reporting" => b(cfg.mouse_reporting),
         "clipboard_write" => b(cfg.clipboard_write),

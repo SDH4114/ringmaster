@@ -189,6 +189,9 @@ pub struct Term {
     pub graphics: Graphics,
     /// Cell size in pixels (for image sizes), set by the window.
     pub cell_px: (usize, usize),
+    /// ED 2 at a shell prompt moves the screen into the scrollback
+    /// instead of erasing it (`clear_to_scrollback`).
+    pub clear_to_scrollback: bool,
 }
 
 impl Term {
@@ -235,6 +238,7 @@ impl Term {
             responses: Vec::new(),
             graphics: Graphics::default(),
             cell_px: (10, 20),
+            clear_to_scrollback: false,
         }
     }
 
@@ -470,6 +474,32 @@ impl Term {
             format!("\x1b[{};{}H", self.cursor.y + 1, self.cursor.x + 1).as_bytes(),
         );
         out.extend_from_slice(sgr(&self.cursor.template).as_bytes());
+        out
+    }
+
+    /// The primary screen's text with its colors (scrollback and screen
+    /// down to the last non-blank row) as bytes for a fresh `Term`, ending
+    /// on a new line: what `scrollback_restore` saves. No modes, no alt
+    /// screen (the program that drew it is gone).
+    pub fn history(&self) -> Vec<u8> {
+        let primary = if self.alt_active {
+            &self.other_screen
+        } else {
+            &self.screen
+        };
+        let mut lines: Vec<&Row> = self.scrollback.iter().chain(primary.iter()).collect();
+        while lines
+            .last()
+            .is_some_and(|r| r.cells.iter().all(|c| *c == Cell::default()))
+        {
+            lines.pop();
+        }
+        let mut out = Vec::new();
+        if lines.is_empty() {
+            return out;
+        }
+        write_rows(&mut out, &lines);
+        out.extend_from_slice(b"\r\n");
         out
     }
 
@@ -944,6 +974,35 @@ impl Term {
         }
         if to == self.cols {
             row.wrapped = false;
+        }
+    }
+
+    /// Ghostty's "clearing at a prompt": when the last non-blank row of
+    /// the primary screen belongs to a shell prompt, the rows up to it go
+    /// into the scrollback (the caller then erases the screen). Programs
+    /// that redraw by clearing (not at a prompt) still just erase.
+    fn scroll_clear_at_prompt(&mut self) {
+        if self.alt_active || self.scrollback_limit == 0 {
+            return;
+        }
+        let Some(last) = (0..self.rows)
+            .rev()
+            .find(|&y| self.screen[y].cells.iter().any(|c| c.c != ' '))
+        else {
+            return;
+        };
+        let mut start = last;
+        while start > 0 && self.screen[start - 1].wrapped {
+            start -= 1;
+        }
+        if !self.screen[start].prompt {
+            return;
+        }
+        let blank = self.blank();
+        for _ in 0..=last {
+            let row = self.screen.remove(0);
+            self.screen.push(Row::new(self.cols, blank));
+            self.push_scrollback(row);
         }
     }
 
@@ -1459,6 +1518,9 @@ impl Perform for Term {
                             self.erase_cells(y, 0, x + 1);
                         }
                         2 => {
+                            if self.clear_to_scrollback {
+                                self.scroll_clear_at_prompt();
+                            }
                             self.erase_rows(0, self.rows);
                             let alt = self.alt_active;
                             self.graphics.clear_screen_lines(self.scrollback_len(), alt);
@@ -1951,6 +2013,55 @@ mod tests {
         assert_eq!(t.prompt_lines(), vec![1]);
         t.resize(5, 4);
         assert_eq!(t.prompt_lines(), vec![1]);
+    }
+
+    #[test]
+    fn clear_at_a_prompt_keeps_history_only_when_asked() {
+        let run = |keep: bool, input: &[u8]| {
+            let mut t = Term::new(10, 4, 100);
+            t.clear_to_scrollback = keep;
+            Parser::new().advance(&mut t, input);
+            t
+        };
+        let at_prompt = b"out1\r\nout2\r\n\x1b]133;A\x07$ \x1b[H\x1b[2J";
+        // Off (the default): ED 2 erases, nothing goes to the scrollback.
+        let t = run(false, at_prompt);
+        assert_eq!(t.scrollback_len(), 0);
+        assert_eq!(row_text(&t, 0), "");
+        // On: the rows up to the prompt move up into the scrollback.
+        let t = run(true, at_prompt);
+        assert_eq!(t.scrollback_len(), 3);
+        assert_eq!(row_text(&t, 0), "", "the screen is clear");
+        assert_eq!(t.line(0).cells[0].c, 'o');
+        assert!(t.line(2).prompt, "the prompt mark moves with its row");
+        // Not at a prompt (a program redrawing): erased as before.
+        let t = run(true, b"\x1b]133;A\x07$ top\r\nframe\x1b[H\x1b[2J");
+        assert_eq!(t.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn history_rebuilds_text_colors_and_prompts_without_modes() {
+        let t = term_with(
+            10,
+            4,
+            b"\x1b]133;A\x07$ ls\r\n\x1b[31mred\x1b[0m\r\nlong line wraps\x1b[?1049h\x1b[?25l",
+        );
+        let h = t.history();
+        let mut back = Term::new(20, 6, 100);
+        Parser::new().advance(&mut back, &h);
+        assert_eq!(row_text(&back, 0), "$ ls");
+        assert_eq!(row_text(&back, 1), "red");
+        assert_eq!(back.view_row(1).cells[0].fg, Color::Indexed(1));
+        assert_eq!(
+            row_text(&back, 2),
+            "long line wraps",
+            "rejoined at a new width"
+        );
+        assert_eq!(back.prompt_lines(), vec![0]);
+        assert!(back.cursor_visible, "modes aren't part of it");
+        assert!(!back.alt_active);
+        assert_eq!(back.cursor.y, 3, "the new shell starts on a fresh line");
+        assert!(Term::new(5, 3, 10).history().is_empty());
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub type Target = String;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     Hello,
+    /// Read config.toml again (a window reloaded its settings).
+    Reload,
     Run(Run),
     Ls {
         #[serde(default)]
@@ -193,6 +195,10 @@ pub struct Run {
     pub submit: Vec<String>,
     #[serde(default)]
     pub paste_gap_ms: Option<u64>,
+    /// Scrollback to show before the program's output (VT bytes, base64):
+    /// a restored window pane whose terminal was gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
 }
 
 fn yes() -> bool {
