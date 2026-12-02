@@ -14,7 +14,6 @@ AGENTS.md (Status); this file is what is still open.
 - **Drag panes and tabs with the mouse** to rearrange them; floating panes.
 - **Program icons beyond agents** (herdr-app `programs.json` has git,
   node, cargo...): Silk shows logos of agents and model makers only.
-- **Cmd+click on file paths** (Ghostty's path pattern), not only URLs.
 - **Sidebar row layouts** (tokens: which fields a row shows).
 - **What's New / welcome screens** after an update or on first launch.
 - **Window place**: remember display, maximized and full screen state
@@ -48,19 +47,17 @@ AGENTS.md (Status); this file is what is still open.
   as the folder.
 
 ## Terminal features
-- Ghostty actions still `NotYet`: `set_window_theme`, `check_for_updates`,
-  `show_on_screen_keyboard`, `show_gtk_inspector`, `crash`.
-- Kitty graphics extras: shared memory (`t=s`), zlib (`o=z`), animation,
-  unicode placeholders, images below text (`z<0`).
-- Kitty keyboard protocol flags 2, 4 and 16.
-- Emoji sequences (ZWJ families, flags, skin tones) and combining
-  characters: needs grapheme clusters in cells.
-- Kitty images and reflow: placements stay on their old absolute lines
-  when a pane changes width; move them with their text.
-- GPU rendering with `wgpu`.
-- Shell integration for fish/nu; cursor shape at the prompt; an ssh
-  wrapper like Ghostty's (terminfo on the remote).
-- Save scrollback with the session.
+- GPU rendering with `wgpu`: a rewrite of the renderer, not a feature.
+- An ssh wrapper like Ghostty's `ssh-env`/`ssh-terminfo`: not needed while
+  TERM is `xterm-256color` (every remote has it); needed if Silk ever
+  gets its own terminfo entry.
+- `check_for_updates` only says the version: Silk has no update feed.
+- Not verified live (the shells aren't installed here): the fish, elvish
+  and nushell integration files, and the bash 4.4+ PS0 path (macOS ships
+  bash 3.2).
+- Underline color (SGR 58) isn't kept, so kitty unicode placeholders
+  can't pick a placement id: they show the image's newest virtual
+  placement.
 
 ## Later / out of scope for now
 - Built-in browser (see `browser.md`: WKWebView or Servo, never Chromium).
