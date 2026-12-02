@@ -1,6 +1,7 @@
-// Draws the Ringmaster app icon: a round gold ring (a tube, not a flat
-// band), turned a little to the right about its vertical axis, glowing on
-// a dark rounded square.
+// Draws the Ringmaster app icon: a thick gold ring (a real torus, rendered
+// in 3D: ray marching with metal shading), turned a little to the right
+// about its vertical axis and leaned slightly back so its inside shows,
+// glowing on a dark rounded square.
 // Usage: swift scripts/make_icon.swift <out.png> [size]
 import AppKit
 import CoreGraphics
@@ -34,6 +35,133 @@ func gradient(_ stops: [(UInt32, CGFloat)], _ locations: [CGFloat]) -> CGGradien
         locations: locations)!
 }
 
+// MARK: - The ring in 3D
+
+struct V {
+    var x, y, z: Double
+    init(_ x: Double, _ y: Double, _ z: Double) { self.x = x; self.y = y; self.z = z }
+    static func + (a: V, b: V) -> V { V(a.x + b.x, a.y + b.y, a.z + b.z) }
+    static func - (a: V, b: V) -> V { V(a.x - b.x, a.y - b.y, a.z - b.z) }
+    static func * (a: V, k: Double) -> V { V(a.x * k, a.y * k, a.z * k) }
+    func dot(_ b: V) -> Double { x * b.x + y * b.y + z * b.z }
+    var len: Double { dot(self).squareRoot() }
+    var unit: V { self * (1 / len) }
+}
+
+// Torus around the z axis: ring radius R, tube radius r (a chunky ring).
+let R = 1.0
+let r = 0.31
+// Turned right about the vertical axis, leaned back (top away from us).
+let yaw = 0.46
+let pitch = -0.16
+func rotX(_ p: V, _ a: Double) -> V {
+    V(p.x, cos(a) * p.y - sin(a) * p.z, sin(a) * p.y + cos(a) * p.z)
+}
+func rotY(_ p: V, _ a: Double) -> V {
+    V(cos(a) * p.x + sin(a) * p.z, p.y, -sin(a) * p.x + cos(a) * p.z)
+}
+// Object to world: turn about the vertical axis, then lean back.
+func toWorld(_ p: V) -> V { rotX(rotY(p, yaw), pitch) }
+func toObject(_ p: V) -> V { rotY(rotX(p, -pitch), -yaw) }
+func sdf(_ p: V) -> Double {
+    let a = (p.x * p.x + p.y * p.y).squareRoot() - R
+    return (a * a + p.z * p.z).squareRoot() - r
+}
+func normal(_ p: V) -> V {
+    let k = (p.x * p.x + p.y * p.y).squareRoot()
+    let c = V(p.x / k * R, p.y / k * R, 0)
+    return (p - c).unit
+}
+
+let camera = V(0, 0, 6)
+let tanHalf = 0.43
+let gold = V(0.98, 0.66, 0.17)
+let key = V(-0.55, 0.75, 0.55).unit  // upper left, in front
+let fill = V(0.8, -0.15, 0.5).unit   // right, low
+
+func smooth(_ a: Double, _ b: Double, _ x: Double) -> Double {
+    let t = min(max((x - a) / (b - a), 0), 1)
+    return t * t * (3 - 2 * t)
+}
+
+/// The ring's color where a ray through (u, v) hits it, or nil.
+func shade(_ u: Double, _ v: Double) -> V? {
+    let dirW = V(u * tanHalf, v * tanHalf, -1).unit
+    let o = toObject(camera)
+    let d = toObject(dirW)
+    // Start at the bounding sphere.
+    let b = o.dot(d)
+    let c = o.dot(o) - (R + r + 0.02) * (R + r + 0.02)
+    let disc = b * b - c
+    if disc < 0 { return nil }
+    var t = -b - disc.squareRoot()
+    var hit = false
+    for _ in 0..<160 {
+        let dist = sdf(o + d * t)
+        if dist < 1e-5 { hit = true; break }
+        t += dist
+        if t > 12 { break }
+    }
+    if !hit { return nil }
+    let n = toWorld(normal(o + d * t))
+    let view = dirW * -1
+    let diff = max(0, n.dot(key))
+    let back = max(0, n.dot(fill))
+    let h = (key + view).unit
+    let spec = pow(max(0, n.dot(h)), 70)
+    // A metal mostly shows what it reflects: a warm studio, bright above,
+    // dark below.
+    let refl = dirW - n * (2 * dirW.dot(n))
+    let env = 0.08 + 0.92 * smooth(-0.35, 0.85, refl.y) + 0.25 * smooth(0.2, 1, -refl.x)
+    let fresnel = pow(1 - max(0, n.dot(view)), 3)
+    var col = gold * (0.06 + 0.55 * diff + 0.12 * back)
+    col = col + gold * (env * 0.42)
+    col = col + V(1, 0.9, 0.65) * (spec * 0.75 + fresnel * 0.10)
+    return col
+}
+
+/// The ring rendered into premultiplied RGBA pixels (top row first), with
+/// 3x3 samples a pixel for smooth edges.
+func renderRing(_ n: Int) -> [UInt8] {
+    var px = [UInt8](repeating: 0, count: n * n * 4)
+    let half = Double(n) / 2
+    let k = 3
+    for j in 0..<n {
+        for i in 0..<n {
+            var acc = V(0, 0, 0)
+            var cover = 0.0
+            for sj in 0..<k {
+                for si in 0..<k {
+                    let x = Double(i) + (Double(si) + 0.5) / Double(k)
+                    let y = Double(j) + (Double(sj) + 0.5) / Double(k)
+                    let u = (x - half) / half
+                    let v = -(y - half) / half
+                    if let c = shade(u, v) {
+                        acc = acc + c
+                        cover += 1
+                    }
+                }
+            }
+            if cover == 0 { continue }
+            let a = cover / Double(k * k)
+            // Average color, gently tone mapped, gamma for display.
+            let avg = acc * (1 / cover)
+            func ch(_ x: Double) -> UInt8 {
+                let m = x / (1 + 0.2 * x)
+                return UInt8(min(255, max(0, pow(min(1, m), 1 / 1.25) * 255 * a)))
+            }
+            let o = (j * n + i) * 4
+            px[o] = ch(avg.x)
+            px[o + 1] = ch(avg.y)
+            px[o + 2] = ch(avg.z)
+            px[o + 3] = UInt8(a * 255)
+        }
+    }
+    return px
+}
+
+// MARK: - The icon
+
 // macOS icon grid: 824x824 body centered, corner radius ~185.
 let body = CGRect(x: 100, y: 100, width: 824, height: 824)
 let shape = CGPath(roundedRect: body, cornerWidth: 185, cornerHeight: 185, transform: nil)
@@ -55,142 +183,29 @@ ctx.drawLinearGradient(
     gradient([(0x24201a, 1), (0x0a0907, 1)], [0, 1]),
     start: CGPoint(x: 512, y: 924), end: CGPoint(x: 512, y: 100), options: [])
 
-let center = CGPoint(x: 512, y: 520)
+let center = CGPoint(x: 512, y: 512)
 
-// A soft spotlight from the top.
+// A soft spotlight from the top and a warm glow behind the ring.
 ctx.drawRadialGradient(
-    gradient([(0xfff1c9, 0.16), (0xfff1c9, 0)], [0, 1]),
-    startCenter: CGPoint(x: 512, y: 700), startRadius: 0,
-    endCenter: CGPoint(x: 512, y: 600), endRadius: 460, options: [])
-
-// Warm glow under the ring.
+    gradient([(0xfff1c9, 0.14), (0xfff1c9, 0)], [0, 1]),
+    startCenter: CGPoint(x: 512, y: 720), startRadius: 0,
+    endCenter: CGPoint(x: 512, y: 620), endRadius: 460, options: [])
 ctx.drawRadialGradient(
-    gradient([(0xf5c451, 0.40), (0xf5c451, 0.10), (0xf5c451, 0)], [0, 0.5, 1]),
-    startCenter: center, startRadius: 0, endCenter: center, endRadius: 400, options: [])
+    gradient([(0xf5c451, 0.32), (0xf5c451, 0.08), (0xf5c451, 0)], [0, 0.55, 1]),
+    startCenter: center, startRadius: 0, endCenter: center, endRadius: 420, options: [])
 
-// The ring stands, leaned a little back (squashed vertically) and turned
-// a little to the right (narrower, its top tipped right); its thickness
-// shows at the lower left.
-let sx: CGFloat = 0.86
-let sy: CGFloat = 1.0
-let turn: CGFloat = -0.04
-let back = CGPoint(x: -0.78, y: -0.62)
-
-/// A ring-shaped ellipse of radius `r`; `dy` < 0 is that far into the
-/// ring's thickness (toward its back face).
-func ellipse(_ r: CGFloat, dy: CGFloat = 0) -> CGPath {
-    let k = -dy
-    var t = CGAffineTransform(translationX: center.x + back.x * k, y: center.y + back.y * k)
-        .rotated(by: turn)
-        .scaledBy(x: sx, y: sy)
-    return CGPath(ellipseIn: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r), transform: &t)
+// The ring, rendered at the icon's pixel size, with a soft shadow below.
+let n = Int(size)
+var pixels = renderRing(n)
+let ring: CGImage = pixels.withUnsafeMutableBytes { raw in
+    let c = CGContext(
+        data: raw.baseAddress, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    return c.makeImage()!
 }
-func point(_ r: CGFloat, _ angle: CGFloat) -> CGPoint {
-    let p = CGPoint(x: r * cos(angle) * sx, y: r * sin(angle) * sy)
-    return CGPoint(
-        x: center.x + p.x * cos(turn) - p.y * sin(turn),
-        y: center.y + p.x * sin(turn) + p.y * cos(turn))
-}
-func fill(_ paths: [CGPath], _ g: CGGradient, from: CGPoint, to: CGPoint) {
-    ctx.saveGState()
-    let path = CGMutablePath()
-    for p in paths { path.addPath(p) }
-    ctx.addPath(path)
-    ctx.clip(using: .evenOdd)
-    ctx.drawLinearGradient(g, start: from, end: to, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-    ctx.restoreGState()
-}
-
-// The ring: a tube of gold (round in section, like a real ring), not a
-// flat band. Drawn as thin strokes from its inner to its outer edge, dark
-// at both edges and bright along the crest; then light from the upper
-// left, shade at the lower right, a shine and a glint.
-let outerR: CGFloat = 270
-let innerR: CGFloat = 196
-let tube = outerR - innerR
-let midR = (outerR + innerR) / 2
-
-func bandPath(_ inner: CGFloat, _ outer: CGFloat, dy: CGFloat = 0) -> CGPath {
-    let p = CGMutablePath()
-    p.addPath(ellipse(outer, dy: dy))
-    p.addPath(ellipse(inner, dy: dy))
-    return p
-}
-
-// A soft shadow and glow under the ring.
 ctx.saveGState()
-ctx.setShadow(offset: CGSize(width: -8, height: -16), blur: 50, color: rgb(0x000000, 0.7))
-ctx.addPath(bandPath(innerR, outerR, dy: -6))
-ctx.setFillColor(rgb(0x3a2604))
-ctx.fillPath(using: .evenOdd)
-ctx.restoreGState()
-ctx.saveGState()
-ctx.setShadow(offset: .zero, blur: 60, color: rgb(0xf2a81f, 0.45))
-ctx.addPath(bandPath(innerR, outerR))
-ctx.setFillColor(rgb(0x6b4608))
-ctx.fillPath(using: .evenOdd)
-ctx.restoreGState()
-
-// The tube: across its width, brightness follows a round profile.
-func lerp(_ a: UInt32, _ b: UInt32, _ t: CGFloat) -> UInt32 {
-    var out: UInt32 = 0
-    for shift in [16, 8, 0] as [UInt32] {
-        let x = CGFloat((a >> shift) & 0xff), y = CGFloat((b >> shift) & 0xff)
-        out |= UInt32((x + (y - x) * t).rounded()) << shift
-    }
-    return out
-}
-let steps = 90
-for i in 0..<steps {
-    let t = (CGFloat(i) + 0.5) / CGFloat(steps)  // 0 inner edge .. 1 outer edge
-    // The crest sits a little outward (light comes from the front).
-    let n = max(0, cos(.pi * (t - 0.56) * 0.95))
-    let color = n < 0.5
-        ? lerp(0x3a2302, 0xc98a12, n / 0.5)
-        : lerp(0xc98a12, 0xffd970, (n - 0.5) / 0.5)
-    ctx.saveGState()
-    ctx.addPath(ellipse(innerR + tube * t))
-    ctx.setLineWidth(tube / CGFloat(steps) * 2.2)
-    ctx.setStrokeColor(rgb(color))
-    ctx.strokePath()
-    ctx.restoreGState()
-}
-
-// Light from the upper left, shade at the lower right, over the tube only.
-ctx.saveGState()
-ctx.addPath(bandPath(innerR, outerR))
-ctx.clip(using: .evenOdd)
-ctx.drawLinearGradient(
-    gradient([(0xfff3cc, 0.18), (0xfff3cc, 0), (0x140b00, 0), (0x140b00, 0.6)], [0, 0.4, 0.55, 1]),
-    start: point(outerR, 2.3), end: point(outerR, -0.85), options: [])
-ctx.restoreGState()
-
-// The shine along the crest at the upper left.
-ctx.saveGState()
-ctx.setLineCap(.round)
-for (width, alpha, from, to) in [(14.0, 0.18, 1.45, 3.05), (6.0, 0.8, 1.8, 2.7)] as [(CGFloat, CGFloat, CGFloat, CGFloat)] {
-    let arc = CGMutablePath()
-    for k in 0...48 {
-        let a = from + (to - from) * CGFloat(k) / 48
-        let p = point(midR + tube * 0.12, a)
-        if k == 0 { arc.move(to: p) } else { arc.addLine(to: p) }
-    }
-    ctx.addPath(arc)
-    ctx.setLineWidth(width)
-    ctx.setStrokeColor(rgb(0xffffff, alpha))
-    ctx.strokePath()
-}
-// A softer reflection on the inner side at the lower right.
-let low = CGMutablePath()
-for k in 0...30 {
-    let a = -1.35 + 1.0 * CGFloat(k) / 30
-    let p = point(innerR + tube * 0.22, a)
-    if k == 0 { low.move(to: p) } else { low.addLine(to: p) }
-}
-ctx.addPath(low)
-ctx.setLineWidth(5)
-ctx.setStrokeColor(rgb(0xffe9a8, 0.45))
-ctx.strokePath()
+ctx.setShadow(offset: CGSize(width: 0, height: -22), blur: 46, color: rgb(0x000000, 0.75))
+ctx.draw(ring, in: CGRect(x: 0, y: 0, width: 1024, height: 1024))
 ctx.restoreGState()
 
 ctx.restoreGState()  // body clip
