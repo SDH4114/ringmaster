@@ -6,8 +6,10 @@
 use crate::config::Theme;
 use crate::engine::layout::Rect;
 use crate::engine::render::{self, Frame, Renderer, mix};
+use crate::engine::scene::Mask;
 use crate::sidebar::{Click, Kind, Row, Tone};
 use crate::uifont;
+use std::rc::Rc;
 
 /// Braille spinner for working agents.
 pub const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -113,6 +115,128 @@ impl<H: Clone> Painter<'_, '_, H> {
         self.frame.shade(clip, r.x, r.y, r.w, r.h, color, alpha);
     }
 
+    /// A rounded rectangle: `radius` px corners (at most half its
+    /// shorter side), `alpha` 0..=255 over what is drawn.
+    pub fn round_alpha(&mut self, r: Rect, radius: usize, color: u32, alpha: u8) {
+        if r.w == 0 || r.h == 0 || alpha == 0 {
+            return;
+        }
+        let rad = radius.min(r.w / 2).min(r.h / 2);
+        let clip = self.whole();
+        let band = |p: &mut Self, x: usize, y: usize, w: usize, h: usize| {
+            if w > 0 && h > 0 {
+                if alpha == 255 {
+                    render::fill(p.frame, clip, Rect { x, y, w, h }, color);
+                } else {
+                    p.frame.shade(clip, x, y, w, h, color, alpha);
+                }
+            }
+        };
+        band(self, r.x + rad, r.y, r.w - 2 * rad, rad);
+        band(self, r.x, r.y + rad, r.w, r.h - 2 * rad);
+        band(self, r.x + rad, r.y + r.h - rad, r.w - 2 * rad, rad);
+        if rad == 0 {
+            return;
+        }
+        let corners = corner_masks(rad, alpha);
+        let (x0, y0) = (r.x as isize, r.y as isize);
+        let (x1, y1) = ((r.x + r.w - rad) as isize, (r.y + r.h - rad) as isize);
+        for (m, (x, y)) in corners.iter().zip([(x0, y0), (x1, y0), (x0, y1), (x1, y1)]) {
+            self.frame.mask(clip, m, x, y, color);
+        }
+    }
+
+    /// A floating panel (menus, palette, settings): a soft shadow, a thin
+    /// light edge and rounded corners, like a macOS popover.
+    pub fn panel(&mut self, r: Rect, bg: u32) {
+        let (px, rad) = (self.px(), self.radius() * 2);
+        // The shadow: a few widening, fainter layers, a bit lower.
+        for (grow, alpha) in [(px * 8, 18u8), (px * 5, 26), (px * 2, 40)] {
+            let s = Rect {
+                x: r.x.saturating_sub(grow),
+                y: (r.y + px * 3).saturating_sub(grow / 2),
+                w: r.w + 2 * grow,
+                h: r.h + grow + px * 2,
+            };
+            self.round_alpha(s, rad + grow, 0x000000, alpha);
+        }
+        let edge = mix(bg, self.c.fg, 0.16);
+        self.round(r, rad, edge);
+        let inner = Rect {
+            x: r.x + px,
+            y: r.y + px,
+            w: r.w.saturating_sub(2 * px),
+            h: r.h.saturating_sub(2 * px),
+        };
+        self.round(inner, rad.saturating_sub(px), bg);
+    }
+
+    /// A macOS switch in `r` (a capsule track and a round knob), green
+    /// when on.
+    pub fn switch(&mut self, r: Rect, on: bool) {
+        let c = self.c;
+        let track = if on {
+            c.done
+        } else {
+            mix(c.chrome, c.fg, 0.22)
+        };
+        self.round(r, r.h / 2, track);
+        let pad = (r.h / 10).max(self.px());
+        let d = r.h - 2 * pad;
+        let knob = Rect {
+            x: if on { r.x + r.w - pad - d } else { r.x + pad },
+            y: r.y + pad,
+            w: d,
+            h: d,
+        };
+        self.round(knob, d / 2, 0xf4f4f4);
+    }
+
+    /// A rounded box with a `t` px edge in `edge` and `fill` inside.
+    pub fn ring(&mut self, r: Rect, radius: usize, t: usize, edge: u32, fill: u32) {
+        self.round(r, radius, edge);
+        let inner = Rect {
+            x: r.x + t,
+            y: r.y + t,
+            w: r.w.saturating_sub(2 * t),
+            h: r.h.saturating_sub(2 * t),
+        };
+        self.round(inner, radius.saturating_sub(t), fill);
+    }
+
+    pub fn round(&mut self, r: Rect, radius: usize, color: u32) {
+        self.round_alpha(r, radius, color, 255);
+    }
+
+    /// Corner radius for rows and buttons (about 6 pt).
+    pub fn radius(&self) -> usize {
+        (self.ch() * 3 / 10).max(2)
+    }
+
+    /// An SF Symbol in a `size` px square at (x, y), tinted `color`; false
+    /// when the system has no such symbol (draw a text mark instead).
+    pub fn symbol(
+        &mut self,
+        name: &'static str,
+        x: usize,
+        y: usize,
+        size: usize,
+        color: u32,
+        weight: crate::symbols::Weight,
+    ) -> bool {
+        let Some(m) = crate::symbols::mask(name, size, weight) else {
+            return false;
+        };
+        let clip = self.whole();
+        self.frame.mask(clip, &m, x as isize, y as isize, color);
+        true
+    }
+
+    /// Symbol size that sits well in a line of text.
+    pub fn symbol_px(&self) -> usize {
+        self.ch() * 3 / 4
+    }
+
     pub fn outline(&mut self, r: Rect, t: usize, color: u32) {
         let clip = self.whole();
         render::outline(self.frame, clip, r, t, color);
@@ -136,7 +260,14 @@ impl<H: Clone> Painter<'_, '_, H> {
             uifont::Weight::Regular
         };
         let (px, cw) = (self.ui_px(), self.cw());
-        let shown = uifont::fit(s, px, weight, max * cw);
+        // Layouts budget a cell a character (they were made for the
+        // terminal font): text within that many characters is never cut,
+        // even where SF draws a wide symbol (⌘, ⌥) a bit over a cell.
+        let shown = if s.chars().count() <= max {
+            s.to_string()
+        } else {
+            uifont::fit(s, px, weight, max * cw)
+        };
         let Some(line) = uifont::line(&shown, px, weight) else {
             return 0;
         };
@@ -218,8 +349,8 @@ impl<H: Clone> Painter<'_, '_, H> {
             h: h_px,
         };
         if self.hovered(r) {
-            let c = self.c.hover;
-            self.fill(r, c);
+            let (c, rad) = (self.c.hover, self.radius());
+            self.round(r, rad, c);
         }
         let ty = y + h_px.saturating_sub(self.ch()) / 2;
         let cw = self.cw();
@@ -228,9 +359,49 @@ impl<H: Clone> Painter<'_, '_, H> {
         r
     }
 
+    /// A square button with an SF Symbol (a text mark where the system
+    /// has none), its hover a rounded square. Returns its rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_button(
+        &mut self,
+        x: usize,
+        y: usize,
+        size: usize,
+        symbol: &'static str,
+        fallback: &str,
+        color: u32,
+        h: H,
+    ) -> Rect {
+        let r = Rect {
+            x,
+            y,
+            w: size,
+            h: size,
+        };
+        let over = self.hovered(r);
+        if over {
+            let (c, rad) = (self.c.hover, self.radius());
+            self.round(r, rad, c);
+        }
+        let tint = if over { self.c.fg } else { color };
+        let s = self.symbol_px().min(size);
+        let (sx, sy) = (x + (size - s) / 2, y + (size - s) / 2);
+        if !self.symbol(symbol, sx, sy, s, tint, crate::symbols::Weight::Medium) {
+            let ty = y + size.saturating_sub(self.ch()) / 2;
+            let tx = x + size.saturating_sub(self.text_w(fallback, false)) / 2;
+            self.text(tx, ty, fallback, tint, false, 2);
+        }
+        self.hit(r, h);
+        r
+    }
+
     /// Text right-aligned so it ends at `right`; returns where it starts.
     pub fn text_right(&mut self, right: usize, y: usize, s: &str, color: u32, max: usize) -> usize {
-        let w = self.text_w(s, false).min(max * self.cw());
+        let w = if s.chars().count() <= max {
+            self.text_w(s, false)
+        } else {
+            max * self.cw()
+        };
         let x = right.saturating_sub(w);
         self.text(x, y, s, color, false, max);
         x
@@ -248,10 +419,59 @@ impl<H: Clone> Painter<'_, '_, H> {
             h: self.ch(),
         };
         let tint = mix(under, color, 0.22);
-        self.fill(r, tint);
+        self.round(r, r.h / 2, tint);
         self.text(x, y, s, color, true, n);
         r.x
     }
+}
+
+type Corners = Rc<[Rc<Mask>; 4]>;
+
+thread_local! {
+    static CORNERS: std::cell::RefCell<std::collections::HashMap<(usize, u8), Corners>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Antialiased quarter circles of radius `rad` (4×4 samples a pixel):
+/// top-left, top-right, bottom-left, bottom-right; coverage × `alpha`.
+fn corner_masks(rad: usize, alpha: u8) -> Corners {
+    if let Some(hit) = CORNERS.with(|c| c.borrow().get(&(rad, alpha)).cloned()) {
+        return hit;
+    }
+    let r = rad as f64;
+    // Coverage of pixel (x, y) of the top-left corner (center at r, r).
+    let cover = |x: usize, y: usize| -> u8 {
+        let mut n = 0;
+        for sy in 0..4 {
+            for sx in 0..4 {
+                let px = x as f64 + (sx as f64 + 0.5) / 4.0;
+                let py = y as f64 + (sy as f64 + 0.5) / 4.0;
+                if (px - r).powi(2) + (py - r).powi(2) <= r * r {
+                    n += 1;
+                }
+            }
+        }
+        (n * alpha as u32 / 16) as u8
+    };
+    let tl: Vec<u8> = (0..rad * rad).map(|i| cover(i % rad, i / rad)).collect();
+    let flip = |fx: bool, fy: bool| -> Vec<u8> {
+        (0..rad * rad)
+            .map(|i| {
+                let (x, y) = (i % rad, i / rad);
+                let sx = if fx { rad - 1 - x } else { x };
+                let sy = if fy { rad - 1 - y } else { y };
+                tl[sy * rad + sx]
+            })
+            .collect()
+    };
+    let made = Rc::new([
+        Mask::new(rad, rad, tl.clone()),
+        Mask::new(rad, rad, flip(true, false)),
+        Mask::new(rad, rad, flip(false, true)),
+        Mask::new(rad, rad, flip(true, true)),
+    ]);
+    CORNERS.with(|c| c.borrow_mut().insert((rad, alpha), made.clone()));
+    made
 }
 
 /// The mark drawn for an agent tone: a spinner while working.
@@ -337,9 +557,16 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     );
                 }
                 if let Some((label, click)) = &row.button {
-                    let bw = (label.chars().count() + 2) * cw;
-                    let bx = (r.x + r.w).saturating_sub(bw);
-                    p.button(bx, y, h, label, c.dim, to_hit(click));
+                    if label == "+" {
+                        let size = ch + ch / 4;
+                        let bx = (r.x + r.w).saturating_sub(size);
+                        let by = y + h.saturating_sub(size) / 2;
+                        p.icon_button(bx, by, size, "plus", "+", c.dim, to_hit(click));
+                    } else {
+                        let bw = p.text_w(label, false) + 2 * cw;
+                        let bx = (r.x + r.w).saturating_sub(bw);
+                        p.button(bx, y, h, label, c.dim, to_hit(click));
+                    }
                 }
             }
             Kind::Agent => {
@@ -360,8 +587,8 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 } else {
                     tint
                 };
-                p.fill(card, tint);
-                p.fill(Rect { w: px * 3, ..card }, state_color);
+                let rad = p.radius() * 2;
+                p.round(card, rad, tint);
                 let l1 = card.y + ch / 4;
                 let mark = mark_glyph(&row.mark, row.tone, p.tick);
                 let x = card.x + cw;
@@ -409,11 +636,11 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
             }
             Kind::Space | Kind::Tab | Kind::Background => {
                 let current = row.tone == Tone::Current;
+                let rad = p.radius();
                 if current {
-                    p.fill(r, c.selected);
-                    p.fill(Rect { w: px * 3, ..r }, c.accent);
+                    p.round(r, rad, c.selected);
                 } else if row.click.is_some() && p.hovered(r) {
-                    p.fill(r, c.hover);
+                    p.round(r, rad, c.hover);
                 }
                 let mut x = r.x + cw + row.indent * 2 * cw;
                 if !row.mark.trim().is_empty() {
@@ -473,7 +700,9 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
         if let Some(click) = &row.click {
             p.hit(r, to_hit(click));
         }
-        if let Some((label, click)) = &row.button {
+        if let Some((label, click)) = &row.button
+            && !(row.kind == Kind::Heading && label == "+")
+        {
             // The button is on top of its row.
             let bw = (label.chars().count() + 2) * cw;
             let br = Rect {
@@ -504,7 +733,41 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
             if x + w > right {
                 break;
             }
-            let r = p.button(x, fy + ch / 2, ch, label, c.dim, h.clone());
+            let symbol = match *label {
+                "Go To" => Some("magnifyingglass"),
+                "Settings" => Some("gearshape"),
+                _ => None,
+            };
+            let s = p.symbol_px();
+            let lead = if symbol.is_some() { s + cw / 2 } else { 0 };
+            let bw = p.text_w(label, false) + 2 * cw + lead;
+            if x + bw > right {
+                break;
+            }
+            let r = Rect {
+                x,
+                y: fy + ch / 2,
+                w: bw,
+                h: ch,
+            };
+            let over = p.hovered(r);
+            if over {
+                let (hc, rad) = (c.hover, p.radius());
+                p.round(r, rad, hc);
+            }
+            let tint = if over { c.fg } else { c.dim };
+            if let Some(sym) = symbol {
+                p.symbol(
+                    sym,
+                    x + cw,
+                    r.y + (ch - s) / 2,
+                    s,
+                    tint,
+                    crate::symbols::Weight::Regular,
+                );
+            }
+            p.text(x + cw + lead, r.y, label, tint, false, 20);
+            p.hit(r, h.clone());
             x += r.w;
         }
     }
@@ -522,7 +785,7 @@ pub fn empty_screen<H: Clone>(
     let bg = p.c.bg;
     p.fill(area, bg);
     let cy = area.y + area.h / 2;
-    let tw = text.chars().count() * cw;
+    let tw = p.text_w(text, false);
     let dim = p.c.dim;
     p.text(
         area.x + area.w.saturating_sub(tw) / 2,
@@ -542,15 +805,13 @@ pub fn empty_screen<H: Clone>(
     let sel = p.c.selected;
     for (label, h) in buttons {
         let w = (label.chars().count() + 2) * cw;
-        p.fill(
-            Rect {
-                x,
-                y: cy,
-                w,
-                h: ch * 3 / 2,
-            },
-            sel,
-        );
+        let b = Rect {
+            x,
+            y: cy,
+            w,
+            h: ch * 3 / 2,
+        };
+        p.round(b, b.h / 2, sel);
         p.button(x, cy, ch * 3 / 2, label, fg, h.clone());
         x += w + cw;
     }
@@ -780,17 +1041,7 @@ pub fn popup<H: Clone>(
     let r = Rect { x, y, w, h };
     p.hit(area, outside);
     let bg = mix(c.chrome, c.fg, 0.05);
-    // A soft shadow under the box.
-    p.fill(
-        Rect {
-            x: r.x + px * 2,
-            y: r.y + px * 3,
-            ..r
-        },
-        mix(c.bg, 0x000000, 0.35),
-    );
-    p.fill(r, bg);
-    p.outline(r, px, mix(bg, c.fg, 0.18));
+    p.panel(r, bg);
     p.hit(r, inside);
     let mut ry = r.y + ch / 4;
     for (i, e) in entries.iter().enumerate() {
@@ -826,10 +1077,8 @@ pub fn popup<H: Clone>(
                 let pickable = e.enabled && e.action.is_some();
                 let lit = selected == Some(i) || p.hovered(row);
                 if pickable && lit {
-                    p.fill(row, c.selected);
-                    if selected == Some(i) {
-                        p.fill(Rect { w: px * 3, ..row }, c.accent);
-                    }
+                    let rad = p.radius();
+                    p.round(row, rad, c.selected);
                 }
                 let ty = ry + eh.saturating_sub(ch) / 2;
                 let color = if pickable { c.fg } else { c.dim };
@@ -889,7 +1138,8 @@ pub fn popup<H: Clone>(
                     };
                     let over = p.hovered(bx);
                     if over {
-                        p.fill(bx, mix(c.selected, c.alert, 0.45));
+                        let rad = p.radius();
+                        p.round(bx, rad, mix(c.selected, c.alert, 0.45));
                     }
                     let tint = if over { c.fg } else { c.dim };
                     p.text(bx.x + cw, ty, "×", tint, false, 1);
@@ -948,8 +1198,7 @@ pub fn space_form<H: Clone>(
     p.hit(area, outside);
     p.fill_alpha(area, 0x000000, 90);
     let bg = mix(c.chrome, c.fg, 0.04);
-    p.fill(r, bg);
-    p.outline(r, px, mix(bg, c.fg, 0.18));
+    p.panel(r, bg);
     p.hit(r, inside);
     p.text(r.x + 2 * cw, r.y + ch, "New Space", c.fg, true, cells);
     let label_w = 16 * cw;
@@ -970,13 +1219,14 @@ pub fn space_form<H: Clone>(
             w,
             h: ch + ch / 2,
         };
-        p.fill(bx, mix(c.bg, c.fg, 0.03));
         let edge = if focused {
             c.accent
         } else {
             mix(bg, c.fg, 0.2)
         };
-        p.outline(bx, px, edge);
+        let t = if focused { px * 2 } else { px };
+        let rad = p.radius();
+        p.ring(bx, rad, t, edge, mix(c.bg, c.fg, 0.03));
         let ty = bx.y + (bx.h - ch) / 2;
         let room = w / cw - 2;
         let text = &field.query;
@@ -1035,7 +1285,7 @@ pub fn space_form<H: Clone>(
         }
         let n = value.chars().count();
         p.text(x, ty, value, c.fg, focused, n);
-        x += n * cw + cw;
+        x += p.text_w(value, focused) + cw;
         p.text(x, ty, "›", color, true, 1);
         p.hit(
             Rect {
@@ -1058,8 +1308,8 @@ pub fn space_form<H: Clone>(
             h: row_h,
         };
         if focused {
-            p.fill(line, mix(bg, c.fg, 0.04));
-            p.fill(Rect { w: px * 3, ..line }, c.accent);
+            let rad = p.radius();
+            p.round(line, rad, mix(bg, c.fg, 0.05));
         }
         p.hit(line, hit(FormHit::Focus(*row)));
         let label = match row {
@@ -1103,7 +1353,7 @@ pub fn space_form<H: Clone>(
                     c.fg,
                     hit(FormHit::Choose),
                 );
-                p.outline(b, px, mix(bg, c.fg, 0.2));
+                let _ = b;
             }
             Field::Agent => {
                 let (name, cmd) = &f.agents[f.agent];
@@ -1149,24 +1399,11 @@ pub fn space_form<H: Clone>(
             Field::Save => {
                 let sw = Rect {
                     x: cx,
-                    y: y + ch / 4,
-                    w: 5 * cw,
-                    h: ch + ch / 2,
+                    y: y + (row_h - ch) / 2,
+                    w: ch * 2 - ch / 4,
+                    h: ch,
                 };
-                p.fill(sw, if f.save { c.done } else { mix(bg, c.fg, 0.12) });
-                let knob = Rect {
-                    x: if f.save { sw.x + sw.w - sw.h } else { sw.x },
-                    w: sw.h,
-                    ..sw
-                };
-                p.fill(
-                    knob,
-                    if f.save {
-                        mix(c.fg, bg, 0.1)
-                    } else {
-                        mix(bg, c.fg, 0.4)
-                    },
-                );
+                p.switch(sw, f.save);
                 p.hit(sw, hit(FormHit::Step(Field::Save, 1)));
                 let note = if f.save {
                     "also in the + menu and open_space:<name>"
@@ -1204,9 +1441,10 @@ pub fn space_form<H: Clone>(
         } else {
             fill
         };
-        p.fill(b, fill);
         if f.focus == field {
-            p.outline(b, px * 2, c.fg);
+            p.ring(b, b.h / 2, px * 2, c.fg, fill);
+        } else {
+            p.round(b, b.h / 2, fill);
         }
         let tc = if primary { c.bg } else { c.fg };
         p.text(b.x + 2 * cw, y + (bh - ch) / 2, label, tc, primary, n);
@@ -1228,7 +1466,7 @@ pub fn space_form<H: Clone>(
     p.text(
         r.x + 2 * cw,
         y + bh + ch / 2,
-        "Tab next  ←→ change  Enter create  Esc cancel",
+        "Tab next\u{2003} ←→ change\u{2003} ↵ create\u{2003} esc cancel",
         c.dim,
         false,
         cells - 4,
@@ -1287,25 +1525,26 @@ pub fn tab_bar<H: Clone>(
             Some((_, Tone::Alert)) => Some(c.alert),
             _ => None,
         };
+        // A capsule per tab (Safari-like): the current one raised, the
+        // others only under the mouse.
         let bg = match (tab.current, agent_tint) {
-            (true, Some(a)) => mix(c.bg, a, 0.14),
-            (true, None) => c.bg,
+            (true, Some(a)) => mix(c.selected, a, 0.22),
+            (true, None) => c.selected,
             (false, Some(a)) => mix(c.chrome, a, 0.22),
             (false, None) if hovered => c.hover,
             (false, None) => c.chrome,
         };
-        p.fill(r, bg);
-        if tab.current {
-            p.fill(Rect { h: px * 2, ..r }, c.accent);
+        let inset = (area.h / 7).max(px);
+        let chip = Rect {
+            x: r.x + inset,
+            y: r.y + inset,
+            w: r.w.saturating_sub(2 * inset),
+            h: r.h.saturating_sub(2 * inset),
+        };
+        if bg != c.chrome {
+            let rad = p.radius() + inset;
+            p.round(chip, rad, bg);
         }
-        p.fill(
-            Rect {
-                x: r.x + r.w - px,
-                w: px,
-                ..r
-            },
-            c.line,
-        );
         let mut col = 1;
         if let Some((mark, tone)) = tab.agent {
             let m = mark_glyph(mark, tone, p.tick);
@@ -1322,23 +1561,21 @@ pub fn tab_bar<H: Clone>(
         let room = tab_w.saturating_sub(col + 3);
         let color = if tab.current { c.fg } else { c.dim };
         p.text(x + col * cw, ty, tab.title, color, tab.current, room);
-        let close = Rect {
-            x: r.x + r.w - 3 * cw,
-            w: 3 * cw - px,
-            ..r
-        };
         p.hit(r, tab_hit(i, false));
         if tab.current || hovered {
-            if p.hovered(close) {
-                let hc = mix(bg, c.fg, 0.12);
-                p.fill(close, hc);
-            }
-            p.text(close.x + cw, ty, "×", c.dim, false, 1);
-            p.hit(close, tab_hit(i, true));
+            let size = chip.h.saturating_sub(inset * 2).max(ch);
+            let cx = (chip.x + chip.w).saturating_sub(size + inset);
+            let cy = chip.y + chip.h.saturating_sub(size) / 2;
+            p.icon_button(cx, cy, size, "xmark", "×", c.dim, tab_hit(i, true));
         }
         x += r.w;
     }
-    p.button(x, area.y, area.h.saturating_sub(px), "+", c.dim, new);
+    {
+        let size = area.h.saturating_sub(px) * 3 / 4;
+        let y = area.y + area.h.saturating_sub(size) / 2;
+        p.icon_button(x + cw / 2, y, size, "plus", "+", c.dim, new);
+        x += size + cw / 2;
+    }
     // Toggle buttons at the right end (Changes, Files), then the status.
     let mut right_edge = area.x + area.w;
     let bh = area.h.saturating_sub(px);
@@ -1355,8 +1592,15 @@ pub fn tab_bar<H: Clone>(
             h: bh,
         };
         if *on {
-            p.fill(r, c.selected);
-            p.fill(Rect { h: px * 2, ..r }, c.accent);
+            let inset = (area.h / 7).max(px);
+            let chip = Rect {
+                x: r.x + inset,
+                y: r.y + inset,
+                w: r.w.saturating_sub(2 * inset),
+                h: r.h.saturating_sub(2 * inset),
+            };
+            let rad = p.radius() + inset;
+            p.round(chip, rad, c.selected);
         }
         p.button(
             right_edge,
@@ -1525,7 +1769,7 @@ pub fn toasts<H: Clone>(
     toast_hit: &dyn Fn(usize, bool) -> H,
 ) {
     let c = p.c;
-    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let (cw, ch) = (p.cw(), p.ch());
     let w = (40 * cw).min(area.w.saturating_sub(2 * cw));
     let h = ch * 2 + ch;
     let mut y = area.y + ch / 2;
@@ -1545,9 +1789,7 @@ pub fn toasts<H: Clone>(
         } else {
             mix(c.chrome, c.fg, 0.04)
         };
-        p.fill(r, bg);
-        p.outline(r, px, mix(bg, color, 0.6));
-        p.fill(Rect { w: px * 3, ..r }, color);
+        p.panel(r, bg);
         p.hit(r, toast_hit(i, false));
         let (mark, _) = crate::sidebar::mark_for(match t.tone {
             Tone::Alert => "blocked",
@@ -1627,19 +1869,8 @@ pub fn palette<H: Clone>(
         w: box_w,
         h: box_h,
     };
-    // A soft shadow, then the box.
-    let shadow = mix(c.bg, 0, 0.5);
-    p.fill(
-        Rect {
-            x: r.x + px * 3,
-            y: r.y + px * 4,
-            ..r
-        },
-        shadow,
-    );
     let bg = mix(c.chrome, c.fg, 0.03);
-    p.fill(r, bg);
-    p.outline(r, px, c.line);
+    p.panel(r, bg);
     p.hit(r, inside);
     // The field: text scrolled so the cursor shows, and a bar cursor.
     let text_cells = cells.saturating_sub(4);
@@ -1692,11 +1923,16 @@ pub fn palette<H: Clone>(
             w: r.w.saturating_sub(2 * px),
             h: row_h,
         };
+        let row = Rect {
+            x: row.x + px * 4,
+            w: row.w.saturating_sub(px * 8),
+            ..row
+        };
+        let rad = p.radius();
         if i == selected {
-            p.fill(row, c.selected);
-            p.fill(Rect { w: px * 3, ..row }, c.accent);
+            p.round(row, rad, c.selected);
         } else if p.hovered(row) {
-            p.fill(row, c.hover);
+            p.round(row, rad, c.hover);
         }
         let ty = y + (row_h - ch) / 2;
         let key_cells = keys.chars().count().min(cells / 2);
@@ -1762,18 +1998,8 @@ pub fn settings<H: Clone>(
         w,
         h,
     };
-    let shadow = mix(c.bg, 0, 0.5);
-    p.fill(
-        Rect {
-            x: r.x + px * 3,
-            y: r.y + px * 4,
-            ..r
-        },
-        shadow,
-    );
     let bg = mix(c.chrome, c.fg, 0.02);
-    p.fill(r, bg);
-    p.outline(r, px, c.line);
+    p.panel(r, bg);
     p.hit(r, inside);
     // Title.
     p.text(r.x + 2 * cw, r.y + ch / 2, "Settings", c.fg, true, 20);
@@ -1797,11 +2023,16 @@ pub fn settings<H: Clone>(
             w: left_w - px,
             h: ch + ch / 2,
         };
+        let row = Rect {
+            x: row.x + px * 6,
+            w: row.w.saturating_sub(px * 12),
+            ..row
+        };
+        let rad = p.radius();
         if i == section {
-            p.fill(row, c.selected);
-            p.fill(Rect { w: px * 3, ..row }, c.accent);
+            p.round(row, rad, c.selected);
         } else if p.hovered(row) {
-            p.fill(row, c.hover);
+            p.round(row, rad, c.hover);
         }
         p.text(
             row.x + 2 * cw,
@@ -1828,10 +2059,11 @@ pub fn settings<H: Clone>(
             w: right + cw - (x0 - cw),
             h: row_h,
         };
+        let rad = p.radius();
         if i == selected {
-            p.fill(rr, c.selected);
+            p.round(rr, rad, c.selected);
         } else if p.hovered(rr) {
-            p.fill(rr, c.hover);
+            p.round(rr, rad, c.hover);
         }
         p.hit(rr, hit(SetHit::Row(i)));
         // The control, right-aligned.
@@ -1840,31 +2072,12 @@ pub fn settings<H: Clone>(
             K::Bool => {
                 let on = row.value == "on";
                 let sw = Rect {
-                    x: right - 6 * cw,
+                    x: right - (ch * 2 - ch / 4),
                     y: cy,
-                    w: 6 * cw,
+                    w: ch * 2 - ch / 4,
                     h: ch,
                 };
-                let color = if on { c.done } else { c.dim };
-                p.fill(sw, mix(bg, color, 0.25));
-                let knob = Rect {
-                    x: if on { sw.x + 3 * cw } else { sw.x },
-                    w: 3 * cw,
-                    ..sw
-                };
-                p.fill(knob, color);
-                p.text(
-                    if on {
-                        sw.x + cw / 2
-                    } else {
-                        sw.x + 3 * cw + cw / 2
-                    },
-                    cy,
-                    if on { "on" } else { "off" },
-                    c.fg,
-                    true,
-                    3,
-                );
+                p.switch(sw, on);
                 p.hit(sw, hit(SetHit::Step(i, 1)));
                 sw.x
             }
@@ -1897,8 +2110,19 @@ pub fn settings<H: Clone>(
                     } else {
                         mix(bg, c.fg, 0.07)
                     };
-                    p.fill(b, hb);
-                    p.text(b.x + cw / 2, cy, label, c.fg, true, 1);
+                    let rad = p.radius();
+                    p.round(b, rad, hb);
+                    let sym = match label {
+                        "‹" => "chevron.left",
+                        "›" => "chevron.right",
+                        "−" => "minus",
+                        _ => "plus",
+                    };
+                    let sz = p.symbol_px() * 3 / 4;
+                    let (sx, sy) = (b.x + (b.w - sz) / 2, b.y + (b.h - sz) / 2);
+                    if !p.symbol(sym, sx, sy, sz, c.fg, crate::symbols::Weight::Medium) {
+                        p.text(b.x + cw / 2, cy, label, c.fg, true, 1);
+                    }
                     p.hit(b, hit(SetHit::Step(i, d)));
                 }
                 p.text(x + 3 * cw, cy, value, c.fg, false, vn);
@@ -1930,7 +2154,7 @@ pub fn settings<H: Clone>(
     p.text(
         r.x + 2 * cw,
         fy + ch / 2,
-        "↑↓ choose  ←→ change  Tab section  Esc close",
+        "↑↓ choose\u{2003} ←→ change\u{2003} Tab section\u{2003} esc close",
         c.dim,
         false,
         (x.saturating_sub(r.x) / cw).saturating_sub(3),
@@ -2239,7 +2463,7 @@ pub mod tests {
                     remove: Some(Action::DeleteSpacePreset("web".into())),
                     ..Entry::item("web", Action::OpenSpace("web".into()))
                 },
-                Entry::hint("↵ open   ⌫ delete"),
+                Entry::hint("↵ open\u{2003} ⌫ delete"),
             ],
             (0, 0),
         );
@@ -2375,7 +2599,8 @@ pub mod tests {
         assert!(kinds.contains(&&T::New));
         assert!(kinds.contains(&&T::Foot("files")), "toggle button");
         let tab1 = hits.iter().find(|h| h.1 == T::Tab(1, false)).unwrap().0;
-        let px = buf[(tab1.y + 2) * w + tab1.x + 4];
+        // Inside the tab's capsule, right of its text.
+        let px = buf[(tab1.y + tab1.h / 2) * w + tab1.x + tab1.w - tab1.h / 3];
         assert!(
             (px >> 16) & 0xff > ((px >> 8) & 0xff) + 10,
             "blocked tab is red: {px:06x}"

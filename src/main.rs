@@ -23,6 +23,7 @@ mod settings;
 mod sidebar;
 mod sound;
 mod spaceform;
+mod symbols;
 mod tabstatus;
 mod uifont;
 mod usage;
@@ -5600,6 +5601,7 @@ impl App {
             Action::GotoTab(t) => return self.goto_tab(*t),
             Action::NewWorktree => {
                 let Some(w) = win!(self) else { return false };
+                w.popup = None;
                 w.palette = Some(palette::Palette::asking(
                     "New worktree: branch name (made if it doesn't exist)".into(),
                     String::new(),
@@ -5632,6 +5634,7 @@ impl App {
                     .space(sid)
                     .and_then(|s| s.preset.clone().or_else(|| s.name.clone()))
                     .unwrap_or_else(|| w.space_label(sid));
+                w.popup = None;
                 w.palette = Some(palette::Palette::asking(
                     "Save this space as preset (name)".into(),
                     current,
@@ -5836,6 +5839,7 @@ impl App {
                 let Some(w) = win!(self) else { return false };
                 let mut pal = palette::Palette::goto(places);
                 pal.typed_machine = true;
+                w.popup = None;
                 w.palette = Some(pal);
                 w.window.request_redraw();
                 return true;
@@ -5979,6 +5983,7 @@ impl App {
             Action::GotoPicker => {
                 let places = self.places();
                 if let Some(w) = win!(self) {
+                    w.popup = None;
                     w.palette = Some(palette::Palette::goto(places));
                     w.window.request_redraw();
                 }
@@ -6417,12 +6422,14 @@ impl App {
                         Some((keys, title, action))
                     })
                     .collect();
+                w.popup = None;
                 w.palette = Some(palette::Palette::keybinds(list));
                 w.settings = None;
                 w.window.request_redraw();
                 true
             }
             Action::ToggleCommandPalette => {
+                w.popup = None;
                 w.palette = match w.palette {
                     Some(_) => None,
                     None => Some(palette::Palette::new()),
@@ -6651,9 +6658,9 @@ impl App {
         }
         entries.push(Entry::separator());
         entries.push(Entry::hint(if any {
-            "↵ open   ⌫ delete   esc close"
+            "↵ open\u{2003} ⌫ delete\u{2003} esc close"
         } else {
-            "↵ open   esc close"
+            "↵ open\u{2003} esc close"
         }));
         // Hangs from the "+" itself, left edges lined up.
         let plus = win_ref!(self).and_then(|w| {
@@ -7090,6 +7097,7 @@ impl App {
             .and_then(|s| s.name.clone())
             .unwrap_or_default();
         {
+            w.popup = None;
             w.palette = Some(palette::Palette::asking(
                 "Space name (empty = its folder)".into(),
                 current,
@@ -7116,6 +7124,7 @@ impl App {
         } else {
             "Terminal title (empty = automatic)"
         };
+        w.popup = None;
         w.palette = Some(palette::Palette::asking(
             label.into(),
             current,
@@ -7320,6 +7329,7 @@ impl App {
             })
             .collect();
         let Some(w) = win!(self) else { return false };
+        w.popup = None;
         w.palette = Some(palette::Palette::goto(places));
         w.window.request_redraw();
         true

@@ -165,7 +165,7 @@ pub fn build<W: Clone, P: Clone>(
 ) -> Vec<Row<W, P>> {
     let mut rows = Vec::new();
 
-    let mut head = Row::new(Kind::Heading, "SPACES");
+    let mut head = Row::new(Kind::Heading, "Spaces");
     head.button = Some(("+".into(), Click::NewSpace));
     rows.push(head);
     for space in spaces {
@@ -200,7 +200,7 @@ pub fn build<W: Clone, P: Clone>(
     }
 
     {
-        let mut head = Row::new(Kind::Heading, "AGENTS");
+        let mut head = Row::new(Kind::Heading, "Agents");
         head.button = Some(("+".into(), Click::NewAgent));
         let need = agents
             .iter()
@@ -236,7 +236,7 @@ pub fn build<W: Clone, P: Clone>(
         }
     }
 
-    let mut head = Row::new(Kind::Heading, "MACHINES");
+    let mut head = Row::new(Kind::Heading, "Machines");
     head.button = Some(("+".into(), Click::AddMachine));
     rows.push(head);
     for m in machines {
@@ -251,8 +251,8 @@ pub fn build<W: Clone, P: Clone>(
     }
 
     if !background.is_empty() {
-        let mut head = Row::new(Kind::Heading, "BACKGROUND");
-        head.button = Some(("stop all".into(), Click::StopBackground));
+        let mut head = Row::new(Kind::Heading, "Background");
+        head.button = Some(("Stop All".into(), Click::StopBackground));
         rows.push(head);
         for b in background {
             let mut row = Row::new(Kind::Background, format!("{} {}", b.id, b.label));
@@ -382,7 +382,7 @@ mod tests {
         }];
         let rows = build(&spaces, &agents, &bg, &machines);
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(texts[0], "SPACES");
+        assert_eq!(texts[0], "Spaces");
         assert_eq!(rows[0].button, Some(("+".into(), Click::NewSpace)));
         assert_eq!(texts[1], "silk");
         assert_eq!(rows[1].tone, Tone::Current);
@@ -395,14 +395,14 @@ mod tests {
         );
         assert_eq!(rows[2].mark, "›");
         assert_eq!(rows[3].tone, Tone::Alert);
-        let at = texts.iter().position(|t| *t == "AGENTS").unwrap();
+        let at = texts.iter().position(|t| *t == "Agents").unwrap();
         assert_eq!(rows[at].detail, "1 need you");
         // Blocked comes before working.
         assert_eq!(rows[at + 1].text, "claude");
         assert_eq!(rows[at + 1].state, "needs you");
         assert_eq!(rows[at + 2].state, "working 40%");
         assert_eq!(rows[at + 2].detail, "api");
-        let m = texts.iter().position(|t| *t == "MACHINES").unwrap();
+        let m = texts.iter().position(|t| *t == "Machines").unwrap();
         assert_eq!(rows[m].button, Some(("+".into(), Click::AddMachine)));
         assert_eq!(rows[m + 1].text, "vps");
         assert_eq!(rows[m + 1].detail, "me");
@@ -414,10 +414,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(last.button, Some(("×".into(), Click::StopTerminal(t))));
-        let head = rows.iter().find(|r| r.text == "BACKGROUND").unwrap();
+        let head = rows.iter().find(|r| r.text == "Background").unwrap();
         assert_eq!(
             head.button,
-            Some(("stop all".into(), Click::StopBackground))
+            Some(("Stop All".into(), Click::StopBackground))
         );
         assert_eq!(
             rows.last().unwrap().click,
