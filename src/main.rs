@@ -6503,7 +6503,9 @@ impl App {
                     Some(_) => None,
                     None => Some((0, 0)),
                 };
+                // Settings covers the window: no menu or palette over it.
                 w.palette = None;
+                w.popup = None;
                 w.window.request_redraw();
                 true
             }

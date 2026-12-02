@@ -208,16 +208,19 @@ pub const DEFAULT_KEYBINDS: &str = r#"# Ringmaster keybinds, Ghostty syntax. Gho
 
 const THEME_EXAMPLE: &str = r##"# Copy this file to <name>.toml, edit it and set `theme = "<name>"` in config.toml.
 # Any key you leave out comes from the "ringmaster" theme.
-background = "#120d0f"
-foreground = "#e8dcdc"
-cursor = "#e5383b"
-cursor_text = "#120d0f"
-selection_background = "#5c1a1f"
-selection_foreground = "#ffffff"
-split_divider = "#3a2a2e"
+background = "#0d0c0a"
+foreground = "#efe7d4"
+cursor = "#f2c14e"
+cursor_text = "#0d0c0a"
+selection_background = "#4d3d12"
+selection_foreground = "#fff8e6"
+split_divider = "#2f2a1f"
+# The interface's accent (selection, switches, default buttons). Leave it
+# out to follow the macOS accent color.
+accent = "#eab843"
 palette = [
-  "#1c1517", "#e5383b", "#8fbf7f", "#e9b872", "#7f9fbf", "#c97fa9", "#7fbfb5", "#d8cccc",
-  "#5a4a4e", "#ff5c5f", "#a8d898", "#ffd28f", "#9fbfe0", "#e5a0c8", "#a0e0d5", "#ffffff",
+  "#1c1a15", "#e5584f", "#9fc46b", "#f2c14e", "#7aa2d6", "#c993d8", "#6fc3b8", "#d9d0bc",
+  "#5e5749", "#ff6e64", "#b8dc84", "#ffd772", "#9cbcec", "#dcaef0", "#8fdccf", "#ffffff",
 ]
 "##;
 
@@ -397,6 +400,9 @@ pub struct Theme {
     pub selection_background: u32,
     pub selection_foreground: u32,
     pub split_divider: u32,
+    /// The interface's accent (selection, switches, default buttons);
+    /// None = the macOS accent color (System Settings > Appearance).
+    pub accent: Option<u32>,
     pub palette: [u32; 16],
 }
 
@@ -411,6 +417,7 @@ pub struct ThemeFile {
     selection_background: Option<String>,
     selection_foreground: Option<String>,
     split_divider: Option<String>,
+    accent: Option<String>,
     palette: Option<Vec<String>>,
 }
 
@@ -435,19 +442,20 @@ pub const BUILTIN_THEMES: &[&str] = &[
 ];
 
 impl Theme {
-    /// Ringmaster: red on near-black.
+    /// Ringmaster: gold on warm black (the ring of the icon).
     pub fn ringmaster() -> Theme {
         Theme {
-            background: 0x120d0f,
-            foreground: 0xe8dcdc,
-            cursor: 0xe5383b,
-            cursor_text: 0x120d0f,
-            selection_background: 0x5c1a1f,
-            selection_foreground: 0xffffff,
-            split_divider: 0x3a2a2e,
+            background: 0x0d0c0a,
+            foreground: 0xefe7d4,
+            cursor: 0xf2c14e,
+            cursor_text: 0x0d0c0a,
+            selection_background: 0x4d3d12,
+            selection_foreground: 0xfff8e6,
+            split_divider: 0x2f2a1f,
+            accent: Some(0xeab843),
             palette: [
-                0x1c1517, 0xe5383b, 0x8fbf7f, 0xe9b872, 0x7f9fbf, 0xc97fa9, 0x7fbfb5, 0xd8cccc,
-                0x5a4a4e, 0xff5c5f, 0xa8d898, 0xffd28f, 0x9fbfe0, 0xe5a0c8, 0xa0e0d5, 0xffffff,
+                0x1c1a15, 0xe5584f, 0x9fc46b, 0xf2c14e, 0x7aa2d6, 0xc993d8, 0x6fc3b8, 0xd9d0bc,
+                0x5e5749, 0xff6e64, 0xb8dc84, 0xffd772, 0x9cbcec, 0xdcaef0, 0x8fdccf, 0xffffff,
             ],
         }
     }
@@ -457,16 +465,17 @@ impl Theme {
             // "silk"/"silk-light": the names from when the app was Silk.
             "ringmaster" | "silk" => Theme::ringmaster(),
             "ringmaster-light" | "silk-light" => Theme {
-                background: 0xfaf6f5,
-                foreground: 0x2a1f22,
-                cursor: 0xd62f33,
-                cursor_text: 0xfaf6f5,
-                selection_background: 0xf3c9cb,
-                selection_foreground: 0x2a1f22,
-                split_divider: 0xe2d6d6,
+                background: 0xfbf7ec,
+                foreground: 0x1f1b12,
+                cursor: 0xb07d0a,
+                cursor_text: 0xfbf7ec,
+                selection_background: 0xf1dea2,
+                selection_foreground: 0x1f1b12,
+                split_divider: 0xe5dcc5,
+                accent: Some(0xb8860b),
                 palette: [
-                    0x2a1f22, 0xc8242a, 0x3f7d3a, 0x9a6a00, 0x2f5f9a, 0x8e3f86, 0x2a7a78, 0xd9cfcf,
-                    0x6f6265, 0xe5383b, 0x4f9a48, 0xb98400, 0x3e74b8, 0xa8509f, 0x359a96, 0x8a7d80,
+                    0x1f1b12, 0xc0362c, 0x3f7d3a, 0x8a6400, 0x2f5f9a, 0x8e3f86, 0x2a7a78, 0xd8cfb9,
+                    0x6b6352, 0xde4a3f, 0x4f9a48, 0xa87a00, 0x3e74b8, 0xa8509f, 0x359a96, 0x857b66,
                 ],
             },
             "ember" => Theme {
@@ -477,6 +486,7 @@ impl Theme {
                 selection_background: 0x5a2f18,
                 selection_foreground: 0xfff3e6,
                 split_divider: 0x3b2c22,
+                accent: None,
                 palette: [
                     0x2a1f19, 0xe8553d, 0x9cb36b, 0xf0b35a, 0x7f9cb3, 0xc98aa8, 0x80b8a8, 0xd9c8b4,
                     0x6a564a, 0xff7058, 0xb5cf84, 0xffcb73, 0x9ab8cf, 0xe3a3c2, 0x9ad4c3, 0xfff3e6,
@@ -490,6 +500,7 @@ impl Theme {
                 selection_background: 0x3a3d44,
                 selection_foreground: 0xffffff,
                 split_divider: 0x30333a,
+                accent: None,
                 palette: [
                     0x23252a, 0xe5383b, 0x8fbf7f, 0xe2c08d, 0x86a6d1, 0xc49fd1, 0x7fc1c1, 0xc8cbd2,
                     0x545862, 0xff5c5f, 0xa8d898, 0xf0d4a8, 0xa5c2e8, 0xdab9e6, 0xa0dcdc, 0xffffff,
@@ -504,6 +515,7 @@ impl Theme {
                 selection_background: 0x665c54,
                 selection_foreground: 0xebdbb2,
                 split_divider: 0x4b4841,
+                accent: None,
                 palette: [
                     0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
                     0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
@@ -518,6 +530,7 @@ impl Theme {
                 selection_background: 0x3c3836,
                 selection_foreground: 0xfbf1c7,
                 split_divider: 0xd9d0ad,
+                accent: None,
                 palette: [
                     0xfbf1c7, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0x7c6f64,
                     0x928374, 0x9d0006, 0x79740e, 0xb57614, 0x076678, 0x8f3f71, 0x427b58, 0x3c3836,
@@ -532,6 +545,7 @@ impl Theme {
                 selection_background: 0xf5e0dc,
                 selection_foreground: 0x1e1e2e,
                 split_divider: 0x3e3f52,
+                accent: None,
                 palette: [
                     0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
                     0x585b70, 0xf7aec2, 0xc2ecbf, 0xfcd682, 0xaeccfc, 0xf398da, 0xb1eae1, 0xa6adc8,
@@ -546,6 +560,7 @@ impl Theme {
                 selection_background: 0xdc8a78,
                 selection_foreground: 0xeff1f5,
                 split_divider: 0xd2d4dc,
+                accent: None,
                 palette: [
                     0xbcc0cc, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0x5c5f77,
                     0xacb0be, 0xe7103f, 0x46b02f, 0xe49931, 0x3878f6, 0xef95d7, 0x19a1a8, 0x6c6f85,
@@ -560,6 +575,7 @@ impl Theme {
                 selection_background: 0x33467c,
                 selection_foreground: 0xc0caf5,
                 split_divider: 0x383a4b,
+                accent: None,
                 palette: [
                     0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
                     0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
@@ -574,6 +590,7 @@ impl Theme {
                 selection_background: 0x44475a,
                 selection_foreground: 0xffffff,
                 split_divider: 0x4d4f58,
+                accent: None,
                 palette: [
                     0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2,
                     0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff,
@@ -588,6 +605,7 @@ impl Theme {
                 selection_background: 0xeceff4,
                 selection_foreground: 0x4c566a,
                 split_divider: 0x4d535e,
+                accent: None,
                 palette: [
                     0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
                     0x596377, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
@@ -602,6 +620,7 @@ impl Theme {
                 selection_background: 0x403d52,
                 selection_foreground: 0xe0def4,
                 split_divider: 0x3d3b49,
+                accent: None,
                 palette: [
                     0x26233a, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4,
                     0x6e6a86, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4,
@@ -616,6 +635,7 @@ impl Theme {
                 selection_background: 0xdcd7ba,
                 selection_foreground: 0x1f1f28,
                 split_divider: 0x414042,
+                accent: None,
                 palette: [
                     0x090618, 0xc34043, 0x76946a, 0xc0a36e, 0x7e9cd8, 0x957fb8, 0x6a9589, 0xc8c093,
                     0x727169, 0xe82424, 0x98bb6c, 0xe6c384, 0x7fb4ca, 0x938aa9, 0x7aa89f, 0xdcd7ba,
@@ -630,6 +650,7 @@ impl Theme {
                 selection_background: 0x4c3743,
                 selection_foreground: 0xd3c6aa,
                 split_divider: 0x3f403e,
+                accent: None,
                 palette: [
                     0x7a8478, 0xe67e80, 0xa7c080, 0xdbbc7f, 0x7fbbb3, 0xd699b6, 0x83c092, 0xf2efdf,
                     0xa6b0a0, 0xf85552, 0x8da101, 0xdfa000, 0x3a94c5, 0xdf69ba, 0x35a77c, 0xfffbef,
@@ -644,6 +665,7 @@ impl Theme {
                 selection_background: 0x323844,
                 selection_foreground: 0xabb2bf,
                 split_divider: 0x3a3e46,
+                accent: None,
                 palette: [
                     0x21252b, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
                     0x767676, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
@@ -658,6 +680,7 @@ impl Theme {
                 selection_background: 0x073642,
                 selection_foreground: 0x93a1a1,
                 split_divider: 0x183e47,
+                accent: None,
                 palette: [
                     0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5,
                     0x335e69, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
@@ -672,6 +695,7 @@ impl Theme {
                 selection_background: 0xeee8d5,
                 selection_foreground: 0x586e75,
                 split_divider: 0xe2e0d2,
+                accent: None,
                 palette: [
                     0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xbbb5a2,
                     0x002b36, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
@@ -696,6 +720,9 @@ impl Theme {
         set(&mut self.selection_background, &file.selection_background)?;
         set(&mut self.selection_foreground, &file.selection_foreground)?;
         set(&mut self.split_divider, &file.split_divider)?;
+        if let Some(v) = &file.accent {
+            self.accent = Some(parse_hex(v)?);
+        }
         if let Some(p) = &file.palette {
             if p.len() != 16 {
                 return Err(format!("palette needs 16 colors, got {}", p.len()));
@@ -921,6 +948,13 @@ mod tests {
         let c: Config = toml::from_str("font_size = 18").unwrap();
         assert_eq!(c.font_size, 18.0);
         assert_eq!(c.theme, "ringmaster");
+        // An accent from a theme file; the built-in gold one.
+        let t = Theme::ringmaster()
+            .apply(&toml::from_str::<ThemeFile>("accent = \"#0a84ff\"").unwrap())
+            .unwrap();
+        assert_eq!(t.accent, Some(0x0a84ff));
+        assert_eq!(Theme::ringmaster().accent, Some(0xeab843));
+        assert_eq!(Theme::builtin("nord").unwrap().accent, None, "nord follows the system");
         // Old names (from when the app was Silk) still load.
         assert!(Theme::builtin("silk").is_some() && Theme::builtin("silk-light").is_some());
     }

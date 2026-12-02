@@ -20,31 +20,34 @@ Ringmaster is a terminal for macOS. A theme is a TOML file of colors.
 
 ## Theme file
 
-Every key is optional; a missing key comes from the `ring` theme. Colors
+Every key is optional; a missing key comes from the `ringmaster` theme. Colors
 are `#rrggbb`. `palette` is the 16 ANSI colors: 0-7 normal (black, red,
 green, yellow, blue, magenta, cyan, white), 8-15 bright.
 
 ```toml
-background = "#120d0f"
-foreground = "#e8dcdc"
-cursor = "#e5383b"
-cursor_text = "#120d0f"
-selection_background = "#5c1a1f"
-selection_foreground = "#ffffff"
-split_divider = "#3a2a2e"
+background = "#0d0c0a"
+foreground = "#efe7d4"
+cursor = "#f2c14e"
+cursor_text = "#0d0c0a"
+selection_background = "#4d3d12"
+selection_foreground = "#fff8e6"
+split_divider = "#2f2a1f"
+accent = "#eab843"
 palette = [
-  "#1c1517", "#e5383b", "#8fbf7f", "#e9b872", "#7f9fbf", "#c97fa9", "#7fbfb5", "#d8cccc",
-  "#5a4a4e", "#ff5c5f", "#a8d898", "#ffd28f", "#9fbfe0", "#e5a0c8", "#a0e0d5", "#ffffff",
+  "#1c1a15", "#e5584f", "#9fc46b", "#f2c14e", "#7aa2d6", "#c993d8", "#6fc3b8", "#d9d0bc",
+  "#5e5749", "#ff6e64", "#b8dc84", "#ffd772", "#9cbcec", "#dcaef0", "#8fdccf", "#ffffff",
 ]
 ```
 
-Unknown keys are an error (the theme then falls back to `ring`), so use
+Unknown keys are an error (the theme then falls back to `ringmaster`), so use
 only the keys above.
 
 The sidebar, tab row and agent marks take their colors from the theme:
 the interface background is `background` mixed 5% toward `foreground`;
 red alerts use palette 9, "done" palette 10, "working" palette 11. Keep
-those three readable on the background.
+those three readable on the background. `accent` colors selections,
+switches and default buttons (text on it turns black or white by its
+brightness); leave it out to follow the macOS accent color.
 
 ## Small changes without a new theme
 

@@ -30,9 +30,20 @@ pub struct Colors {
     pub alert: u32,
     pub done: u32,
     pub working: u32,
-    /// The system accent color (System Settings > Appearance): menu and
-    /// list selection, primary buttons, switches, the focused field.
+    /// The accent: the theme's (Ringmaster's gold), else the system's
+    /// (System Settings > Appearance). Menu and list selection, primary
+    /// buttons, switches, the focused field.
     pub tint: u32,
+    /// Text and icons on an accent fill: black on a light accent (gold,
+    /// yellow), white on a dark one, so they stay readable.
+    pub on_tint: u32,
+}
+
+/// Readable text over `color`: near-black when it is light, else white.
+fn on(color: u32) -> u32 {
+    let ch = |shift: u32| f64::from((color >> shift) & 0xff) / 255.0;
+    let lum = 0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0);
+    if lum > 0.5 { 0x16130c } else { 0xffffff }
 }
 
 static SYSTEM_ACCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x0a84ff);
@@ -83,6 +94,10 @@ impl Style {
 impl Colors {
     pub fn of(theme: &Theme) -> Colors {
         let chrome = mix(theme.background, theme.foreground, 0.05);
+        // The theme's own accent (Ringmaster's gold), else the system's.
+        let tint = theme
+            .accent
+            .unwrap_or_else(|| SYSTEM_ACCENT.load(std::sync::atomic::Ordering::Relaxed));
         Colors {
             bg: theme.background,
             fg: theme.foreground,
@@ -97,7 +112,8 @@ impl Colors {
             alert: theme.palette[9],
             done: theme.palette[10],
             working: theme.palette[11],
-            tint: SYSTEM_ACCENT.load(std::sync::atomic::Ordering::Relaxed),
+            tint,
+            on_tint: on(tint),
         }
     }
 
@@ -1004,7 +1020,7 @@ pub fn empty_screen<H: Clone>(
     let c = p.c;
     let (ch, px) = (p.ch(), p.px());
     p.fill(area, c.bg);
-    let white = 0xffffff;
+    let white = c.on_tint;
     let big = ch * 3;
     let title_h = ch * 2;
     let sub_h = ch + ch / 2;
@@ -1356,7 +1372,7 @@ pub fn popup<H: Clone>(
                     p.round(row, rad, c.tint);
                 }
                 let (color, second) = match (pickable, lit) {
-                    (_, true) => (white, mix(c.tint, white, 0.8)),
+                    (_, true) => (c.on_tint, mix(c.tint, c.on_tint, 0.8)),
                     (true, false) => (c.fg, c.dim),
                     (false, false) => (c.dim, mix(bg, c.dim, 0.7)),
                 };
@@ -1778,7 +1794,7 @@ pub fn space_form<H: Clone>(
         } else {
             p.round(b, b.h / 2, fill);
         }
-        let tc = if primary { 0xffffff } else { c.fg };
+        let tc = if primary { c.on_tint } else { c.fg };
         let style = if primary {
             Style::Emphasis
         } else {
@@ -2424,7 +2440,6 @@ pub fn palette<H: Clone>(
     }
     y += pad;
     let first = selected.saturating_sub(visible.saturating_sub(1));
-    let white = 0xffffff;
     let icon_s = p.icon_px();
     for (i, (title, keys, icon)) in rows.iter().enumerate().skip(first).take(visible) {
         let row = Rect {
@@ -2441,7 +2456,7 @@ pub fn palette<H: Clone>(
             p.round(row, rad, c.hover);
         }
         let (fg, second) = if on {
-            (white, mix(c.tint, white, 0.8))
+            (c.on_tint, mix(c.tint, c.on_tint, 0.8))
         } else {
             (c.fg, c.dim)
         };
@@ -2461,7 +2476,7 @@ pub fn palette<H: Clone>(
                 ix + icon_s.saturating_sub(s) / 2,
                 y + row_h.saturating_sub(s) / 2,
                 s,
-                if on { white } else { c.dim },
+                if on { c.on_tint } else { c.dim },
                 crate::symbols::Weight::Regular,
             );
         }
@@ -2580,7 +2595,7 @@ pub fn settings<H: Clone>(
             row.y,
             item_h,
             title,
-            if on { white } else { c.fg },
+            if on { c.on_tint } else { c.fg },
             Style::Body,
             row.x + row.w - tx,
         );
@@ -2766,7 +2781,7 @@ pub fn settings<H: Clone>(
             (false, true) => mix(bg, c.fg, 0.17),
         };
         p.round(b, bh / 2, fill);
-        let tc = if primary { white } else { c.fg };
+        let tc = if primary { c.on_tint } else { c.fg };
         p.label(b.x + px * 14, b.y, bh, label, tc, Style::Body, bw);
         p.hit(b, h.clone());
         x = x.saturating_sub(px * 8);
@@ -2887,6 +2902,14 @@ pub mod tests {
     fn theme() -> Theme {
         let name = std::env::var("RING_SNAPSHOT_THEME").unwrap_or_else(|_| "ringmaster".into());
         crate::config::Theme::builtin(&name).unwrap()
+    }
+
+    #[test]
+    fn text_on_the_accent_stays_readable() {
+        assert_eq!(on(0xeab843), 0x16130c, "dark text on gold");
+        assert_eq!(on(0x0a84ff), 0xffffff, "white on the system blue");
+        let c = Colors::of(&crate::config::Theme::ringmaster());
+        assert_eq!((c.tint, c.on_tint), (0xeab843, 0x16130c));
     }
 
     #[test]
