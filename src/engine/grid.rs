@@ -98,6 +98,8 @@ pub enum Request {
     Status(super::status::Report),
     /// The shell printed a new prompt (OSC 133;A).
     Prompt,
+    /// The shell started a command (OSC 133;C).
+    CommandStart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,9 +130,28 @@ pub struct Point {
 pub struct Selection {
     pub anchor: Point,
     pub head: Point,
+    /// A rectangle (Option+drag): the same columns on every line.
+    pub block: bool,
+}
+
+/// What a mouse selection grows by: cells (a press and drag), words (a
+/// double click) or whole lines (a triple click).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectBy {
+    Cell,
+    Word,
+    Line,
 }
 
 impl Selection {
+    pub fn new(anchor: Point, head: Point) -> Selection {
+        Selection {
+            anchor,
+            head,
+            block: false,
+        }
+    }
+
     pub fn ordered(&self) -> (Point, Point) {
         if self.anchor <= self.head {
             (self.anchor, self.head)
@@ -138,6 +159,14 @@ impl Selection {
             (self.head, self.anchor)
         }
     }
+}
+
+/// A rectangle selection's first and last column.
+fn block_cols(sel: &Selection) -> (usize, usize) {
+    (
+        sel.anchor.col.min(sel.head.col),
+        sel.anchor.col.max(sel.head.col),
+    )
 }
 
 pub struct Term {
@@ -178,6 +207,12 @@ pub struct Term {
     pub cwd: Option<String>,
     /// Things for the app to do, drained after each parse.
     pub requests: Vec<Request>,
+    /// The shell is at its prompt, reading a command (OSC 133;A until
+    /// 133;C): a click there may move its cursor.
+    pub at_input: bool,
+    /// Where typing starts (OSC 133;B, the prompt's end): absolute line,
+    /// column. None without that mark.
+    input_start: Option<Point>,
 
     /// How many lines the view is scrolled back (0 = live bottom).
     pub display_offset: usize,
@@ -234,6 +269,8 @@ impl Term {
             requests: Vec::new(),
             display_offset: 0,
             selection: None,
+            at_input: false,
+            input_start: None,
             title: String::new(),
             title_changed: false,
             responses: Vec::new(),
@@ -605,6 +642,10 @@ impl Term {
             return false;
         };
         let (start, end) = sel.ordered();
+        if sel.block {
+            let (l, r) = block_cols(&sel);
+            return line >= start.line && line <= end.line && col >= l && col <= r;
+        }
         let p = Point { line, col };
         p >= start && p <= end
     }
@@ -648,21 +689,25 @@ impl Term {
         }
     }
 
-    /// Double click: select the word under `p`. A word is a run of
-    /// characters that are not whitespace and not in `separators`.
-    pub fn select_word(&mut self, p: Point, separators: &str) {
-        let p = Point {
-            line: p.line.min(self.total_lines() - 1),
-            col: p.col.min(self.cols - 1),
-        };
+    /// The word under `p`: its first and last cell. A word is a run of
+    /// characters that are not whitespace and not in `separators`; on a
+    /// separator it is that character, on blanks the run of blanks. A
+    /// wide character counts as one (its spacer cell goes with it).
+    pub fn word_at(&self, p: Point, separators: &str) -> (Point, Point) {
+        let p = self.clamp_point(p);
+        let p = self.wide_start(p);
         let is_word = |c: char| !c.is_whitespace() && !separators.contains(c);
-        let class = is_word(self.cell_char(p.line, p.col));
+        let here = self.cell_char(p.line, p.col);
         let same = |q: Point| {
             let c = self.cell_char(q.line, q.col);
-            if class {
+            if self.is_spacer(q) {
+                true
+            } else if is_word(here) {
                 is_word(c)
+            } else if here.is_whitespace() {
+                c.is_whitespace()
             } else {
-                c == ' ' && self.cell_char(p.line, p.col) == ' '
+                false
             }
         };
         let (mut start, mut end) = (p, p);
@@ -672,32 +717,180 @@ impl Term {
         while let Some(q) = self.step(end, true).filter(|&q| same(q)) {
             end = q;
         }
-        self.selection = Some(Selection {
-            anchor: start,
-            head: end,
-        });
+        (self.wide_start(start), self.wide_end(end))
     }
 
-    /// Triple click: select the whole logical line (all its soft-wrapped rows).
-    pub fn select_line(&mut self, p: Point) {
-        let mut first = p.line.min(self.total_lines() - 1);
+    /// Double click: select the word under `p`.
+    #[cfg(test)]
+    pub fn select_word(&mut self, p: Point, separators: &str) {
+        let (start, end) = self.word_at(p, separators);
+        self.selection = Some(Selection::new(start, end));
+    }
+
+    /// The logical line (soft wraps followed) holding `line`: first and
+    /// last cell.
+    pub fn line_at(&self, line: usize) -> (Point, Point) {
+        let mut first = line.min(self.total_lines() - 1);
         while first > 0 && self.line(first - 1).wrapped {
             first -= 1;
         }
-        let mut last = p.line.min(self.total_lines() - 1);
+        let mut last = line.min(self.total_lines() - 1);
         while last + 1 < self.total_lines() && self.line(last).wrapped {
             last += 1;
         }
-        self.selection = Some(Selection {
-            anchor: Point {
+        (
+            Point {
                 line: first,
                 col: 0,
             },
-            head: Point {
+            Point {
                 line: last,
                 col: self.cols - 1,
             },
-        });
+        )
+    }
+
+    fn clamp_point(&self, p: Point) -> Point {
+        Point {
+            line: p.line.min(self.total_lines() - 1),
+            col: p.col.min(self.cols - 1),
+        }
+    }
+
+    fn is_spacer(&self, p: Point) -> bool {
+        self.line(p.line)
+            .cells
+            .get(p.col)
+            .is_some_and(|c| c.flags & flags::WIDE_SPACER != 0)
+    }
+
+    /// A wide character's spacer half moves to the character itself.
+    fn wide_start(&self, p: Point) -> Point {
+        if p.col > 0 && self.is_spacer(p) {
+            Point {
+                col: p.col - 1,
+                ..p
+            }
+        } else {
+            p
+        }
+    }
+
+    /// A wide character takes its spacer half along.
+    fn wide_end(&self, p: Point) -> Point {
+        let next = Point {
+            col: p.col + 1,
+            ..p
+        };
+        if next.col < self.cols && self.is_spacer(next) {
+            next
+        } else {
+            p
+        }
+    }
+
+    /// A mouse selection from the press to the mouse now, like macOS
+    /// terminals: by cells between `anchor` and `head` given as carets
+    /// (col = the gap before that cell, 0..=cols, so a cell counts once the
+    /// mouse passes its middle), or by whole words / lines from the cell
+    /// pressed to the cell under the mouse. `block`: a rectangle. None when
+    /// nothing is between them (a click).
+    pub fn drag_selection(
+        &self,
+        anchor: Point,
+        head: Point,
+        by: SelectBy,
+        separators: &str,
+        block: bool,
+    ) -> Option<Selection> {
+        let last = self.total_lines() - 1;
+        let (a, h) = (
+            Point {
+                line: anchor.line.min(last),
+                ..anchor
+            },
+            Point {
+                line: head.line.min(last),
+                ..head
+            },
+        );
+        let (start, end) = match by {
+            SelectBy::Cell if block => {
+                // Columns between the carets, lines between the two.
+                let (l, r) = (a.col.min(h.col), a.col.max(h.col));
+                if r == l {
+                    return None;
+                }
+                let (top, bottom) = (a.line.min(h.line), a.line.max(h.line));
+                return Some(Selection {
+                    anchor: Point {
+                        line: top,
+                        col: l.min(self.cols - 1),
+                    },
+                    head: Point {
+                        line: bottom,
+                        col: (r - 1).min(self.cols - 1),
+                    },
+                    block: true,
+                });
+            }
+            SelectBy::Cell => {
+                let (s, e) = if a <= h { (a, h) } else { (h, a) };
+                if s == e {
+                    return None;
+                }
+                // The first cell after caret `s`, the last before `e`.
+                let start = if s.col >= self.cols {
+                    Point {
+                        line: s.line + 1,
+                        col: 0,
+                    }
+                } else {
+                    s
+                };
+                let end = if e.col == 0 {
+                    if e.line == 0 {
+                        return None;
+                    }
+                    Point {
+                        line: e.line - 1,
+                        col: self.cols - 1,
+                    }
+                } else {
+                    Point {
+                        col: (e.col - 1).min(self.cols - 1),
+                        ..e
+                    }
+                };
+                if start > end {
+                    return None;
+                }
+                (self.wide_start(start), self.wide_end(end))
+            }
+            SelectBy::Word => {
+                let (a0, a1) = self.word_at(a, separators);
+                let (h0, h1) = self.word_at(h, separators);
+                (a0.min(h0), a1.max(h1))
+            }
+            SelectBy::Line => {
+                let (a0, a1) = self.line_at(a.line);
+                let (h0, h1) = self.line_at(h.line);
+                (a0.min(h0), a1.max(h1))
+            }
+        };
+        // The end that moves is the one toward the mouse.
+        Some(if h < a {
+            Selection::new(end, start)
+        } else {
+            Selection::new(start, end)
+        })
+    }
+
+    /// Triple click: select the whole logical line (all its soft-wrapped rows).
+    #[cfg(test)]
+    pub fn select_line(&mut self, p: Point) {
+        let (start, end) = self.line_at(p.line);
+        self.selection = Some(Selection::new(start, end));
     }
 
     /// Moves the selection's moving end (Ghostty's adjust_selection) and
@@ -758,15 +951,69 @@ impl Term {
         true
     }
 
+    /// A click in the command being typed (Terminal.app's Option+click,
+    /// Ghostty's cursor-click-to-move): how many characters the shell's
+    /// cursor must move (left < 0) to reach the gap before `p`. The target
+    /// is kept within the command: not before where typing starts (OSC
+    /// 133;B, else the prompt's first row) and not past its last
+    /// character. None when the shell isn't reading a command or `p` is
+    /// outside it.
+    pub fn cursor_moves_to(&self, p: Point) -> Option<isize> {
+        if !self.at_input || self.alt_active {
+            return None;
+        }
+        let cols = self.cols;
+        let at = |q: Point| q.line * cols + q.col.min(cols);
+        let cur = Point {
+            line: self.scrollback_len() + self.cursor.y,
+            col: self.cursor.x,
+        };
+        let first = (0..=cur.line).rev().find(|&l| self.line(l).prompt)?;
+        let last = self.line_at(cur.line).1.line;
+        if p.line < first || p.line > last {
+            return None;
+        }
+        let start = self
+            .input_start
+            .filter(|s| s.line >= first && *s <= cur)
+            .map_or(first * cols, at);
+        // Just after the command's last character (or the cursor, if it
+        // sits past it).
+        let end = (first..=last)
+            .rev()
+            .find_map(|l| {
+                let row = self.line(l);
+                let c = row.cells.iter().rposition(|c| {
+                    c.flags & flags::WIDE_SPACER != 0 || !grapheme::base(c.c).is_whitespace()
+                })?;
+                Some(l * cols + c + 1)
+            })
+            .unwrap_or(start)
+            .max(at(cur));
+        let target = at(p).clamp(start, end.max(start));
+        let here = at(cur);
+        let (a, b) = (target.min(here), target.max(here));
+        // Characters between, a wide one counted once.
+        let n = (a..b)
+            .filter(|&i| {
+                !self.is_spacer(Point {
+                    line: i / cols,
+                    col: i % cols,
+                })
+            })
+            .count() as isize;
+        Some(if target < here { -n } else { n })
+    }
+
     pub fn select_all(&mut self) {
         let last = self.total_lines() - 1;
-        self.selection = Some(Selection {
-            anchor: Point { line: 0, col: 0 },
-            head: Point {
+        self.selection = Some(Selection::new(
+            Point { line: 0, col: 0 },
+            Point {
                 line: last,
                 col: self.cols - 1,
             },
-        });
+        ));
     }
 
     pub fn selection_text(&self) -> Option<String> {
@@ -774,13 +1021,19 @@ impl Term {
         let (start, end) = sel.ordered();
         let last_line = self.total_lines() - 1;
         let mut out = String::new();
+        let block = sel.block.then(|| block_cols(&sel));
         for line in start.line..=end.line.min(last_line) {
             let row = self.line(line);
-            let from = if line == start.line { start.col } else { 0 };
-            let to = if line == end.line {
-                end.col
-            } else {
-                row.cells.len().saturating_sub(1)
+            let (from, to) = match block {
+                Some(cols) => cols,
+                None => (
+                    if line == start.line { start.col } else { 0 },
+                    if line == end.line {
+                        end.col
+                    } else {
+                        row.cells.len().saturating_sub(1)
+                    },
+                ),
             };
             let mut text = String::new();
             for cell in row
@@ -793,7 +1046,7 @@ impl Term {
                     grapheme::push(&mut text, cell.c);
                 }
             }
-            let soft_wrapped = row.wrapped && line != end.line;
+            let soft_wrapped = row.wrapped && line != end.line && block.is_none();
             if soft_wrapped {
                 out.push_str(&text);
             } else {
@@ -803,7 +1056,20 @@ impl Term {
                 }
             }
         }
-        if out.is_empty() { None } else { Some(out) }
+        // Blank lines above or below the text (a drag past the last line
+        // of output) are not copied; the text's own indent stays.
+        let start = out
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(out.len(), |(i, _)| {
+                out[..i].rfind('\n').map_or(0, |n| n + 1)
+            });
+        let out = out[start..].trim_end();
+        if out.is_empty() {
+            None
+        } else {
+            Some(out.to_string())
+        }
     }
 
     // ---- Whole-terminal operations -------------------------------------
@@ -942,6 +1208,12 @@ impl Term {
             self.scrollback.pop_front();
             self.graphics.drop_lines(1);
             // Absolute line indexes shifted by one.
+            self.input_start = self.input_start.and_then(|p| {
+                Some(Point {
+                    line: p.line.checked_sub(1)?,
+                    ..p
+                })
+            });
             if let Some(sel) = &mut self.selection {
                 if sel.anchor.line == 0 || sel.head.line == 0 {
                     self.selection = None;
@@ -1126,6 +1398,9 @@ impl Term {
     }
 
     fn set_alt_screen(&mut self, on: bool, save_cursor: bool, clear: bool) {
+        if on {
+            self.at_input = false;
+        }
         if on == self.alt_active {
             return;
         }
@@ -1897,7 +2172,20 @@ impl Perform for Term {
                 }
             }
             "133" => {
+                if rest.starts_with('C') {
+                    self.at_input = false;
+                    self.input_start = None;
+                    self.requests.push(Request::CommandStart);
+                }
+                if rest.starts_with('B') && self.at_input && !self.alt_active {
+                    self.input_start = Some(Point {
+                        line: self.scrollback_len() + self.cursor.y,
+                        col: self.cursor.x,
+                    });
+                }
                 if rest.starts_with('A') && !self.alt_active {
+                    self.at_input = true;
+                    self.input_start = None;
                     self.screen[self.cursor.y].prompt = true;
                     // The shell is back in front: whatever ran is over.
                     self.requests.push(Request::Prompt);
@@ -2049,6 +2337,162 @@ mod tests {
         let mut term = term_with(4, 3, b"abcdef\r\nxy");
         term.select_line(Point { line: 1, col: 0 });
         assert_eq!(term.selection_text().unwrap(), "abcdef");
+    }
+
+    const SEP: &str = " \t'\"`|:;,()[]{}<>$";
+
+    fn drag(t: &mut Term, a: (usize, usize), h: (usize, usize), by: SelectBy) -> Option<String> {
+        let p = |(line, col)| Point { line, col };
+        t.selection = t.drag_selection(p(a), p(h), by, SEP, false);
+        t.selection_text()
+    }
+
+    #[test]
+    fn double_click_then_drag_grows_by_words() {
+        // The bug: after a double click the selection stopped growing.
+        let mut t = term_with(40, 2, b"cargo build --release now");
+        assert_eq!(
+            drag(&mut t, (0, 7), (0, 7), SelectBy::Word).as_deref(),
+            Some("build")
+        );
+        assert_eq!(
+            drag(&mut t, (0, 7), (0, 15), SelectBy::Word).as_deref(),
+            Some("build --release")
+        );
+        // Backwards: from the word pressed to the start of the earlier one.
+        assert_eq!(
+            drag(&mut t, (0, 7), (0, 2), SelectBy::Word).as_deref(),
+            Some("cargo build")
+        );
+    }
+
+    #[test]
+    fn triple_click_then_drag_grows_by_lines() {
+        let mut t = term_with(10, 4, b"one\r\ntwo\r\nthree");
+        assert_eq!(
+            drag(&mut t, (0, 1), (2, 0), SelectBy::Line).as_deref(),
+            Some("one\ntwo\nthree")
+        );
+    }
+
+    #[test]
+    fn a_cell_counts_once_the_mouse_passes_its_middle() {
+        let mut t = term_with(20, 2, b"hello world");
+        // Carets: 0 = before 'h', 5 = after 'o'.
+        assert_eq!(
+            drag(&mut t, (0, 0), (0, 5), SelectBy::Cell).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            drag(&mut t, (0, 5), (0, 0), SelectBy::Cell).as_deref(),
+            Some("hello")
+        );
+        // A click (or a wiggle that crosses no middle) selects nothing.
+        assert!(
+            t.drag_selection(
+                Point { line: 0, col: 3 },
+                Point { line: 0, col: 3 },
+                SelectBy::Cell,
+                SEP,
+                false
+            )
+            .is_none()
+        );
+        // Down to the start of the next line takes the first line whole.
+        assert_eq!(
+            drag(&mut t, (0, 6), (1, 0), SelectBy::Cell).as_deref(),
+            Some("world")
+        );
+    }
+
+    #[test]
+    fn wide_characters_select_whole() {
+        let t = term_with(10, 2, "a日本b".as_bytes());
+        // Caret 2 is in the middle of 日 (cells 1-2): it comes whole.
+        let sel = t
+            .drag_selection(
+                Point { line: 0, col: 0 },
+                Point { line: 0, col: 2 },
+                SelectBy::Cell,
+                SEP,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sel.ordered().1.col, 2);
+        let mut c = term_with(10, 2, "a日本b".as_bytes());
+        c.selection = Some(sel);
+        assert_eq!(c.selection_text().as_deref(), Some("a日"));
+        c.selection = t.drag_selection(
+            Point { line: 0, col: 4 },
+            Point { line: 0, col: 4 },
+            SelectBy::Word,
+            SEP,
+            false,
+        );
+        assert_eq!(c.selection_text().as_deref(), Some("a日本b"));
+    }
+
+    #[test]
+    fn option_click_moves_the_cursor_at_a_prompt() {
+        let mut t = term_with(10, 4, b"out\r\n\x1b]133;A\x07$ echo hello");
+        // Cursor after "hello" (line 2, col 2: "$ echo hel" + "lo"); col 7
+        // of line 1 is the "h": five characters back.
+        assert_eq!(t.cursor_moves_to(Point { line: 1, col: 7 }), Some(-5));
+        assert_eq!(t.cursor_moves_to(Point { line: 2, col: 0 }), Some(-2));
+        // Right of the last character: the cursor is already at the end.
+        assert_eq!(t.cursor_moves_to(Point { line: 2, col: 9 }), Some(0));
+        // Past the command's end: stops after its last character.
+        assert_eq!(t.cursor_moves_to(Point { line: 3, col: 5 }), None);
+        // Output above the prompt: not part of the command.
+        assert_eq!(t.cursor_moves_to(Point { line: 0, col: 1 }), None);
+        // A command running: no moving.
+        Parser::new().advance(&mut t, b"\x1b]133;C\x07");
+        assert_eq!(t.cursor_moves_to(Point { line: 1, col: 7 }), None);
+        // No shell integration at all: never.
+        let plain = term_with(10, 2, b"$ ls");
+        assert_eq!(plain.cursor_moves_to(Point { line: 0, col: 0 }), None);
+    }
+
+    #[test]
+    fn a_click_stays_within_the_command() {
+        // "$ " is the prompt (133;B after it), "ls -la" is typed.
+        let mut t = term_with(20, 3, b"\x1b]133;A\x07$ \x1b]133;B\x07ls -la");
+        // On the prompt itself: to the command's start, not into "$ ".
+        assert_eq!(t.cursor_moves_to(Point { line: 0, col: 0 }), Some(-6));
+        // Past the end of the line: nowhere (the cursor is already there).
+        assert_eq!(t.cursor_moves_to(Point { line: 0, col: 15 }), Some(0));
+        Parser::new().advance(&mut t, b"\x1b[3D");
+        // Cursor before "la": a click after "la" moves to the end.
+        assert_eq!(t.cursor_moves_to(Point { line: 0, col: 15 }), Some(3));
+        assert_eq!(t.cursor_moves_to(Point { line: 0, col: 2 }), Some(-3));
+    }
+
+    #[test]
+    fn blank_lines_around_a_selection_are_not_copied() {
+        let mut t = term_with(10, 6, b"\r\n  ab\r\ncd");
+        t.select_all();
+        // The indent of "  ab" stays; the empty rows before and after go.
+        assert_eq!(t.selection_text().as_deref(), Some("  ab\ncd"));
+        // Only blank cells selected: nothing to copy.
+        t.selection = Some(Selection::new(
+            Point { line: 4, col: 0 },
+            Point { line: 5, col: 9 },
+        ));
+        assert_eq!(t.selection_text(), None);
+    }
+
+    #[test]
+    fn option_drag_selects_a_rectangle() {
+        let mut t = term_with(10, 3, b"abcdef\r\nghijkl\r\nmnopqr");
+        t.selection = t.drag_selection(
+            Point { line: 0, col: 1 },
+            Point { line: 2, col: 4 },
+            SelectBy::Cell,
+            SEP,
+            true,
+        );
+        assert_eq!(t.selection_text().as_deref(), Some("bcd\nhij\nnop"));
+        assert!(t.is_selected(1, 2) && !t.is_selected(1, 5));
     }
 
     #[test]
@@ -2314,7 +2758,7 @@ mod tests {
         let mut t = term_with(5, 3, b"abcde\r\nfghij");
         assert!(!t.adjust_selection(Adjust::Right));
         let p = Point { line: 0, col: 4 };
-        t.selection = Some(Selection { anchor: p, head: p });
+        t.selection = Some(Selection::new(p, p));
         t.adjust_selection(Adjust::Right);
         assert_eq!(t.selection.unwrap().head, Point { line: 1, col: 0 });
         t.adjust_selection(Adjust::Left);

@@ -1,5 +1,5 @@
-//! Split layout: a binary tree of panes. Pure geometry, no rendering, so
-//! it is easy to test.
+//! Split layout: a binary tree of panes, plus floating panes over it.
+//! Pure geometry, no rendering, so it is easy to test.
 
 pub type PaneId = u64;
 
@@ -66,11 +66,47 @@ enum Node {
     },
 }
 
+/// A pane floating over the tiles: its place as fractions of the pane
+/// area (so it keeps its place when the window changes size).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Float {
+    pub pane: PaneId,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Smallest floating pane, as a fraction of the area.
+const FLOAT_MIN: f32 = 0.15;
+
+impl Float {
+    fn rect(&self, area: Rect) -> Rect {
+        let f = |v: f32, len: usize| (v.clamp(0.0, 1.0) * len as f32).round() as usize;
+        Rect {
+            x: area.x + f(self.x, area.w),
+            y: area.y + f(self.y, area.h),
+            w: f(self.w, area.w).max(1),
+            h: f(self.h, area.h).max(1),
+        }
+    }
+
+    /// Keeps it inside the area and not too small.
+    fn clamp(&mut self) {
+        self.w = self.w.clamp(FLOAT_MIN, 1.0);
+        self.h = self.h.clamp(FLOAT_MIN, 1.0);
+        self.x = self.x.clamp(0.0, 1.0 - self.w);
+        self.y = self.y.clamp(0.0, 1.0 - self.h);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     root: Node,
     /// Divider thickness in pixels.
     pub divider: usize,
+    /// Panes over the tiles, the last on top.
+    pub floating: Vec<Float>,
 }
 
 impl Layout {
@@ -78,14 +114,144 @@ impl Layout {
         Layout {
             root: Node::Leaf(pane),
             divider: 2,
+            floating: Vec::new(),
         }
     }
 
-    /// Panes in reading order (left-to-right, top-to-bottom per split).
+    /// Panes in reading order (left-to-right, top-to-bottom per split),
+    /// then the floating ones, bottom to top.
     pub fn panes(&self) -> Vec<PaneId> {
+        let mut out = self.tiled();
+        out.extend(self.floating.iter().map(|f| f.pane));
+        out
+    }
+
+    /// The panes in the split tree (not floating).
+    pub fn tiled(&self) -> Vec<PaneId> {
         let mut out = Vec::new();
         collect(&self.root, &mut out);
         out
+    }
+
+    pub fn is_floating(&self, pane: PaneId) -> bool {
+        self.floating.iter().any(|f| f.pane == pane)
+    }
+
+    /// Takes `pane` out of the tiles and floats it over them (not the
+    /// last tile: something must stay behind).
+    pub fn float(&mut self, pane: PaneId) -> bool {
+        if !contains(&self.root, pane) || matches!(self.root, Node::Leaf(_)) {
+            return false;
+        }
+        remove_from(&mut self.root, pane);
+        let n = self.floating.len() as f32;
+        let mut f = Float {
+            pane,
+            x: 0.2 + 0.03 * n,
+            y: 0.15 + 0.03 * n,
+            w: 0.6,
+            h: 0.6,
+        };
+        f.clamp();
+        self.floating.push(f);
+        true
+    }
+
+    /// Floats `pane` at a saved place (fractions of the area).
+    pub fn float_at(&mut self, pane: PaneId, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if !self.float(pane) {
+            return false;
+        }
+        if let Some(f) = self.floating.iter_mut().find(|f| f.pane == pane) {
+            (f.x, f.y, f.w, f.h) = (x, y, w, h);
+            f.clamp();
+        }
+        true
+    }
+
+    /// Puts a floating pane back among the tiles, beside `near` (else the
+    /// last tile).
+    pub fn sink(&mut self, pane: PaneId, near: Option<PaneId>) -> bool {
+        let Some(i) = self.floating.iter().position(|f| f.pane == pane) else {
+            return false;
+        };
+        self.floating.remove(i);
+        let tiles = self.tiled();
+        let target = near
+            .filter(|p| tiles.contains(p))
+            .or(tiles.last().copied())
+            .expect("a layout always has a tile");
+        self.split(target, pane, Direction::Right)
+    }
+
+    /// Brings a floating pane to the top.
+    pub fn raise(&mut self, pane: PaneId) {
+        if let Some(i) = self.floating.iter().position(|f| f.pane == pane) {
+            let f = self.floating.remove(i);
+            self.floating.push(f);
+        }
+    }
+
+    /// Moves a floating pane by (dx, dy) pixels of `area`, keeping it inside.
+    pub fn move_float(&mut self, pane: PaneId, dx: f64, dy: f64, area: Rect) -> bool {
+        let Some(f) = self.floating.iter_mut().find(|f| f.pane == pane) else {
+            return false;
+        };
+        f.x += (dx / area.w.max(1) as f64) as f32;
+        f.y += (dy / area.h.max(1) as f64) as f32;
+        f.clamp();
+        true
+    }
+
+    /// Grows a floating pane by (dw, dh) pixels (its top left stays).
+    pub fn resize_float(&mut self, pane: PaneId, dw: f64, dh: f64, area: Rect) -> bool {
+        let Some(f) = self.floating.iter_mut().find(|f| f.pane == pane) else {
+            return false;
+        };
+        f.w = (f.w + (dw / area.w.max(1) as f64) as f32).min(1.0 - f.x);
+        f.h = (f.h + (dh / area.h.max(1) as f64) as f32).min(1.0 - f.y);
+        f.clamp();
+        true
+    }
+
+    /// Moves `pane` (tiled or floating) to the `dir` side of `target`, a
+    /// tile: what dropping a dragged pane on another one does.
+    pub fn move_pane(&mut self, pane: PaneId, target: PaneId, dir: Direction) -> bool {
+        if pane == target || !self.panes().contains(&pane) || !contains(&self.root, target) {
+            return false;
+        }
+        if self.is_floating(pane) {
+            self.floating.retain(|f| f.pane != pane);
+        } else if !self.remove(pane) {
+            return false;
+        }
+        self.split(target, pane, dir)
+    }
+
+    /// Puts all of `other` (another tab's layout) on the `dir` side of
+    /// `target`, a tile: what dropping a tab onto a pane does. Its floating
+    /// panes float here too.
+    pub fn graft(&mut self, target: PaneId, dir: Direction, other: Layout) -> bool {
+        if other.panes().iter().any(|p| self.panes().contains(p)) {
+            return false;
+        }
+        let Some(node) = find_leaf_mut(&mut self.root, target) else {
+            return false;
+        };
+        let old = Box::new(Node::Leaf(target));
+        let fresh = Box::new(other.root);
+        let (a, b) = match dir {
+            Direction::Right | Direction::Down => (old, fresh),
+            Direction::Left | Direction::Up => (fresh, old),
+        };
+        *node = Node::Split {
+            axis: dir.axis(),
+            ratio: 0.5,
+            a,
+            b,
+        };
+        self.floating.extend(other.floating);
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -93,7 +259,13 @@ impl Layout {
     }
 
     /// Splits `target`, putting `new` on the `dir` side. Each side gets half.
+    /// A floating `target` splits the last tile instead.
     pub fn split(&mut self, target: PaneId, new: PaneId, dir: Direction) -> bool {
+        let target = if self.is_floating(target) {
+            self.tiled().last().copied().unwrap_or(target)
+        } else {
+            target
+        };
         let Some(node) = find_leaf_mut(&mut self.root, target) else {
             return false;
         };
@@ -114,14 +286,32 @@ impl Layout {
 
     /// Removes a pane; its sibling takes the freed space. The last pane
     /// can't be removed (the caller closes the window instead).
+    /// A floating pane just goes; the last tile gives its place to a
+    /// floating pane, if there is one.
     pub fn remove(&mut self, pane: PaneId) -> bool {
-        if matches!(self.root, Node::Leaf(_)) {
-            return false;
+        if let Some(i) = self.floating.iter().position(|f| f.pane == pane) {
+            self.floating.remove(i);
+            return true;
+        }
+        if let Node::Leaf(id) = self.root {
+            if id != pane || self.floating.is_empty() {
+                return false;
+            }
+            self.root = Node::Leaf(self.floating.remove(0).pane);
+            return true;
         }
         remove_from(&mut self.root, pane)
     }
 
+    /// Every pane's rectangle: the tiles, then the floating panes (later
+    /// ones on top).
     pub fn rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        let mut out = self.tiled_rects(area);
+        out.extend(self.floating.iter().map(|f| (f.pane, f.rect(area))));
+        out
+    }
+
+    pub fn tiled_rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
         let mut out = Vec::new();
         layout_rects(&self.root, area, self.divider, &mut out, &mut Vec::new());
         out
@@ -144,7 +334,7 @@ impl Layout {
     /// The pane next to `pane` in `dir`: the closest one that overlaps it
     /// on the other axis.
     pub fn neighbor(&self, pane: PaneId, dir: Direction, area: Rect) -> Option<PaneId> {
-        let rects = self.rects(area);
+        let rects = self.tiled_rects(area);
         let (_, from) = *rects.iter().find(|(id, _)| *id == pane)?;
         let overlap = |a0: usize, a1: usize, b0: usize, b1: usize| a0.max(b0) < a1.min(b1);
         rects
@@ -183,13 +373,17 @@ impl Layout {
 
     /// Swaps two panes' places (sizes stay where they are).
     pub fn swap(&mut self, a: PaneId, b: PaneId) -> bool {
-        if a == b || !contains(&self.root, a) || !contains(&self.root, b) {
+        let all = self.panes();
+        if a == b || !all.contains(&a) || !all.contains(&b) {
             return false;
         }
         const TEMP: PaneId = PaneId::MAX;
         for (from, to) in [(a, TEMP), (b, a), (TEMP, b)] {
             if let Some(Node::Leaf(id)) = find_leaf_mut(&mut self.root, from) {
                 *id = to;
+            }
+            for f in self.floating.iter_mut().filter(|f| f.pane == from) {
+                f.pane = to;
             }
         }
         true
@@ -276,6 +470,8 @@ impl<T> Tree<T> {
 }
 
 impl Layout {
+    /// The split tree; floating panes join it on the right (a saved
+    /// layout has no floating panes).
     pub fn tree(&self) -> Tree<PaneId> {
         fn walk(n: &Node) -> Tree<PaneId> {
             match n {
@@ -288,7 +484,16 @@ impl Layout {
                 },
             }
         }
-        walk(&self.root)
+        let mut tree = walk(&self.root);
+        for f in &self.floating {
+            tree = Tree::Split {
+                horizontal: true,
+                ratio: 0.5,
+                a: Box::new(tree),
+                b: Box::new(Tree::Leaf(f.pane)),
+            };
+        }
+        tree
     }
 
     pub fn from_tree(tree: &Tree<PaneId>) -> Layout {
@@ -315,6 +520,7 @@ impl Layout {
         Layout {
             root: walk(tree),
             divider: 2,
+            floating: Vec::new(),
         }
     }
 }
@@ -551,6 +757,119 @@ fn equalize_node(node: &mut Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_panes() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 500,
+        };
+        let mut l = Layout::new(1);
+        assert!(!l.float(1), "the last tile stays");
+        l.split(1, 2, Direction::Right);
+        l.split(2, 3, Direction::Down);
+        assert!(l.float(2));
+        assert_eq!(l.tiled(), vec![1, 3]);
+        assert_eq!(l.panes(), vec![1, 3, 2]);
+        assert!(l.is_floating(2));
+        // Drawn last (on top), inside the area.
+        let rects = l.rects(area);
+        assert_eq!(rects.last().unwrap().0, 2);
+        let r = rects.last().unwrap().1;
+        assert_eq!((r.x, r.y, r.w, r.h), (200, 75, 600, 300));
+        // Moving keeps it inside.
+        assert!(l.move_float(2, 5000.0, -5000.0, area));
+        let r = l.rects(area).last().unwrap().1;
+        assert_eq!((r.x, r.y), (400, 0));
+        assert!(l.resize_float(2, -10_000.0, 0.0, area));
+        assert_eq!(l.floating[0].w, FLOAT_MIN);
+        // Splitting a floating pane splits a tile.
+        assert!(l.split(2, 4, Direction::Right));
+        assert_eq!(l.tiled(), vec![1, 3, 4]);
+        // Neighbors are tiles only.
+        assert_eq!(l.neighbor(1, Direction::Right, area), Some(3));
+        // Back among the tiles, beside 1.
+        assert!(l.sink(2, Some(1)));
+        assert_eq!(l.tiled(), vec![1, 2, 3, 4]);
+        assert!(l.floating.is_empty());
+    }
+
+    #[test]
+    fn last_tile_gives_way_to_a_floating_pane() {
+        let mut l = Layout::new(1);
+        l.split(1, 2, Direction::Right);
+        l.float(2);
+        assert!(l.remove(1));
+        assert_eq!(l.panes(), vec![2]);
+        assert!(l.floating.is_empty());
+        assert!(!l.remove(2));
+        // A floating pane goes without touching the tiles.
+        l.split(2, 3, Direction::Down);
+        l.float(3);
+        assert!(l.remove(3));
+        assert_eq!(l.panes(), vec![2]);
+    }
+
+    #[test]
+    fn a_saved_floating_pane_floats_again_in_place() {
+        let mut l = Layout::new(1);
+        l.split(1, 2, Direction::Right);
+        assert!(l.float_at(2, 0.3, 0.2, 0.4, 0.5));
+        assert!(l.is_floating(2));
+        let f = &l.floating[0];
+        assert_eq!((f.x, f.y, f.w, f.h), (0.3, 0.2, 0.4, 0.5));
+        // Off the edge or too small: kept inside and big enough.
+        let mut l = Layout::new(1);
+        l.split(1, 2, Direction::Right);
+        l.float_at(2, 0.9, 0.9, 0.01, 0.5);
+        let f = &l.floating[0];
+        assert!(f.x + f.w <= 1.0 && f.w >= FLOAT_MIN);
+        // The last tile can't float.
+        assert!(!Layout::new(1).float_at(1, 0.0, 0.0, 0.5, 0.5));
+    }
+
+    #[test]
+    fn grafting_another_tab_beside_a_pane() {
+        let mut l = Layout::new(1);
+        l.split(1, 2, Direction::Right);
+        let mut other = Layout::new(3);
+        other.split(3, 4, Direction::Down);
+        other.float(4);
+        assert!(l.graft(1, Direction::Left, other.clone()));
+        assert_eq!(l.tiled(), vec![3, 1, 2]);
+        assert!(l.is_floating(4));
+        assert!(
+            !l.graft(2, Direction::Up, other),
+            "its panes are here already"
+        );
+        assert!(!l.graft(9, Direction::Up, Layout::new(5)));
+    }
+
+    #[test]
+    fn moving_panes_by_drag_and_drop() {
+        let mut l = Layout::new(1);
+        l.split(1, 2, Direction::Right);
+        l.split(2, 3, Direction::Right);
+        // 3 onto 1's left: 3, 1, 2.
+        assert!(l.move_pane(3, 1, Direction::Left));
+        assert_eq!(l.panes(), vec![3, 1, 2]);
+        assert!(!l.move_pane(1, 1, Direction::Left));
+        assert!(!l.move_pane(9, 1, Direction::Left));
+        // A floating pane drops into the tiles.
+        l.float(2);
+        assert!(l.move_pane(2, 3, Direction::Up));
+        assert!(l.floating.is_empty());
+        assert_eq!(l.panes(), vec![2, 3, 1]);
+        // The tree (saved sessions) has floating panes as tiles.
+        l.float(1);
+        assert_eq!(l.tree().leaves(), vec![&2, &3, &1]);
+        // Swapping works with a floating pane too.
+        assert!(l.swap(1, 2));
+        assert_eq!(l.panes(), vec![1, 3, 2]);
+        assert!(l.is_floating(2));
+    }
 
     #[test]
     fn tree_round_trip() {

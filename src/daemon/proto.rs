@@ -135,6 +135,13 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         t: Option<Target>,
     },
+    /// `ring window`: the window apps' spaces, tabs and panes as JSON.
+    Window,
+    /// A window app's answer to a `window` query (`q` from the event).
+    WindowState {
+        q: u64,
+        state: serde_json::Value,
+    },
     /// Shut the core down (ends every terminal).
     Stop,
 }
@@ -195,6 +202,10 @@ pub struct Run {
     pub submit: Vec<String>,
     #[serde(default)]
     pub paste_gap_ms: Option<u64>,
+    /// Answer right away; the first message still goes once the agent
+    /// is ready (a window shows the agent meanwhile and must not wait).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answer_now: bool,
     /// Scrollback to show before the program's output (VT bytes, base64):
     /// a restored window pane whose terminal was gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]

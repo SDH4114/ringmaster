@@ -23,6 +23,8 @@ pub struct Space {
     /// Its folder, remembered for when no terminal is open in it (a space
     /// is a project folder and stays until closed).
     pub dir: Option<std::path::PathBuf>,
+    /// Its terminals are hidden in the sidebar (the row is folded).
+    pub collapsed: bool,
 }
 
 #[derive(Debug)]
@@ -55,6 +57,7 @@ impl<T> Book<T> {
                 machine: None,
                 preset: None,
                 dir: None,
+                collapsed: false,
             }],
             tabs: vec![Tab {
                 id: 2,
@@ -177,6 +180,7 @@ impl<T> Book<T> {
                 machine: None,
                 preset: None,
                 dir: None,
+                collapsed: false,
             },
         );
         let tid = self.insert(sid, state);
@@ -210,6 +214,7 @@ impl<T> Book<T> {
                 machine: None,
                 preset: None,
                 dir: None,
+                collapsed: false,
             },
         );
         let tid = self.insert(sid, state);
@@ -331,6 +336,77 @@ impl<T> Book<T> {
         true
     }
 
+    /// Moves tab `id` within its space to just before `before` (a tab of
+    /// the same space), or to the space's end.
+    pub fn move_tab(&mut self, id: TabId, before: Option<TabId>) -> bool {
+        let Some(space) = self.tab(id).map(|t| t.space) else {
+            return false;
+        };
+        if before == Some(id)
+            || before.is_some_and(|b| self.tab(b).is_none_or(|t| t.space != space))
+        {
+            return false;
+        }
+        let order = self.tabs_of(space);
+        let i = self.tabs.iter().position(|t| t.id == id).expect("found");
+        let tab = self.tabs.remove(i);
+        let at = match before {
+            Some(b) => self.tabs.iter().position(|t| t.id == b).expect("checked"),
+            None => self
+                .tabs
+                .iter()
+                .rposition(|t| t.space == space)
+                .map_or(i, |j| j + 1),
+        };
+        self.tabs.insert(at, tab);
+        self.tabs_of(space) != order
+    }
+
+    /// Moves a space to just before `before` (or to the end). A space
+    /// moves with the worktree spaces grouped under it; a grouped space
+    /// moves only among its siblings (`before` = another of them, or None
+    /// for the group's end).
+    pub fn move_space_to(&mut self, id: SpaceId, before: Option<SpaceId>) -> bool {
+        let Some(me) = self.space(id) else {
+            return false;
+        };
+        let parent = me.parent;
+        if before == Some(id) {
+            return false;
+        }
+        if let Some(b) = before {
+            match self.space(b) {
+                Some(s) if s.parent == parent => {}
+                _ => return false,
+            }
+        }
+        let order: Vec<SpaceId> = self.spaces.iter().map(|s| s.id).collect();
+        // The block that moves: the space and, for a top-level one, its
+        // children.
+        let mut block = Vec::new();
+        let mut rest = Vec::new();
+        for s in self.spaces.drain(..) {
+            if s.id == id || (parent.is_none() && s.parent == Some(id)) {
+                block.push(s);
+            } else {
+                rest.push(s);
+            }
+        }
+        let at = match (before, parent) {
+            (Some(b), _) => rest.iter().position(|s| s.id == b).expect("checked"),
+            (None, None) => rest.len(),
+            (None, Some(p)) => rest
+                .iter()
+                .rposition(|s| s.id == p || s.parent == Some(p))
+                .map_or(rest.len(), |j| j + 1),
+        };
+        let tail = rest.split_off(at);
+        rest.extend(block);
+        rest.extend(tail);
+        self.spaces = rest;
+        self.spaces.iter().map(|s| s.id).collect::<Vec<_>>() != order
+    }
+
     /// The tab a space shows (its last used one).
     pub fn space_tab(&self, space: SpaceId) -> Option<TabId> {
         let s = self.space(space)?;
@@ -415,5 +491,45 @@ mod tests {
         assert_eq!(b.remove_parked(t4), Some(4));
         assert!(b.space(s2).is_none(), "empty space removed");
         assert!(b.move_space(s, 1) || b.spaces.len() == 1);
+    }
+
+    #[test]
+    fn tabs_move_before_another_or_to_the_end() {
+        let mut b: Book<u8> = Book::new();
+        let s = b.current_space();
+        let t1 = b.current;
+        let t2 = b.insert(s, 2);
+        let t3 = b.insert(s, 3);
+        assert_eq!(b.tabs_of(s), vec![t1, t3, t2]);
+        assert!(b.move_tab(t2, Some(t1)));
+        assert_eq!(b.tabs_of(s), vec![t2, t1, t3]);
+        assert!(b.move_tab(t2, None));
+        assert_eq!(b.tabs_of(s), vec![t1, t3, t2]);
+        assert!(!b.move_tab(t2, None), "already last");
+        let (_, t4) = b.insert_space(None, 4);
+        assert!(!b.move_tab(t1, Some(t4)), "not across spaces");
+    }
+
+    #[test]
+    fn spaces_move_with_their_worktrees() {
+        let mut b: Book<u8> = Book::new();
+        let s1 = b.current_space();
+        let (c1, _) = b.insert_space_under(s1, None, 1);
+        let (s2, _) = b.insert_space(None, 2);
+        let (s3, _) = b.insert_space(None, 3);
+        let ids = |b: &Book<u8>| b.spaces.iter().map(|s| s.id).collect::<Vec<_>>();
+        // insert_space goes after the current space (s1).
+        assert_eq!(ids(&b), vec![s1, s3, s2, c1]);
+        // A child moved to its group's end lands right after its parent.
+        assert!(b.move_space_to(c1, None));
+        assert_eq!(ids(&b), vec![s1, c1, s3, s2]);
+        assert!(b.move_space_to(s2, Some(s3)));
+        assert!(b.move_space_to(s1, None));
+        assert_eq!(ids(&b), vec![s2, s3, s1, c1], "the child comes along");
+        assert!(b.move_space_to(s1, Some(s2)));
+        assert_eq!(ids(&b), vec![s1, c1, s2, s3]);
+        assert!(!b.move_space_to(c1, Some(s3)), "a child stays in its group");
+        assert!(!b.move_space_to(s2, Some(c1)), "not into a group");
+        assert!(!b.move_space_to(s2, Some(s2)));
     }
 }

@@ -5,7 +5,8 @@
 //!
 //! Claude Code events → status:
 //!   SessionStart → idle, UserPromptSubmit / PreToolUse / PostToolUse →
-//!   working, Notification (a permission or question prompt) → blocked,
+//!   working, PermissionRequest (a permission dialog shows) and
+//!   Notification (a permission or question prompt) → blocked,
 //!   Stop → done, SessionEnd → clear.
 
 use std::path::{Path, PathBuf};
@@ -38,6 +39,9 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("UserPromptSubmit", None, "working"),
     ("PreToolUse", Some("*"), "working"),
     ("PostToolUse", Some("*"), "working"),
+    // Right when Claude Code shows a permission dialog (Notification
+    // may come later or not at all).
+    ("PermissionRequest", Some("*"), "blocked"),
     ("Notification", None, "notification"),
     ("Stop", None, "done"),
     ("SessionEnd", None, "clear"),
@@ -280,6 +284,38 @@ pub fn install(agent: &str) -> Result<String, String> {
     install_claude(&claude_dir())
 }
 
+/// Brings Ringmaster's hooks in Claude Code's settings up to date when an
+/// older version installed them (a hook event added since). Never adds
+/// them where they weren't installed. Some(what it did) when it wrote.
+pub fn refresh_hooks() -> Result<Option<String>, String> {
+    refresh_hooks_in(&claude_dir())
+}
+
+fn refresh_hooks_in(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join("settings.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let settings = read_settings(&path)?;
+    let has = |event: &str| {
+        settings["hooks"][event]
+            .as_array()
+            .is_some_and(|a| a.iter().any(is_ours))
+    };
+    let installed = HOOKS.iter().any(|(e, _, _)| has(e));
+    if !installed || HOOKS.iter().all(|(e, _, _)| has(e)) {
+        return Ok(None);
+    }
+    let script = dir.join("hooks").join(SCRIPT);
+    let new = with_ours(settings, &script)?;
+    let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
+    write_atomic(&path, &text)?;
+    Ok(Some(format!(
+        "updated Claude Code hooks in {}",
+        path.display()
+    )))
+}
+
 /// Claude Code's integration in its config folder `dir`.
 fn install_claude(dir: &Path) -> Result<String, String> {
     let dir = dir.to_path_buf();
@@ -432,6 +468,43 @@ pub fn status() -> Vec<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_hooks_get_the_new_events() {
+        let dir = std::env::temp_dir().join(format!("ring-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // Not installed: left alone.
+        std::fs::write(
+            &path,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say hi"}]}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(refresh_hooks_in(&dir).unwrap(), None);
+        // Installed by an older version (no PermissionRequest): updated,
+        // the user's own hook kept.
+        let script = dir.join("hooks").join(SCRIPT);
+        let mut old = with_ours(read_settings(&path).unwrap(), &script).unwrap();
+        old["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("PermissionRequest");
+        std::fs::write(&path, old.to_string()).unwrap();
+        assert!(refresh_hooks_in(&dir).unwrap().is_some());
+        let new = read_settings(&path).unwrap();
+        assert!(
+            new["hooks"]["PermissionRequest"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(is_ours)
+        );
+        assert!(new.to_string().contains("say hi"));
+        // Up to date: nothing to do.
+        assert_eq!(refresh_hooks_in(&dir).unwrap(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn status_line_wraps_and_restores_the_users() {

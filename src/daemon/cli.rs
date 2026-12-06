@@ -27,6 +27,7 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
   ring do <action> [--t T]  run a window action (keybind syntax) in the
                          open window, e.g. new_tab, open_space:work,
                          new_split:right, start_agent:claude, goto_space:2
+  ring window            open windows, spaces, tabs and panes as JSON
   ring skills [name]     how an agent makes Ringmaster themes, plugins, commands
   ring usage             5-hour and weekly plan limits of Claude Code and Codex
   ring plugin list | run <id.action> | link <folder> | unlink <id>
@@ -63,6 +64,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "statusline",
         "usage",
         "do",
+        "window",
         "templates",
         "run",
         "ls",
@@ -359,6 +361,21 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
                 }
                 return Err(e);
             }
+            Ok(0)
+        }
+        // The open windows as JSON (spaces, tabs, panes), for scripts.
+        "window" => {
+            let stream =
+                connect_existing().ok_or_else(|| not_found("no Ringmaster window is open"))?;
+            let c = Client::open(stream, |_| {}).map_err(bad)?;
+            let v = c.call(Op::Window).map_err(|e| {
+                if e.kind == "bad_request" && e.message.contains("unknown variant") {
+                    bad("the running Ringmaster core is older than this ring and has no `window`: restart it (Restart Core in Ringmaster's palette)")
+                } else {
+                    e
+                }
+            })?;
+            println!("{}", pretty(&v));
             Ok(0)
         }
         // Claude Code's status line command (set by the integration).

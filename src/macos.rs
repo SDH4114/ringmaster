@@ -577,6 +577,38 @@ pub fn reduce_motion() -> bool {
     }
 }
 
+/// The Mac is in Dark Mode (the global `AppleInterfaceStyle`; Auto sets
+/// it too). Read live: windows keep their own theme's appearance, so
+/// the app's effective appearance doesn't say.
+pub fn system_dark() -> bool {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+    let Some(cls) = AnyClass::get(c"NSUserDefaults") else {
+        return false;
+    };
+    // SAFETY: standardUserDefaults and stringForKey: (an NSString or nil).
+    unsafe {
+        let defaults: Option<Retained<AnyObject>> = msg_send![cls, standardUserDefaults];
+        let Some(defaults) = defaults else {
+            return false;
+        };
+        let key = NSString::from_str("AppleInterfaceStyle");
+        let v: Option<Retained<NSString>> = msg_send![&*defaults, stringForKey: &*key];
+        v.is_some_and(|s| s.to_string().eq_ignore_ascii_case("dark"))
+    }
+}
+
+/// `NSEvent.doubleClickInterval` in seconds (the user's setting).
+pub fn double_click_interval() -> Option<f64> {
+    use objc2::msg_send;
+    use objc2::runtime::AnyClass;
+    let ev = AnyClass::get(c"NSEvent")?;
+    // SAFETY: a class property returning NSTimeInterval (a double), 10.6+.
+    Some(unsafe { msg_send![ev, doubleClickInterval] })
+}
+
 pub fn system_accent() -> Option<u32> {
     use objc2::msg_send;
     use objc2::rc::Retained;

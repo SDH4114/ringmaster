@@ -45,6 +45,22 @@ thread_local! {
 
 /// Symbol `name` ("plus", "xmark", "gearshape") fitted in a `px` square,
 /// centered, cached.
+/// A symbol name read at runtime (What's New), kept for good: the few
+/// names there are live as long as the cache that keys on them.
+pub fn intern(name: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let set = names.get_or_insert_with(HashSet::new);
+    if let Some(n) = set.get(name) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+    set.insert(n);
+    n
+}
+
 pub fn mask(name: &'static str, px: usize, weight: Weight) -> Option<Rc<Mask>> {
     if px == 0 {
         return None;

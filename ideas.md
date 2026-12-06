@@ -9,43 +9,40 @@ AGENTS.md (Status); this file is what is still open.
   `ssh -t`: its shells end when the connection or the window goes.
   herdr-core keeps remote terminals alive in a core on that machine
   (`hc machine`). Biggest missing piece.
-- **Window state for scripts**: `ring do` runs actions; a `ring window`
-  query (spaces, tabs, panes as JSON) is still missing.
-- **Drag panes and tabs with the mouse** to rearrange them; floating panes.
-- **Program icons beyond agents** (herdr-app `programs.json` has git,
-  node, cargo...): Ringmaster shows logos of agents and model makers only.
-- **Sidebar row layouts** (tokens: which fields a row shows).
-- **What's New / welcome screens** after an update or on first launch.
-- **Window place**: remember display, maximized and full screen state
-  (`place.rs` in herdr-app); today only position and size on Quit.
+- Dragging a pane into a floating spot (today: Toggle Floating Pane).
 - Mods in JavaScript: not taken on purpose (plugins are plain commands).
 
 ## Interface
+- Not verified live: a restored window whose display is gone
+  (unit-tested only); the right-click menus of pane headers, agents and
+  blocks (built like the other context menus, no right-click driver);
+  dragging agent and machine rows (same code path as spaces, verified);
+  mouse text selection (double/triple click + drag, autoscroll, Option
+  rectangle), click-to-move the cursor, sidebar folder clicks (chevron,
+  +, ×, split pane rows), file drops from Files/Finder, the name asked for
+  a new space (all unit-tested, no live input: the test window couldn't
+  take focus).
+- Seen once in test data: one core terminal shown by two windows at once
+  (cause not found; fresh restore cycles are fine).
+- Dragging onto another window itself (not its space in the sidebar)
+  isn't a drop target yet; out of the window = a new window.
 - Two "+" in the tab row (new tab after the tabs, the menu at the right):
   decide whether the left one stays.
-- Agent templates (`~/.config/ringmaster/templates`) in the "+" menu next to the
-  known agents.
-- A narrow sidebar drops footer buttons that don't fit: could switch to
-  short labels or icons instead.
 - Icons for Files / Changes like herdr-app (SF Symbols: sidebar.right,
   arrow.triangle.branch).
 - Liquid Glass: pane headers and the Changes/Files panel on glass too; a
   close animation for panels (they only animate in).
 - Older interface code still lays out by cells: move widths to measured SF
   text everywhere (footers, hint rows) for tighter spacing.
-- CPU renderer: the usage bar's meter tracks are almost invisible there.
 - The Dock-icon reopen of a hidden empty window is untested live.
 
 ## Customization
 - **Mods inside the window**: `on_key` / `on_output` hooks would need an
   in-process language (Lua via `mlua`).
-- **Theme**: switch light/dark with the macOS appearance; a theme gallery
-  with previews in Settings.
 - Skills for more agents than Claude Code (`ring integration install` for
   Codex and others; `ring skills` already prints them for anyone).
 
 ## Core and agents
-- Notifications when a long (non-agent) command finishes.
 - Usage bar for more agents: only Claude Code (status line) and Codex
   (`account/rateLimits/read`) report plan limits Ringmaster can read today.
   Gemini CLI, OpenCode, Cursor... need a verified source first.
@@ -58,7 +55,9 @@ AGENTS.md (Status); this file is what is still open.
 - An ssh wrapper like Ghostty's `ssh-env`/`ssh-terminfo`: not needed while
   TERM is `xterm-256color` (every remote has it); needed if Ringmaster ever
   gets its own terminfo entry.
-- `check_for_updates` only says the version: Ringmaster has no update feed.
+- Updates come from GitHub releases (`update.rs`); not tried live end to
+  end yet (needs a release newer than the running app; the install path is
+  tested on the real 1.0.0 zip with RING_UPDATE_LIVE=1).
 - Not verified live (the shells aren't installed here): the fish, elvish
   and nushell integration files, and the bash 4.4+ PS0 path (macOS ships
   bash 3.2).

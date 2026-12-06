@@ -28,6 +28,17 @@ pub enum Command {
     OpenConfigFolder,
     ShowAllOptions,
     ShowKeybinds,
+    /// Write one option to config.toml (`key`, TOML value) and reload.
+    Setting(String, String),
+    /// Pin an agent (its key) at the top of the sidebar, or unpin it.
+    Pin(String, bool),
+    /// Put a block at an edge, or floating (None).
+    Dock(crate::dock::Block, Option<crate::dock::Edge>),
+    /// Back to where a block starts out.
+    DockReset(crate::dock::Block),
+    /// A pane (by id) becomes a tab of its own / a window of its own.
+    PaneToTab(u64),
+    PaneToWindow(u64),
 }
 
 /// Menu bar plus handles to the items whose check marks change.
@@ -258,6 +269,7 @@ impl MenuBar {
                 ..Default::default()
             }),
         );
+        let updates = b.action("Check for Updates…", Action::CheckForUpdates);
         let settings = b.action("Settings…", Action::Settings);
         let reload = b.action("Reload Configuration", Action::ReloadConfig);
         let open_file = b.action("Open Config File", Action::OpenConfig);
@@ -270,6 +282,7 @@ impl MenuBar {
             "Ringmaster",
             &[
                 &about,
+                &updates,
                 &sep(),
                 &settings,
                 &open_file,
@@ -488,7 +501,12 @@ impl MenuBar {
         let options = b.command("All Config Options", Command::ShowAllOptions);
         let keys = b.command("Keyboard Shortcuts", Command::ShowKeybinds);
         let folder2 = b.command("Open Config Folder", Command::OpenConfigFolder);
-        let help = submenu("Help", &[&options, &keys, &folder2]);
+        let whats_new = b.action("What's New in Ringmaster", Action::ShowWhatsNew);
+        let welcome = b.action("Welcome to Ringmaster", Action::ShowWelcome);
+        let help = submenu(
+            "Help",
+            &[&whats_new, &welcome, &sep(), &options, &keys, &folder2],
+        );
 
         let menu = Menu::with_items(&[&app, &file, &edit, &view, &window, &help])
             .expect("menu items are valid");
@@ -697,6 +715,211 @@ pub fn tab_menu(keybinds: &Keybinds, tabs: usize) -> (Menu, HashMap<MenuId, Comm
         &to_right,
     ])
     .expect("menu items are valid");
+    (menu, b.commands)
+}
+
+/// "Move to" items for a block: its edges, floating, back to the start.
+fn dock_items(
+    b: &mut Builder,
+    block: crate::dock::Block,
+    at: crate::dock::Place,
+) -> Vec<CheckMenuItem> {
+    use crate::dock::{Edge, Place};
+    let mut items: Vec<CheckMenuItem> = block
+        .edges()
+        .iter()
+        .map(|e| {
+            let name = match e {
+                Edge::Left => "Dock Left",
+                Edge::Right => "Dock Right",
+                Edge::Top => "Dock at Top",
+                Edge::Bottom => "Dock at Bottom",
+            };
+            b.check(name, Command::Dock(block, Some(*e)), at == Place::Edge(*e))
+        })
+        .collect();
+    items.push(b.check(
+        "Float",
+        Command::Dock(block, None),
+        matches!(at, Place::Float(_)),
+    ));
+    items
+}
+
+/// Right-click menu of the sidebar or the Files/Changes panel (on an
+/// empty part): where it sits.
+pub fn block_menu(
+    keybinds: &Keybinds,
+    block: crate::dock::Block,
+    at: crate::dock::Place,
+) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 5000,
+    };
+    let docks = dock_items(&mut b, block, at);
+    let reset = b.command("Reset Position", Command::DockReset(block));
+    let mut items: Vec<&dyn IsMenuItem> = docks.iter().map(|i| i as &dyn IsMenuItem).collect();
+    let s = sep();
+    items.extend([&s as &dyn IsMenuItem, &reset]);
+    let menu = Menu::with_items(&items).expect("menu items are valid");
+    (menu, b.commands)
+}
+
+/// What the usage bar shows and where it sits.
+pub struct UsageState {
+    pub claude: bool,
+    pub codex: bool,
+    pub codex_first: bool,
+    pub five_hour: bool,
+    pub week: bool,
+    pub resets: bool,
+    pub meters: bool,
+    pub at: crate::dock::Place,
+}
+
+/// The usage bar's menu (a click or right-click on it): which agents and
+/// limits, in which order, where it sits.
+pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 6000,
+    };
+    let flip = |on: bool| (if on { "false" } else { "true" }).to_string();
+    let set = |key: &str, value: String| Command::Setting(key.into(), value);
+    let claude = b.check(
+        "Claude Code",
+        set("usage_claude", flip(st.claude)),
+        st.claude,
+    );
+    let codex = b.check("Codex", set("usage_codex", flip(st.codex)), st.codex);
+    let first = b.check(
+        "Codex First",
+        set(
+            "usage_order",
+            if st.codex_first {
+                "\"claude codex\"".into()
+            } else {
+                "\"codex claude\"".into()
+            },
+        ),
+        st.codex_first,
+    );
+    first.set_enabled(st.claude && st.codex);
+    let five = b.check(
+        "5-Hour Limit",
+        set("usage_five_hour", flip(st.five_hour)),
+        st.five_hour,
+    );
+    let week = b.check("Weekly Limit", set("usage_week", flip(st.week)), st.week);
+    let resets = b.check(
+        "Reset Times",
+        set("usage_resets", flip(st.resets)),
+        st.resets,
+    );
+    let meters = b.check(
+        "Meters",
+        set(
+            "usage_style",
+            if st.meters {
+                "\"text\"".into()
+            } else {
+                "\"bars\"".into()
+            },
+        ),
+        st.meters,
+    );
+    let docks = dock_items(&mut b, crate::dock::Block::Usage, st.at);
+    let hide = b.command("Hide Usage Bar", set("usage_bar", "false".into()));
+    let settings = b.action("Settings…", Action::Settings);
+    let (s1, s2, s3, s4) = (sep(), sep(), sep(), sep());
+    let mut items: Vec<&dyn IsMenuItem> = vec![
+        &claude, &codex, &first, &s1, &five, &week, &resets, &meters, &s2,
+    ];
+    items.extend(docks.iter().map(|i| i as &dyn IsMenuItem));
+    items.extend([&s3 as &dyn IsMenuItem, &hide, &s4, &settings]);
+    let menu = Menu::with_items(&items).expect("menu items are valid");
+    (menu, b.commands)
+}
+
+/// Right-click menu of a pane's header.
+pub fn pane_menu(
+    keybinds: &Keybinds,
+    pane: u64,
+    floating: bool,
+    state: &ContextState,
+    tabs: usize,
+) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 7000,
+    };
+    let several = state.panes > 1;
+    let [right, left, down, up] = split_items(&mut b);
+    let float = b.action(
+        if floating { "Dock Pane" } else { "Float Pane" },
+        Action::ToggleFloatingPane,
+    );
+    let zoom = b.check(
+        "Zoom Split",
+        Command::Action(Action::ToggleSplitZoom),
+        state.zoomed,
+    );
+    zoom.set_enabled(several);
+    let to_tab = b.command("Move to New Tab", Command::PaneToTab(pane));
+    to_tab.set_enabled(several);
+    let to_window = b.command("Move to New Window", Command::PaneToWindow(pane));
+    to_window.set_enabled(several || tabs > 1);
+    let rename = b.command("Change Terminal Title…", Command::RenameTerminal);
+    let read_only = b.check(
+        "Terminal Read-only",
+        Command::ToggleReadOnly,
+        state.read_only,
+    );
+    let close = b.action(
+        if several { "Close Split" } else { "Close" },
+        Action::CloseSurface,
+    );
+    let menu = Menu::with_items(&[
+        &right,
+        &left,
+        &down,
+        &up,
+        &sep(),
+        &float,
+        &zoom,
+        &sep(),
+        &to_tab,
+        &to_window,
+        &sep(),
+        &rename,
+        &read_only,
+        &sep(),
+        &close,
+    ])
+    .expect("menu items are valid");
+    (menu, b.commands)
+}
+
+/// Right-click menu of an agent in the sidebar.
+pub fn agent_menu(
+    keybinds: &Keybinds,
+    key: &str,
+    pinned: bool,
+) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 8000,
+    };
+    let pin = b.command(
+        if pinned { "Unpin" } else { "Pin to Top" },
+        Command::Pin(key.to_string(), !pinned),
+    );
+    let menu = Menu::with_items(&[&pin]).expect("menu items are valid");
     (menu, b.commands)
 }
 

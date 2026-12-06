@@ -63,10 +63,15 @@ their parent); right-click menus on spaces, tabs and machines; Changes
 and Files panels (Cmd+Shift+G/E); SSH machines (spaces whose panes run
 `ssh -t`).
 
+Also done (1.1.0): `ring window` (JSON of windows/spaces/tabs/panes),
+dragging pane headers and tabs, floating panes, program icons (Simple
+Icons + Lucide), sidebar row layouts (`sidebar_space_row`,
+`sidebar_agent_row`, `$label` tokens), welcome and What's New sheets,
+window place (display, zoomed, full screen).
+
 Still open: a core on the remote machine (herdr-app keeps spaces and
-live terminals in the remote core; Ringmaster runs plain ssh), sidebar row
-layouts (tokens), What's New / welcome screens, theme auto-switch with
-the system appearance.
+live terminals in the remote core; Ringmaster runs plain ssh), theme
+auto-switch with the system appearance.
 
 ## Not taken
 - Screen-text guessing of agent status (Herdr 1 manifests): herdr-core

@@ -1,0 +1,25 @@
+# What's New: shown once after an update to a version listed here
+# (src/notice.rs). Newest first. `symbol` is an SF Symbol name.
+
+[[release]]
+version = "1.1.0"
+items = [
+  { symbol = "hand.draw", title = "Drag panes and tabs anywhere", text = "Onto another pane, the tab row, a space in the sidebar or out of the window. Drop a tab on a pane to split them; Esc cancels." },
+  { symbol = "rectangle.3.group", title = "Move the interface", text = "Drag the sidebar, Files, Changes or the usage bar to any edge, or float it; Files and Changes open together. Your layout is kept." },
+  { symbol = "arrow.down.circle", title = "Updates in one click", text = "Ringmaster checks GitHub for a new version and updates itself; your terminals keep running." },
+  { symbol = "circle.lefthalf.filled", title = "Light and Dark Mode", text = "Themes with a light and a dark version switch with macOS." },
+  { symbol = "doc.text", title = "Templates in the + menu", text = "Your agent templates start in a new tab with their role." },
+  { symbol = "swatchpalette", title = "Themes gallery", text = "Settings > Themes shows every theme in its colors: click one to use it." },
+  { symbol = "hand.raised", title = "Agents ask, you hear", text = "Claude Code tells you right when it needs a permission, not only when it's done." },
+  { symbol = "pin", title = "Order the sidebar", text = "Drag spaces, agents and machines up and down; pin an agent to keep it on top." },
+  { symbol = "gauge.with.needle", title = "Usage bar your way", text = "Click it to pick the agents, which comes first and the limits shown." },
+  { symbol = "folder", title = "Spaces are folders", text = "Unfold a space to see its terminals, agents and split panes, each foldable; a space keeps the name you give it." },
+  { symbol = "bell.badge", title = "Long commands say when they're done", text = "A toast, or a notification when Ringmaster is in the background (command_notify_after)." },
+  { symbol = "doc.on.doc", title = "Drop files on terminals", text = "Drag a file from Files or Finder onto a terminal or an agent: its path is typed there." },
+  { symbol = "character.cursor.ibeam", title = "Text like macOS", text = "Click in your command to move the cursor there. Double- or triple-click and keep dragging to grow by words or lines; Option-drag for a rectangle." },
+  { symbol = "macwindow.on.rectangle", title = "Floating panes", text = "Float a pane over its tab (Toggle Floating Pane) and drag it by its header." },
+  { symbol = "curlybraces", title = "ring window", text = "Windows, spaces, tabs and panes as JSON, for scripts and agents." },
+  { symbol = "app.badge", title = "Program icons", text = "git, node, cargo, vim, docker and many more get their mark on tabs and pane headers." },
+  { symbol = "list.bullet.rectangle", title = "Sidebar rows your way", text = "sidebar_space_row and sidebar_agent_row pick what a row shows, labels too ($task)." },
+  { symbol = "display", title = "Windows come back in place", text = "On the same display, zoomed or full screen as you left them." },
+]

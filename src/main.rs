@@ -6,6 +6,7 @@ mod backend;
 mod chrome;
 mod config;
 mod daemon;
+mod dock;
 mod engine;
 mod glass;
 mod icons;
@@ -14,6 +15,7 @@ mod macos;
 mod menu;
 mod metal;
 mod motion;
+mod notice;
 mod palette;
 mod panels;
 mod popup;
@@ -29,6 +31,7 @@ mod spaceform;
 mod symbols;
 mod tabstatus;
 mod uifont;
+mod update;
 mod usage;
 mod workspace;
 mod worktree;
@@ -66,7 +69,7 @@ use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId,
 
 use config::UserLayer;
 use engine::action::{Action, CloseTabMode, SplitTarget, TabTarget, WriteMode, WriteWhat};
-use engine::grid::{MouseMode, Point, Request, Selection, Term};
+use engine::grid::{MouseMode, Point, Request, SelectBy, Term};
 use engine::input::{self, KeyInput, MouseAction, mouse_button};
 use engine::layout::{Layout, PaneId, Rect, Tree};
 use engine::parser::Parser;
@@ -84,10 +87,23 @@ use engine::shell::{self, ShellOptions};
 const TYPE_WAIT: Duration = Duration::from_secs(3);
 
 const RESIZE_SETTLE: Duration = Duration::from_millis(60);
+/// How long a restored window waits before going full screen.
+const FULLSCREEN_DELAY: Duration = Duration::from_millis(500);
 /// Half a cursor blink period.
 const BLINK: Duration = Duration::from_millis(600);
 /// Max time between clicks of a double/triple click.
-const MULTI_CLICK: Duration = Duration::from_millis(400);
+/// Double/triple click window when the system's can't be read.
+const MULTI_CLICK: Duration = Duration::from_millis(500);
+/// Autoscroll pace while a selection is dragged past a pane's edge.
+const SEL_SCROLL: Duration = Duration::from_millis(50);
+
+/// The system's double-click interval (System Settings > Mouse), as in
+/// every macOS text view.
+fn multi_click() -> Duration {
+    macos::double_click_interval()
+        .filter(|s| *s > 0.05 && *s < 5.0)
+        .map_or(MULTI_CLICK, Duration::from_secs_f64)
+}
 
 enum UserEvent {
     /// The Dock icon was clicked.
@@ -97,6 +113,8 @@ enum UserEvent {
     /// `ring do <action>`: run it in the window showing terminal `t` (if
     /// given), else the frontmost window.
     Do(String, Option<String>),
+    /// `ring window`: the core asks for the windows' state (query id).
+    WindowQuery(u64),
     PtyOutput(PaneId, Vec<u8>),
     PtyExited(PaneId),
     /// A core terminal changed size (in order with its output).
@@ -125,6 +143,14 @@ enum UserEvent {
     Core(serde_json::Value),
     /// The connection to the core closed.
     CoreGone,
+    /// GitHub answered: a newer release (None = this is the newest);
+    /// `manual`: asked by the user (says "up to date" too).
+    UpdateChecked(Result<Option<update::Release>, String>, bool),
+    /// The new app is in place (or why not).
+    UpdateInstalled(Result<(), String>),
+    /// A template's agent started in the core (its terminal id), for this
+    /// window, folder, as a new space.
+    TemplateStarted(Result<String, String>, Option<WindowId>, PathBuf, bool),
 }
 
 /// One shell: terminal state + parser + process.
@@ -142,6 +168,9 @@ struct Pane {
     status: Option<engine::status::Report>,
     /// A `done` the user has looked at (no badge any more).
     status_seen: bool,
+    /// The command running in its shell (OSC 133;C): when it started and
+    /// its title.
+    command: Option<(Instant, String)>,
     /// Name or command of a core terminal, for when it sets no title.
     label: Option<String>,
     /// Copy mode (vi keys over the scrollback), when on.
@@ -352,6 +381,20 @@ struct Win {
     popup: Option<popup::Popup>,
     /// The New Space window, when open.
     space_form: Option<spaceform::SpaceForm>,
+    /// The welcome or What's New sheet, when shown.
+    notice: Option<notice::Notice>,
+    /// Where a drag would land, and the lifted copy of what is held (its
+    /// rectangle and name) following the mouse.
+    drop: Option<DropHint>,
+    ghost: Option<(Rect, String)>,
+    /// The sidebar's rows that move by dragging: where drawn, what, name.
+    side_drags: Vec<(Rect, sidebar::Drag<Spot>, String)>,
+    /// Where each tab chip was drawn last (they slide to a new place) and
+    /// where the drop highlight was (it glides to the next one).
+    tab_x: HashMap<workspace::TabId, f32>,
+    /// Split tabs whose panes are folded away in the sidebar.
+    folded_tabs: std::collections::HashSet<workspace::TabId>,
+    zone_shown: Option<Rect>,
     /// A terminal shown over the tab without being part of it (herdr's
     /// peek): it has the focus while shown; `peek_prev` gets it back.
     peek: Option<PaneId>,
@@ -365,23 +408,49 @@ struct Win {
     /// The last window, closed: its spaces stay (terminals ended), it is
     /// hidden until the Dock icon or a new terminal shows it again.
     retired: bool,
+    /// Its last frame (logical) while neither zoomed nor full screen: what
+    /// the session saves, so a zoomed window unzooms to its own size.
+    normal_frame: Option<session::Frame>,
+    /// Goes full screen at this time: at launch AppKit ignores it until the
+    /// window has been on screen for a moment (restored sessions).
+    fullscreen_at: Option<Instant>,
     /// Its Liquid Glass views.
     glass: glass::Panels,
     /// When each panel drawn over the window opened (appear animations).
     appear: motion::Appear,
     /// When to draw the next frame of a panel coming in.
     appear_next: Option<Instant>,
-    /// The right-hand panel (Changes or Files) and what it shows.
-    panel: Option<panels::Kind>,
-    panel_rows: Vec<panels::Row>,
-    /// Its folder (repo top for Changes), or why it shows nothing.
-    panel_root: Option<PathBuf>,
-    panel_note: String,
-    /// Folders expanded in Files.
-    panel_open: std::collections::HashSet<PathBuf>,
-    panel_scroll: usize,
+    /// The Files and Changes lists, when open (each its own block; both
+    /// can be open).
+    files: Option<PanelView>,
+    changes: Option<PanelView>,
     panel_cols: usize,
+    /// Where the sidebar, usage bar, Files and Changes sit
+    /// (`dock::Block::ALL` order); the same in every window (App.ui).
+    places: [dock::Place; 4],
 }
+
+/// An open Files or Changes list.
+#[derive(Default)]
+struct PanelView {
+    rows: Vec<panels::Row>,
+    /// Its folder (repo top for Changes), or why it shows nothing.
+    root: Option<PathBuf>,
+    note: String,
+    /// Folders expanded (Files).
+    open: std::collections::HashSet<PathBuf>,
+    scroll: usize,
+}
+
+/// The block a list sits in.
+fn panel_block(kind: panels::Kind) -> dock::Block {
+    match kind {
+        panels::Kind::Files => dock::Block::Files,
+        panels::Kind::Changes => dock::Block::Changes,
+    }
+}
+
+const PANEL_KINDS: [panels::Kind; 2] = [panels::Kind::Files, panels::Kind::Changes];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum HeaderMode {
@@ -443,13 +512,89 @@ enum Ui {
     /// The New Space window.
     Form(chrome::FormHit),
     FormClose,
+    /// A floating pane's terminal (clicks go to the pane, not the
+    /// interface under it).
+    Float(PaneId),
+    /// A button of the welcome / What's New sheet / beside it.
+    Notice(usize),
+    NoticeClose,
     /// A row of the palette (runs it) / beside the palette (closes it).
     PaletteRow(usize),
     PaletteClose,
     Set(chrome::SetHit),
     SettingsClose,
-    /// A row of the right-hand panel.
-    PanelRow(usize),
+    /// A row of the Files or Changes list.
+    PanelRow(panels::Kind, usize),
+    /// A block's empty part: dragging it moves the block (a click on the
+    /// usage bar opens its menu).
+    Grip(dock::Block),
+    /// A floating block's bottom right corner: dragging resizes it.
+    GripCorner(dock::Block),
+}
+
+/// What the mouse holds in a drag of the interface.
+#[derive(Clone, Debug, PartialEq)]
+enum Grab {
+    /// A tab in the tab row: it reorders, drops on a pane (its panes join
+    /// the shown tab), a space or outside the window.
+    Tab(workspace::TabId),
+    /// A pane by its header: a tile drops beside or onto another pane, on
+    /// the tab row, a space or outside; a floating pane moves.
+    Pane(PaneId),
+    /// A floating pane's bottom right corner: resizes it.
+    Corner(PaneId),
+    /// A sidebar, usage bar or panel by an empty part: it docks to an edge
+    /// or floats.
+    Block(dock::Block),
+    /// A floating block's bottom right corner: resizes it.
+    BlockCorner(dock::Block),
+    /// A sidebar row: it moves within its list.
+    Row(sidebar::Drag<Spot>),
+    /// A file or folder from the Files/Changes panel: its path is typed
+    /// into the terminal (or agent) it is dropped on.
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+struct UiDrag {
+    grab: Grab,
+    /// Where the press was and where the mouse was last.
+    start: (f64, f64),
+    last: (f64, f64),
+    /// Moved far enough to be a drag rather than a click.
+    moving: bool,
+    /// What was held, where it was drawn at the press.
+    origin: Rect,
+    /// A click held back until the release (runs if it wasn't a drag).
+    click: Option<Ui>,
+}
+
+/// Where a drag would land.
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    /// Beside a pane of the shown tab (None: onto it, swapping places).
+    Pane(PaneId, Option<engine::layout::Direction>),
+    /// A tab of its own in the current space.
+    NewTab,
+    /// A new tab in this space of this window (a sidebar row).
+    Space(WindowId, workspace::SpaceId),
+    /// A window of its own (dropped outside the window).
+    NewWindow,
+    /// A block's new place.
+    Block(dock::Block, dock::Place),
+    /// A sidebar row goes before this one (None: its list's end).
+    Row(Option<sidebar::Drag<Spot>>),
+    /// Typed into this pane (a dropped file's path).
+    Insert(PaneId),
+}
+
+/// What a drag shows while moving: where it lands and what is held.
+#[derive(Clone, Debug)]
+struct DropHint {
+    target: Target,
+    /// What lights up (an area, or a thin insertion line).
+    zone: Rect,
+    line: bool,
 }
 
 /// A tab of a window, as the sidebar points at it (tab 0 = whichever
@@ -483,7 +628,30 @@ impl TabState {
 }
 
 impl Win {
-    /// Where panes go: the window minus the sidebar.
+    /// The window's frame in logical points (outer position, inner size).
+    fn frame(&self) -> session::Frame {
+        let scale = self.window.scale_factor();
+        let pos = self
+            .window
+            .outer_position()
+            .map(|p| p.to_logical::<f64>(scale))
+            .unwrap_or(LogicalPosition::new(100.0, 100.0));
+        let size = self.window.inner_size().to_logical::<f64>(scale);
+        session::Frame {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+        }
+    }
+
+    /// Keeps the frame unless zoomed or full screen (see `normal_frame`).
+    fn remember_frame(&mut self) {
+        if self.window.fullscreen().is_none() && !self.window.is_maximized() {
+            self.normal_frame = Some(self.frame());
+        }
+    }
+
     fn usage_px(&self) -> usize {
         if self.usage_bar {
             self.renderer.cell_h * 2
@@ -492,105 +660,150 @@ impl Win {
         }
     }
 
-    /// The usage bar: under the panes and panel, right of the sidebar.
+    fn place(&self, b: dock::Block) -> dock::Place {
+        self.places[b.index()]
+    }
+
+    /// What each block asks for (only the shown ones).
+    fn dock_wants(&self) -> Vec<dock::Want> {
+        let (cw, ch) = (self.renderer.cell_w, self.renderer.cell_h);
+        let height = self.window.inner_size().height as usize;
+        let mut wants = Vec::new();
+        let side = self.sidebar_px();
+        if side > 0 {
+            wants.push(dock::Want {
+                block: dock::Block::Sidebar,
+                place: self.place(dock::Block::Sidebar),
+                across: side,
+                // Across the top or bottom: a band a third of the window.
+                along: height * 3 / 10,
+                min: (side.min(cw * 16), ch * 10),
+            });
+        }
+        let usage = self.usage_px();
+        if usage > 0 {
+            wants.push(dock::Want {
+                block: dock::Block::Usage,
+                place: self.place(dock::Block::Usage),
+                across: 0,
+                along: usage,
+                min: (cw * 30, usage),
+            });
+        }
+        for kind in PANEL_KINDS {
+            if self.panel(kind).is_none() {
+                continue;
+            }
+            let block = panel_block(kind);
+            wants.push(dock::Want {
+                block,
+                place: self.place(block),
+                across: self.panel_cols * cw + cw,
+                along: height * 2 / 5,
+                min: (cw * 20, ch * 8),
+            });
+        }
+        wants
+    }
+
+    /// The window cut into blocks, tab row and pane area.
+    fn arranged(&self) -> dock::Arranged {
+        let size = self.window.inner_size();
+        let win = Rect {
+            x: 0,
+            y: 0,
+            w: size.width as usize,
+            h: size.height as usize,
+        };
+        let tab_h = if self.tab_bar_shown() {
+            self.renderer.cell_h + self.renderer.cell_h / 2
+        } else {
+            0
+        };
+        dock::arrange(win, &self.dock_wants(), tab_h)
+    }
+
+    /// The usage bar, if shown.
     fn usage_rect(&self) -> Option<Rect> {
-        let h = self.usage_px();
-        if h == 0 {
-            return None;
-        }
-        let size = self.window.inner_size();
-        let side = self.sidebar_px().min(size.width as usize / 2);
-        Some(Rect {
-            x: side,
-            y: (size.height as usize).saturating_sub(h),
-            w: (size.width as usize).saturating_sub(side),
-            h,
-        })
+        self.arranged().rect(dock::Block::Usage)
     }
 
+    /// Where panes go: the window minus the docked blocks and tab row.
     fn area(&self) -> Rect {
-        let size = self.window.inner_size();
-        let side = self.sidebar_px().min(size.width as usize / 2);
-        let top = self.tab_bar_px();
-        let bottom = self.usage_px();
-        let right = self
-            .panel_px()
-            .min((size.width as usize).saturating_sub(side) / 2);
-        Rect {
-            x: side,
-            y: top,
-            w: (size.width as usize).saturating_sub(side + right),
-            h: (size.height as usize).saturating_sub(top + bottom),
+        self.arranged().area
+    }
+
+    fn panel(&self, kind: panels::Kind) -> Option<&PanelView> {
+        match kind {
+            panels::Kind::Files => self.files.as_ref(),
+            panels::Kind::Changes => self.changes.as_ref(),
         }
     }
 
-    fn panel_px(&self) -> usize {
-        if self.panel.is_none() {
-            return 0;
+    fn panel_slot(&mut self, kind: panels::Kind) -> &mut Option<PanelView> {
+        match kind {
+            panels::Kind::Files => &mut self.files,
+            panels::Kind::Changes => &mut self.changes,
         }
-        self.panel_cols * self.renderer.cell_w + self.renderer.cell_w
     }
 
-    /// The right-hand panel's rectangle, if open.
-    fn panel_rect(&self) -> Option<Rect> {
-        self.panel?;
-        let size = self.window.inner_size();
-        let a = self.area();
-        Some(Rect {
-            x: a.x + a.w,
-            y: a.y,
-            w: (size.width as usize).saturating_sub(a.x + a.w),
-            h: a.h,
-        })
+    /// The open list under (x, y), if any (floating ones first: on top).
+    fn panel_at(&self, x: f64, y: f64) -> Option<panels::Kind> {
+        let a = self.arranged();
+        let mut open: Vec<panels::Kind> = PANEL_KINDS
+            .into_iter()
+            .filter(|k| self.panel(*k).is_some())
+            .collect();
+        open.sort_by_key(|k| !matches!(self.place(panel_block(*k)), dock::Place::Float(_)));
+        open.into_iter()
+            .find(|k| a.rect(panel_block(*k)).is_some_and(|r| r.contains(x, y)))
     }
 
-    /// Reloads the panel's rows from git or the folder.
-    fn refresh_panel(&mut self) {
-        let Some(kind) = self.panel else { return };
+    /// Reloads the open lists' rows from git or the folder.
+    fn refresh_panels(&mut self) {
         let Some(dir) = self.space_cwd(self.book.current_space()) else {
             return;
         };
-        match kind {
-            panels::Kind::Changes => match panels::changes(&dir) {
-                Ok((top, rows)) => {
-                    self.panel_note = if rows.is_empty() {
-                        "No changes".into()
-                    } else {
-                        String::new()
-                    };
-                    self.panel_root = Some(top);
-                    self.panel_rows = rows;
+        for kind in PANEL_KINDS {
+            let Some(v) = self.panel_slot(kind).as_mut() else {
+                continue;
+            };
+            match kind {
+                panels::Kind::Changes => match panels::changes(&dir) {
+                    Ok((top, rows)) => {
+                        v.note = if rows.is_empty() {
+                            "No changes".into()
+                        } else {
+                            String::new()
+                        };
+                        v.root = Some(top);
+                        v.rows = rows;
+                    }
+                    Err(_) => {
+                        v.note = "Not a git repository".into();
+                        v.root = None;
+                        v.rows.clear();
+                    }
+                },
+                panels::Kind::Files => {
+                    let root = worktree::toplevel(&dir).unwrap_or(dir.clone());
+                    if v.root.as_ref() != Some(&root) {
+                        v.open.clear();
+                        v.scroll = 0;
+                    }
+                    v.rows = panels::tree(&root, &v.open, 3000);
+                    v.note.clear();
+                    v.root = Some(root);
                 }
-                Err(_) => {
-                    self.panel_note = "Not a git repository".into();
-                    self.panel_root = None;
-                    self.panel_rows.clear();
-                }
-            },
-            panels::Kind::Files => {
-                let root = worktree::toplevel(&dir).unwrap_or(dir);
-                if self.panel_root.as_ref() != Some(&root) {
-                    self.panel_open.clear();
-                    self.panel_scroll = 0;
-                }
-                self.panel_rows = panels::tree(&root, &self.panel_open, 3000);
-                self.panel_note.clear();
-                self.panel_root = Some(root);
             }
+            v.scroll = v.scroll.min(v.rows.len().saturating_sub(1));
         }
-        self.panel_scroll = self
-            .panel_scroll
-            .min(self.panel_rows.len().saturating_sub(1));
         self.window.request_redraw();
     }
 
     /// Height of the tab row drawn above the panes (0 = hidden).
     fn tab_bar_px(&self) -> usize {
-        if self.tab_bar_shown() {
-            self.renderer.cell_h + self.renderer.cell_h / 2
-        } else {
-            0
-        }
+        self.tab_bar_rect().map_or(0, |r| r.h)
     }
 
     fn tab_bar_shown(&self) -> bool {
@@ -600,14 +813,7 @@ impl Win {
 
     /// The tab row's rectangle, if shown.
     fn tab_bar_rect(&self) -> Option<Rect> {
-        let size = self.window.inner_size();
-        let side = self.sidebar_px().min(size.width as usize / 2);
-        self.tab_bar_shown().then_some(Rect {
-            x: side,
-            y: 0,
-            w: (size.width as usize).saturating_sub(side),
-            h: self.tab_bar_px(),
-        })
+        self.arranged().tabs
     }
 
     fn sidebar_px(&self) -> usize {
@@ -619,14 +825,7 @@ impl Win {
     }
 
     fn sidebar_rect(&self) -> Option<Rect> {
-        let size = self.window.inner_size();
-        let area = self.area();
-        (area.x > 0).then_some(Rect {
-            x: 0,
-            y: 0,
-            w: area.x,
-            h: size.height as usize,
-        })
+        self.arranged().rect(dock::Block::Sidebar)
     }
 
     /// Visible panes and their whole frames (header included).
@@ -716,8 +915,12 @@ impl Win {
             .collect()
     }
 
+    /// The pane under (x, y); a floating one is above the tiles.
     fn pane_at(&self, x: f64, y: f64) -> Option<(PaneId, Rect)> {
-        self.rects().into_iter().find(|(_, r)| r.contains(x, y))
+        self.rects()
+            .into_iter()
+            .rev()
+            .find(|(_, r)| r.contains(x, y))
     }
 
     fn rect_of(&self, id: PaneId) -> Option<Rect> {
@@ -757,6 +960,10 @@ impl Win {
 
     /// Moves keyboard focus to pane `id` (reports focus to both apps).
     fn set_focus(&mut self, id: PaneId) {
+        // A floating pane comes to the top when it gets the focus.
+        if self.layout.is_floating(id) {
+            self.layout.raise(id);
+        }
         if id == self.focused {
             return;
         }
@@ -839,7 +1046,7 @@ impl Win {
 
     /// Fits and shows whatever tab is now current.
     fn after_tab_change(&mut self) {
-        self.refresh_panel();
+        self.refresh_panels();
         self.relayout();
         self.update_title();
         if self.has_focus {
@@ -887,6 +1094,18 @@ impl Win {
                 .map(Pane::title)
                 .unwrap_or_else(|| "Ringmaster".into())
         })
+    }
+
+    /// The focused pane of tab `tid` (shown or parked).
+    fn tab_focus(&self, tid: workspace::TabId) -> Option<PaneId> {
+        if tid == self.book.current {
+            Some(self.focused)
+        } else {
+            self.book
+                .parked()
+                .find(|(t, _)| *t == tid)
+                .map(|(_, t)| t.focused)
+        }
     }
 
     /// The most urgent agent mark among a set of panes.
@@ -978,6 +1197,11 @@ impl Win {
     fn space_label(&self, sid: workspace::SpaceId) -> String {
         if let Some(name) = self.book.space(sid).and_then(|s| s.name.clone()) {
             return name;
+        }
+        // Named after the folder it was made in (kept: a `cd` in one of
+        // its terminals doesn't rename it).
+        if let Some(dir) = self.book.space(sid).and_then(|s| s.dir.clone()) {
+            return sidebar::short_place(&dir.to_string_lossy());
         }
         let tab = self.book.space_tab(sid).unwrap_or(self.book.current);
         let focused = if tab == self.book.current {
@@ -1095,6 +1319,11 @@ struct App {
     /// Dragging the sidebar's edge, or a split divider (its index).
     sidebar_drag: bool,
     split_drag: Option<usize>,
+    /// A pane header, tab or floating pane's corner held with the mouse.
+    ui_drag: Option<UiDrag>,
+    /// What the user arranged by dragging: block places, pinned agents
+    /// (`ui.toml`).
+    ui: dock::Saved,
     /// The resize cursor shown over an edge or divider, if any.
     resize_cursor: Option<CursorIcon>,
     /// The core terminal the next `open_window` shows (session restore).
@@ -1137,8 +1366,18 @@ struct App {
     next_id: PaneId,
     modifiers: ModifiersState,
     mouse: PhysicalPosition<f64>,
-    /// Left-button drag in progress: pane and selection anchor.
+    /// Left-button drag in progress: pane and selection anchor (a caret
+    /// for `SelectBy::Cell`, else the cell pressed).
     drag: Option<(PaneId, Point)>,
+    /// What the drag grows by (a double click: words, triple: lines).
+    sel_by: SelectBy,
+    /// Option held at the press: a rectangle.
+    sel_block: bool,
+    /// A plain (or Option) single click: if it ends without a drag, the
+    /// shell's cursor moves there (in the command being typed).
+    sel_move: bool,
+    /// Next autoscroll step while dragging past a pane's top or bottom.
+    sel_scroll_at: Option<Instant>,
     last_click: Option<Click>,
     /// Sub-line remainder of trackpad scrolling, in pixels.
     scroll_pixels: f64,
@@ -1204,6 +1443,24 @@ struct App {
     last_motion: Option<(usize, usize)>,
     /// Theme picked from the View menu (this session only).
     theme_name: String,
+    /// The theme was picked in the View menu: it stops following the
+    /// macOS appearance until the config is reloaded.
+    theme_picked: bool,
+    /// Every theme with its colors, for the Themes gallery in Settings
+    /// (loaded when it shows, dropped on reload).
+    theme_cards: Vec<(String, config::Theme)>,
+    /// A newer release GitHub told about.
+    update: Option<update::Release>,
+    /// A check or download is running.
+    update_busy: bool,
+    /// Next automatic check (`update_check`).
+    update_next: Option<Instant>,
+    /// The version whose "available" toast was shown (once).
+    update_told: Option<String>,
+    /// Dark Mode when the theme was last picked from the config.
+    dark_seen: bool,
+    /// Next look at the macOS appearance (only for `light:…,dark:…`).
+    theme_check_at: Instant,
 }
 
 impl App {
@@ -1222,6 +1479,8 @@ impl App {
             hover_ui: None,
             sidebar_drag: false,
             split_drag: None,
+            ui_drag: None,
+            ui: dock::load(&dock::path()),
             resize_cursor: None,
             attach_next: None,
             taken_keys: Default::default(),
@@ -1252,6 +1511,10 @@ impl App {
             modifiers: ModifiersState::empty(),
             mouse: PhysicalPosition::new(0.0, 0.0),
             drag: None,
+            sel_by: SelectBy::Cell,
+            sel_block: false,
+            sel_move: false,
+            sel_scroll_at: None,
             last_click: None,
             scroll_pixels: 0.0,
             resize_deadline: None,
@@ -1291,6 +1554,14 @@ impl App {
             mouse_held: None,
             last_motion: None,
             theme_name: String::new(),
+            theme_picked: false,
+            theme_cards: Vec::new(),
+            update: None,
+            update_busy: false,
+            update_next: Some(Instant::now() + Duration::from_secs(5)),
+            update_told: None,
+            dark_seen: false,
+            theme_check_at: Instant::now(),
         }
     }
 
@@ -1386,6 +1657,7 @@ impl App {
             search: None,
             status: None,
             status_seen: false,
+            command: None,
             copy: None,
             label: None,
         };
@@ -1459,6 +1731,12 @@ impl App {
                 let action = ev["action"].as_str().unwrap_or_default().to_string();
                 let t = ev["t"].as_str().map(String::from);
                 let _ = proxy.send_event(UserEvent::Do(action, t));
+                return;
+            }
+            if ev["ev"] == "window"
+                && let Some(q) = ev["q"].as_u64()
+            {
+                let _ = proxy.send_event(UserEvent::WindowQuery(q));
                 return;
             }
             if ev["ev"] == "exit"
@@ -1586,6 +1864,7 @@ impl App {
                 .ok()
                 .flatten(),
             status_seen: false,
+            command: None,
             copy: None,
             label: v["info"]["name"]
                 .as_str()
@@ -1603,6 +1882,8 @@ impl App {
         quick: Option<(LogicalPosition<f64>, LogicalSize<f64>)>,
     ) -> Result<WindowId, String> {
         let cfg = self.user.config.clone();
+        // The first space's folder (its name until renamed).
+        let start_dir = cwd.clone();
 
         // Size the window from the cell size at scale 1 (logical pixels).
         let probe = make_renderer(&cfg, 1.0)?;
@@ -1699,7 +1980,11 @@ impl App {
             } else {
                 0
             },
-            book: workspace::Book::new(),
+            book: {
+                let mut book = workspace::Book::new();
+                book.spaces[0].dir = Some(start_dir);
+                book
+            },
             tab_bar: quick.is_none() && cfg.tab_bar != "never",
             tab_bar_auto: cfg.tab_bar == "auto",
             hits: Vec::new(),
@@ -1708,19 +1993,27 @@ impl App {
             settings: None,
             empty: false,
             retired: false,
+            normal_frame: None,
+            fullscreen_at: None,
             glass: glass::Panels::default(),
             appear: motion::Appear::default(),
             appear_next: None,
-            panel: None,
-            panel_rows: Vec::new(),
-            panel_root: None,
-            panel_note: String::new(),
-            panel_open: std::collections::HashSet::new(),
-            panel_scroll: 0,
+            files: (quick.is_none() && self.ui.is_open(dock::Block::Files))
+                .then(PanelView::default),
+            changes: (quick.is_none() && self.ui.is_open(dock::Block::Changes))
+                .then(PanelView::default),
             panel_cols: cfg.panel_width as usize,
+            places: dock::Block::ALL.map(|b| self.ui.place(b)),
             usage_bar: quick.is_none() && usage_bar_on(&cfg),
             popup: None,
             space_form: None,
+            notice: None,
+            drop: None,
+            ghost: None,
+            side_drags: Vec::new(),
+            tab_x: HashMap::new(),
+            folded_tabs: Default::default(),
+            zone_shown: None,
             pane_header: if quick.is_none() {
                 HeaderMode::parse(&cfg.pane_header)
             } else {
@@ -2242,6 +2535,11 @@ impl App {
                 sidebar::Click::NewAgent => sidebar::Click::NewAgent,
                 sidebar::Click::Open(t) => sidebar::Click::Open(t),
                 sidebar::Click::CloseSpace(w) => sidebar::Click::CloseSpace((w, 0)),
+                sidebar::Click::ToggleSpace(w) => sidebar::Click::ToggleSpace((w, 0)),
+                sidebar::Click::NewTabIn(w) => sidebar::Click::NewTabIn((w, 0)),
+                sidebar::Click::CloseTab(w) => sidebar::Click::CloseTab((w, 0)),
+                sidebar::Click::ToggleTab(w) => sidebar::Click::ToggleTab((w, 0)),
+                sidebar::Click::ClosePane(w, p) => sidebar::Click::ClosePane((w, 0), p),
             };
             self.sidebar_click(event_loop, to);
         }
@@ -2261,10 +2559,18 @@ impl App {
             w.renderer.grid_size(area.w, area.h)
         };
         self.local_next = new_space;
-        let made = self.pane_or_shell(cols, rows, cwd, attach);
+        let made = self.pane_or_shell(cols, rows, cwd.clone(), attach);
         self.local_next = false;
         let (id, pane) = made?;
         self.add_tab(id, pane, new_space);
+        // A new space remembers the folder it was made in (its name).
+        if new_space
+            && let Some(w) = win!(self)
+            && let Some(sp) = w.book.space_mut(w.book.current_space())
+            && sp.dir.is_none()
+        {
+            sp.dir = Some(cwd);
+        }
         Ok(id)
     }
 
@@ -2767,6 +3073,148 @@ impl App {
             .or_else(|| p.pty.cwd())
     }
 
+    /// Puts a restored window where it was: on its display if that is
+    /// still there (else the main one, inside it), then zoomed or full
+    /// screen as it was.
+    fn place_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        saved: &session::SavedWindow,
+    ) {
+        let displays: Vec<(String, session::Frame)> = event_loop
+            .primary_monitor()
+            .into_iter()
+            .chain(event_loop.available_monitors())
+            .map(|m| {
+                let scale = m.scale_factor();
+                let pos = m.position().to_logical::<f64>(scale);
+                let size = m.size().to_logical::<f64>(scale);
+                let frame = session::Frame {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                };
+                (m.name().unwrap_or_default(), frame)
+            })
+            .collect();
+        let want = session::Frame {
+            x: saved.x,
+            y: saved.y,
+            width: saved.width,
+            height: saved.height,
+        };
+        let frame = session::place(want, saved.display.as_deref(), &displays).unwrap_or(want);
+        let Some(w) = self.wins.get_mut(&id) else {
+            return;
+        };
+        w.window
+            .set_outer_position(LogicalPosition::new(frame.x, frame.y));
+        let _ = w
+            .window
+            .request_inner_size(LogicalSize::new(frame.width, frame.height));
+        w.normal_frame = Some(frame);
+        if saved.fullscreen {
+            w.fullscreen_at = Some(Instant::now() + FULLSCREEN_DELAY);
+        } else if saved.maximized {
+            w.window.set_maximized(true);
+        }
+    }
+
+    /// `ring window`: every open window with its spaces, tabs and panes
+    /// (ids, titles, folders, core terminals, agent status).
+    fn window_state(&self) -> serde_json::Value {
+        use serde_json::json;
+        let mut wins: Vec<(&WindowId, &Win)> = self.regular_windows().collect();
+        wins.sort_by_key(|(_, w)| w.ns_id);
+        let windows: Vec<serde_json::Value> = wins
+            .into_iter()
+            .enumerate()
+            .map(|(wi, (wid, w))| {
+                let scale = w.window.scale_factor();
+                let pos = w
+                    .window
+                    .outer_position()
+                    .map(|p| p.to_logical::<f64>(scale))
+                    .unwrap_or(LogicalPosition::new(0.0, 0.0));
+                let size = w.window.inner_size().to_logical::<f64>(scale);
+                let pane_json = |pid: PaneId, focused: PaneId| {
+                    let p = w.panes.get(&pid);
+                    json!({
+                        "id": pid,
+                        "terminal": p.and_then(|p| p.pty.core_id()),
+                        "title": p.map(Pane::title),
+                        "cwd": p.and_then(App::pane_cwd).map(|d| d.to_string_lossy().into_owned()),
+                        "focused": pid == focused,
+                        "read_only": p.is_some_and(|p| p.read_only),
+                        "floating": w.layout.is_floating(pid)
+                            || w.book.parked().any(|(_, t)| t.layout.is_floating(pid)),
+                        "status": p.and_then(|p| p.status.as_ref()).map(|s| json!({
+                            "state": s.state,
+                            "app": s.app,
+                        })),
+                    })
+                };
+                let spaces: Vec<serde_json::Value> = w
+                    .book
+                    .spaces
+                    .iter()
+                    .enumerate()
+                    .map(|(si, sp)| {
+                        let tabs: Vec<serde_json::Value> = w
+                            .book
+                            .tabs_of(sp.id)
+                            .into_iter()
+                            .filter(|t| !w.is_ghost(*t))
+                            .map(|tid| {
+                                let current = tid == w.book.current;
+                                let (focused, zoomed) = if current {
+                                    (w.focused, w.zoomed)
+                                } else {
+                                    w.book
+                                        .parked()
+                                        .find(|(t, _)| *t == tid)
+                                        .map(|(_, t)| (t.focused, t.zoomed))
+                                        .unwrap_or((0, false))
+                                };
+                                json!({
+                                    "id": tid,
+                                    "title": w.tab_title(tid),
+                                    "current": current,
+                                    "zoomed": zoomed,
+                                    "panes": w.panes_of_tab(tid).into_iter()
+                                        .map(|p| pane_json(p, focused)).collect::<Vec<_>>(),
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "id": sp.id,
+                            "index": si + 1,
+                            "name": w.space_label(sp.id),
+                            "dir": w.space_cwd(sp.id).map(|d| d.to_string_lossy().into_owned()),
+                            "machine": sp.machine,
+                            "preset": sp.preset,
+                            "parent": sp.parent,
+                            "current": sp.id == w.book.current_space(),
+                            "tabs": tabs,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "index": wi + 1,
+                    "id": w.ns_id,
+                    "focused": Some(*wid) == self.key_win,
+                    "hidden": w.retired,
+                    "empty": w.empty,
+                    "frame": {"x": pos.x, "y": pos.y, "width": size.width, "height": size.height},
+                    "spaces": spaces,
+                })
+            })
+            .collect();
+        json!({ "version": env!("CARGO_PKG_VERSION"), "windows": windows })
+    }
+
     /// All open windows (not the quick terminal) as a saved session.
     fn session(&self) -> session::Session {
         let mut windows = Vec::new();
@@ -2780,13 +3228,14 @@ impl App {
         let home = self.user.config.start_dir();
         for (_, id) in ids {
             let w = &self.wins[&id];
-            let scale = w.window.scale_factor();
-            let pos = w
-                .window
-                .outer_position()
-                .map(|p| p.to_logical::<f64>(scale))
-                .unwrap_or(LogicalPosition::new(100.0, 100.0));
-            let size = w.window.inner_size().to_logical::<f64>(scale);
+            let fullscreen = w.window.fullscreen().is_some();
+            let maximized = !fullscreen && w.window.is_maximized();
+            let frame = if fullscreen || maximized {
+                w.normal_frame.unwrap_or_else(|| w.frame())
+            } else {
+                w.frame()
+            };
+            let display = w.window.current_monitor().and_then(|m| m.name());
             let keep_history = self.user.config.scrollback_restore;
             let leaf = |pid: PaneId| session::Leaf {
                 history: w
@@ -2819,6 +3268,7 @@ impl App {
                     machine: space.machine.clone(),
                     preset: space.preset.clone(),
                     dir: space.dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
+                    collapsed: space.collapsed,
                 });
                 for tid in w.book.tabs_of(space.id) {
                     let (layout, focused, title) = if tid == w.book.current {
@@ -2830,27 +3280,45 @@ impl App {
                         };
                         (&t.layout, t.focused, t.title_override.clone())
                     };
-                    let tree = layout.tree().map(&mut |pid| leaf(pid));
+                    let shape = layout.tree();
+                    // Leaves in reading order: the focused pane and the
+                    // floating ones are saved by their place in it.
+                    let order: Vec<PaneId> = shape.leaves().into_iter().copied().collect();
+                    let index = |p: PaneId| order.iter().position(|o| *o == p);
+                    let floating = layout
+                        .floating
+                        .iter()
+                        .filter_map(|f| {
+                            Some(session::SavedFloat {
+                                pane: index(f.pane)?,
+                                x: f.x,
+                                y: f.y,
+                                w: f.w,
+                                h: f.h,
+                            })
+                        })
+                        .collect();
+                    let tree = shape.map(&mut |pid| leaf(pid));
                     tabs.push(session::SavedTab {
                         title,
                         layout: session::SavedNode::from_tree(&tree),
-                        focused: layout
-                            .panes()
-                            .iter()
-                            .position(|p| *p == focused)
-                            .unwrap_or(0),
+                        focused: index(focused).unwrap_or(0),
                         space: si,
                         empty: w.is_ghost(tid),
+                        floating,
                     });
                 }
             }
             windows.push(session::SavedWindow {
                 space: None,
                 spaces,
-                x: pos.x,
-                y: pos.y,
-                width: size.width,
-                height: size.height,
+                x: frame.x,
+                y: frame.y,
+                width: frame.width,
+                height: frame.height,
+                display,
+                maximized,
+                fullscreen,
                 tabs,
                 selected,
             });
@@ -2874,6 +3342,14 @@ impl App {
                     .get(i)
                     .and_then(|s| s.name.clone())
                     .or_else(|| (i == 0).then(|| saved.space.clone()).flatten())
+            };
+            // Where the window goes (`saved.tabs` is used up below).
+            let place = session::SavedWindow {
+                tabs: Vec::new(),
+                spaces: Vec::new(),
+                space: None,
+                display: saved.display.clone(),
+                ..saved
             };
             let mut wid: Option<WindowId> = None;
             let mut last_space = None;
@@ -2921,6 +3397,7 @@ impl App {
                             sp.name = name_of(tab.space);
                             sp.machine = machine.clone();
                             sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
+                            sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
                         }
                         sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
                     }
@@ -2935,12 +3412,7 @@ impl App {
                         let Ok(id) = self.open_window(event_loop, cwd.clone(), None) else {
                             continue;
                         };
-                        let w = &self.wins[&id];
-                        w.window
-                            .set_outer_position(LogicalPosition::new(saved.x, saved.y));
-                        let _ = w
-                            .window
-                            .request_inner_size(LogicalSize::new(saved.width, saved.height));
+                        self.place_window(event_loop, id, &place);
                         wid = Some(id);
                     }
                     Some(id) => {
@@ -2963,11 +3435,14 @@ impl App {
                         sp.name = name_of(tab.space);
                         sp.machine = machine.clone();
                         sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
-                        sp.dir = saved_dir.clone();
+                        sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
+                        // Older sessions kept no folder: the first
+                        // terminal's is the space's from now on (its name).
+                        sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
                     }
                 }
                 last_space = Some(tab.space);
-                if let Err(e) = self.fill_layout(id, &tree, tab.focused) {
+                if let Err(e) = self.fill_layout(id, &tree, tab.focused, &tab.floating) {
                     eprintln!("ring: restoring splits: {e}");
                 }
                 self.machine_next = None;
@@ -3024,6 +3499,7 @@ impl App {
         wid: WindowId,
         tree: &Tree<(PathBuf, Option<String>, Option<String>)>,
         focused: usize,
+        floating: &[session::SavedFloat],
     ) -> Result<(), String> {
         let leaves = tree.leaves();
         if leaves.len() < 2 {
@@ -3050,6 +3526,12 @@ impl App {
         let w = self.wins.get_mut(&wid).ok_or("window is gone")?;
         w.panes.extend(panes);
         w.layout = Layout::from_tree(&shaped);
+        // Panes that floated float again where they were.
+        for f in floating {
+            if let Some(&pane) = ids.get(f.pane) {
+                w.layout.float_at(pane, f.x, f.y, f.w, f.h);
+            }
+        }
         w.focused = ids.get(focused).copied().unwrap_or(first);
         w.relayout();
         w.window.request_redraw();
@@ -3135,6 +3617,10 @@ impl App {
     fn draw(&mut self) {
         let Some(wid) = self.active else { return };
         let started = Instant::now();
+        let gallery = self.settings_gallery(wid);
+        if gallery {
+            self.load_theme_cards();
+        }
         // Logos of what runs in each pane of this window.
         let pane_icons: HashMap<PaneId, &'static icons::Icon> = self
             .wins
@@ -3169,6 +3655,9 @@ impl App {
                 c.usage_claude,
                 c.usage_codex,
                 c.usage_resets,
+                c.usage_five_hour,
+                c.usage_week,
+                usage_order(&c.usage_order),
             )
         };
         // The settings screen's rows: (title, help, value, kind).
@@ -3275,13 +3764,18 @@ impl App {
         } else {
             Vec::new()
         };
+        let drop_now = w.drop.clone();
+        let ghost_now = w.ghost.clone();
         // Pane headers: (pane, rect, title, folder, agent mark/tone/words).
         let head_h = w.header_px();
         let pane_area = w.area();
         let peek = w.peek;
         let peek_rect = w.peek_rect();
-        let panel = w.panel;
-        let panel_rect = w.panel_rect();
+        let arranged = w.arranged();
+        let panel_rect = |k: panels::Kind| arranged.rect(panel_block(k));
+        let open_now = PANEL_KINDS.map(|k| w.panel(k).is_some());
+        let panel_open =
+            |k: panels::Kind| open_now[PANEL_KINDS.iter().position(|x| *x == k).unwrap_or(0)];
         // Under a peek, the tab shows through, faded.
         let under: Vec<(PaneId, Rect)> = if peek.is_some() {
             w.layout.rects(pane_area)
@@ -3323,16 +3817,16 @@ impl App {
             Vec::new()
         };
         // Panes whose agent needs you get a colored frame.
-        let alerts: Vec<Rect> = w
-            .frames()
-            .into_iter()
+        let frames = w.frames();
+        let alerts: Vec<(PaneId, Rect)> = frames
+            .iter()
             .filter(|(id, _)| {
                 w.panes
                     .get(id)
                     .and_then(|p| p.badge())
                     .is_some_and(|b| b.0 >= 3)
             })
-            .map(|(_, r)| r)
+            .copied()
             .collect();
         let cell = (w.renderer.cell_w, w.renderer.cell_h);
         for p in w.panes.values_mut() {
@@ -3385,9 +3879,19 @@ impl App {
             w.renderer.draw(&mut frame, *rect, &pane.term, &opts);
         }
         let several = rects.len() > 1;
-        for (id, rect) in rects {
+        // Floating panes are drawn after the tiles and their headers.
+        let floats: Vec<(PaneId, Rect)> = if w.zoomed || peek.is_some() {
+            Vec::new()
+        } else {
+            rects
+                .iter()
+                .filter(|(id, _)| w.layout.is_floating(*id))
+                .copied()
+                .collect()
+        };
+        let draw_pane = |frame: &mut Frame, renderer: &mut Renderer, id: PaneId, rect: Rect| {
             let Some(pane) = w.panes.get(&id) else {
-                continue;
+                return;
             };
             let focused = id == w.focused;
             let opts = DrawOptions {
@@ -3410,35 +3914,100 @@ impl App {
                     .filter(|(p, _, _)| *p == id)
                     .map(|(_, span, _)| *span),
             };
-            w.renderer.draw(&mut frame, rect, &pane.term, &opts);
+            renderer.draw(frame, rect, &pane.term, &opts);
             if let Some(copy) = &pane.copy {
                 let top = pane.term.view_to_line(0);
                 if let Some(row) = copy.cursor.line.checked_sub(top)
                     && row < pane.term.rows()
                 {
-                    w.renderer
-                        .draw_cell_box(&mut frame, rect, copy.cursor.col, row, theme.cursor);
+                    renderer.draw_cell_box(frame, rect, copy.cursor.col, row, theme.cursor);
                 }
-                w.renderer
-                    .draw_overlay(&mut frame, rect, &copy.label(), theme);
+                renderer.draw_overlay(frame, rect, &copy.label(), theme);
             } else if let Some(search) = &pane.search {
-                w.renderer
-                    .draw_overlay(&mut frame, rect, &search.label(), theme);
+                renderer.draw_overlay(frame, rect, &search.label(), theme);
             } else if focused && let Some((table, _)) = self.key_tables.last() {
                 // Which key table is active, like a vim mode indicator.
-                w.renderer.draw_overlay(&mut frame, rect, table, theme);
+                renderer.draw_overlay(frame, rect, table, theme);
             } else if head_h == 0
                 && let Some((_, symbol, words)) = pane.badge()
             {
-                w.renderer
-                    .draw_overlay(&mut frame, rect, &format!("{symbol} {words}"), theme);
+                renderer.draw_overlay(frame, rect, &format!("{symbol} {words}"), theme);
             }
-        }
-        // Everything from here (the interface) is drawn above the glass.
-        frame.set_layer(u8::from(glass_on));
+        };
+        for (id, rect) in rects
+            .iter()
+            .filter(|(id, _)| !floats.iter().any(|f| f.0 == *id))
         {
-            let current = w.book.current;
+            draw_pane(&mut frame, &mut w.renderer, *id, *rect);
+        }
+        // Pane headers and alert frames sit with the terminals, so a
+        // floating pane covers the tiles' headers too.
+        let mut pane_hits = Vec::new();
+        {
             let focused = w.focused;
+            let header = |p: &mut chrome::Painter<'_, '_, Ui>, id: PaneId| {
+                let px = p.px();
+                if alerts.iter().any(|(a, _)| *a == id)
+                    && let Some((_, r)) = alerts.iter().find(|(a, _)| *a == id)
+                {
+                    let alert = p.c.alert;
+                    p.outline(*r, px * 2, alert);
+                }
+                let Some((id, r, title, folder, agent)) = heads.iter().find(|h| h.0 == id) else {
+                    return;
+                };
+                if peek == Some(*id) {
+                    let buttons = [
+                        ("Keep as tab", Ui::PeekKeep),
+                        ("Stop", Ui::PeekStop),
+                        ("Close", Ui::PeekClose),
+                    ];
+                    let agent = agent.as_ref().map(|(m, t, words)| (*m, *t, words.as_str()));
+                    chrome::pane_header(
+                        p,
+                        *r,
+                        title,
+                        folder,
+                        agent,
+                        pane_icons.get(id).copied(),
+                        true,
+                        &buttons,
+                        Ui::Focus(*id),
+                    );
+                    return;
+                }
+                let zoom = if w.zoomed { "▣" } else { "□" };
+                let float = if w.layout.is_floating(*id) {
+                    "▼"
+                } else {
+                    "▲"
+                };
+                let buttons = [
+                    (
+                        "◧",
+                        Ui::PaneAct(*id, Action::NewSplit(engine::layout::Direction::Right)),
+                    ),
+                    (
+                        "⬒",
+                        Ui::PaneAct(*id, Action::NewSplit(engine::layout::Direction::Down)),
+                    ),
+                    (float, Ui::PaneAct(*id, Action::ToggleFloatingPane)),
+                    (zoom, Ui::PaneAct(*id, Action::ToggleSplitZoom)),
+                    ("×", Ui::PaneAct(*id, Action::CloseSurface)),
+                ];
+                let agent = agent.as_ref().map(|(m, t, words)| (*m, *t, words.as_str()));
+                chrome::pane_header(
+                    p,
+                    *r,
+                    title,
+                    folder,
+                    agent,
+                    pane_icons.get(id).copied(),
+                    *id == focused && w.has_focus,
+                    &buttons,
+                    Ui::Focus(*id),
+                );
+            };
             let mut p = chrome::Painter {
                 r: &mut w.renderer,
                 frame: &mut frame,
@@ -3448,11 +4017,78 @@ impl App {
                 hits: Vec::new(),
                 glass: glass_on,
             };
-            let px = p.px();
-            for r in &alerts {
-                let alert = p.c.alert;
-                p.outline(*r, px * 2, alert);
+            for (id, _) in rects
+                .iter()
+                .filter(|(id, _)| !floats.iter().any(|f| f.0 == *id))
+            {
+                header(&mut p, *id);
             }
+            pane_hits.append(&mut p.hits);
+            drop(p);
+            for (id, rect) in &floats {
+                // Its whole frame, header included: a soft shadow and an
+                // opaque backing (the theme background itself is see-through
+                // with background_opacity).
+                let whole = alerts
+                    .iter()
+                    .chain(frames.iter())
+                    .find(|(a, _)| a == id)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(*rect);
+                let px = w.renderer.scale().round().max(1.0) as usize;
+                for (grow, alpha) in [(px * 6, 24u8), (px * 3, 40), (px, 70)] {
+                    let sh = Rect {
+                        x: whole.x.saturating_sub(grow),
+                        y: whole.y.saturating_sub(grow / 2),
+                        w: whole.w + grow * 2,
+                        h: whole.h + grow * 2,
+                    };
+                    frame.shade(full, sh.x, sh.y, sh.w, sh.h, 0x000000, alpha);
+                }
+                frame.fill(
+                    full,
+                    whole.x,
+                    whole.y,
+                    whole.w,
+                    whole.h,
+                    theme.background ^ 0x010101,
+                );
+                draw_pane(&mut frame, &mut w.renderer, *id, *rect);
+                let mut p = chrome::Painter {
+                    r: &mut w.renderer,
+                    frame: &mut frame,
+                    c: chrome::Colors::of(theme),
+                    hover: Some(mouse),
+                    tick,
+                    hits: Vec::new(),
+                    glass: glass_on,
+                };
+                // The terminal takes clicks there (not a header below it).
+                p.hit(*rect, Ui::Float(*id));
+                header(&mut p, *id);
+                let line = p.c.line;
+                p.outline(whole, px, line);
+                pane_hits.append(&mut p.hits);
+            }
+        }
+        let places = w.places;
+        // Something still sliding into place: draw the next frame soon.
+        let mut sliding = false;
+        // Everything from here (the interface) is drawn above the glass.
+        frame.set_layer(u8::from(glass_on));
+        {
+            let current = w.book.current;
+            let mut p = chrome::Painter {
+                r: &mut w.renderer,
+                frame: &mut frame,
+                c: chrome::Colors::of(theme),
+                hover: Some(mouse),
+                tick,
+                hits: Vec::new(),
+                glass: glass_on,
+            };
+            p.hits = std::mem::take(&mut pane_hits);
+            let px = p.px();
             if peek.is_some() {
                 // Clicking beside the peek closes it.
                 let pr = peek_rect;
@@ -3482,56 +4118,13 @@ impl App {
                 let line = p.c.line;
                 p.outline(pr, px, line);
             }
-            for (id, r, title, folder, agent) in &heads {
-                if peek == Some(*id) {
-                    let buttons = [
-                        ("Keep as tab", Ui::PeekKeep),
-                        ("Stop", Ui::PeekStop),
-                        ("Close", Ui::PeekClose),
-                    ];
-                    let agent = agent.as_ref().map(|(m, t, words)| (*m, *t, words.as_str()));
-                    chrome::pane_header(
-                        &mut p,
-                        *r,
-                        title,
-                        folder,
-                        agent,
-                        pane_icons.get(id).copied(),
-                        true,
-                        &buttons,
-                        Ui::Focus(*id),
-                    );
-                    continue;
-                }
-                let zoom = if w.zoomed { "▣" } else { "□" };
-                let buttons = [
-                    (
-                        "◧",
-                        Ui::PaneAct(*id, Action::NewSplit(engine::layout::Direction::Right)),
-                    ),
-                    (
-                        "⬒",
-                        Ui::PaneAct(*id, Action::NewSplit(engine::layout::Direction::Down)),
-                    ),
-                    (zoom, Ui::PaneAct(*id, Action::ToggleSplitZoom)),
-                    ("×", Ui::PaneAct(*id, Action::CloseSurface)),
-                ];
-                let agent = agent.as_ref().map(|(m, t, words)| (*m, *t, words.as_str()));
-                chrome::pane_header(
-                    &mut p,
-                    *r,
-                    title,
-                    folder,
-                    agent,
-                    pane_icons.get(id).copied(),
-                    *id == focused && w.has_focus,
-                    &buttons,
-                    Ui::Focus(*id),
-                );
-            }
-            if let Some(r) = usage_rect {
-                let names: Vec<(&str, &str)> = [("claude", "Claude"), ("codex", "Codex")]
-                    .into_iter()
+            // The blocks: docked ones first, the tab row, the panel,
+            // then floating ones on top (over the panes too).
+            let draw_usage = |p: &mut chrome::Painter<'_, '_, Ui>, r: Rect| {
+                let names: Vec<(&str, &str)> = usage_cfg
+                    .6
+                    .iter()
+                    .map(|id| (*id, if *id == "claude" { "Claude" } else { "Codex" }))
                     .filter(|(id, _)| match *id {
                         "claude" => usage_cfg.1,
                         _ => usage_cfg.2,
@@ -3544,8 +4137,8 @@ impl App {
                         chrome::UsageItem {
                             name,
                             icon: icons::find(id),
-                            five_hour: u.and_then(|u| u.five_hour),
-                            week: u.and_then(|u| u.week),
+                            five_hour: u.and_then(|u| u.five_hour).filter(|_| usage_cfg.4),
+                            week: u.and_then(|u| u.week).filter(|_| usage_cfg.5),
                             note: if *id == "claude" {
                                 "click to connect Claude Code"
                             } else {
@@ -3555,13 +4148,13 @@ impl App {
                     })
                     .collect();
                 chrome::usage_bar(
-                    &mut p,
+                    p,
                     r,
                     &items,
                     usage_cfg.0,
                     usage_cfg.3,
                     usage::now(),
-                    Ui::Act(Action::Settings),
+                    Ui::Grip(dock::Block::Usage),
                     &|i| {
                         let (id, _) = names.get(i)?;
                         let empty = !usage_now.iter().any(|(u, _)| u == id);
@@ -3569,29 +4162,113 @@ impl App {
                             .then(|| Ui::Act(Action::ConnectAgent("claude".into())))
                     },
                 );
-            }
-            if let Some(side) = side_rect {
+            };
+            let draw_side = |p: &mut chrome::Painter<'_, '_, Ui>, side: Rect| {
                 let footer = [
                     ("Go To", Ui::Act(Action::GotoPicker)),
                     ("Settings", Ui::Act(Action::Settings)),
                 ];
                 chrome::sidebar(
-                    &mut p,
+                    p,
                     side,
                     &side_rows,
                     &footer,
                     &|c| Ui::Side(c.clone()),
-                    Ui::None,
-                );
+                    Ui::Grip(dock::Block::Sidebar),
+                )
+                .into_iter()
+                .filter_map(|(i, r)| Some((r, side_rows.get(i)?.drag.clone()?)))
+                .collect::<Vec<_>>()
+            };
+            let draw_panel =
+                |p: &mut chrome::Painter<'_, '_, Ui>, kind: panels::Kind, rect: Rect| {
+                    // The fields themselves: the closure must not borrow
+                    // all of `w` (the renderer is borrowed mutably).
+                    let view = match kind {
+                        panels::Kind::Files => w.files.as_ref(),
+                        panels::Kind::Changes => w.changes.as_ref(),
+                    };
+                    let Some(view) = view else { return };
+                    let pal = &theme.palette;
+                    let rows: Vec<chrome::ListRow> = view
+                        .rows
+                        .iter()
+                        .map(|r| chrome::ListRow {
+                            mark: &r.mark,
+                            mark_color: match r.mark.as_str() {
+                                "M" | "R" => pal[11],
+                                "A" | "??" => pal[10],
+                                "D" => pal[9],
+                                _ => theme.foreground,
+                            },
+                            text: &r.text,
+                            depth: r.depth,
+                            bold: r.dir,
+                        })
+                        .collect();
+                    let title = match kind {
+                        panels::Kind::Changes => format!("CHANGES  {}", rows.len()),
+                        panels::Kind::Files => "FILES".to_string(),
+                    };
+                    chrome::side_list(
+                        p,
+                        rect,
+                        &title,
+                        &view.note,
+                        &rows,
+                        view.scroll,
+                        &|i| Ui::PanelRow(kind, i),
+                        Ui::Act(Action::TogglePanel(panels_kind_name(kind))),
+                        Ui::Grip(panel_block(kind)),
+                    );
+                };
+            let floating = |b: dock::Block| matches!(places[b.index()], dock::Place::Float(_));
+            if let Some(r) = usage_rect.filter(|_| !floating(dock::Block::Usage)) {
+                draw_usage(&mut p, r);
+            }
+            let mut side_drags = Vec::new();
+            if let Some(side) = side_rect.filter(|_| !floating(dock::Block::Sidebar)) {
+                side_drags = draw_side(&mut p, side);
             }
             if let Some(bar) = bar_rect {
+                // Chips slide to a new place (a drag, Move Tab): each
+                // starts where it was drawn and eases in.
+                let xs = chrome::tab_xs(bar, bar_tabs.len(), &bar_right, p.cw());
+                let mut drawn = HashMap::new();
+                let shifts: Vec<isize> = bar_tabs
+                    .iter()
+                    .zip(&xs)
+                    .map(|((t, ..), base)| {
+                        let base = *base as f32;
+                        let off = match w.tab_x.get(t) {
+                            Some(was) if !calm => (was - base) * 0.72,
+                            _ => 0.0,
+                        };
+                        let off = if off.abs() < 0.5 { 0.0 } else { off };
+                        sliding |= off != 0.0;
+                        drawn.insert(*t, base + off);
+                        off.round() as isize
+                    })
+                    .collect();
+                w.tab_x = drawn;
+                let lifted = match &self.ui_drag {
+                    Some(UiDrag {
+                        grab: Grab::Tab(t),
+                        moving: true,
+                        ..
+                    }) => Some(*t),
+                    _ => None,
+                };
                 let chips: Vec<chrome::TabChip> = bar_tabs
                     .iter()
-                    .map(|(t, title, mark, icon)| chrome::TabChip {
+                    .zip(shifts)
+                    .map(|((t, title, mark, icon), shift)| chrome::TabChip {
                         title,
                         current: *t == current,
                         agent: mark.map(|m| (m, sidebar::mark_tone(m))),
                         icon: *icon,
+                        shift,
+                        lifted: lifted == Some(*t),
                     })
                     .collect();
                 let ids: Vec<workspace::TabId> = bar_tabs.iter().map(|t| t.0).collect();
@@ -3613,50 +4290,21 @@ impl App {
                         ("+", false, Ui::NewMenu),
                         (
                             "Files",
-                            panel == Some(panels::Kind::Files),
+                            panel_open(panels::Kind::Files),
                             Ui::Act(Action::TogglePanel(panels_kind_name(panels::Kind::Files))),
                         ),
                         (
                             "Changes",
-                            panel == Some(panels::Kind::Changes),
+                            panel_open(panels::Kind::Changes),
                             Ui::Act(Action::TogglePanel(panels_kind_name(panels::Kind::Changes))),
                         ),
                     ],
                 );
             }
-            if let (Some(kind), Some(rect)) = (panel, panel_rect) {
-                let pal = &theme.palette;
-                let rows: Vec<chrome::ListRow> = w
-                    .panel_rows
-                    .iter()
-                    .map(|r| chrome::ListRow {
-                        mark: &r.mark,
-                        mark_color: match r.mark.as_str() {
-                            "M" | "R" => pal[11],
-                            "A" | "??" => pal[10],
-                            "D" => pal[9],
-                            _ => theme.foreground,
-                        },
-                        text: &r.text,
-                        depth: r.depth,
-                        bold: r.dir,
-                    })
-                    .collect();
-                let title = match kind {
-                    panels::Kind::Changes => format!("CHANGES  {}", rows.len()),
-                    panels::Kind::Files => "FILES".to_string(),
-                };
-                chrome::side_list(
-                    &mut p,
-                    rect,
-                    &title,
-                    &w.panel_note,
-                    &rows,
-                    w.panel_scroll,
-                    &Ui::PanelRow,
-                    Ui::Act(Action::TogglePanel(panels_kind_name(kind))),
-                    Ui::None,
-                );
+            for kind in PANEL_KINDS {
+                if let Some(rect) = panel_rect(kind).filter(|_| !floating(panel_block(kind))) {
+                    draw_panel(&mut p, kind, rect);
+                }
             }
             if w.empty {
                 chrome::empty_screen(
@@ -3676,6 +4324,140 @@ impl App {
                         ("Start Agent", Ui::NewMenu),
                         ("Close Space", Ui::Act(Action::CloseSpace)),
                     ],
+                );
+            }
+            for b in dock::Block::ALL.into_iter().filter(|b| floating(*b)) {
+                let r = match b {
+                    dock::Block::Usage => usage_rect,
+                    dock::Block::Sidebar => side_rect,
+                    dock::Block::Files => panel_rect(panels::Kind::Files),
+                    dock::Block::Changes => panel_rect(panels::Kind::Changes),
+                };
+                let Some(r) = r else { continue };
+                let rad = p.radius() * 3;
+                // On glass it floats above the bars (their content would
+                // show through otherwise), like a menu, over a backing in
+                // the terminal layer so the panes' text under it doesn't
+                // show through the glass.
+                if p.glass {
+                    p.frame.set_layer(0);
+                    // One step off the theme background: that exact color
+                    // gets background_opacity, the backing must be solid.
+                    let bg = p.c.bg ^ 1;
+                    p.round(r, rad, bg);
+                    p.frame.set_layer(2);
+                }
+                // Over the panes: a shadow, and the panes don't get clicks
+                // through it.
+                p.shadow(r, rad);
+                p.hit(r, Ui::Grip(b));
+                match b {
+                    dock::Block::Usage => draw_usage(&mut p, r),
+                    dock::Block::Sidebar => side_drags = draw_side(&mut p, r),
+                    dock::Block::Files => draw_panel(&mut p, panels::Kind::Files, r),
+                    dock::Block::Changes => draw_panel(&mut p, panels::Kind::Changes, r),
+                }
+                if !p.glass {
+                    let line = p.c.line;
+                    let px = p.px();
+                    p.outline(r, px, line);
+                }
+                let s = p.px() * 10;
+                p.hit(
+                    Rect {
+                        x: (r.x + r.w).saturating_sub(s),
+                        y: (r.y + r.h).saturating_sub(s),
+                        w: s,
+                        h: s,
+                    },
+                    Ui::GripCorner(b),
+                );
+            }
+            w.side_drags = side_drags
+                .into_iter()
+                .map(|(r, d)| {
+                    let name = side_rows
+                        .iter()
+                        .find(|row| row.drag.as_ref() == Some(&d))
+                        .map(|row| row.text.clone())
+                        .unwrap_or_default();
+                    (r, d, name)
+                })
+                .collect();
+            // A drag: where it lands (gliding from where it showed
+            // last), then the lifted copy at the mouse.
+            let shown_zone = match &drop_now {
+                Some(d) if d.target != Target::NewWindow => {
+                    let to = d.zone;
+                    let z = match w.zone_shown {
+                        Some(was) if !calm => {
+                            let mix = |a: usize, b: usize| {
+                                let v = a as f32 + (b as f32 - a as f32) * 0.45;
+                                if (v - b as f32).abs() < 1.0 {
+                                    b
+                                } else {
+                                    v.round() as usize
+                                }
+                            };
+                            Rect {
+                                x: mix(was.x, to.x),
+                                y: mix(was.y, to.y),
+                                w: mix(was.w, to.w),
+                                h: mix(was.h, to.h),
+                            }
+                        }
+                        _ => to,
+                    };
+                    sliding |= z != to;
+                    Some(z)
+                }
+                _ => None,
+            };
+            w.zone_shown = shown_zone;
+            if let (Some(d), Some(zone)) = (&drop_now, shown_zone) {
+                let tint = p.c.tint;
+                let rad = p.radius() * 2;
+                if d.line {
+                    p.round(zone, zone.h / 2, tint);
+                } else {
+                    // A tinted rounded wash with a brighter rim.
+                    let rim = Rect {
+                        x: zone.x + px * 3,
+                        y: zone.y + px * 3,
+                        w: zone.w.saturating_sub(px * 6),
+                        h: zone.h.saturating_sub(px * 6),
+                    };
+                    p.round_alpha(zone, rad + px * 3, tint, 40);
+                    p.round_alpha(rim, rad, tint, 46);
+                }
+            }
+            if let Some((r, name)) = &ghost_now {
+                let rad = p.radius() * 2;
+                p.shadow(*r, rad);
+                let (bg, line, fg) = (p.c.chrome, p.c.tint, p.c.fg);
+                // Lifted: a rounded card with a thin accent edge, a little
+                // see-through.
+                p.round_alpha(*r, rad, line, 200);
+                let inner = Rect {
+                    x: r.x + px,
+                    y: r.y + px,
+                    w: r.w.saturating_sub(px * 2),
+                    h: r.h.saturating_sub(px * 2),
+                };
+                p.round_alpha(inner, rad.saturating_sub(px), bg, 235);
+                let label = match &drop_now {
+                    Some(d) if d.target == Target::NewWindow => "New Window",
+                    _ => name.as_str(),
+                };
+                let lw = p.label_w(label, chrome::Style::Emphasis).min(r.w);
+                p.label(
+                    r.x + r.w.saturating_sub(lw) / 2,
+                    r.y,
+                    r.h.min(p.ch() * 2),
+                    label,
+                    fg,
+                    chrome::Style::Emphasis,
+                    r.w,
                 );
             }
             if w.has_focus && !toast_list.is_empty() {
@@ -3712,6 +4494,18 @@ impl App {
                 let l = w.appear.look("form", now, (0, pt(16.0)), calm);
                 p.frame.set_motion(l.fade, l.shift);
                 chrome::space_form(&mut p, whole, form, &Ui::Form, Ui::FormClose, Ui::None);
+                p.frame.set_motion(255, (0, 0));
+            }
+            if let Some(n) = &w.notice {
+                let whole = Rect {
+                    x: 0,
+                    y: 0,
+                    w: width,
+                    h: height,
+                };
+                let l = w.appear.look("notice", now, (0, pt(16.0)), calm);
+                p.frame.set_motion(l.fade, l.shift);
+                chrome::notice(&mut p, whole, n, &Ui::Notice, Ui::NoticeClose, Ui::None);
                 p.frame.set_motion(255, (0, 0));
             }
             if let Some(pop) = &w.popup {
@@ -3876,12 +4670,26 @@ impl App {
             ];
             let l = w.appear.look("settings", now, (0, pt(16.0)), calm);
             p.frame.set_motion(l.fade, l.shift);
+            let current = &self.theme_name;
+            let cards: Vec<chrome::ThemeCard> = if gallery {
+                self.theme_cards
+                    .iter()
+                    .map(|(name, theme)| chrome::ThemeCard {
+                        name,
+                        theme,
+                        current: name == current,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             chrome::settings(
                 &mut p,
                 full,
                 titles,
                 section,
                 &views,
+                &cards,
                 selected,
                 &Ui::Set,
                 &footer,
@@ -3935,10 +4743,8 @@ impl App {
         w.scene = scene;
         // A panel still coming in: draw again in a display frame (120 Hz;
         // asking right away would draw faster than the screen shows).
-        w.appear_next = w
-            .appear
-            .end_frame(now)
-            .then(|| now + Duration::from_millis(8));
+        w.appear_next =
+            (w.appear.end_frame(now) || sliding).then(|| now + Duration::from_millis(8));
         if std::env::var_os("RING_FRAME_TIMES").is_some() {
             let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
@@ -4239,6 +5045,47 @@ impl App {
             .collect()
     }
 
+    /// The panes of tab `t` when it is split, for the sidebar: each with
+    /// its place on the tab's screen. Empty for a tab of one pane.
+    fn split_panes(&self, w: &Win, t: workspace::TabId) -> Vec<sidebar::PaneInfo<PaneId>> {
+        let (layout, focused) = if t == w.book.current {
+            (&w.layout, w.focused)
+        } else {
+            match w.book.parked().find(|(id, _)| *id == t) {
+                Some((_, s)) => (&s.layout, s.focused),
+                None => return Vec::new(),
+            }
+        };
+        if layout.len() < 2 {
+            return Vec::new();
+        }
+        layout
+            .panes()
+            .into_iter()
+            .filter_map(|id| {
+                let p = w.panes.get(&id)?;
+                let icon = match &p.status {
+                    Some(s) if !s.app.is_empty() => s.app.clone(),
+                    _ => pane_program(p, &self.core_infos).unwrap_or_default(),
+                };
+                let detail = p
+                    .status
+                    .as_ref()
+                    .filter(|s| s.state != "idle")
+                    .map(|s| sidebar::state_words(&s.state).to_string())
+                    .unwrap_or_default();
+                Some(sidebar::PaneInfo {
+                    id,
+                    title: p.title(),
+                    icon,
+                    detail,
+                    mark: p.badge().map(|b| b.1),
+                    focused: id == focused,
+                })
+            })
+            .collect()
+    }
+
     fn sidebar_rows(&self, current: WindowId) -> Vec<sidebar::Row<Spot, PaneId>> {
         use sidebar::{AgentInfo, BackgroundInfo, Click, SpaceInfo, TabInfo};
         let mut ids: Vec<(usize, WindowId)> = self
@@ -4247,6 +5094,9 @@ impl App {
             .map(|(id, w)| (w.ns_id, *id))
             .collect();
         ids.sort();
+        let home = dirs::home_dir()
+            .map(|h| h.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "\0".into());
         let mut spaces = Vec::new();
         for (_, id) in ids {
             let w = &self.wins[&id];
@@ -4258,36 +5108,75 @@ impl App {
                 let all: Vec<PaneId> = tab_ids.iter().flat_map(|t| w.panes_of_tab(*t)).collect();
                 let at = w.book.space_tab(space.id).unwrap_or(w.book.current);
                 let is_current = id == current && space.id == w.book.current_space();
-                let tabs = if w.tab_bar_shown() {
-                    Vec::new()
-                } else {
-                    tab_ids
-                        .iter()
-                        .filter(|t| !w.is_ghost(**t))
-                        .map(|t| TabInfo {
+                // Its terminals, listed under it (a tab: the logo and state
+                // of its focused pane's agent or program).
+                let tabs: Vec<TabInfo<Spot, PaneId>> = tab_ids
+                    .iter()
+                    .filter(|t| !w.is_ghost(**t))
+                    .map(|t| {
+                        let pane = w.tab_focus(*t).and_then(|p| w.panes.get(&p));
+                        let icon = pane
+                            .and_then(|p| match &p.status {
+                                Some(s) if !s.app.is_empty() => Some(s.app.clone()),
+                                _ => pane_program(p, &self.core_infos),
+                            })
+                            .unwrap_or_default();
+                        let detail = pane
+                            .and_then(|p| p.status.as_ref())
+                            .filter(|s| s.state != "idle")
+                            .map(|s| sidebar::state_words(&s.state).to_string())
+                            .unwrap_or_default();
+                        TabInfo {
                             window: (id, *t),
                             title: w.tab_title(*t),
                             current: id == current && *t == w.book.current,
                             mark: w.mark_of(&w.panes_of_tab(*t)).map(|b| b.1),
-                        })
-                        .collect()
-                };
-                let detail = match &space.machine {
-                    Some(m) => format!("⇄ {}", machines::label(m)),
-                    None => w
-                        .space_cwd(space.id)
-                        .and_then(|d| sidebar::git_branch(&d))
-                        .map(|b| format!("⎇ {b}"))
-                        .unwrap_or_default(),
-                };
+                            icon,
+                            detail,
+                            panes: self.split_panes(w, *t),
+                            expanded: !w.folded_tabs.contains(t),
+                        }
+                    })
+                    .collect();
+                let dir = w.space_cwd(space.id);
+                let real_tabs = tab_ids.iter().filter(|t| !w.is_ghost(**t)).count();
+                let mut fields: sidebar::Fields = vec![
+                    (
+                        "machine".into(),
+                        space
+                            .machine
+                            .as_ref()
+                            .map(|m| format!("⇄ {}", machines::label(m)))
+                            .unwrap_or_default(),
+                    ),
+                    (
+                        "tabs".into(),
+                        match real_tabs {
+                            0 | 1 => String::new(),
+                            n => format!("{n} tabs"),
+                        },
+                    ),
+                ];
+                if let Some(d) = &dir {
+                    let path = d.to_string_lossy();
+                    fields.push(("folder".into(), sidebar::short_place(&path)));
+                    fields.push(("path".into(), path.replace(&home, "~")));
+                    // A machine space's folder is on this Mac: no branch.
+                    if space.machine.is_none()
+                        && let Some(b) = sidebar::git_branch(d)
+                    {
+                        fields.push(("branch".into(), format!("⎇ {b}")));
+                    }
+                }
                 spaces.push(SpaceInfo {
-                    detail,
+                    fields,
                     child: space.parent.is_some(),
                     name: w.space_label(space.id),
                     at: (id, at),
                     current: is_current,
                     mark: w.mark_of(&all).map(|b| b.1),
                     tabs,
+                    expanded: !space.collapsed,
                 });
             }
         }
@@ -4328,6 +5217,26 @@ impl App {
                         None => continue,
                     },
                 };
+                let folder = Self::pane_cwd(p)
+                    .map(|c| sidebar::short_place(&c.to_string_lossy()))
+                    .unwrap_or_default();
+                let mut fields: sidebar::Fields = vec![
+                    ("folder".into(), folder.clone()),
+                    ("title".into(), p.title()),
+                    (
+                        "terminal".into(),
+                        p.pty.core_id().unwrap_or_default().to_string(),
+                    ),
+                ];
+                if let Some(info) = p
+                    .pty
+                    .core_id()
+                    .and_then(|t| self.core_infos.iter().find(|i| i.id == t))
+                {
+                    for (k, v) in &info.labels {
+                        fields.push((format!("${k}"), v.clone()));
+                    }
+                }
                 // Where it is: space and tab (a tab title that just says
                 // the app again is left out).
                 let place = match w.tab_of_pane(*pid) {
@@ -4335,15 +5244,15 @@ impl App {
                         let space = w.book.tab(t).map(|t| t.space).unwrap_or(0);
                         let tab = w.tab_title(t);
                         let space = w.space_label(space);
+                        fields.push(("space".into(), space.clone()));
+                        fields.push(("tab".into(), tab.clone()));
                         if tab == space || tab.contains(&app) || tab.is_empty() {
                             space
                         } else {
                             format!("{space} · {tab}")
                         }
                     }
-                    None => Self::pane_cwd(p)
-                        .map(|c| sidebar::short_place(&c.to_string_lossy()))
-                        .unwrap_or_default(),
+                    None => folder,
                 };
                 agents.push(AgentInfo {
                     progress: p
@@ -4355,6 +5264,12 @@ impl App {
                     app,
                     place,
                     at: Click::Pane((*wid, 0), *pid),
+                    fields,
+                    key: p
+                        .pty
+                        .core_id()
+                        .map_or_else(|| format!("p{pid}"), str::to_string),
+                    pinned: None,
                 });
             }
         }
@@ -4383,6 +5298,16 @@ impl App {
                     place: format!("{place} ({})", i.id),
                     progress: i.status.as_ref().and_then(|s| s.progress),
                     at: Click::Open(i.id.clone()),
+                    fields: [
+                        ("folder".to_string(), place.clone()),
+                        ("title".to_string(), i.title.clone()),
+                        ("terminal".to_string(), i.id.clone()),
+                    ]
+                    .into_iter()
+                    .chain(i.labels.iter().map(|(k, v)| (format!("${k}"), v.clone())))
+                    .collect(),
+                    key: i.id.clone(),
+                    pinned: None,
                 }),
                 _ => background.push(BackgroundInfo {
                     place: place.clone(),
@@ -4416,7 +5341,14 @@ impl App {
                 open: on.contains(m),
             })
             .collect();
-        sidebar::build(&spaces, &agents, &background, &machines)
+        for a in &mut agents {
+            a.pinned = self.ui.pinned.iter().position(|k| *k == a.key);
+        }
+        let layouts = sidebar::Layouts {
+            space: sidebar::RowLayout::parse(&self.user.config.sidebar_space_row),
+            agent: sidebar::RowLayout::parse(&self.user.config.sidebar_agent_row),
+        };
+        sidebar::build(&spaces, &agents, &background, &machines, &layouts)
     }
 
     /// What a plugin command learns about where it was started from.
@@ -4623,10 +5555,68 @@ impl App {
         match click {
             Click::Window((w, tab)) => {
                 self.focus_window(w);
+                let mut open = false;
+                if let Some(win) = self.wins.get_mut(&w) {
+                    win.show_tab(tab);
+                    // Opening a space unfolds it; one without terminals
+                    // gets one in its folder right away.
+                    let sid = win.book.current_space();
+                    if let Some(sp) = win.book.space_mut(sid) {
+                        sp.collapsed = false;
+                    }
+                    open = win.shown_ghost();
+                }
+                if open {
+                    self.perform(event_loop, &Action::NewTab);
+                }
+                self.redraw_all();
+            }
+            Click::ToggleSpace((w, tab)) => {
+                if let Some(win) = self.wins.get_mut(&w)
+                    && let Some(sid) = win.book.tab(tab).map(|t| t.space)
+                    && let Some(sp) = win.book.space_mut(sid)
+                {
+                    sp.collapsed = !sp.collapsed;
+                }
+                self.redraw_all();
+            }
+            Click::NewTabIn((w, tab)) => {
+                // Show the space, then a terminal in it (its folder).
+                self.focus_window(w);
+                if let Some(win) = self.wins.get_mut(&w) {
+                    win.show_tab(tab);
+                    let sid = win.book.current_space();
+                    if let Some(sp) = win.book.space_mut(sid) {
+                        sp.collapsed = false;
+                    }
+                }
+                self.perform(event_loop, &Action::NewTab);
+                self.redraw_all();
+            }
+            Click::ToggleTab((w, tab)) => {
+                if let Some(win) = self.wins.get_mut(&w)
+                    && !win.folded_tabs.remove(&tab)
+                {
+                    win.folded_tabs.insert(tab);
+                }
+                self.redraw_all();
+            }
+            Click::ClosePane((w, _), pane) => {
+                // Focus it, then close it like Cmd+W in a split (asks
+                // first if a program runs in it).
+                self.focus_window(w);
+                if let Some(win) = self.wins.get_mut(&w) {
+                    win.reveal(pane);
+                }
+                self.perform(event_loop, &Action::CloseSurface);
+            }
+            Click::CloseTab((w, tab)) => {
+                // Asks first if a program runs in it (like Cmd+W).
+                self.focus_window(w);
                 if let Some(win) = self.wins.get_mut(&w) {
                     win.show_tab(tab);
                 }
-                self.redraw_all();
+                self.perform(event_loop, &Action::CloseTab(CloseTabMode::This));
             }
             Click::Pane((w, _), p) => {
                 self.focus_window(w);
@@ -4722,13 +5712,73 @@ impl App {
             // also carry statuses set by agent hooks), not twice.
             Request::Status(_) if w.panes.get(&id).is_some_and(|p| p.pty.core_id().is_some()) => {}
             Request::Status(report) => self.on_status(id, report),
+            Request::CommandStart => {
+                if let Some(p) = w.panes.get_mut(&id) {
+                    p.command = Some((Instant::now(), p.title()));
+                }
+            }
             Request::Prompt => {
+                let ran = w.panes.get_mut(&id).and_then(|p| {
+                    let (at, what) = p.command.take()?;
+                    // Agents say when they're done themselves.
+                    p.status.is_none().then(|| (at.elapsed(), what))
+                });
                 if let Some(p) = w.panes.get_mut(&id)
                     && p.status.take().is_some()
                 {
                     w.update_title();
                     w.window.request_redraw();
                 }
+                if let Some((took, what)) = ran {
+                    self.command_done(id, took, &what);
+                }
+            }
+        }
+    }
+
+    /// A long command finished in pane `id`: a toast if its window is in
+    /// front but the pane isn't shown or focused, a notification (and a
+    /// Dock bounce) if Ringmaster is in the background. Nothing if you
+    /// are looking at it or it was quick.
+    fn command_done(&mut self, id: PaneId, took: Duration, what: &str) {
+        let after = self.user.config.command_notify_after;
+        if after == 0 || took < Duration::from_secs(after) {
+            return;
+        }
+        // An agent that quit: it said itself when it was done or needed you.
+        if what.split_whitespace().next().is_some_and(agents::is_agent) {
+            return;
+        }
+        let notify_os = self.user.config.desktop_notifications;
+        let Some(w) = win_ref!(self) else { return };
+        let looking = w.has_focus && w.focused == id && w.layout.panes().contains(&id);
+        if looking {
+            return;
+        }
+        let wid = w.window.id();
+        let in_front = w.has_focus;
+        let secs = took.as_secs();
+        let time = match secs {
+            s if s < 60 => format!("{s} s"),
+            s if s < 3600 => format!("{} min {} s", s / 60, s % 60),
+            s => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        };
+        let what = if what.trim().is_empty() {
+            "A command"
+        } else {
+            what.trim()
+        };
+        let title = format!("{what} finished");
+        let body = format!("after {time}");
+        if in_front {
+            self.push_toast(title, body, "done", Some((wid, id)));
+        } else {
+            if notify_os {
+                notify(&title, &body);
+            }
+            if let Some(w) = win_ref!(self) {
+                w.window
+                    .request_user_attention(Some(UserAttentionType::Informational));
             }
         }
     }
@@ -5284,7 +6334,14 @@ impl App {
         self.taken_keys.insert(event.physical_key);
         self.restart_blink();
         self.log_key(event);
+        if event.logical_key == Key::Named(winit::keyboard::NamedKey::Escape) && self.cancel_drag()
+        {
+            return;
+        }
         if self.popup_key(event_loop, event) {
+            return;
+        }
+        if self.notice_key(event_loop, event) {
             return;
         }
         if self.form_key(event_loop, event) {
@@ -5584,6 +6641,7 @@ impl App {
                 | Action::ReloadConfig
                 | Action::SetWindowTheme(_)
                 | Action::CheckForUpdates
+                | Action::InstallUpdate
                 | Action::Crash
                 | Action::ToggleSidebar
                 | Action::GotoPicker
@@ -5600,11 +6658,14 @@ impl App {
                 | Action::PeekTerminal(_)
                 | Action::StopBackground
                 | Action::StartAgent(_)
+                | Action::StartTemplate(_)
                 | Action::OpenSpace(_)
                 | Action::RestartCore
                 | Action::InstallCli
                 | Action::ConnectAgent(_)
                 | Action::NewMenu
+                | Action::ShowWelcome
+                | Action::ShowWhatsNew
                 | Action::SpaceMenu
                 | Action::NewSpaceDialog
                 | Action::Plugin(_) => {}
@@ -5647,6 +6708,7 @@ impl App {
                 | Action::EqualizeSplits
                 | Action::SwapSplit(_)
                 | Action::ToggleSplitZoom
+                | Action::ToggleFloatingPane
                 | Action::MoveTab(_)
                 | Action::MoveTabToNewWindow
         ) && let Some(w) = win!(self)
@@ -5677,12 +6739,11 @@ impl App {
                 return true;
             }
             Action::CheckForUpdates => {
-                self.push_toast(
-                    format!("Ringmaster {}", env!("CARGO_PKG_VERSION")),
-                    "Ringmaster is built from source: there is no update feed to check.".into(),
-                    "",
-                    None,
-                );
+                self.check_updates(true);
+                return true;
+            }
+            Action::InstallUpdate => {
+                self.install_update();
                 return true;
             }
             Action::Crash => panic!("crash action"),
@@ -5697,6 +6758,11 @@ impl App {
                 if let Err(e) = self.new_tab(cwd, None, space) {
                     eprintln!("ring: new tab: {e}");
                     return false;
+                }
+                // A new space is named by the user right away (its folder's
+                // name is offered; Esc keeps it).
+                if space {
+                    self.ask_space_name_as("Name the new space");
                 }
                 self.redraw_all();
                 return true;
@@ -5845,6 +6911,22 @@ impl App {
                 self.show_new_menu(false);
                 return true;
             }
+            Action::ShowWelcome => {
+                self.show_notice(notice::welcome());
+                return true;
+            }
+            Action::ShowWhatsNew => {
+                match notice::whats_new_now() {
+                    Some(n) => self.show_notice(n),
+                    None => self.push_toast(
+                        "What's New".into(),
+                        format!("Nothing listed for {}.", env!("CARGO_PKG_VERSION")),
+                        "done",
+                        None,
+                    ),
+                }
+                return true;
+            }
             Action::SpaceMenu => {
                 self.show_space_menu(false);
                 return true;
@@ -5906,6 +6988,13 @@ impl App {
                     // the tab stays a shell after the agent exits.
                     Ok(id) => self.type_into(id, cmd),
                     Err(e) => self.error_toast("Couldn't start it", &e),
+                }
+                self.redraw_all();
+                return true;
+            }
+            Action::StartTemplate(name) => {
+                if let Err(e) = self.start_template(name) {
+                    self.error_toast("Couldn't start the template", &e);
                 }
                 self.redraw_all();
                 return true;
@@ -6293,6 +7382,34 @@ impl App {
                 w.relayout();
                 true
             }
+            Action::ToggleFloatingPane => {
+                let id = w.focused;
+                let done = if w.layout.is_floating(id) {
+                    // Back beside the tile under its middle.
+                    let area = w.area();
+                    let near = w
+                        .layout
+                        .rects(area)
+                        .into_iter()
+                        .find(|(p, _)| *p == id)
+                        .and_then(|(_, r)| {
+                            let (cx, cy) = ((r.x + r.w / 2) as f64, (r.y + r.h / 2) as f64);
+                            w.layout
+                                .tiled_rects(area)
+                                .into_iter()
+                                .find(|(_, t)| t.contains(cx, cy))
+                                .map(|(p, _)| p)
+                        });
+                    w.layout.sink(id, near)
+                } else {
+                    w.layout.float(id)
+                };
+                if done {
+                    w.zoomed = false;
+                    w.relayout();
+                }
+                done
+            }
             Action::MoveTab(delta) => {
                 let moved = w.book.move_current(*delta);
                 w.window.request_redraw();
@@ -6487,15 +7604,18 @@ impl App {
                 } else {
                     panels::Kind::Changes
                 };
-                w.panel = if w.panel == Some(kind) {
-                    None
-                } else {
-                    Some(kind)
+                let slot = w.panel_slot(kind);
+                *slot = match slot {
+                    Some(_) => None,
+                    None => Some(PanelView::default()),
                 };
-                w.panel_scroll = 0;
-                w.refresh_panel();
+                let open = slot.is_some();
+                w.refresh_panels();
                 w.relayout();
                 w.window.request_redraw();
+                // Kept for new windows and the next launch.
+                self.ui.set_open(panel_block(kind), open);
+                self.save_ui();
                 true
             }
             Action::Settings => {
@@ -6554,6 +7674,7 @@ impl App {
             | Action::ReloadConfig
             | Action::SetWindowTheme(_)
             | Action::CheckForUpdates
+            | Action::InstallUpdate
             | Action::Crash
             | Action::NewWindow
             | Action::NewTab
@@ -6570,11 +7691,14 @@ impl App {
             | Action::PeekTerminal(_)
             | Action::StopBackground
             | Action::StartAgent(_)
+            | Action::StartTemplate(_)
             | Action::OpenSpace(_)
             | Action::RestartCore
             | Action::InstallCli
             | Action::NewSpaceDialog
             | Action::NewMenu
+            | Action::ShowWelcome
+            | Action::ShowWhatsNew
             | Action::SpaceMenu
             | Action::ConnectAgent(_)
             | Action::SaveSpacePreset
@@ -6685,6 +7809,27 @@ impl App {
             e.enabled = ok;
             e.icon = icons::find(cmd);
             entries.push(e);
+        }
+        // The user's agent templates (role + command).
+        let templates: Vec<daemon::templates::Template> = daemon::templates::list()
+            .into_iter()
+            .filter_map(|(_, t)| t.ok())
+            .collect();
+        if !templates.is_empty() {
+            entries.push(Entry::separator());
+            entries.push(Entry::heading("Templates"));
+            for t in templates {
+                let program = t
+                    .command
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let mut e = Entry::item(t.name.clone(), Action::StartTemplate(t.name.clone()));
+                e.icon = icons::find(&program);
+                e.detail = t.description.clone();
+                entries.push(e);
+            }
         }
         entries.push(Entry::separator());
         let saved = Self::saved_space_entries();
@@ -6953,6 +8098,69 @@ impl App {
 
     /// Keys in the New Space window: Tab/arrows move, ←→ change, Space
     /// flips, Enter creates, Esc cancels; text fields edit as usual.
+    /// Keys while the welcome / What's New sheet shows: Escape closes it,
+    /// Enter presses its default button; other keys wait.
+    fn notice_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
+        use winit::keyboard::NamedKey;
+        let Some(w) = win!(self) else { return false };
+        if w.notice.is_none() {
+            return false;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                w.notice = None;
+                w.window.request_redraw();
+            }
+            Key::Named(NamedKey::Enter) => self.notice_button(event_loop, 0),
+            _ => {}
+        }
+        true
+    }
+
+    /// A button of the sheet: the welcome's second one connects Claude
+    /// Code; any other just closes it.
+    fn notice_button(&mut self, event_loop: &ActiveEventLoop, i: usize) {
+        let Some(w) = win!(self) else { return };
+        let Some(n) = w.notice.take() else { return };
+        w.window.request_redraw();
+        if n.kind == notice::Kind::Welcome && i == 1 {
+            self.perform(event_loop, &Action::ConnectAgent("claude".into()));
+        }
+    }
+
+    /// Shows a sheet in the front window.
+    fn show_notice(&mut self, n: notice::Notice) {
+        let front = self
+            .key_win
+            .filter(|id| Some(*id) != self.quick && self.wins.contains_key(id))
+            .or_else(|| self.regular_windows().next().map(|(id, _)| *id));
+        if let Some(w) = front.and_then(|id| self.wins.get_mut(&id)) {
+            w.popup = None;
+            w.palette = None;
+            w.notice = Some(n);
+            w.window.request_redraw();
+        }
+    }
+
+    /// At launch: the welcome the first time, What's New after an update;
+    /// either is shown once (`seen.toml` remembers this version).
+    fn launch_notice(&mut self, used_before: bool) {
+        let path = notice::path();
+        let seen = notice::load(&path);
+        let current = env!("CARGO_PKG_VERSION");
+        if let Some(n) = notice::at_launch(seen.as_ref(), used_before, current) {
+            self.show_notice(n);
+        }
+        if seen.as_ref().is_none_or(|s| s.version != current) {
+            let mark = notice::Seen {
+                version: current.into(),
+            };
+            if let Err(e) = notice::save(&path, &mark) {
+                eprintln!("ring: {}: {e}", path.display());
+            }
+        }
+    }
+
     fn form_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
         use spaceform::Field;
         use winit::keyboard::NamedKey;
@@ -7125,6 +8333,62 @@ impl App {
                 }
                 return;
             }
+            Some(Ui::Grip(dock::Block::Usage)) => {
+                self.usage_menu();
+                return;
+            }
+            Some(Ui::Grip(b) | Ui::GripCorner(b)) => {
+                let Some(w) = win_ref!(self) else { return };
+                let (menu, commands) = menu::block_menu(&self.user.keybinds, b, w.place(b));
+                self.context_commands = commands;
+                let window = w.window.clone();
+                menu::show_context_menu(&menu, &window);
+                return;
+            }
+            Some(Ui::Side(_))
+                if let Some(key) = win_ref!(self).and_then(|w| {
+                    w.side_drags.iter().find_map(|(r, d, _)| match d {
+                        sidebar::Drag::Agent(k) if r.contains(self.mouse.x, self.mouse.y) => {
+                            Some(k.clone())
+                        }
+                        _ => None,
+                    })
+                }) =>
+            {
+                let pinned = self.ui.pinned.contains(&key);
+                let (menu, commands) = menu::agent_menu(&self.user.keybinds, &key, pinned);
+                self.context_commands = commands;
+                if let Some(w) = win_ref!(self) {
+                    let window = w.window.clone();
+                    menu::show_context_menu(&menu, &window);
+                }
+                return;
+            }
+            Some(Ui::Focus(id) | Ui::PaneAct(id, _)) => {
+                let Some(w) = win!(self) else { return };
+                if id != w.focused {
+                    w.set_focus(id);
+                    w.window.request_redraw();
+                }
+                let Some(p) = w.panes.get(&id) else { return };
+                let state = menu::ContextState {
+                    has_selection: p.term.selection.is_some(),
+                    read_only: p.read_only,
+                    panes: w.layout.len(),
+                    zoomed: w.zoomed,
+                };
+                let (menu, commands) = menu::pane_menu(
+                    &self.user.keybinds,
+                    id,
+                    w.layout.is_floating(id),
+                    &state,
+                    w.book.tabs.len(),
+                );
+                self.context_commands = commands;
+                let window = w.window.clone();
+                menu::show_context_menu(&menu, &window);
+                return;
+            }
             Some(Ui::Tab(TabHit::Show(tab) | TabHit::Close(tab))) => {
                 let Some(w) = win!(self) else { return };
                 w.show_tab(tab);
@@ -7174,23 +8438,9 @@ impl App {
                 self.perform(event_loop, &action);
             }
             menu::Command::Theme(name) => {
-                let dir = config::config_dir();
-                self.user.theme = config::theme_with_overrides(&dir, &self.user.config, &name);
-                self.theme_name = name;
-                if let Some(bar) = &self.menu_bar {
-                    bar.set_theme(&self.theme_name);
-                }
-                let glass = self.glass_wanted();
-                for w in self.wins.values() {
-                    set_window_look(
-                        &w.window,
-                        &self.user.config,
-                        &self.user.theme,
-                        self.opaque_override,
-                        glass,
-                    );
-                    w.window.request_redraw();
-                }
+                // Picked by hand: it no longer follows the appearance.
+                self.theme_picked = true;
+                self.apply_theme(name);
             }
             menu::Command::ToggleReadOnly => {
                 self.perform(event_loop, &Action::ToggleReadonly);
@@ -7210,7 +8460,77 @@ impl App {
             menu::Command::ShowKeybinds => {
                 self.perform(event_loop, &Action::KeybindHelp);
             }
+            menu::Command::Setting(key, value) => {
+                if let Err(e) = settings::save(&key, &value) {
+                    self.error_toast("Couldn't save the setting", &e);
+                    return;
+                }
+                self.reload_config();
+                self.apply_window_settings();
+                self.redraw_all();
+            }
+            menu::Command::Pin(key, on) => self.pin_agent(&key, on),
+            menu::Command::Dock(b, edge) => {
+                let place = match edge {
+                    Some(e) => dock::Place::Edge(e),
+                    // Floating where it is, in a handy size.
+                    None => match win_ref!(self).and_then(|w| {
+                        let r = w.arranged().rect(b)?;
+                        let win = Self::win_rect(w);
+                        let r = Rect {
+                            w: r.w.min(win.w * 2 / 5).max(r.w.min(win.w / 4)),
+                            h: r.h.min(win.h * 7 / 10),
+                            x: r.x + win.w / 20,
+                            y: r.y + win.h / 20,
+                        };
+                        Some(dock::Frac::of(r, win))
+                    }) {
+                        Some(f) => dock::Place::Float(f),
+                        None => return,
+                    },
+                };
+                self.ui.set_place(b, place);
+                self.apply_places();
+                self.save_ui();
+                self.redraw_all();
+            }
+            menu::Command::DockReset(b) => {
+                self.ui.set_place(b, b.default_place());
+                self.apply_places();
+                self.save_ui();
+                self.redraw_all();
+            }
+            menu::Command::PaneToTab(id) => {
+                if win_ref!(self).is_some_and(|w| w.layout.panes().contains(&id)) {
+                    self.pane_to_tab(id, None);
+                }
+            }
+            menu::Command::PaneToWindow(id) => {
+                if win_ref!(self).is_some_and(|w| w.layout.panes().contains(&id)) {
+                    self.pane_to_window(event_loop, id);
+                }
+            }
         }
+    }
+
+    /// The usage bar's menu at the mouse.
+    fn usage_menu(&mut self) {
+        let Some(w) = win_ref!(self) else { return };
+        let c = &self.user.config;
+        let st = menu::UsageState {
+            claude: c.usage_claude,
+            codex: c.usage_codex,
+            codex_first: usage_order(&c.usage_order).first() == Some(&"codex"),
+            five_hour: c.usage_five_hour,
+            week: c.usage_week,
+            resets: c.usage_resets,
+            meters: c.usage_style != "text",
+            at: w.place(dock::Block::Usage),
+        };
+        let (menu, commands) = menu::usage_menu(&self.user.keybinds, &st);
+        self.context_commands = commands;
+        let window = w.window.clone();
+        menu::show_context_menu(&menu, &window);
     }
 
     /// Asks for a new title in a small dialog (off the main thread, so the
@@ -7234,6 +8554,19 @@ impl App {
             ));
             w.window.request_redraw();
         }
+    }
+
+    /// Asks a just-made space's name, its folder's name typed in already.
+    fn ask_space_name_as(&mut self, title: &str) {
+        let Some(w) = win!(self) else { return };
+        let label = w.space_label(w.book.current_space());
+        w.popup = None;
+        w.palette = Some(palette::Palette::asking(
+            format!("{title} (empty = its folder)"),
+            label,
+            palette::Answer::SpaceName,
+        ));
+        w.window.request_redraw();
     }
 
     /// Asks for a pane's (or the tab's) title in the palette.
@@ -7645,12 +8978,46 @@ impl App {
         }
     }
 
+    /// Shows theme `name` in every window (this session; the config file
+    /// is untouched).
+    fn apply_theme(&mut self, name: String) {
+        let dir = config::config_dir();
+        self.user.theme = config::theme_with_overrides(&dir, &self.user.config, &name);
+        self.theme_name = name;
+        if let Some(bar) = &self.menu_bar {
+            bar.set_theme(&self.theme_name);
+        }
+        let glass = self.glass_wanted();
+        for w in self.wins.values() {
+            set_window_look(
+                &w.window,
+                &self.user.config,
+                &self.user.theme,
+                self.opaque_override,
+                glass,
+            );
+            w.window.request_redraw();
+        }
+    }
+
+    /// The theme name the config picks now (a `light:…,dark:…` setting
+    /// follows the macOS appearance).
+    fn configured_theme(&mut self) -> String {
+        let spec = &self.user.config.theme;
+        let follow = self.user.config.theme_follow_system;
+        let dark = config::theme_follows_system(spec, follow) && macos::system_dark();
+        self.dark_seen = dark;
+        config::theme_for(spec, dark, follow)
+    }
+
     fn reload_config(&mut self) {
         self.user = UserLayer::load();
+        self.theme_cards.clear();
         self.set_usage_wanted();
         self.start_status_command();
         self.palette_entries = palette::with_plugins();
-        self.theme_name = self.user.config.theme.clone();
+        self.theme_name = self.configured_theme();
+        self.theme_picked = false;
         self.install_menu_bar();
         self.register_globals();
         if let Some(core) = &self.core {
@@ -7816,21 +9183,35 @@ impl App {
         let Some(point) = self.point_in(id) else {
             return;
         };
-        // Shift+click extends the selection to here (and keeps dragging).
+        let Some((caret, _)) = self.sel_point(id, SelectBy::Cell) else {
+            return;
+        };
+        // Shift+click extends the selection to here (and keeps dragging),
+        // from its end farther from the click.
         if self.modifiers.shift_key()
-            && let Some(w) = win!(self)
-            && let Some(p) = w.panes.get_mut(&id)
-            && let Some(sel) = &mut p.term.selection
+            && let Some(w) = win_ref!(self)
+            && let Some(sel) = w.panes.get(&id).and_then(|p| p.term.selection)
         {
-            sel.head = point;
-            self.drag = Some((id, sel.anchor));
-            w.window.request_redraw();
+            let (s, e) = sel.ordered();
+            let anchor = if point >= s {
+                s
+            } else {
+                Point {
+                    col: e.col + 1,
+                    ..e
+                }
+            };
+            self.drag = Some((id, anchor));
+            self.sel_move = false;
+            self.sel_by = SelectBy::Cell;
+            self.sel_block = sel.block;
+            self.update_drag_selection();
             return;
         }
         let now = Instant::now();
         let cell = (point.line, point.col);
         let count = match self.last_click {
-            Some(c) if c.pane == id && c.cell == cell && now - c.at < MULTI_CLICK => {
+            Some(c) if c.pane == id && c.cell == cell && now - c.at < multi_click() => {
                 c.count % 3 + 1
             }
             _ => 1,
@@ -7841,30 +9222,85 @@ impl App {
             cell,
             count,
         });
-
+        // The press starts a drag in every case: a double click then grows
+        // by words, a triple click by lines, as in macOS text.
         let separators = self.user.config.word_separators.clone();
-        let copy_on_select = self.user.config.copy_on_select;
+        self.sel_by = match count {
+            1 => SelectBy::Cell,
+            2 => SelectBy::Word,
+            _ => SelectBy::Line,
+        };
+        self.sel_block = count == 1 && self.modifiers.alt_key();
+        self.sel_move = count == 1
+            && !self.modifiers.control_key()
+            && !self.modifiers.super_key()
+            && !self.modifiers.shift_key();
+        self.drag = Some((id, if count == 1 { caret } else { point }));
         let Some(w) = win!(self) else { return };
         let Some(p) = w.panes.get_mut(&id) else {
             return;
         };
-        match count {
-            1 => {
-                p.term.selection = None;
-                self.drag = Some((id, point));
-            }
-            2 => p.term.select_word(point, &separators),
-            _ => p.term.select_line(point),
-        }
-        if count > 1
-            && let Some(text) = p.term.selection_text()
-        {
-            if copy_on_select {
-                pbcopy(&text);
-            }
-            self.selection_clip = Some(text);
+        p.term.selection = match count {
+            1 => None,
+            _ => p
+                .term
+                .drag_selection(point, point, self.sel_by, &separators, false),
+        };
+        w.window.request_redraw();
+    }
+
+    /// The point under the mouse in `pane` for a selection growing by `by`
+    /// (a caret between cells for `Cell`, else a cell), clamped to the
+    /// pane; and which way the view should scroll when the mouse is above
+    /// (+1, toward history) or below (-1) the pane.
+    fn sel_point(&self, pane: PaneId, by: SelectBy) -> Option<(Point, isize)> {
+        let w = win_ref!(self)?;
+        let rect = w.rect_of(pane)?;
+        let p = w.panes.get(&pane)?;
+        let (cols, rows) = (p.term.cols(), p.term.rows());
+        let pad = w.renderer.padding_px() as f64;
+        let (cw, ch) = (w.renderer.cell_w as f64, w.renderer.cell_h as f64);
+        let x = (self.mouse.x - rect.x as f64 - pad) / cw;
+        let y = (self.mouse.y - rect.y as f64 - pad) / ch;
+        let dir = if y < 0.0 {
+            1
+        } else if y >= rows as f64 {
+            -1
+        } else {
+            0
+        };
+        let row = (y.max(0.0) as usize).min(rows - 1);
+        let col = match by {
+            SelectBy::Cell => (x.max(0.0).round() as usize).min(cols),
+            _ => (x.max(0.0) as usize).min(cols - 1),
+        };
+        Some((
+            Point {
+                line: p.term.view_to_line(row),
+                col,
+            },
+            dir,
+        ))
+    }
+
+    /// Sets the dragged selection from its anchor to the mouse. Returns
+    /// which way to autoscroll (0: the mouse is over the pane).
+    fn update_drag_selection(&mut self) -> isize {
+        let Some((id, anchor)) = self.drag else {
+            return 0;
+        };
+        let by = self.sel_by;
+        let Some((head, dir)) = self.sel_point(id, by) else {
+            return 0;
+        };
+        let separators = self.user.config.word_separators.clone();
+        let block = self.sel_block;
+        let Some(w) = win!(self) else { return 0 };
+        if let Some(p) = w.panes.get_mut(&id) {
+            p.term.selection = p.term.drag_selection(anchor, head, by, &separators, block);
         }
         w.window.request_redraw();
+        dir
     }
 
     /// Middle and right buttons when an app has the mouse. True if sent.
@@ -7876,6 +9312,7 @@ impl App {
             .iter()
             .rev()
             .find(|(r, _)| r.contains(self.mouse.x, self.mouse.y))
+            .filter(|(_, ui)| !matches!(ui, Ui::Float(_)))
             .cloned()
     }
 
@@ -7960,20 +9397,23 @@ impl App {
 
     /// A click on a panel row: a folder opens or closes, a file or change
     /// shows over the tab (its diff, or the file in `less`).
-    fn panel_click(&mut self, i: usize) {
+    fn panel_click(&mut self, kind: panels::Kind, i: usize) {
         let Some(w) = win!(self) else { return };
-        let (Some(kind), Some(row)) = (w.panel, w.panel_rows.get(i).cloned()) else {
+        let Some(view) = w.panel_slot(kind).as_mut() else {
+            return;
+        };
+        let Some(row) = view.rows.get(i).cloned() else {
             return;
         };
         if row.dir {
-            if !w.panel_open.remove(&row.path) {
-                w.panel_open.insert(row.path.clone());
+            if !view.open.remove(&row.path) {
+                view.open.insert(row.path.clone());
             }
-            w.refresh_panel();
+            w.refresh_panels();
             return;
         }
-        let cwd = w
-            .panel_root
+        let cwd = view
+            .root
             .clone()
             .unwrap_or_else(|| self.user.config.start_dir());
         let cmd = panels::preview_command(kind, &row);
@@ -8017,6 +9457,238 @@ impl App {
             }
         }
         settings::sections(config::list_themes(&dir), fonts, sounds.clone())
+    }
+
+    /// A template's agent in a new tab: the core starts its command and
+    /// sends its role once the agent is ready (like `ring run <name>`).
+    fn start_template(&mut self, name: &str) -> Result<(), String> {
+        let t = match daemon::templates::load(name) {
+            Some(Ok(t)) => t,
+            Some(Err(e)) => return Err(format!("{name}: {e}")),
+            None => return Err(format!("no template {name}")),
+        };
+        let cwd = if win_ref!(self).is_some_and(|w| !w.empty) {
+            self.inherited_cwd(self.user.config.tab_inherit_cwd)
+        } else {
+            self.user.config.start_dir()
+        };
+        let space = win_ref!(self).is_none_or(|w| w.empty);
+        let first = daemon::templates::first_message(&t, "");
+        let run = daemon::proto::Run {
+            argv: vec![t.command.clone()],
+            task: (!first.trim().is_empty()).then_some(first),
+            ready_quiet: t.ready_quiet,
+            submit: t.submit.clone(),
+            paste_gap_ms: t.paste_gap_ms,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            name: Some(t.name.clone()),
+            window: true,
+            notify: false,
+            // The tab shows the agent while it gets ready.
+            answer_now: true,
+            ..Default::default()
+        };
+        // On a thread: a core from before `answer_now` answers only once
+        // the agent is ready, and the window must not wait for it.
+        let client = self.core_client()?;
+        let proxy = self.proxy.clone();
+        let wid = self.active;
+        std::thread::spawn(move || {
+            let id = client
+                .call(daemon::proto::Op::Run(run))
+                .map_err(|e| e.message)
+                .and_then(|v| {
+                    v["id"]
+                        .as_str()
+                        .map(String::from)
+                        .ok_or_else(|| "the core started nothing".to_string())
+                });
+            let _ = proxy.send_event(UserEvent::TemplateStarted(id, wid, cwd, space));
+        });
+        Ok(())
+    }
+
+    /// A template's agent runs in the core: show it as a tab.
+    fn template_started(
+        &mut self,
+        id: Result<String, String>,
+        wid: Option<WindowId>,
+        cwd: PathBuf,
+        space: bool,
+    ) {
+        let id = match id {
+            Ok(id) => id,
+            Err(e) => return self.error_toast("Couldn't start the template", &e),
+        };
+        if let Some(wid) = wid.filter(|w| self.wins.contains_key(w)) {
+            self.active = Some(wid);
+        }
+        if let Err(e) = self.new_tab(cwd, Some(id), space) {
+            self.error_toast("Couldn't show the template's agent", &e);
+        }
+        self.redraw_all();
+    }
+
+    /// Asks GitHub for a newer release on a thread (`manual`: the user
+    /// asked, so "up to date" and errors are said too).
+    fn check_updates(&mut self, manual: bool) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let found = update::fetch_latest()
+                .map(|r| update::is_newer(&r.version, env!("CARGO_PKG_VERSION")).then_some(r));
+            let _ = proxy.send_event(UserEvent::UpdateChecked(found, manual));
+        });
+    }
+
+    fn update_checked(&mut self, found: Result<Option<update::Release>, String>, manual: bool) {
+        self.update_busy = false;
+        // A toast in the front window; in the background a notification
+        // (a toast would be gone before anyone saw it).
+        let in_front = self.wins.values().any(|w| w.has_focus);
+        let current = env!("CARGO_PKG_VERSION");
+        match found {
+            Ok(Some(r)) => {
+                let told = self.update_told.as_ref() == Some(&r.version);
+                let title = format!("Ringmaster {} is available", r.version);
+                if in_front && (manual || !told) {
+                    self.push_toast(
+                        title,
+                        format!("You have {current}. Click to update and restart"),
+                        "blocked",
+                        None,
+                    );
+                    if let Some(t) = self.toasts.first_mut() {
+                        t.action = Some(Action::InstallUpdate);
+                    }
+                    self.update_told = Some(r.version.clone());
+                } else if !in_front && (manual || !told) {
+                    notify(
+                        &title,
+                        "Choose Check for Updates in the Ringmaster menu to install it",
+                    );
+                    self.update_told = Some(r.version.clone());
+                }
+                self.update = Some(r);
+            }
+            Ok(None) if manual => {
+                let title = "Ringmaster is up to date";
+                let body = format!("Version {current} is the newest");
+                if in_front {
+                    self.push_toast(title.into(), body, "done", None);
+                } else {
+                    notify(title, &body);
+                }
+            }
+            Ok(None) => {}
+            Err(e) if manual => self.error_toast("Couldn't check for updates", &e),
+            Err(e) => eprintln!("ring: update check: {e}"),
+        }
+    }
+
+    /// Downloads the newer release and puts it in place of Ringmaster.app
+    /// (on a thread); `update_installed` restarts.
+    fn install_update(&mut self) {
+        let Some(release) = self.update.clone() else {
+            self.check_updates(true);
+            return;
+        };
+        let Some(app) = update::app_bundle() else {
+            self.error_toast(
+                "Can't update this copy",
+                "It doesn't run from Ringmaster.app (built from source): pull and build instead",
+            );
+            return;
+        };
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.push_toast(
+            format!("Downloading Ringmaster {}…", release.version),
+            "It restarts when it's ready; terminals keep running".into(),
+            "working",
+            None,
+        );
+        let work = session::state_dir().join(format!("update-{}", release.version));
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let done = update::install(&release, &app, &work);
+            let _ = proxy.send_event(UserEvent::UpdateInstalled(done));
+        });
+    }
+
+    fn update_installed(&mut self, event_loop: &ActiveEventLoop, done: Result<(), String>) {
+        self.update_busy = false;
+        if let Err(e) = done {
+            self.error_toast("Couldn't update Ringmaster", &e);
+            return;
+        }
+        let Some(app) = update::app_bundle() else {
+            return;
+        };
+        // Quit like Cmd+Q (the session is saved, core terminals keep
+        // running), and the new app starts once this one is gone.
+        if let Err(e) = update::relaunch_after(std::process::id(), &app) {
+            self.error_toast("Updated, but couldn't restart", &e);
+            return;
+        }
+        self.perform(event_loop, &Action::Quit);
+    }
+
+    /// Window `wid` shows the Themes section of Settings.
+    fn settings_gallery(&self, wid: WindowId) -> bool {
+        let Some((section, _)) = self.wins.get(&wid).and_then(|w| w.settings) else {
+            return false;
+        };
+        settings::sections(Vec::new(), Vec::new(), Vec::new())
+            .get(section)
+            .is_some_and(|s| s.title == settings::GALLERY)
+    }
+
+    fn load_theme_cards(&mut self) {
+        if !self.theme_cards.is_empty() {
+            return;
+        }
+        let dir = config::config_dir();
+        self.theme_cards = config::list_themes(&dir)
+            .into_iter()
+            .filter_map(|name| {
+                let theme = config::load_theme(&dir, &name).ok()?;
+                Some((name, theme))
+            })
+            .collect();
+    }
+
+    /// Where a section's selection starts: the theme in use in the
+    /// gallery, else the first row.
+    fn settings_first_row(&mut self, wid: WindowId) -> usize {
+        if !self.settings_gallery(wid) {
+            return 0;
+        }
+        self.load_theme_cards();
+        let current = &self.theme_name;
+        self.theme_cards
+            .iter()
+            .position(|(n, _)| n == current)
+            .unwrap_or(0)
+    }
+
+    /// Uses theme card `i`: written to config.toml like any setting.
+    fn use_theme_card(&mut self, i: usize) {
+        let Some((name, _)) = self.theme_cards.get(i) else {
+            return;
+        };
+        if let Err(e) = settings::save("theme", &settings::theme_value(name)) {
+            eprintln!("ring: settings: {e}");
+            return;
+        }
+        self.reload_config();
+        self.apply_window_settings();
+        self.redraw_all();
     }
 
     /// Changes setting `row` of `section` by `delta` steps and saves it.
@@ -8070,8 +9742,17 @@ impl App {
             chrome::SetHit::Section(i) => {
                 *section = i;
                 *row = 0;
+                let wid = w.window.id();
+                let first = self.settings_first_row(wid);
+                if let Some((_, row)) = self.wins.get_mut(&wid).and_then(|w| w.settings.as_mut()) {
+                    *row = first;
+                }
             }
             chrome::SetHit::Row(i) => *row = i,
+            chrome::SetHit::Theme(i) => {
+                *row = i;
+                self.use_theme_card(i);
+            }
             chrome::SetHit::Step(i, d) => {
                 *row = i;
                 let s = *section;
@@ -8096,6 +9777,15 @@ impl App {
             None => return false,
         };
         let shift = self.modifiers.shift_key();
+        let Some(wid) = self.active else { return false };
+        if self.settings_gallery(wid)
+            && !matches!(
+                event.logical_key,
+                Key::Named(NamedKey::Escape | NamedKey::Tab)
+            )
+        {
+            return self.gallery_key(wid, event);
+        }
         let Some(w) = win!(self) else { return false };
         if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
             w.settings = None;
@@ -8118,6 +9808,12 @@ impl App {
                     (*section + 1) % k
                 };
                 *row = 0;
+                let first = self.settings_first_row(wid);
+                if let Some((_, row)) = self.wins.get_mut(&wid).and_then(|w| w.settings.as_mut()) {
+                    *row = first;
+                }
+                self.redraw_all();
+                return true;
             }
             Key::Named(NamedKey::ArrowLeft) => step = Some(-1),
             Key::Named(NamedKey::ArrowRight | NamedKey::Enter | NamedKey::Space) => step = Some(1),
@@ -8131,10 +9827,41 @@ impl App {
         true
     }
 
+    /// Keys in the Themes gallery: arrows move over the cards, Enter or
+    /// Space uses the selected one.
+    fn gallery_key(&mut self, wid: WindowId, event: &KeyEvent) -> bool {
+        use winit::keyboard::NamedKey;
+        self.load_theme_cards();
+        let n = self.theme_cards.len();
+        let cols = chrome::THEME_COLUMNS;
+        let Some((_, row)) = self.wins.get_mut(&wid).and_then(|w| w.settings.as_mut()) else {
+            return false;
+        };
+        let last = n.saturating_sub(1);
+        match &event.logical_key {
+            Key::Named(NamedKey::ArrowRight) => *row = (*row + 1).min(last),
+            Key::Named(NamedKey::ArrowLeft) => *row = row.saturating_sub(1),
+            Key::Named(NamedKey::ArrowDown) => *row = (*row + cols).min(last),
+            Key::Named(NamedKey::ArrowUp) => *row = row.saturating_sub(cols),
+            Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                let i = *row;
+                self.use_theme_card(i);
+            }
+            _ => {}
+        }
+        self.redraw_all();
+        true
+    }
+
     /// Runs a click on something Ringmaster drew; `middle`: the middle button.
     fn ui_click(&mut self, event_loop: &ActiveEventLoop, ui: Ui, middle: bool) {
         match ui {
-            Ui::None => {}
+            Ui::None | Ui::GripCorner(_) => {}
+            Ui::Grip(b) => {
+                if b == dock::Block::Usage && !middle {
+                    self.usage_menu();
+                }
+            }
             Ui::Tab(hit) => self.tab_bar_click(event_loop, hit, middle),
             _ if middle => {}
             Ui::Side(click) => self.sidebar_click(event_loop, click),
@@ -8163,6 +9890,14 @@ impl App {
                     w.window.request_redraw();
                 }
             }
+            Ui::Notice(i) => self.notice_button(event_loop, i),
+            Ui::Float(_) => {}
+            Ui::NoticeClose => {
+                if let Some(w) = win!(self) {
+                    w.notice = None;
+                    w.window.request_redraw();
+                }
+            }
             Ui::PaneAct(id, action) => {
                 if let Some(w) = win!(self) {
                     w.set_focus(id);
@@ -8186,7 +9921,7 @@ impl App {
                 self.redraw_all();
             }
             Ui::Set(hit) => self.settings_hit(hit),
-            Ui::PanelRow(i) => self.panel_click(i),
+            Ui::PanelRow(kind, i) => self.panel_click(kind, i),
             Ui::SettingsClose => {
                 if let Some(w) = win!(self) {
                     w.settings = None;
@@ -8272,9 +10007,31 @@ impl App {
             self.mouse_held = None;
             return;
         }
-        let Some((id, _)) = self.drag.take() else {
+        self.sel_scroll_at = None;
+        let Some((id, anchor)) = self.drag.take() else {
             return;
         };
+        // A click (no drag) in the command being typed moves the shell's
+        // cursor there, like in a text field.
+        if std::mem::take(&mut self.sel_move)
+            && self.sel_by == SelectBy::Cell
+            && self.user.config.cursor_click_to_move
+            && let Some(w) = win!(self)
+            && let Some(p) = w.panes.get_mut(&id)
+            && p.term.selection.is_none()
+            && !p.read_only
+            && let Some(n) = p.term.cursor_moves_to(anchor)
+            && n != 0
+        {
+            let key: &[u8] = match (n > 0, p.term.app_cursor) {
+                (true, false) => b"\x1b[C",
+                (true, true) => b"\x1bOC",
+                (false, false) => b"\x1b[D",
+                (false, true) => b"\x1bOD",
+            };
+            p.pty.write(&key.repeat(n.unsigned_abs()));
+            return;
+        }
         let text = win_ref!(self)
             .and_then(|w| w.panes.get(&id))
             .and_then(|p| p.term.selection_text());
@@ -8295,19 +10052,833 @@ impl App {
             return false;
         };
         let grab = 4.0 * w.renderer.scale() as f64;
-        let edge = (side.x + side.w) as f64;
+        let edge = match w.place(dock::Block::Sidebar) {
+            dock::Place::Edge(dock::Edge::Left) => (side.x + side.w) as f64,
+            dock::Place::Edge(dock::Edge::Right) => side.x as f64,
+            _ => return false,
+        };
         (self.mouse.x - edge).abs() <= grab && self.mouse.y >= side.y as f64
     }
 
     /// The split divider under the mouse: (index, vertical bar).
     fn divider_under_mouse(&self) -> Option<(usize, bool)> {
         let w = win_ref!(self)?;
-        if w.zoomed || w.peek.is_some() {
+        if w.zoomed || w.peek.is_some() || self.over_float(w) {
             return None;
         }
         let grab = 3.0 * w.renderer.scale() as f64;
         w.layout
             .divider_at(w.area(), self.mouse.x, self.mouse.y, grab)
+    }
+
+    /// Whether the mouse is over a floating pane (header included).
+    fn over_float(&self, w: &Win) -> bool {
+        !w.zoomed
+            && w.frames()
+                .iter()
+                .any(|(id, r)| w.layout.is_floating(*id) && r.contains(self.mouse.x, self.mouse.y))
+    }
+
+    /// The floating pane whose bottom right corner is under the mouse.
+    fn float_corner_under_mouse(&self) -> Option<PaneId> {
+        let w = win_ref!(self)?;
+        if w.zoomed || w.peek.is_some() {
+            return None;
+        }
+        let grab = 8.0 * w.renderer.scale() as f64;
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        w.frames().into_iter().rev().find_map(|(id, r)| {
+            let (cx, cy) = ((r.x + r.w) as f64, (r.y + r.h) as f64);
+            (w.layout.is_floating(id) && (x - cx).abs() <= grab && (y - cy).abs() <= grab)
+                .then_some(id)
+        })
+    }
+
+    /// Starts holding what a press landed on, if it can be dragged. True
+    /// when its click waits for the release (it runs unless it was a drag).
+    fn grab_ui(&mut self, ui: &Ui, hit: Rect) -> bool {
+        let Some(w) = win_ref!(self) else {
+            return false;
+        };
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        let (grab, origin, click) = match ui {
+            Ui::Focus(id) => (Grab::Pane(*id), hit, None),
+            Ui::Tab(TabHit::Show(t)) => (Grab::Tab(*t), hit, Some(ui.clone())),
+            Ui::Grip(b) => match w.arranged().rect(*b) {
+                Some(r) => (Grab::Block(*b), r, Some(ui.clone())),
+                None => return false,
+            },
+            Ui::GripCorner(b) => (Grab::BlockCorner(*b), hit, None),
+            Ui::PanelRow(kind, i) => match w.panel(*kind).and_then(|v| v.rows.get(*i)) {
+                Some(row) => (Grab::File(row.path.clone()), hit, Some(ui.clone())),
+                None => return false,
+            },
+            Ui::Side(_) => match w.side_drags.iter().find(|(r, _, _)| r.contains(x, y)) {
+                // A terminal under its space moves like a tab.
+                Some((r, sidebar::Drag::Tab((wid, t)), _)) if *wid == w.window.id() => {
+                    (Grab::Tab(*t), *r, Some(ui.clone()))
+                }
+                Some((_, sidebar::Drag::Tab(_), _)) => return false,
+                Some((r, d, _)) => (Grab::Row(d.clone()), *r, Some(ui.clone())),
+                None => return false,
+            },
+            _ => return false,
+        };
+        let waits = click.is_some() || matches!(grab, Grab::BlockCorner(_));
+        self.ui_drag = Some(UiDrag {
+            grab,
+            start: (x, y),
+            last: (x, y),
+            moving: false,
+            origin,
+            click,
+        });
+        waits
+    }
+
+    /// The window as a rectangle (for block places).
+    fn win_rect(w: &Win) -> Rect {
+        let size = w.window.inner_size();
+        Rect {
+            x: 0,
+            y: 0,
+            w: size.width as usize,
+            h: size.height as usize,
+        }
+    }
+
+    /// The mouse moved while holding something: it follows the mouse and
+    /// the place it would land lights up.
+    fn drag_ui(&mut self) {
+        let Some(mut d) = self.ui_drag.clone() else {
+            return;
+        };
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        let space_hit = self.side_space_at(x, y);
+        let Some(w) = win!(self) else { return };
+        let scale = w.renderer.scale() as f64;
+        if !d.moving {
+            let (dx, dy) = (x - d.start.0, y - d.start.1);
+            if (dx * dx + dy * dy).sqrt() < 4.0 * scale {
+                return;
+            }
+            d.moving = true;
+            w.window.set_cursor(match d.grab {
+                Grab::Corner(_) | Grab::BlockCorner(_) => CursorIcon::NwseResize,
+                _ => CursorIcon::Grabbing,
+            });
+        }
+        let (dx, dy) = (x - d.last.0, y - d.last.1);
+        d.last = (x, y);
+        let area = w.area();
+        let win = Self::win_rect(w);
+        let inside = win.contains(x, y);
+        // A lifted chip under the mouse, `name` on it.
+        let chip = |w: &Win, name: String| -> (Rect, String) {
+            let (cw, ch) = (w.renderer.cell_w, w.renderer.cell_h);
+            let width = (cw * (name.chars().count() + 6)).clamp(cw * 12, cw * 36);
+            let h = ch * 2;
+            let r = Rect {
+                x: (x as usize).saturating_sub(width / 2),
+                y: (y as usize).saturating_sub(h / 2),
+                w: width,
+                h,
+            };
+            (r, name)
+        };
+        match d.grab.clone() {
+            Grab::Tab(t) => {
+                w.ghost = Some(chip(w, w.tab_title(t)));
+                let over = w.hits.iter().rev().find_map(|(r, ui)| match ui {
+                    Ui::Tab(TabHit::Show(o)) if r.contains(x, y) => Some((*o, *r)),
+                    _ => None,
+                });
+                let space = w.book.tab(t).map_or(0, |t| t.space);
+                let here = w.window.id();
+                // Over a terminal row of the same space in the sidebar: it
+                // takes that row's place (upper half: before it).
+                let side_tab = w.side_drags.iter().find_map(|(r, d, _)| match d {
+                    sidebar::Drag::Tab((wid, o)) if *wid == here && r.contains(x, y) => {
+                        Some((*o, *r))
+                    }
+                    _ => None,
+                });
+                if let Some((o, r)) = side_tab
+                    && o != t
+                    && w.book.tab(o).is_some_and(|o| o.space == space)
+                {
+                    let order = w.book.tabs_of(space);
+                    let before = if y < (r.y + r.h / 2) as f64 {
+                        Some(o)
+                    } else {
+                        order
+                            .iter()
+                            .position(|a| *a == o)
+                            .and_then(|i| order.get(i + 1).copied())
+                    };
+                    if before != Some(t) {
+                        w.book.move_tab(t, before);
+                    }
+                }
+                w.drop = if side_tab.is_some() {
+                    None
+                } else if let Some((o, r)) = over {
+                    // Over the row: it takes that tab's place (left half:
+                    // before it, right half: after it).
+                    if o != t {
+                        let order = w.book.tabs_of(space);
+                        let before = if x < (r.x + r.w / 2) as f64 {
+                            Some(o)
+                        } else {
+                            order
+                                .iter()
+                                .position(|a| *a == o)
+                                .and_then(|i| order.get(i + 1).copied())
+                        };
+                        if before != Some(t) {
+                            w.book.move_tab(t, before);
+                        }
+                    }
+                    None
+                } else if !inside {
+                    (w.book.tabs.len() > 1).then_some(DropHint {
+                        target: Target::NewWindow,
+                        zone: Rect::default(),
+                        line: false,
+                    })
+                } else if let Some((r, wid, sid)) = space_hit {
+                    (wid != here || sid != space).then_some(DropHint {
+                        target: Target::Space(wid, sid),
+                        zone: r,
+                        line: false,
+                    })
+                } else if t != w.book.current
+                    && let Some((target, dir)) = drop_target(w, None, x, y, true)
+                {
+                    let r = w
+                        .frames()
+                        .into_iter()
+                        .find(|(p, _)| *p == target)
+                        .map(|(_, r)| r);
+                    r.map(|r| DropHint {
+                        target: Target::Pane(target, dir),
+                        zone: drop_rect(r, dir),
+                        line: false,
+                    })
+                } else {
+                    None
+                };
+            }
+            Grab::File(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                w.ghost = Some(chip(w, name));
+                // Onto an agent card or a terminal row in the sidebar, or
+                // onto a terminal: its path is typed there.
+                let here = w.window.id();
+                let side = w.side_drags.iter().find_map(|(r, d, _)| {
+                    if !r.contains(x, y) {
+                        return None;
+                    }
+                    let pane = match d {
+                        sidebar::Drag::Agent(key) => w.panes.iter().find_map(|(id, p)| {
+                            (p.pty.core_id() == Some(key.as_str()) || format!("p{id}") == *key)
+                                .then_some(*id)
+                        }),
+                        sidebar::Drag::Tab((wid, t)) if *wid == here => w.tab_focus(*t),
+                        _ => None,
+                    }?;
+                    Some((pane, *r))
+                });
+                let target = side.or_else(|| {
+                    let (id, _) = w.pane_at(x, y)?;
+                    let r = w.frames().into_iter().find(|(p, _)| *p == id)?.1;
+                    Some((id, r))
+                });
+                w.drop = target.map(|(id, zone)| DropHint {
+                    target: Target::Insert(id),
+                    zone,
+                    line: false,
+                });
+            }
+            Grab::Pane(id) if w.layout.is_floating(id) && !w.zoomed => {
+                w.layout.move_float(id, dx, dy, area);
+            }
+            Grab::Pane(id) => {
+                let title = w.panes.get(&id).map(Pane::title).unwrap_or_default();
+                w.ghost = Some(chip(w, title));
+                let several = w.layout.len() > 1;
+                let space = w.book.current_space();
+                let here = w.window.id();
+                let bar = w.tab_bar_rect();
+                w.drop = if !inside {
+                    (several || w.book.tabs.len() > 1).then_some(DropHint {
+                        target: Target::NewWindow,
+                        zone: Rect::default(),
+                        line: false,
+                    })
+                } else if let Some(bar) = bar.filter(|r| r.contains(x, y)) {
+                    several.then_some(DropHint {
+                        target: Target::NewTab,
+                        zone: bar,
+                        line: false,
+                    })
+                } else if let Some((r, wid, sid)) = space_hit {
+                    (several || wid != here || sid != space).then_some(DropHint {
+                        target: Target::Space(wid, sid),
+                        zone: r,
+                        line: false,
+                    })
+                } else {
+                    drop_target(w, Some(id), x, y, false).and_then(|(target, dir)| {
+                        let r = w.frames().into_iter().find(|(p, _)| *p == target)?.1;
+                        Some(DropHint {
+                            target: Target::Pane(target, dir),
+                            zone: drop_rect(r, dir),
+                            line: false,
+                        })
+                    })
+                };
+            }
+            Grab::Corner(id) => {
+                if w.layout.resize_float(id, dx, dy, area) {
+                    self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
+                }
+            }
+            Grab::Block(b) => {
+                // The block lifted, in its floating size, held where it
+                // was grabbed.
+                let o = d.origin;
+                let (gw, gh) = match w.place(b) {
+                    dock::Place::Float(_) => (o.w, o.h),
+                    dock::Place::Edge(_) if b == dock::Block::Usage => {
+                        (o.w.min(win.w * 3 / 5), o.h)
+                    }
+                    dock::Place::Edge(_) => (
+                        o.w.min(win.w * 2 / 5).max(o.w.min(win.w / 4)),
+                        o.h.min(win.h * 7 / 10),
+                    ),
+                };
+                let fx = (d.start.0 - o.x as f64) / o.w.max(1) as f64;
+                let fy = (d.start.1 - o.y as f64) / o.h.max(1) as f64;
+                let gx = (x - fx * gw as f64).clamp(0.0, win.w.saturating_sub(gw) as f64);
+                let gy = (y - fy * gh as f64).clamp(0.0, win.h.saturating_sub(gh) as f64);
+                let ghost = Rect {
+                    x: gx as usize,
+                    y: gy as usize,
+                    w: gw,
+                    h: gh,
+                };
+                let place = dock::drop_place(b, win, (x, y), ghost, 64.0 * scale);
+                let mut wants = w.dock_wants();
+                for want in &mut wants {
+                    if want.block == b {
+                        want.place = place;
+                    }
+                }
+                let tab_h = w.tab_bar_rect().map_or(0, |r| r.h);
+                let zone = dock::arrange(win, &wants, tab_h).rect(b).unwrap_or(ghost);
+                w.ghost = Some((ghost, b.title().to_string()));
+                w.drop = Some(DropHint {
+                    target: Target::Block(b, place),
+                    zone,
+                    line: false,
+                });
+            }
+            Grab::BlockCorner(b) => {
+                if let dock::Place::Float(mut f) = w.place(b) {
+                    f.w = (f.w + (dx / win.w.max(1) as f64) as f32).clamp(0.05, 1.0 - f.x);
+                    f.h = (f.h + (dy / win.h.max(1) as f64) as f32).clamp(0.05, 1.0 - f.y);
+                    self.ui.set_place(b, dock::Place::Float(f));
+                    self.apply_places();
+                }
+            }
+            Grab::Row(drag) => {
+                let o = d.origin;
+                let name = w
+                    .side_drags
+                    .iter()
+                    .find(|(_, d, _)| *d == drag)
+                    .map(|(_, _, n)| n.clone())
+                    .unwrap_or_default();
+                w.ghost = Some((
+                    Rect {
+                        y: (y as usize).saturating_sub(o.h / 2),
+                        ..o
+                    },
+                    name,
+                ));
+                w.drop = row_target(w, &drag, y);
+            }
+        }
+        if let Some(w) = win_ref!(self) {
+            w.window.request_redraw();
+        }
+        self.ui_drag = Some(d);
+    }
+
+    /// A space row of the active window's sidebar under the mouse:
+    /// where, and which space of which window.
+    fn side_space_at(&self, x: f64, y: f64) -> Option<(Rect, WindowId, workspace::SpaceId)> {
+        let w = win_ref!(self)?;
+        w.side_drags.iter().find_map(|(r, d, _)| match d {
+            sidebar::Drag::Space((wid, tab)) if r.contains(x, y) => {
+                let sid = self.wins.get(wid)?.book.tab(*tab)?.space;
+                Some((*r, *wid, sid))
+            }
+            _ => None,
+        })
+    }
+
+    /// Types `path` (escaped, like Terminal.app) into pane `id` of the
+    /// active window, which is shown and focused.
+    fn insert_path(&mut self, id: PaneId, path: &std::path::Path) {
+        let Some(w) = win!(self) else { return };
+        let Some(p) = w.panes.get_mut(&id) else {
+            return;
+        };
+        if p.read_only {
+            return;
+        }
+        paste(p, &panels::drop_text(path));
+        if w.peek != Some(id) {
+            w.reveal(id);
+        }
+        w.window.request_redraw();
+    }
+
+    /// Esc while dragging: nothing moves.
+    fn cancel_drag(&mut self) -> bool {
+        let Some(d) = self.ui_drag.take() else {
+            return false;
+        };
+        if let Some(w) = win!(self) {
+            w.drop = None;
+            w.ghost = None;
+            w.window.set_cursor(CursorIcon::Default);
+            w.window.request_redraw();
+        }
+        if matches!(d.grab, Grab::BlockCorner(_)) {
+            self.save_ui();
+        }
+        true
+    }
+
+    /// The mouse let go: what was held lands where the hint showed (or a
+    /// held-back click runs).
+    fn drop_ui(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(d) = self.ui_drag.take() else { return };
+        let Some(w) = win!(self) else { return };
+        let hint = w.drop.take();
+        w.ghost = None;
+        w.window.request_redraw();
+        if !d.moving {
+            if let Some(ui) = d.click {
+                self.ui_click(event_loop, ui, false);
+            }
+            return;
+        }
+        w.window.set_cursor(CursorIcon::Default);
+        self.hover_ui = None;
+        let target = hint.map(|h| h.target);
+        match (d.grab, target) {
+            (Grab::Pane(id), Some(Target::Pane(target, dir))) => {
+                let moved = match dir {
+                    Some(dir) => w.layout.move_pane(id, target, dir),
+                    None => w.layout.swap(id, target),
+                };
+                if moved {
+                    w.zoomed = false;
+                    w.set_focus(id);
+                    w.relayout();
+                }
+            }
+            (Grab::File(path), Some(Target::Insert(id))) => {
+                self.insert_path(id, &path);
+            }
+            (Grab::Pane(id), Some(Target::NewTab)) => self.pane_to_tab(id, None),
+            (Grab::Pane(id), Some(Target::Space(wid, sid))) => {
+                self.pane_to_tab(id, Some((wid, sid)))
+            }
+            (Grab::Pane(id), Some(Target::NewWindow)) => self.pane_to_window(event_loop, id),
+            (Grab::Tab(t), Some(Target::Pane(target, Some(dir)))) => {
+                self.tab_into_pane(t, target, dir)
+            }
+            (Grab::Tab(t), Some(Target::Space(wid, sid))) => self.tab_to_space(t, wid, sid),
+            (Grab::Tab(t), Some(Target::NewWindow)) => {
+                let at = self.screen_mouse();
+                if let Some(w) = win!(self) {
+                    w.show_tab(t);
+                }
+                if self.move_tab_to_new_window(event_loop) {
+                    self.place_new_window(at);
+                }
+            }
+            (Grab::Block(b), Some(Target::Block(_, place))) => {
+                self.ui.set_place(b, place);
+                self.apply_places();
+                self.save_ui();
+            }
+            (Grab::BlockCorner(_), _) => self.save_ui(),
+            (Grab::Row(drag), Some(Target::Row(before))) => self.move_row(&drag, before),
+            (Grab::Corner(_), _) => self.resize_deadline = Some(Instant::now()),
+            _ => {}
+        }
+        self.redraw_all();
+    }
+
+    /// Every window takes the block places in `self.ui`.
+    fn apply_places(&mut self) {
+        let places = dock::Block::ALL.map(|b| self.ui.place(b));
+        for w in self.wins.values_mut() {
+            if w.places != places {
+                w.places = places;
+                w.window.request_redraw();
+            }
+        }
+        // Grids follow once things settle (as with window resizes).
+        self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
+    }
+
+    fn save_ui(&mut self) {
+        if let Err(e) = dock::save(&dock::path(), &self.ui) {
+            eprintln!("ring: saving ui.toml: {e}");
+        }
+    }
+
+    /// The mouse in screen points (for placing a new window there).
+    fn screen_mouse(&self) -> Option<LogicalPosition<f64>> {
+        let w = win_ref!(self)?;
+        let scale = w.window.scale_factor();
+        let at = w.window.inner_position().ok()?.to_logical::<f64>(scale);
+        Some(LogicalPosition::new(
+            at.x + self.mouse.x / scale,
+            at.y + self.mouse.y / scale,
+        ))
+    }
+
+    /// Puts the active (just opened) window's top left near `at`.
+    fn place_new_window(&mut self, at: Option<LogicalPosition<f64>>) {
+        let (Some(at), Some(w)) = (at, win_ref!(self)) else {
+            return;
+        };
+        let scale = w.window.scale_factor();
+        let size = w.window.outer_size().to_logical::<f64>(scale);
+        let (mut x, mut y) = (at.x - 80.0, at.y - 20.0);
+        // Kept on the screen under the mouse.
+        let screen = w
+            .window
+            .available_monitors()
+            .find(|m| {
+                let p = m.position().to_logical::<f64>(m.scale_factor());
+                let s = m.size().to_logical::<f64>(m.scale_factor());
+                at.x >= p.x && at.y >= p.y && at.x < p.x + s.width && at.y < p.y + s.height
+            })
+            .or_else(|| w.window.current_monitor());
+        if let Some(m) = screen {
+            let p = m.position().to_logical::<f64>(m.scale_factor());
+            let s = m.size().to_logical::<f64>(m.scale_factor());
+            x = x.min(p.x + s.width - size.width).max(p.x);
+            y = y.min(p.y + s.height - size.height).max(p.y);
+        }
+        w.window.set_outer_position(LogicalPosition::new(x, y));
+    }
+
+    /// Pane `id` (of the shown tab) becomes a tab of its own: in the
+    /// current space, or in space `to` (of this window or another one).
+    fn pane_to_tab(&mut self, id: PaneId, to: Option<(WindowId, workspace::SpaceId)>) {
+        let Some(here) = self.active else { return };
+        let Some(w) = win!(self) else { return };
+        let (wid, space) = to.unwrap_or((here, w.book.current_space()));
+        if w.layout.len() < 2 {
+            // Its only pane: the whole tab moves.
+            if to.is_some() {
+                let t = w.book.current;
+                self.tab_to_space(t, wid, space);
+            }
+            return;
+        }
+        if !w.layout.remove(id) {
+            return;
+        }
+        if w.focused == id {
+            w.focused = w.layout.panes()[0];
+        }
+        w.zoomed = false;
+        if wid == here {
+            let tid = w.book.insert(space, TabState::new(id));
+            w.show_tab(tid);
+            w.drop_ghosts(space);
+        } else {
+            w.relayout();
+            let Some(pane) = w.panes.remove(&id) else {
+                return;
+            };
+            self.adopt_tab(wid, space, TabState::new(id), vec![(id, pane)]);
+        }
+        self.redraw_all();
+    }
+
+    /// A tab (its state and panes, taken from another window) becomes a
+    /// tab of space `sid` in window `wid`, shown there.
+    fn adopt_tab(
+        &mut self,
+        wid: WindowId,
+        sid: workspace::SpaceId,
+        state: TabState,
+        panes: Vec<(PaneId, Pane)>,
+    ) {
+        let Some(w) = self.wins.get_mut(&wid) else {
+            return;
+        };
+        w.panes.extend(panes);
+        let sid = if w.book.space(sid).is_some() {
+            sid
+        } else {
+            w.book.current_space()
+        };
+        let tid = w.book.insert(sid, state);
+        w.show_tab(tid);
+        w.drop_ghosts(sid);
+        w.relayout();
+        if !no_activate() {
+            w.window.focus_window();
+        }
+        self.active = Some(wid);
+        self.redraw_all();
+    }
+
+    /// Pane `id` (of the shown tab) goes to a window of its own at the
+    /// mouse; a tab's only pane takes its tab along.
+    fn pane_to_window(&mut self, event_loop: &ActiveEventLoop, id: PaneId) {
+        let at = self.screen_mouse();
+        let Some(w) = win!(self) else { return };
+        if w.layout.len() < 2 {
+            if self.move_tab_to_new_window(event_loop) {
+                self.place_new_window(at);
+            }
+            return;
+        }
+        if !w.layout.remove(id) {
+            return;
+        }
+        if w.focused == id {
+            w.focused = w.layout.panes()[0];
+        }
+        w.zoomed = false;
+        w.relayout();
+        let Some(pane) = w.panes.remove(&id) else {
+            return;
+        };
+        let from = self.active;
+        self.adopt_next = Some((TabState::new(id), vec![(id, pane)]));
+        let cwd = self.user.config.start_dir();
+        match self.open_window(event_loop, cwd, None) {
+            Ok(_) => self.place_new_window(at),
+            Err(e) => {
+                eprintln!("ring: move a pane to a new window: {e}");
+                if let Some((state, panes)) = self.adopt_next.take()
+                    && let Some(w) = from.and_then(|f| self.wins.get_mut(&f))
+                {
+                    w.panes.extend(panes);
+                    let space = w.book.current_space();
+                    let tid = w.book.insert(space, state);
+                    w.show_tab(tid);
+                }
+            }
+        }
+        self.redraw_all();
+    }
+
+    /// Takes tab `t` out of the window's book; a space's last tab leaves
+    /// a placeholder so the space stays (spaces are projects).
+    fn detach_tab(&mut self, t: workspace::TabId) -> Option<TabState> {
+        let ghost = self.next_id;
+        let w = win!(self)?;
+        let space = w.book.tab(t)?.space;
+        if w.book.tabs_of(space).len() == 1 {
+            if let Some(dir) = w.space_cwd(space)
+                && let Some(s) = w.book.space_mut(space)
+            {
+                s.dir = Some(dir);
+            }
+            let state = if t == w.book.current {
+                let state = w.take_tab();
+                w.put_tab(TabState::new(ghost));
+                state
+            } else {
+                let (_, slot) = w.book.parked_mut().find(|(id, _)| *id == t)?;
+                std::mem::replace(slot, TabState::new(ghost))
+            };
+            self.next_id += 1;
+            return Some(state);
+        }
+        if t == w.book.current {
+            let state = w.take_tab();
+            match w.book.remove_current() {
+                Some((_, next)) => w.put_tab(next),
+                None => {
+                    w.put_tab(state);
+                    return None;
+                }
+            }
+            Some(state)
+        } else {
+            w.book.remove_parked(t)
+        }
+    }
+
+    /// Tab `t`'s panes join the shown tab on the `dir` side of `target`.
+    fn tab_into_pane(
+        &mut self,
+        t: workspace::TabId,
+        target: PaneId,
+        dir: engine::layout::Direction,
+    ) {
+        let Some(w) = win_ref!(self) else { return };
+        if t == w.book.current {
+            return;
+        }
+        let Some(state) = self.detach_tab(t) else {
+            return;
+        };
+        let Some(w) = win!(self) else { return };
+        let focus = state.focused;
+        w.zoomed = false;
+        if w.layout.graft(target, dir, state.layout) {
+            w.set_focus(focus);
+        }
+        w.after_tab_change();
+        self.redraw_all();
+    }
+
+    /// Tab `t` moves to space `sid` of window `wid` (this one or another)
+    /// and is shown there.
+    fn tab_to_space(&mut self, t: workspace::TabId, wid: WindowId, sid: workspace::SpaceId) {
+        let Some(here) = self.active else { return };
+        let Some(w) = win_ref!(self) else { return };
+        if wid == here
+            && (w.book.tab(t).is_none_or(|x| x.space == sid) || w.book.space(sid).is_none())
+        {
+            return;
+        }
+        let Some(state) = self.detach_tab(t) else {
+            return;
+        };
+        let Some(w) = win!(self) else { return };
+        if wid == here {
+            let tid = w.book.insert(sid, state);
+            w.show_tab(tid);
+            w.drop_ghosts(sid);
+            w.after_tab_change();
+        } else {
+            w.after_tab_change();
+            let panes: Vec<(PaneId, Pane)> = state
+                .layout
+                .panes()
+                .into_iter()
+                .filter_map(|p| Some((p, w.panes.remove(&p)?)))
+                .collect();
+            self.adopt_tab(wid, sid, state, panes);
+        }
+        self.redraw_all();
+    }
+
+    /// A dragged sidebar row lands before `before` (None: its list's end).
+    fn move_row(&mut self, drag: &sidebar::Drag<Spot>, before: Option<sidebar::Drag<Spot>>) {
+        match drag {
+            // Terminal rows are dragged as tabs (Grab::Tab), never as rows.
+            sidebar::Drag::Tab(_) => {}
+            sidebar::Drag::Space((wid, tab)) => {
+                let Some(w) = self.wins.get_mut(wid) else {
+                    return;
+                };
+                let Some(sid) = w.book.tab(*tab).map(|t| t.space) else {
+                    return;
+                };
+                let before = match before {
+                    Some(sidebar::Drag::Space((bw, bt))) if bw == *wid => {
+                        w.book.tab(bt).map(|t| t.space)
+                    }
+                    _ => None,
+                };
+                w.book.move_space_to(sid, before);
+            }
+            sidebar::Drag::Machine(target) => {
+                let mut list = self.user.config.machines.clone();
+                list.retain(|m| m != target);
+                let at = match &before {
+                    Some(sidebar::Drag::Machine(b)) => {
+                        list.iter().position(|m| m == b).unwrap_or(list.len())
+                    }
+                    _ => list.len(),
+                };
+                list.insert(at, target.clone());
+                if list != self.user.config.machines {
+                    if let Err(e) = settings::save("machines", &machines::toml_list(&list)) {
+                        self.error_toast("Couldn't save machines", &e);
+                        return;
+                    }
+                    self.reload_config();
+                }
+            }
+            sidebar::Drag::Agent(key) => {
+                // The agents as listed, without the dragged one; it goes in
+                // at its new place. Above the last pinned one (or among
+                // them) it is pinned there; below, it isn't.
+                let Some(w) = win_ref!(self) else { return };
+                let listed: Vec<String> = w
+                    .side_drags
+                    .iter()
+                    .filter_map(|(_, d, _)| match d {
+                        sidebar::Drag::Agent(k) if k != key => Some(k.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let pinned: Vec<String> = listed
+                    .iter()
+                    .filter(|k| self.ui.pinned.contains(k))
+                    .cloned()
+                    .collect();
+                let at = match &before {
+                    Some(sidebar::Drag::Agent(b)) => {
+                        listed.iter().position(|k| k == b).unwrap_or(listed.len())
+                    }
+                    _ => listed.len(),
+                };
+                let mut order = pinned;
+                if at <= order.len() {
+                    order.insert(at, key.clone());
+                }
+                // Pins of agents not listed now stay (their terminal may
+                // come back).
+                let gone: Vec<String> = self
+                    .ui
+                    .pinned
+                    .iter()
+                    .filter(|k| *k != key && !listed.contains(k))
+                    .cloned()
+                    .collect();
+                order.extend(gone);
+                if order != self.ui.pinned {
+                    self.ui.pinned = order;
+                    self.save_ui();
+                }
+            }
+        }
+        self.redraw_all();
+    }
+
+    /// Pins agent `key` at the top of the sidebar, or unpins it.
+    fn pin_agent(&mut self, key: &str, on: bool) {
+        self.ui.pinned.retain(|k| k != key);
+        if on {
+            self.ui.pinned.push(key.to_string());
+        }
+        self.save_ui();
+        self.redraw_all();
     }
 
     /// Sets the sidebar width from the mouse while dragging its edge. The
@@ -8316,8 +10887,13 @@ impl App {
         let Some(w) = win_ref!(self) else { return };
         let cell = w.renderer.cell_w.max(1) as f64;
         let pad = w.renderer.padding_px().max(w.renderer.cell_w / 2) as f64;
-        let max = (w.window.inner_size().width as f64 / cell / 2.0).max(10.0);
-        let cols = ((self.mouse.x - pad) / cell).round().clamp(10.0, max) as usize;
+        let width = w.window.inner_size().width as f64;
+        let max = (width / cell / 2.0).max(10.0);
+        let from_edge = match w.place(dock::Block::Sidebar) {
+            dock::Place::Edge(dock::Edge::Right) => width - self.mouse.x,
+            _ => self.mouse.x,
+        };
+        let cols = ((from_edge - pad) / cell).round().clamp(10.0, max) as usize;
         if cols == w.sidebar_cols {
             return;
         }
@@ -8342,6 +10918,10 @@ impl App {
             self.drag_sidebar();
             return;
         }
+        if self.ui_drag.is_some() {
+            self.drag_ui();
+            return;
+        }
         if let Some(index) = self.split_drag {
             let (x, y) = (self.mouse.x, self.mouse.y);
             if let Some(w) = win!(self) {
@@ -8359,6 +10939,10 @@ impl App {
             None
         } else if self.over_sidebar_edge() {
             Some(CursorIcon::ColResize)
+        } else if self.float_corner_under_mouse().is_some()
+            || matches!(self.ui_hit(), Some((_, Ui::GripCorner(_))))
+        {
+            Some(CursorIcon::NwseResize)
         } else {
             self.divider_under_mouse().map(|(_, vertical)| {
                 if vertical {
@@ -8404,31 +10988,29 @@ impl App {
         if self.drag.is_none() && self.report_mouse(button, MouseAction::Motion) {
             return;
         }
-        let Some((id, anchor)) = self.drag else {
+        if self.drag.is_none() {
             return;
-        };
-        let Some(head) = self.point_in(id) else {
-            return;
-        };
-        let Some(w) = win!(self) else { return };
-        if let Some(p) = w.panes.get_mut(&id) {
-            // A click (or jitter inside one cell) selects nothing.
-            p.term.selection = (head != anchor).then_some(Selection { anchor, head });
         }
-        w.window.request_redraw();
+        // Past the top or bottom: the view scrolls on its own
+        // (about_to_wait) while the mouse stays there.
+        if self.update_drag_selection() != 0 {
+            self.sel_scroll_at.get_or_insert_with(Instant::now);
+        } else {
+            self.sel_scroll_at = None;
+        }
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
         let Some(w) = win!(self) else { return };
-        if let Some(r) = w.panel_rect()
-            && r.contains(self.mouse.x, self.mouse.y)
-        {
+        if let Some(kind) = w.panel_at(self.mouse.x, self.mouse.y) {
             let rows = match delta {
                 MouseScrollDelta::LineDelta(_, y) => -(y * 3.0) as isize,
                 MouseScrollDelta::PixelDelta(p) => -(p.y / w.renderer.cell_h as f64) as isize,
             };
-            let max = w.panel_rows.len().saturating_sub(1) as isize;
-            w.panel_scroll = (w.panel_scroll as isize + rows).clamp(0, max) as usize;
+            if let Some(v) = w.panel_slot(kind).as_mut() {
+                let max = v.rows.len().saturating_sub(1) as isize;
+                v.scroll = (v.scroll as isize + rows).clamp(0, max) as usize;
+            }
             w.window.request_redraw();
             return;
         }
@@ -8611,6 +11193,114 @@ fn set_window_look(
     );
 }
 
+/// Where pane `id`, dragged to (x, y), would land: the tile under the
+/// mouse and its nearest edge (None: its middle, swap places).
+fn drop_target(
+    w: &Win,
+    id: Option<PaneId>,
+    x: f64,
+    y: f64,
+    edges_only: bool,
+) -> Option<(PaneId, Option<engine::layout::Direction>)> {
+    use engine::layout::Direction;
+    if w.zoomed || w.peek.is_some() || w.shown_ghost() {
+        return None;
+    }
+    let (target, r) = w
+        .frames()
+        .into_iter()
+        .filter(|(p, _)| !w.layout.is_floating(*p))
+        .find(|(_, r)| r.contains(x, y))?;
+    if Some(target) == id {
+        return None;
+    }
+    let fx = (x - r.x as f64) / r.w.max(1) as f64;
+    let fy = (y - r.y as f64) / r.h.max(1) as f64;
+    let edges = [
+        (fx, Direction::Left),
+        (1.0 - fx, Direction::Right),
+        (fy, Direction::Up),
+        (1.0 - fy, Direction::Down),
+    ];
+    let (near, dir) = edges
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .expect("four edges");
+    // The outer third of a pane is its edge (a big target); the middle
+    // swaps.
+    Some((target, (edges_only || near < 1.0 / 3.0).then_some(dir)))
+}
+
+/// Where a dragged sidebar row would go with the mouse at height `y`: a
+/// line before the first row of its list (and group) whose middle is
+/// below the mouse, else after the list's last row.
+fn row_target(w: &Win, drag: &sidebar::Drag<Spot>, y: f64) -> Option<DropHint> {
+    // A space's group: grouped (worktree) spaces move among siblings.
+    let parent_of = |d: &sidebar::Drag<Spot>| -> Option<Option<workspace::SpaceId>> {
+        match d {
+            sidebar::Drag::Space((wid, tab)) if w.window.id() == *wid => {
+                let sid = w.book.tab(*tab)?.space;
+                Some(w.book.space(sid)?.parent)
+            }
+            _ => None,
+        }
+    };
+    let same_list = |d: &sidebar::Drag<Spot>| match (drag, d) {
+        (sidebar::Drag::Space(_), sidebar::Drag::Space(_)) => {
+            parent_of(drag).is_some() && parent_of(d) == parent_of(drag)
+        }
+        (sidebar::Drag::Agent(_), sidebar::Drag::Agent(_))
+        | (sidebar::Drag::Machine(_), sidebar::Drag::Machine(_)) => true,
+        _ => false,
+    };
+    let list: Vec<&(Rect, sidebar::Drag<Spot>, String)> = w
+        .side_drags
+        .iter()
+        .filter(|(_, d, _)| same_list(d))
+        .collect();
+    let last = list.last()?;
+    let px = w.renderer.scale().round().max(1.0) as usize;
+    let line = |r: &Rect, top: usize| Rect {
+        x: r.x,
+        y: top.saturating_sub(px),
+        w: r.w,
+        h: px * 2,
+    };
+    let before = list.iter().find(|(r, _, _)| (r.y + r.h / 2) as f64 > y);
+    Some(match before {
+        Some((r, d, _)) => DropHint {
+            target: Target::Row(Some(d.clone())),
+            zone: line(r, r.y),
+            line: true,
+        },
+        None => DropHint {
+            target: Target::Row(None),
+            zone: line(&last.0, last.0.y + last.0.h),
+            line: true,
+        },
+    })
+}
+
+/// The part of a pane's frame a drop on `dir` takes (all of it: a swap).
+fn drop_rect(r: Rect, dir: Option<engine::layout::Direction>) -> Rect {
+    use engine::layout::Direction;
+    match dir {
+        None => r,
+        Some(Direction::Left) => Rect { w: r.w / 2, ..r },
+        Some(Direction::Right) => Rect {
+            x: r.x + r.w / 2,
+            w: r.w - r.w / 2,
+            ..r
+        },
+        Some(Direction::Up) => Rect { h: r.h / 2, ..r },
+        Some(Direction::Down) => Rect {
+            y: r.y + r.h / 2,
+            h: r.h - r.h / 2,
+            ..r
+        },
+    }
+}
+
 /// Whether a color (0xRRGGBB) is dark: relative luminance under the
 /// middle (sRGB weights).
 fn is_dark(rgb: u32) -> bool {
@@ -8643,6 +11333,23 @@ fn pane_program(p: &Pane, infos: &[daemon::proto::Info]) -> Option<String> {
 }
 
 /// The usage bar shows when on and some agent is picked.
+/// The usage bar's agents in `usage_order`'s order (each once; one left
+/// out is added at the end).
+fn usage_order(order: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for word in order.split([' ', ',']).chain(["claude", "codex"]) {
+        let id = match word.trim() {
+            "claude" => "claude",
+            "codex" => "codex",
+            _ => continue,
+        };
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 fn usage_bar_on(cfg: &config::Config) -> bool {
     cfg.usage_bar && (cfg.usage_claude || cfg.usage_codex)
 }
@@ -8764,6 +11471,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
         });
         self.update_idle_core();
+        // Ringmaster ran here before (for the welcome / What's New).
+        let used_before = projects::path().exists() || session::path().exists();
         let restored = session::enabled(&self.user.config.window_save_state)
             .then(session::take)
             .flatten()
@@ -8776,12 +11485,13 @@ impl ApplicationHandler<UserEvent> for App {
         };
         match opened {
             Ok(_) => {
-                self.theme_name = self.user.config.theme.clone();
+                self.theme_name = self.configured_theme();
                 self.install_menu_bar();
                 self.register_globals();
                 self.start_status_command();
                 self.place_saved_projects();
                 self.open_launch_presets(event_loop, restored);
+                self.launch_notice(used_before);
                 self.check_core_after_launch(event_loop);
                 // Hooks, status line and skills installed while the app
                 // was called Silk become Ringmaster's.
@@ -8789,6 +11499,13 @@ impl ApplicationHandler<UserEvent> for App {
                     Ok(Some(done)) => eprintln!("ring: {done}"),
                     Ok(None) => {}
                     Err(e) => eprintln!("ring: Claude Code integration: {e}"),
+                }
+                // Hooks from an older Ringmaster get the events added since
+                // (PermissionRequest: tell the user right when Claude asks).
+                match daemon::integration::refresh_hooks() {
+                    Ok(Some(done)) => eprintln!("ring: {done}"),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("ring: Claude Code hooks: {e}"),
                 }
             }
             Err(e) => {
@@ -8805,6 +11522,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Reopen => self.on_reopen(event_loop),
             UserEvent::StopTerminals(ids) => self.stop_terminals(&ids),
             UserEvent::Do(action, t) => self.do_action(event_loop, &action, t.as_deref()),
+            UserEvent::WindowQuery(q) => {
+                let state = self.window_state();
+                if let Some(c) = &self.core {
+                    drop(c.request(daemon::proto::Op::WindowState { q, state }));
+                }
+            }
             UserEvent::Menu(id) => {
                 // Menu commands go to the window the user was typing in.
                 self.active = self.key_win.or(self.active);
@@ -8864,6 +11587,11 @@ impl ApplicationHandler<UserEvent> for App {
                     p.term.resize(cols, rows);
                     w.window.request_redraw();
                 }
+            }
+            UserEvent::UpdateChecked(found, manual) => self.update_checked(found, manual),
+            UserEvent::UpdateInstalled(done) => self.update_installed(event_loop, done),
+            UserEvent::TemplateStarted(id, wid, cwd, space) => {
+                self.template_started(id, wid, cwd, space)
             }
             UserEvent::CoreGone => {
                 eprintln!("ring: lost the connection to the core");
@@ -8931,8 +11659,14 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Resized(_) => {
                 self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
-                if let Some(w) = win_ref!(self) {
+                if let Some(w) = win!(self) {
+                    w.remember_frame();
                     w.window.request_redraw();
+                }
+            }
+            WindowEvent::Moved(_) => {
+                if let Some(w) = win!(self) {
+                    w.remember_frame();
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -8975,6 +11709,18 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => self.on_key(event_loop, &event),
             WindowEvent::CursorMoved { position, .. } => self.on_mouse_move(position),
+            // Files dragged in from Finder: their paths are typed into the
+            // terminal under the mouse (else the focused one).
+            WindowEvent::DroppedFile(path) => {
+                let target = win_ref!(self).and_then(|w| {
+                    w.pane_at(self.mouse.x, self.mouse.y)
+                        .map(|(id, _)| id)
+                        .or(Some(w.focused))
+                });
+                if let Some(id) = target {
+                    self.insert_path(id, &path);
+                }
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Right,
@@ -9008,12 +11754,32 @@ impl ApplicationHandler<UserEvent> for App {
                         self.sidebar_drag = true;
                     } else if let Some((index, _)) = self.divider_under_mouse() {
                         self.split_drag = Some(index);
-                    } else if let Some((_, ui)) = self.ui_hit() {
-                        self.ui_click(event_loop, ui, false);
+                    } else if let Some((r, ui)) = self.ui_hit()
+                        && matches!(ui, Ui::GripCorner(_))
+                    {
+                        self.grab_ui(&ui, r);
+                    } else if let Some(id) = self.float_corner_under_mouse() {
+                        let at = (self.mouse.x, self.mouse.y);
+                        self.ui_drag = Some(UiDrag {
+                            grab: Grab::Corner(id),
+                            start: at,
+                            last: at,
+                            moving: false,
+                            origin: Rect::default(),
+                            click: None,
+                        });
+                        if let Some(w) = win!(self) {
+                            w.set_focus(id);
+                        }
+                    } else if let Some((r, ui)) = self.ui_hit() {
+                        if !self.grab_ui(&ui, r) {
+                            self.ui_click(event_loop, ui, false);
+                        }
                     } else {
                         self.on_mouse_press();
                     }
                 }
+                ElementState::Released if self.ui_drag.is_some() => self.drop_ui(event_loop),
                 ElementState::Released if self.sidebar_drag || self.split_drag.is_some() => {
                     self.sidebar_drag = false;
                     self.split_drag = None;
@@ -9065,10 +11831,11 @@ impl ApplicationHandler<UserEvent> for App {
         let toast_wake = self.toasts.iter().map(|t| t.until).min();
         let typed_wake = self.flush_typed(now);
         // Open panels follow the files: re-read every 2 seconds.
-        let panel_wake = self.wins.values().any(|w| w.panel.is_some()).then(|| {
+        let has_panel = |w: &Win| w.files.is_some() || w.changes.is_some();
+        let panel_wake = self.wins.values().any(has_panel).then(|| {
             if self.panel_at.is_none_or(|t| now >= t) {
-                for w in self.wins.values_mut().filter(|w| w.panel.is_some()) {
-                    w.refresh_panel();
+                for w in self.wins.values_mut().filter(|w| has_panel(w)) {
+                    w.refresh_panels();
                 }
                 self.panel_at = Some(now + Duration::from_secs(2));
             }
@@ -9144,6 +11911,45 @@ impl ApplicationHandler<UserEvent> for App {
                 self.core_refresh_at = Some(now + Duration::from_secs(3));
             }
         }
+        // A `light:…,dark:…` theme follows the macOS appearance.
+        let cfg = &self.user.config;
+        let follows =
+            !self.theme_picked && config::theme_follows_system(&cfg.theme, cfg.theme_follow_system);
+        if follows && now >= self.theme_check_at {
+            self.theme_check_at = now + Duration::from_secs(2);
+            if macos::system_dark() != self.dark_seen {
+                let name = self.configured_theme();
+                self.apply_theme(name);
+            }
+        }
+        // A selection dragged past a pane's edge scrolls the view.
+        if self.sel_scroll_at.is_some_and(|t| now >= t) {
+            self.sel_scroll_at = None;
+            if let Some((id, _)) = self.drag {
+                let dir = self.sel_point(id, self.sel_by).map_or(0, |(_, d)| d);
+                if dir != 0 {
+                    if let Some(p) = win!(self).and_then(|w| w.panes.get_mut(&id)) {
+                        p.term.scroll_view(dir);
+                    }
+                    self.update_drag_selection();
+                    self.sel_scroll_at = Some(now + SEL_SCROLL);
+                }
+            }
+        }
+        // Restored windows going full screen.
+        let mut fullscreen_wake: Option<Instant> = None;
+        for w in self.wins.values_mut() {
+            match w.fullscreen_at {
+                Some(t) if t <= now => {
+                    w.fullscreen_at = None;
+                    if w.window.fullscreen().is_none() {
+                        w.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    }
+                }
+                Some(t) => fullscreen_wake = Some(fullscreen_wake.map_or(t, |a| a.min(t))),
+                None => {}
+            }
+        }
         // Panels coming in (appear animations).
         let mut appear_wake: Option<Instant> = None;
         for w in self.wins.values_mut() {
@@ -9156,7 +11962,21 @@ impl ApplicationHandler<UserEvent> for App {
                 None => {}
             }
         }
+        // A newer Ringmaster: looked for at launch and once a day.
+        if !self.user.config.update_check {
+            self.update_next = None;
+        } else if self.update_next.is_none() {
+            self.update_next = Some(now + Duration::from_secs(5));
+        }
+        if self.update_next.is_some_and(|t| now >= t) {
+            self.update_next = Some(now + Duration::from_secs(24 * 3600));
+            self.check_updates(false);
+        }
         let wake = [
+            self.update_next,
+            follows.then_some(self.theme_check_at),
+            self.sel_scroll_at,
+            fullscreen_wake,
             appear_wake,
             self.resize_deadline,
             blinking.map(|_| self.blink_at),
@@ -9265,6 +12085,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_order_lists_each_agent_once() {
+        assert_eq!(usage_order("codex claude"), ["codex", "claude"]);
+        assert_eq!(usage_order("claude"), ["claude", "codex"]);
+        assert_eq!(usage_order("codex, codex, x"), ["codex", "claude"]);
+        assert_eq!(usage_order(""), ["claude", "codex"]);
+    }
 
     #[test]
     fn theme_backgrounds_pick_the_window_appearance() {

@@ -125,6 +125,11 @@ unset RING_ORIG_ZDOTDIR
 _ring_prompt() {
   [[ -n "$RING_PROMPT" ]] && PROMPT="$RING_PROMPT"
   [[ -n "$RING_RPROMPT" ]] && RPROMPT="$RING_RPROMPT"
+  # The prompt's end (OSC 133;B): typing starts there, so a click in the
+  # command can move the cursor. Runs last, after prompt frameworks.
+  if [[ -n "$_ring_input_mark" && "$PROMPT" != *$'\e]133;B\a'* ]]; then
+    PROMPT="$PROMPT%{"$'\e]133;B\a'"%}"
+  fi
 }
 # Runs once at the first prompt (after .zshrc), then moves the real hook
 # to the end of precmd_functions so prompt frameworks don't override it.
@@ -142,6 +147,7 @@ precmd_functions+=(_ring_prompt_init)
 if [[ -n "$RING_INTEGRATION" ]]; then
   # A bar cursor at the prompt, the normal one for commands.
   _ring_cursor="$RING_CURSOR"
+  _ring_input_mark=1
   _ring_marks_precmd() {
     print -rn -- $'\e]133;D\a\e]133;A\a\e]7;file://'"${HOST}${PWD}"$'\a'
     print -Pn -- '\e]2;%~\a'
@@ -177,6 +183,8 @@ _ring_prompt() {
   if [ -n "$_RING_MARKS" ]; then
     printf '\e]133;D\a\e]133;A\a\e]7;file://%s%s\a\e]2;%s\a' "$HOSTNAME" "$PWD" "${PWD/#$HOME/\~}"
     [ -n "$_RING_CURSOR" ] && printf '\e[%s q' "$_RING_CURSOR"
+    # The prompt's end (OSC 133;B): typing starts there.
+    case "$PS1" in *'\e]133;B\a'*) ;; *) PS1="$PS1"'\[\e]133;B\a\]' ;; esac
   fi
 }
 _RING_MARKS="$RING_INTEGRATION"
@@ -624,7 +632,21 @@ mod tests {
                 && t.cursor_shape == Some(CursorShape::Bar)
         });
         assert!(at_prompt, "bar at the prompt: {:?}", term.cursor_shape);
-        pty.write(b"sleep 2\n");
+        // The prompt's end is marked (OSC 133;B): a click on the prompt
+        // moves the cursor only to the start of what was typed.
+        pty.write(b"abc");
+        let typed = wait(&mut pty, &mut term, &|t| {
+            t.lines_text().iter().any(|l| l.starts_with("RINGC> abc"))
+        });
+        assert!(typed, "typed: {:?}", term.lines_text());
+        let line = term
+            .lines_text()
+            .iter()
+            .position(|l| l.starts_with("RINGC> abc"))
+            .unwrap();
+        let on_prompt = crate::engine::grid::Point { line, col: 1 };
+        assert_eq!(term.cursor_moves_to(on_prompt), Some(-3));
+        pty.write(b"\x15sleep 2\n");
         let running = wait(&mut pty, &mut term, &|t| t.cursor_shape.is_none());
         pty.write(b"exit\n");
         let _ = fs::remove_dir_all(dir);

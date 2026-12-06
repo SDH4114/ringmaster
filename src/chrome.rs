@@ -256,6 +256,24 @@ impl<H: Clone> Painter<'_, '_, H> {
         self.round(inner, rad.saturating_sub(px), bg);
     }
 
+    /// A soft shadow under a floating block (nothing on glass: the glass
+    /// has its own).
+    pub fn shadow(&mut self, r: Rect, rad: usize) {
+        if self.glass {
+            return;
+        }
+        let px = self.px();
+        for (grow, alpha) in [(px * 8, 18u8), (px * 5, 26), (px * 2, 40)] {
+            let s = Rect {
+                x: r.x.saturating_sub(grow),
+                y: (r.y + px * 3).saturating_sub(grow / 2),
+                w: r.w + 2 * grow,
+                h: r.h + grow + px * 2,
+            };
+            self.round_alpha(s, rad + grow, 0x000000, alpha);
+        }
+    }
+
     /// A macOS switch in `r` (a capsule track and a round knob), green
     /// when on.
     pub fn switch(&mut self, r: Rect, on: bool) {
@@ -651,6 +669,20 @@ pub fn mark_glyph(mark: &str, tone: Tone, tick: usize) -> String {
     }
 }
 
+/// A sidebar row's hover buttons, left to right: (symbol, text mark,
+/// click).
+fn row_buttons<W, P>(row: &Row<W, P>) -> Vec<(&'static str, &'static str, &Click<W, P>)> {
+    let mut out = Vec::new();
+    if let Some(add) = &row.add {
+        out.push(("plus", "+", add));
+    }
+    if let Some((label, click)) = &row.button {
+        let sym = if label == "×" { "xmark.circle" } else { "" };
+        out.push((sym, if label == "×" { "×" } else { "·" }, click));
+    }
+    out
+}
+
 /// The sidebar: spaces, agent cards, background terminals, and a footer
 /// of buttons. `to_hit` turns a row's click into the caller's hit; `none`
 /// marks the sidebar itself (clicks there do nothing, but stay there).
@@ -661,7 +693,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
     footer: &[(&str, H)],
     to_hit: &dyn Fn(&Click<W, P>) -> H,
     none: H,
-) {
+) -> Vec<(usize, Rect)> {
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
     p.hit(area, none);
@@ -693,6 +725,8 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
     let foot_h = if footer.is_empty() { 0 } else { ch * 2 };
     let bottom = (area.y + area.h).saturating_sub(foot_h);
     let mut y = area.y + ch / 2;
+    // Where each row was drawn (for drags: rows move, tabs drop on spaces).
+    let mut drawn = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let h = match row.kind {
             Kind::Heading => ch + ch / 2,
@@ -711,7 +745,10 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
             w: inner.w,
             h,
         };
+        drawn.push((i, r));
         let ty = y + (h.saturating_sub(ch)) / 2;
+        // Where a row's chevron was drawn (its click).
+        let mut fold_at: Option<Rect> = None;
         match row.kind {
             Kind::Heading => {
                 let hx = r.x + px * 8;
@@ -771,7 +808,11 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 let x = card.x + cw;
                 // The agent's logo when known; its state mark then moves
                 // into the pill (the spinner while it works).
-                let logo = crate::icons::find(&row.text);
+                let logo = crate::icons::find(if row.icon.is_empty() {
+                    &row.text
+                } else {
+                    &row.icon
+                });
                 let pill_text = match logo {
                     Some(icon) => {
                         let s = p.icon_px();
@@ -793,6 +834,22 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 } else {
                     p.pill(card.x + card.w - cw / 2, l1, &pill_text, state_color, tint)
                 };
+                // Pinned: a small pin before the state.
+                let pill_left = if row.pinned {
+                    let s = p.symbol_px().min(ch);
+                    let px_ = pill_left.saturating_sub(s + cw / 2);
+                    p.symbol(
+                        "pin.fill",
+                        px_,
+                        l1 + ch.saturating_sub(s) / 2,
+                        s,
+                        c.tint,
+                        crate::symbols::Weight::Regular,
+                    );
+                    px_
+                } else {
+                    pill_left
+                };
                 // A logo gets a little more room than a one-cell mark.
                 let tx = if logo.is_some() {
                     x + 2 * cw + cw / 2
@@ -811,31 +868,99 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     cells.saturating_sub(4),
                 );
             }
-            Kind::Space | Kind::Tab | Kind::Background => {
+            Kind::Space | Kind::Tab | Kind::Pane | Kind::Background => {
                 // Finder's sidebar: an SF Symbol, the name, a dim detail;
                 // the current row a rounded pill with its icon in the
                 // accent color.
                 let current = row.tone == Tone::Current;
                 let placeholder = row.click.is_none() && row.kind != Kind::Space;
                 let rad = p.radius();
-                if current {
-                    p.round(r, rad, c.selected);
-                } else if row.click.is_some() && p.hovered(r) {
-                    p.round(r, rad, c.hover);
+                // Spaces are folders with a chevron; their terminals sit
+                // one step in, along a thin guide line (Finder, Notes).
+                let s = p.symbol_px();
+                let chev = s * 3 / 4;
+                let step = s + px * 6;
+                let lead = if row.kind == Kind::Background {
+                    0
+                } else {
+                    chev + px * 4
+                };
+                let base = r.x + px * 6 + lead;
+                // Like a file manager: the deeper, the further right.
+                // Terminals and panes keep room for a chevron of their own.
+                let nested = matches!(row.kind, Kind::Tab | Kind::Pane);
+                let mut x = base + row.indent * step + if nested { lead } else { 0 };
+                // A terminal's pill starts at its own indent.
+                let pill = if nested {
+                    let left = x.saturating_sub(px * 6);
+                    Rect {
+                        x: left,
+                        w: (r.x + r.w).saturating_sub(left),
+                        ..r
+                    }
+                } else {
+                    r
+                };
+                if nested && row.indent > 0 {
+                    // The guide line runs under the parent's icon.
+                    let parent = base
+                        + (row.indent - 1) * step
+                        + if row.kind == Kind::Pane { lead } else { 0 };
+                    let gx = parent + s / 2;
+                    p.fill(
+                        Rect {
+                            x: gx,
+                            y: r.y,
+                            w: px,
+                            h: r.h,
+                        },
+                        mix(c.chrome, c.dim, 0.45),
+                    );
                 }
-                let mut x = r.x + px * 8 + row.indent * (p.symbol_px() + px * 6);
+                if current {
+                    p.round(pill, rad, c.selected);
+                } else if row.click.is_some() && p.hovered(r) {
+                    p.round(pill, rad, c.hover);
+                }
+                if let Some((open, _)) = &row.fold {
+                    let cs = chev;
+                    let cx = x.saturating_sub(cs + px * 4);
+                    fold_at = Some(Rect {
+                        x: cx.saturating_sub(px * 2),
+                        w: cs + px * 6,
+                        ..r
+                    });
+                    let cy = y + h.saturating_sub(cs) / 2;
+                    let sym = if *open {
+                        "chevron.down"
+                    } else {
+                        "chevron.right"
+                    };
+                    if !p.symbol(sym, cx, cy, cs, c.dim, crate::symbols::Weight::Semibold) {
+                        p.text_in(
+                            inner,
+                            cx,
+                            ty,
+                            if *open { "▾" } else { "▸" },
+                            c.dim,
+                            false,
+                            1,
+                        );
+                    }
+                }
                 let mark = row.mark.trim();
                 let machine = mark == "⇄";
                 let agent_mark = !mark.is_empty() && !machine && mark != "›" && mark != "▸";
                 if !placeholder {
+                    let open = row.fold.as_ref().is_some_and(|(o, _)| *o);
                     let sym = match row.kind {
                         Kind::Space if machine => "server.rack",
-                        Kind::Space if current => "folder.fill",
+                        Kind::Space if current || open => "folder.fill",
                         Kind::Space => "folder",
-                        Kind::Tab => "terminal",
+                        Kind::Tab if row.fold.is_some() => "rectangle.split.2x1",
+                        Kind::Tab | Kind::Pane => "terminal",
                         _ => "play.rectangle",
                     };
-                    let s = p.symbol_px();
                     let sy = y + h.saturating_sub(s) / 2;
                     let tint = if current {
                         c.tint
@@ -844,7 +969,23 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     } else {
                         mix(c.dim, c.fg, 0.35)
                     };
-                    if !p.symbol(sym, x, sy, s, tint, crate::symbols::Weight::Regular) {
+                    // A terminal shows what runs in it: an agent's or a
+                    // program's logo, else the terminal symbol.
+                    // A split tab shows the split symbol.
+                    let logo = (nested && row.fold.is_none())
+                        .then(|| crate::icons::find(&row.icon))
+                        .flatten();
+                    if let Some(icon) = logo {
+                        let ls = p.icon_px().min(s + px * 2);
+                        let ly = y + h.saturating_sub(ls) / 2;
+                        p.icon(
+                            x,
+                            ly,
+                            ls,
+                            icon,
+                            if current { c.fg } else { mix(c.dim, c.fg, 0.6) },
+                        );
+                    } else if !p.symbol(sym, x, sy, s, tint, crate::symbols::Weight::Regular) {
                         p.text_in(inner, x, ty, "•", tint, false, 1);
                     }
                     // An agent's state: a small colored badge on the icon
@@ -881,37 +1022,40 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 };
                 let color = match row.kind {
                     _ if placeholder => c.dim,
-                    Kind::Tab if !current => mix(c.dim, c.fg, 0.4),
+                    Kind::Tab | Kind::Pane if !current => mix(c.dim, c.fg, 0.4),
                     _ if row.tone == Tone::Dim => c.dim,
                     _ => c.fg,
                 };
                 let right = r.x + r.w - px * 8;
-                // A row's own button (close a space, stop a background
-                // terminal) shows under the mouse, in place of the detail.
-                // Its hit is added below, after the row's own (on top).
-                if let Some((label, _)) = &row.button
-                    && p.hovered(r)
-                {
-                    let bw = (label.chars().count() + 2) * cw;
-                    let bx = (r.x + r.w).saturating_sub(bw);
-                    p.label(x, y, h, &row.text, color, style, bx.saturating_sub(x));
-                    let over = p.hovered(Rect { x: bx, w: bw, ..r });
-                    let tc = if over { c.fg } else { c.dim };
-                    let s = p.symbol_px() * 4 / 5;
-                    let sym = if over {
-                        "xmark.circle.fill"
-                    } else {
-                        "xmark.circle"
-                    };
-                    if !p.symbol(
-                        sym,
-                        bx + (bw - s) / 2,
-                        y + h.saturating_sub(s) / 2,
-                        s,
-                        tc,
-                        crate::symbols::Weight::Regular,
-                    ) {
-                        p.text(bx + cw, ty, label, tc, false, 1);
+                // A row's own buttons (+ a terminal in a space, × close it,
+                // stop a background terminal) show under the mouse, in
+                // place of the detail. Their hits are added below, after
+                // the row's own (on top).
+                let buttons = row_buttons(row);
+                if !buttons.is_empty() && p.hovered(r) {
+                    let bw = 3 * cw;
+                    let first = (r.x + r.w).saturating_sub(bw * buttons.len());
+                    p.label(x, y, h, &row.text, color, style, first.saturating_sub(x));
+                    for (i, (sym, label, _)) in buttons.iter().enumerate() {
+                        let bx = first + i * bw;
+                        let over = p.hovered(Rect { x: bx, w: bw, ..r });
+                        let tc = if over { c.fg } else { c.dim };
+                        let s = p.symbol_px() * 4 / 5;
+                        let sym = match (*sym, over) {
+                            ("xmark.circle", true) => "xmark.circle.fill",
+                            ("plus", true) => "plus.circle.fill",
+                            (sym, _) => sym,
+                        };
+                        if !p.symbol(
+                            sym,
+                            bx + (bw - s) / 2,
+                            y + h.saturating_sub(s) / 2,
+                            s,
+                            tc,
+                            crate::symbols::Weight::Regular,
+                        ) {
+                            p.text(bx + cw, ty, label, tc, false, 1);
+                        }
                     }
                 } else {
                     let dw = if row.detail.is_empty() {
@@ -933,10 +1077,24 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
         if let Some(click) = &row.click {
             p.hit(r, to_hit(click));
         }
-        if let Some((label, click)) = &row.button
+        if row.kind != Kind::Heading && row.kind != Kind::Agent {
+            // The buttons are on top of their row.
+            let buttons = row_buttons(row);
+            let bw = 3 * cw;
+            let first = (r.x + r.w).saturating_sub(bw * buttons.len());
+            for (i, (_, _, click)) in buttons.iter().enumerate() {
+                p.hit(
+                    Rect {
+                        x: first + i * bw,
+                        w: bw,
+                        ..r
+                    },
+                    to_hit(click),
+                );
+            }
+        } else if let Some((label, click)) = &row.button
             && !(row.kind == Kind::Heading && label == "+")
         {
-            // The button is on top of its row.
             let bw = (label.chars().count() + 2) * cw;
             let br = Rect {
                 x: (r.x + r.w).saturating_sub(bw),
@@ -944,6 +1102,10 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 ..r
             };
             p.hit(br, to_hit(click));
+        }
+        // A chevron folds its row (on top of the row's own click).
+        if let (Some((_, click)), Some(at)) = (&row.fold, fold_at) {
+            p.hit(at, to_hit(click));
         }
         y += h;
     }
@@ -960,22 +1122,39 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 c.line,
             );
         }
-        // Only buttons that fit whole: a narrow sidebar drops the last.
+        // Buttons with their labels when all fit; else just their
+        // symbols (a narrow sidebar), and only what fits whole.
         let right = inner.x + inner.w;
+        let symbol_of = |label: &str| match label {
+            "Go To" => Some("magnifyingglass"),
+            "Settings" => Some("gearshape"),
+            _ => None,
+        };
+        let s = p.symbol_px();
+        let full_w = |p: &Painter<H>, label: &str| {
+            let lead = if symbol_of(label).is_some() {
+                s + cw / 2
+            } else {
+                0
+            };
+            p.text_w(label, false) + 2 * cw + lead
+        };
+        let all: usize = footer.iter().map(|(l, _)| full_w(p, l)).sum();
+        let compact = inner.x + all > right;
         let mut x = inner.x;
         for (label, h) in footer {
-            let w = (label.chars().count() + 2) * cw;
-            if x + w > right {
-                break;
-            }
-            let symbol = match *label {
-                "Go To" => Some("magnifyingglass"),
-                "Settings" => Some("gearshape"),
-                _ => None,
+            let symbol = symbol_of(label);
+            let icon_only = compact && symbol.is_some();
+            let lead = if symbol.is_some() && !icon_only {
+                s + cw / 2
+            } else {
+                0
             };
-            let s = p.symbol_px();
-            let lead = if symbol.is_some() { s + cw / 2 } else { 0 };
-            let bw = p.text_w(label, false) + 2 * cw + lead;
+            let bw = if icon_only {
+                s + cw * 2
+            } else {
+                full_w(p, label)
+            };
             if x + bw > right {
                 break;
             }
@@ -1001,11 +1180,14 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     crate::symbols::Weight::Regular,
                 );
             }
-            p.text(x + cw + lead, r.y, label, tint, false, 20);
+            if !icon_only {
+                p.text(x + cw + lead, r.y, label, tint, false, 20);
+            }
             p.hit(r, h.clone());
             x += r.w;
         }
     }
+    drawn
 }
 
 /// The screen of a window or space with nothing open, like an empty
@@ -1084,6 +1266,166 @@ pub fn empty_screen<H: Clone>(
     }
 }
 
+/// Splits `text` into lines no wider than `max_w` px in `style`.
+fn wrap<H: Clone>(p: &Painter<'_, '_, H>, text: &str, style: Style, max_w: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let next = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if !line.is_empty() && p.label_w(&next, style) > max_w {
+            lines.push(std::mem::replace(&mut line, word.to_string()));
+        } else {
+            line = next;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// The welcome / What's New sheet, centered in `area` (like macOS apps'
+/// What's New): a big title, a symbol, title and sentence per item, and
+/// buttons at the bottom (the first is the default). A click outside
+/// gives `outside`.
+pub fn notice<H: Clone>(
+    p: &mut Painter<'_, '_, H>,
+    area: Rect,
+    n: &crate::notice::Notice,
+    button: &dyn Fn(usize) -> H,
+    outside: H,
+    inside: H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let w = (60 * cw).min(area.w.saturating_sub(4 * cw)).max(30 * cw);
+    let pad = 3 * cw;
+    let sym = ch * 2;
+    let text_x = pad + sym + 2 * cw;
+    let text_w = w.saturating_sub(text_x + pad);
+    let line_h = ch + ch / 4;
+    let items: Vec<Vec<String>> = n
+        .items
+        .iter()
+        .map(|i| wrap(p, &i.text, Style::Body, text_w))
+        .collect();
+    let title_h = ch * 3;
+    let sub_h = ch + ch / 2;
+    let bh = ch * 2;
+    let items_h: usize = items
+        .iter()
+        .map(|lines| line_h + lines.len() * line_h + ch)
+        .sum();
+    let h = (ch * 2 + title_h + sub_h + ch * 2 + items_h + ch + bh + ch * 2).min(area.h);
+    let r = Rect {
+        x: area.x + area.w.saturating_sub(w) / 2,
+        y: area.y + area.h.saturating_sub(h) / 2,
+        w,
+        h,
+    };
+    p.hit(area, outside);
+    p.fill_alpha(area, 0x000000, 90);
+    let bg = mix(c.chrome, c.fg, 0.04);
+    p.panel(r, bg);
+    p.hit(r, inside);
+    let mut y = r.y + ch * 2;
+    let tw = p.label_w(&n.title, Style::Large).min(r.w);
+    p.label(
+        r.x + r.w.saturating_sub(tw) / 2,
+        y,
+        title_h,
+        &n.title,
+        c.fg,
+        Style::Large,
+        r.w,
+    );
+    y += title_h;
+    let sw = p.label_w(&n.subtitle, Style::Body).min(r.w);
+    p.label(
+        r.x + r.w.saturating_sub(sw) / 2,
+        y,
+        sub_h,
+        &n.subtitle,
+        c.dim,
+        Style::Body,
+        r.w,
+    );
+    y += sub_h + ch * 2;
+    for (item, lines) in n.items.iter().zip(&items) {
+        if y + line_h > r.y + r.h.saturating_sub(bh + ch * 3) {
+            break;
+        }
+        let name = crate::symbols::intern(&item.symbol);
+        p.symbol(
+            name,
+            r.x + pad,
+            y + px * 2,
+            sym,
+            c.tint,
+            crate::symbols::Weight::Regular,
+        );
+        p.label(
+            r.x + text_x,
+            y,
+            line_h,
+            &item.title,
+            c.fg,
+            Style::Emphasis,
+            text_w,
+        );
+        y += line_h;
+        for line in lines {
+            p.label(r.x + text_x, y, line_h, line, c.dim, Style::Body, text_w);
+            y += line_h;
+        }
+        y += ch;
+    }
+    // Buttons: centered, the default one filled with the accent.
+    let by = r.y + r.h - bh - ch * 3 / 2;
+    let widths: Vec<usize> = n
+        .buttons
+        .iter()
+        .map(|l| (p.label_w(l, Style::Body) + px * 40).max(14 * cw))
+        .collect();
+    let gap = px * 12;
+    let total = widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * gap;
+    let mut x = r.x + r.w.saturating_sub(total) / 2;
+    for (i, (label, bw)) in n.buttons.iter().zip(widths).enumerate() {
+        let b = Rect {
+            x,
+            y: by,
+            w: bw,
+            h: bh,
+        };
+        let primary = i == 0;
+        let over = p.hovered(b);
+        let fill = match (primary, over) {
+            (true, false) => c.tint,
+            (true, true) => mix(c.tint, c.on_tint, 0.15),
+            (false, false) => mix(bg, c.fg, 0.1),
+            (false, true) => mix(bg, c.fg, 0.17),
+        };
+        p.round(b, bh / 2, fill);
+        let lw = p.label_w(label, Style::Body);
+        let tc = if primary { c.on_tint } else { c.fg };
+        p.label(
+            x + bw.saturating_sub(lw) / 2,
+            by,
+            bh,
+            label,
+            tc,
+            Style::Body,
+            bw,
+        );
+        p.hit(b, button(i));
+        x += bw + gap;
+    }
+}
+
 /// One tab of the tab row.
 pub struct TabChip<'a> {
     pub title: &'a str,
@@ -1092,6 +1434,10 @@ pub struct TabChip<'a> {
     /// The logo of what runs in it (an agent or a known program).
     pub icon: Option<&'static crate::icons::Icon>,
     pub current: bool,
+    /// Drawn this many px off its place (sliding into it).
+    pub shift: isize,
+    /// Held by a drag (a copy follows the mouse): drawn faded.
+    pub lifted: bool,
 }
 
 /// One agent in the usage bar.
@@ -1226,7 +1572,10 @@ pub fn usage_bar<H: Clone>(
                     h,
                 };
                 // A capsule gauge, like macOS's level indicators.
-                p.round(track, h / 2, mix(c.chrome, c.fg, 0.14));
+                // On solid chrome (no glass, the CPU renderer) a faint
+                // track disappears: twice as strong there.
+                let strength = if p.glass { 0.14 } else { 0.28 };
+                p.round(track, h / 2, mix(c.chrome, c.fg, strength));
                 let filled = (track.w as f64 * l.used / 100.0).round() as usize;
                 if filled > 0 {
                     p.round(
@@ -1828,6 +2177,14 @@ pub fn space_form<H: Clone>(
     );
 }
 
+/// Where each of `n` tabs starts in the tab row `area` (`right`: its
+/// status items), as `tab_bar` lays them out.
+pub fn tab_xs(area: Rect, n: usize, right: &[String], cw: usize) -> Vec<usize> {
+    let right_cells = right.join("  ·  ").chars().count();
+    let tab_w = tab_cells(n, (area.w / cw.max(1)).saturating_sub(right_cells + 2));
+    (0..n).map(|i| area.x + i * tab_w * cw).collect()
+}
+
 /// Width of each tab in cells, so `n` tabs plus the "+" fit in `cells`.
 pub fn tab_cells(n: usize, cells: usize) -> usize {
     if n == 0 {
@@ -1872,7 +2229,12 @@ pub fn tab_bar<H: Clone>(
     let cells = area.w / cw;
     let tab_w = tab_cells(tabs.len(), cells.saturating_sub(right_cells + 2));
     let mut x = area.x;
+    let (fade0, shift0) = (p.frame.fade(), p.frame.shift());
     for (i, tab) in tabs.iter().enumerate() {
+        p.frame.set_motion(
+            if tab.lifted { fade0 / 3 } else { fade0 },
+            (shift0.0 + tab.shift, shift0.1),
+        );
         let r = Rect {
             x,
             y: area.y,
@@ -1929,6 +2291,7 @@ pub fn tab_bar<H: Clone>(
         }
         x += r.w;
     }
+    p.frame.set_motion(fade0, shift0);
     {
         let size = area.h.saturating_sub(px) * 3 / 4;
         let y = area.y + area.h.saturating_sub(size) / 2;
@@ -2097,15 +2460,28 @@ pub fn pane_header<H: Clone>(
     // Buttons first (right to left) so we know the room left for text.
     let mut right = r.x + r.w - px * 4;
     let size = r.h.saturating_sub(px * 6).max(ch);
+    // A narrow pane keeps room for its title: the buttons that don't fit
+    // are left out from the left (close stays; the rest are in the
+    // header's right-click menu).
+    let keep = r.x + cw * 8;
     for (label, h) in buttons.iter().rev() {
         let sym = match *label {
             "◧" => Some("rectangle.split.2x1"),
             "⬒" => Some("rectangle.split.1x2"),
             "□" => Some("arrow.up.left.and.arrow.down.right"),
             "▣" => Some("arrow.down.right.and.arrow.up.left"),
+            "▲" => Some("macwindow.on.rectangle"),
+            "▼" => Some("rectangle.inset.filled"),
             "×" => Some("xmark"),
             _ => None,
         };
+        let need = match sym {
+            Some(_) => size + px * 2,
+            None => p.label_w(label, Style::Body) + 2 * cw,
+        };
+        if right < keep + need && *label != "×" {
+            break;
+        }
         match sym {
             Some(sym) => {
                 right = right.saturating_sub(size + px * 2);
@@ -2293,6 +2669,8 @@ pub fn command_symbol(title: &str) -> &'static str {
     let t = title.to_lowercase();
     let has = |w: &str| t.contains(w);
     match () {
+        _ if has("what's new") => "sparkles",
+        _ if has("welcome") => "hand.wave",
         _ if has("split right") || has("split left") => "rectangle.split.2x1",
         _ if has("split") => "rectangle.split.1x2",
         _ if has("new window") => "macwindow.badge.plus",
@@ -2510,7 +2888,20 @@ pub enum SetHit {
     Row(usize),
     /// Change row `0` by `1` steps.
     Step(usize, i32),
+    /// Use theme card `0` (the Themes section).
+    Theme(usize),
 }
+
+/// A theme in the Themes section: its name and colors.
+pub struct ThemeCard<'a> {
+    pub name: &'a str,
+    pub theme: &'a crate::config::Theme,
+    /// The theme in use.
+    pub current: bool,
+}
+
+/// Columns of the theme gallery (keys move by a row of this many).
+pub const THEME_COLUMNS: usize = 3;
 
 /// The settings screen: sections on the left, options with their
 /// controls (switch, ‹ choice ›, − number +) on the right, and buttons
@@ -2522,6 +2913,7 @@ pub fn settings<H: Clone>(
     sections: &[&str],
     section: usize,
     rows: &[SettingRow],
+    cards: &[ThemeCard],
     selected: usize,
     hit: &dyn Fn(SetHit) -> H,
     footer: &[(&str, H)],
@@ -2619,6 +3011,19 @@ pub fn settings<H: Clone>(
     );
     let group_top = r.y + px * 8 + title_h;
     let group_bottom = (r.y + r.h).saturating_sub(foot_h);
+    // The Themes section: a gallery of cards instead of option rows.
+    let rows = if cards.is_empty() {
+        rows
+    } else {
+        let area = Rect {
+            x: cx,
+            y: group_top,
+            w: right.saturating_sub(cx),
+            h: group_bottom.saturating_sub(group_top),
+        };
+        theme_gallery(p, area, cards, selected, hit);
+        &[]
+    };
     let row_h = ch * 2 + ch / 2;
     let visible = (group_bottom.saturating_sub(group_top) / row_h).max(1);
     let first = selected.saturating_sub(visible - 1);
@@ -2630,7 +3035,9 @@ pub fn settings<H: Clone>(
         h: shown * row_h,
     };
     let card = mix(bg, c.fg, 0.05);
-    p.round(group, px * 10, card);
+    if shown > 0 {
+        p.round(group, px * 10, card);
+    }
     let inner_l = group.x + px * 14;
     let inner_r = group.x + group.w - px * 14;
     let mut y = group.y;
@@ -2787,7 +3194,11 @@ pub fn settings<H: Clone>(
         x = x.saturating_sub(px * 8);
     }
     // Key hints only when they fit whole (a cut hint helps nobody).
-    let hints = "↑↓ choose\u{2003} ←→ change\u{2003} ⇥ section\u{2003} esc close";
+    let hints = if cards.is_empty() {
+        "↑↓ choose\u{2003} ←→ change\u{2003} ⇥ section\u{2003} esc close"
+    } else {
+        "arrows choose\u{2003} ↩ use\u{2003} ⇥ section\u{2003} esc close"
+    };
     let room = x.saturating_sub(cx + cw);
     if p.label_w(hints, Style::Caption) <= room {
         p.label(
@@ -2803,9 +3214,148 @@ pub fn settings<H: Clone>(
 }
 
 /// The colored icon tile of a settings section (System Settings style).
+/// Theme cards in a grid, each a small terminal in its colors (a prompt,
+/// output, the palette) with the name under it; the row of `selected`
+/// stays in view.
+fn theme_gallery<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    cards: &[ThemeCard],
+    selected: usize,
+    hit: &dyn Fn(SetHit) -> H,
+) {
+    let c = p.c;
+    let (ch, px) = (p.ch(), p.px());
+    let cols = THEME_COLUMNS;
+    let gap = px * 14;
+    let card_w = area.w.saturating_sub(gap * (cols - 1)) / cols;
+    let preview_h = ch * 4 + ch / 2;
+    let name_h = ch + ch / 2;
+    let cell_h = preview_h + name_h + gap / 2;
+    let visible = (area.h / cell_h.max(1)).max(1);
+    let sel_row = selected / cols;
+    let first = sel_row.saturating_sub(visible - 1);
+    for (i, card) in cards.iter().enumerate().skip(first * cols) {
+        let (row, col) = (i / cols - first, i % cols);
+        if row >= visible {
+            break;
+        }
+        let x = area.x + col * (card_w + gap);
+        let y = area.y + row * cell_h;
+        let r = Rect {
+            x,
+            y,
+            w: card_w,
+            h: preview_h,
+        };
+        let t = card.theme;
+        let accent = t.accent.unwrap_or(c.tint);
+        let rad = px * 10;
+        // The one in use and the selected one get a ring.
+        let ring = if card.current {
+            Some(accent)
+        } else if i == selected {
+            Some(mix(c.chrome, c.fg, 0.45))
+        } else if p.hovered(r) {
+            Some(mix(c.chrome, c.fg, 0.25))
+        } else {
+            None
+        };
+        match ring {
+            Some(edge) => p.ring(r, rad, px * 2, edge, t.background),
+            None => p.round(r, rad, t.background),
+        }
+        // A prompt, a command's output and the palette.
+        let pad = px * 10;
+        let line = ch;
+        let mut lx = r.x + pad;
+        let ly = r.y + pad;
+        let room = r.w.saturating_sub(pad * 2);
+        for (text, color) in [
+            ("~/ring", t.palette[4]),
+            (" main", t.palette[5]),
+            (" ❯", accent),
+        ] {
+            let end = r.x + r.w - pad;
+            if lx >= end {
+                break;
+            }
+            p.label(lx, ly, line, text, color, Style::Body, end - lx);
+            lx += p.label_w(text, Style::Body);
+        }
+        p.label(
+            r.x + pad,
+            ly + line,
+            line,
+            "cargo test",
+            t.foreground,
+            Style::Body,
+            room,
+        );
+        let mut ox = r.x + pad;
+        for (text, color) in [
+            ("ok ", t.palette[2]),
+            ("warn ", t.palette[3]),
+            ("error", t.palette[1]),
+        ] {
+            let end = r.x + r.w - pad;
+            if ox >= end {
+                break;
+            }
+            p.label(ox, ly + line * 2, line, text, color, Style::Body, end - ox);
+            ox += p.label_w(text, Style::Body);
+        }
+        // Palette swatches along the bottom.
+        let sw = (room / 8).max(px * 4);
+        let sh = px * 6;
+        let sy = r.y + r.h - pad - sh;
+        for k in 0..8 {
+            let s = Rect {
+                x: r.x + pad + k * sw,
+                y: sy,
+                w: sw.saturating_sub(px * 2),
+                h: sh,
+            };
+            p.round(s, px * 2, t.palette[k + 8 * usize::from(k == 0)]);
+        }
+        // The name, with a check on the one in use.
+        let ny = r.y + r.h + px * 2;
+        let mut nx = r.x + px * 4;
+        if card.current {
+            let sz = p.symbol_px() * 3 / 4;
+            p.symbol(
+                "checkmark.circle.fill",
+                nx,
+                ny + (name_h - sz) / 2,
+                sz,
+                accent,
+                crate::symbols::Weight::Semibold,
+            );
+            nx += sz + px * 6;
+        }
+        p.label(
+            nx,
+            ny,
+            name_h,
+            card.name,
+            if card.current { c.fg } else { c.dim },
+            Style::Body,
+            (r.x + r.w).saturating_sub(nx),
+        );
+        p.hit(
+            Rect {
+                h: preview_h + name_h,
+                ..r
+            },
+            hit(SetHit::Theme(i)),
+        );
+    }
+}
+
 fn section_icon(title: &str) -> (&'static str, u32) {
     match title {
         "Look" => ("paintbrush.fill", 0xbf5af2),
+        "Themes" => ("swatchpalette.fill", 0xff375f),
         "Window" => ("macwindow", 0x0a84ff),
         "Agents" => ("sparkles", 0xff9f0a),
         "Terminal" => ("terminal.fill", 0x636366),
@@ -2849,20 +3399,60 @@ pub mod tests {
         let spaces = vec![
             SpaceInfo {
                 name: "ring".into(),
-                detail: "feat/herdr".into(),
+                fields: vec![("branch".into(), "feat/herdr".into())],
                 at: 1u8,
                 current: true,
                 mark: None,
-                tabs: vec![],
+                tabs: vec![
+                    sidebar::TabInfo {
+                        window: 1,
+                        title: "claude".into(),
+                        current: true,
+                        mark: None,
+                        icon: "claude".into(),
+                        detail: "working".into(),
+                        panes: vec![],
+                        expanded: true,
+                    },
+                    sidebar::TabInfo {
+                        window: 1,
+                        title: "split".into(),
+                        current: false,
+                        mark: None,
+                        icon: String::new(),
+                        detail: String::new(),
+                        panes: vec![
+                            sidebar::PaneInfo {
+                                id: 3u8,
+                                title: "codex".into(),
+                                icon: "codex".into(),
+                                detail: "working".into(),
+                                mark: None,
+                                focused: true,
+                            },
+                            sidebar::PaneInfo {
+                                id: 4u8,
+                                title: "zsh".into(),
+                                icon: String::new(),
+                                detail: String::new(),
+                                mark: None,
+                                focused: false,
+                            },
+                        ],
+                        expanded: true,
+                    },
+                ],
+                expanded: true,
                 child: false,
             },
             SpaceInfo {
                 name: "api".into(),
-                detail: "main".into(),
+                fields: vec![("branch".into(), "main".into())],
                 at: 2,
                 current: false,
                 mark: Some("●"),
                 tabs: vec![],
+                expanded: false,
                 child: true,
             },
         ];
@@ -2873,6 +3463,9 @@ pub mod tests {
                 place: "api · zsh".into(),
                 progress: None,
                 at: Click::Pane(2u8, 7u8),
+                fields: Vec::new(),
+                key: "t1".into(),
+                pinned: Some(0),
             },
             AgentInfo {
                 state: "working".into(),
@@ -2880,6 +3473,9 @@ pub mod tests {
                 place: "ring".into(),
                 progress: Some(40),
                 at: Click::Pane(1, 8),
+                fields: Vec::new(),
+                key: "t2".into(),
+                pinned: None,
             },
             AgentInfo {
                 state: "done".into(),
@@ -2887,6 +3483,9 @@ pub mod tests {
                 place: "ring".into(),
                 progress: None,
                 at: Click::Pane(1, 9),
+                fields: Vec::new(),
+                key: "t3".into(),
+                pinned: None,
             },
         ];
         let bg = vec![BackgroundInfo {
@@ -2894,7 +3493,7 @@ pub mod tests {
             label: "web server".into(),
             place: "~".into(),
         }];
-        sidebar::build(&spaces, &agents, &bg, &[])
+        sidebar::build(&spaces, &agents, &bg, &[], &sidebar::Layouts::default())
     }
 
     /// The theme snapshots use: `RING_SNAPSHOT_THEME` (to look at light
@@ -3213,6 +3812,32 @@ pub mod tests {
     }
 
     #[test]
+    fn notice_draws_items_and_buttons() {
+        let n = crate::notice::welcome();
+        let mut hits = Vec::new();
+        let (buf, w, h) = painter_test(100, 44, |p, area| {
+            notice(
+                p,
+                area,
+                &n,
+                &|i| T::Row(format!("button {i}")),
+                T::None,
+                T::Foot("in"),
+            );
+            hits = std::mem::take(&mut p.hits);
+        });
+        let buttons: Vec<String> = hits
+            .iter()
+            .filter_map(|h| match &h.1 {
+                T::Row(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons, ["button 0", "button 1"]);
+        snapshot("notice", &buf, w, h);
+    }
+
+    #[test]
     fn tab_bar_hits_and_alert_tint() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
         let (w, h) = (r.cell_w * 80, r.cell_h * 2);
@@ -3225,12 +3850,16 @@ pub mod tests {
                 agent: None,
                 icon: None,
                 current: true,
+                shift: 0,
+                lifted: false,
             },
             TabChip {
                 title: "claude",
                 agent: Some(("●", Tone::Alert)),
                 icon: crate::icons::find("claude"),
                 current: false,
+                shift: 0,
+                lifted: false,
             },
         ];
         let mut p = Painter {
@@ -3444,6 +4073,7 @@ pub mod tests {
             &["Look", "Window"],
             0,
             &rows,
+            &[],
             1,
             &|s| match s {
                 SetHit::Section(i) => T::Tab(i, true),
@@ -3455,6 +4085,7 @@ pub mod tests {
                     (_, -1) => "minus",
                     _ => "plus",
                 }),
+                SetHit::Theme(_) => T::None,
             },
             &[("Close", T::New)],
             T::None,
@@ -3467,6 +4098,65 @@ pub mod tests {
         assert!(kinds.contains(&T::Tab(1, true)), "second section");
         assert!(kinds.contains(&T::New), "Close button");
         snapshot("settings", &buf, w, h);
+    }
+
+    #[test]
+    fn theme_gallery_shows_cards_and_hits_them() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.cell_w * 110, r.cell_h * 36);
+        let mut buf = vec![0u32; w * h];
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let theme = Theme::ringmaster();
+        let names = crate::config::BUILTIN_THEMES;
+        let themes: Vec<Theme> = names.iter().filter_map(|n| Theme::builtin(n)).collect();
+        let cards: Vec<ThemeCard> = names
+            .iter()
+            .zip(&themes)
+            .map(|(name, theme)| ThemeCard {
+                name,
+                theme,
+                current: *name == "ringmaster",
+            })
+            .collect();
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        // The last card selected: the gallery scrolls to it.
+        let last = cards.len() - 1;
+        settings(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &["Look", "Themes"],
+            1,
+            &[],
+            &cards,
+            last,
+            &|s| match s {
+                SetHit::Theme(i) => T::Tab(i, false),
+                _ => T::None,
+            },
+            &[("Close", T::New)],
+            T::None,
+            T::None,
+        );
+        let shown: Vec<usize> = p
+            .hits
+            .iter()
+            .filter_map(|h| match h.1 {
+                T::Tab(i, false) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert!(shown.contains(&last), "the selected card is in view");
+        assert!(!shown.contains(&0), "scrolled past the first row");
+        assert!(shown.len() >= THEME_COLUMNS);
+        snapshot("themes", &buf, w, h);
     }
 
     #[test]
@@ -3524,7 +4214,7 @@ pub mod tests {
     #[test]
     fn narrow_sidebar_footer_keeps_buttons_inside() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        // 14 cells: "Go To" fits, "Settings" after it doesn't.
+        // 14 cells: both labels don't fit, so both show as symbols.
         let (w, h) = (r.cell_w * 14, r.cell_h * 10);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
@@ -3556,8 +4246,9 @@ pub mod tests {
             .iter()
             .filter(|h| matches!(h.1, T::Foot(_)))
             .collect();
-        assert_eq!(foot.len(), 1, "only what fits");
+        assert_eq!(foot.len(), 2, "both, as symbols");
         assert_eq!(foot[0].1, T::Foot("goto"));
+        assert_eq!(foot[1].1, T::Foot("settings"));
         assert!(
             foot.iter().all(|h| h.0.x + h.0.w <= w),
             "nothing past the edge"

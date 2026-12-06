@@ -24,6 +24,9 @@ pub struct Item {
     pub kind: Kind,
 }
 
+/// The section drawn as a gallery of theme cards (it has no rows).
+pub const GALLERY: &str = "Themes";
+
 pub struct Section {
     pub title: &'static str,
     pub items: Vec<Item>,
@@ -57,6 +60,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "Theme",
                     "Colors of terminals and the interface",
                     Kind::Choice(themes),
+                ),
+                item(
+                    "theme_follow_system",
+                    "Match Light and Dark Mode",
+                    "Themes with a light and a dark version switch with macOS",
+                    Kind::Bool,
                 ),
                 item(
                     "font_family",
@@ -111,8 +120,18 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
             ],
         },
         Section {
+            title: GALLERY,
+            items: Vec::new(),
+        },
+        Section {
             title: "Window",
             items: vec![
+                item(
+                    "update_check",
+                    "Check for updates",
+                    "Looks for a newer Ringmaster on GitHub once a day",
+                    Kind::Bool,
+                ),
                 item(
                     "sidebar",
                     "Sidebar",
@@ -173,6 +192,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Bool,
                 ),
                 item(
+                    "command_notify_after",
+                    "Long commands",
+                    "Seconds a command runs before it says it's done (0 = never)",
+                    num(5.0, 0.0, 600.0),
+                ),
+                item(
                     "sound_done",
                     "Sound: finished",
                     "Played when an agent finishes",
@@ -215,6 +240,24 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Bool,
                 ),
                 item(
+                    "usage_order",
+                    "Usage order",
+                    "Which agent comes first in the usage bar",
+                    choice(&["claude codex", "codex claude"]),
+                ),
+                item(
+                    "usage_five_hour",
+                    "Usage: 5-hour limit",
+                    "The limit that starts over every five hours",
+                    Kind::Bool,
+                ),
+                item(
+                    "usage_week",
+                    "Usage: weekly limit",
+                    "The limit that starts over every week",
+                    Kind::Bool,
+                ),
+                item(
                     "core",
                     "Keep terminals running",
                     "Shells live in the Ringmaster core and survive closing windows",
@@ -238,6 +281,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     num(0.25, 0.25, 10.0),
                 ),
                 item("copy_on_select", "Copy on select", "", Kind::Bool),
+                item("cursor_click_to_move", "Click moves cursor", "", Kind::Bool),
                 item(
                     "clear_to_scrollback",
                     "Clear keeps history",
@@ -321,13 +365,20 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "usage_codex" => b(cfg.usage_codex),
         "usage_style" => cfg.usage_style.clone(),
         "usage_resets" => b(cfg.usage_resets),
+        "usage_five_hour" => b(cfg.usage_five_hour),
+        "usage_week" => b(cfg.usage_week),
+        "usage_order" => cfg.usage_order.clone(),
         "desktop_notifications" => b(cfg.desktop_notifications),
+        "theme_follow_system" => b(cfg.theme_follow_system),
+        "update_check" => b(cfg.update_check),
+        "command_notify_after" => n(cfg.command_notify_after as f64),
         "sound_done" => cfg.sound_done.clone(),
         "sound_blocked" => cfg.sound_blocked.clone(),
         "core" => b(cfg.core),
         "scrollback_lines" => n(cfg.scrollback_lines as f64),
         "mouse_scroll_multiplier" => n(cfg.mouse_scroll_multiplier),
         "copy_on_select" => b(cfg.copy_on_select),
+        "cursor_click_to_move" => b(cfg.cursor_click_to_move),
         "clear_to_scrollback" => b(cfg.clear_to_scrollback),
         "scrollback_restore" => b(cfg.scrollback_restore),
         "option_as_alt" => b(cfg.option_as_alt),
@@ -365,6 +416,11 @@ pub fn step(kind: &Kind, now: &str, delta: i32) -> String {
             }
         }
     }
+}
+
+/// `theme = <this>` for a theme picked by name.
+pub fn theme_value(name: &str) -> String {
+    toml_string(name)
 }
 
 fn toml_string(s: &str) -> String {

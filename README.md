@@ -6,7 +6,7 @@
 
 Formerly Silk: on first launch your Silk settings, spaces and Claude Code integration move over by themselves. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
 
-Status: 1.0.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
+Status: 1.1.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
 
 ![Ringmaster: spaces, three agents and their status, the gold theme](docs/screenshots/main.png)
 
@@ -46,6 +46,23 @@ cp -R target/release/Ringmaster.app /Applications/
 - Spaces are project folders in the sidebar: each holds tabs; a space with no terminals stays (New Terminal, Start Agent, Close Space) until you close it (Cmd+W there, or × on its row). The SPACES "+" opens a New Space window (folder, agent, panes, save as preset)
 - Tabs (drawn in the tab row): Cmd+T new, Cmd+1…8 / Cmd+9 last, Ctrl+Tab and Cmd+Shift+[ ] to switch, Cmd+Alt+W close
 - Windows in one process: Cmd+N new window, Cmd+Shift+W close window
+- Drag a pane by its header onto another pane (an edge puts it there, the middle swaps them), onto the tab row (a tab of its own), onto a space in the sidebar (a tab there, also in another window) or out of the window (a window of its own). Drag a tab to reorder it, onto a pane (its panes join the tab you see), onto a space or out of the window. A copy follows the mouse and the place it lands lights up; Esc cancels. Toggle Floating Pane (palette, the pane header button or its right-click menu) floats a pane over its tab: drag its header to move it, its bottom right corner to resize it
+- Move the interface around: drag the sidebar, the usage bar, Files or Changes by an empty part to another edge of the window (the sidebar, Files and Changes go to any edge, the usage bar to the top or bottom), or let go in the middle to float it (resize a floating one by its corner). Files and Changes are separate and can be open together. Right-click a block for Dock Left/Right/Top/Bottom, Float and Reset Position. Places and open lists are kept in `ui.toml`
+- Spaces are folders in the sidebar: unfold one (its chevron) to see its terminals and agents with their logos and state; + on a space adds a terminal there, × closes one; opening a space without terminals starts one in its folder. Drag a terminal row onto another space, a pane or out of the window like a tab. A split tab lists its panes one step further in (fold it with its chevron, close a pane with its ×; a click focuses it)
+- A command that ran 10 s or more says when it's done if you aren't looking at its terminal: a toast, or a notification when Ringmaster is in the background (`command_notify_after`, 0 = off; needs shell integration)
+- `theme = "light:ringmaster-light,dark:ringmaster"` follows the macOS appearance (until a theme is picked in View > Theme); floating panes come back floating after a relaunch
+- Ringmaster looks for a newer release on GitHub at launch and once a day (`update_check`); Ringmaster > Check for Updates… asks now, and one click downloads it, swaps Ringmaster.app and restarts (terminals keep running)
+- Themes with a light and a dark version (ringmaster, gruvbox, catppuccin, solarized) follow macOS Light/Dark Mode (`theme_follow_system`, on by default)
+- Agent templates (`~/.config/ringmaster/templates`) are in the "+" menu: the agent starts in a new tab and gets its role
+- Settings > Themes shows every theme as a small terminal in its colors; click one (or pick it with the arrows and Enter) to use it
+- Claude Code says right away when it asks for permission (a `PermissionRequest` hook; launch adds it to an older install)
+- Copying a selection leaves out the blank lines above and below the text
+- A space keeps the name it was given: a new space asks for one (its folder's name offered), `cd` never renames it; Rename Space changes it
+- Drag a file or folder from the Files/Changes panel (or from Finder) onto a terminal, an agent card or a terminal row: its path is typed there, escaped like Terminal.app
+- Reorder spaces, agents and SSH machines in the sidebar by dragging. Agents are sorted by what needs you first; pin one (drag it to the top, or right-click > Pin to Top) to keep it there
+- Click the usage bar to choose the agents (Claude Code, Codex) and which comes first, the limits (5-hour, weekly, reset times), meters, and where the bar sits
+- `ring window` prints the open windows, spaces, tabs and panes as JSON (for scripts and agents)
+- Windows come back on the display they were on, zoomed or full screen as you left them
 - Splits: Cmd+D right, Cmd+Shift+D down, Cmd+[ / Cmd+] and Cmd+Alt+arrows to move, Cmd+Ctrl+arrows to resize, Cmd+Ctrl+= equalize, Cmd+Shift+Enter zoom, Cmd+W close
 - Text reflows when a pane gets narrower or wider (scrollback included)
 - Full-screen apps (vim, less, htop), scroll regions, bracketed paste
@@ -70,7 +87,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Terminal inspector (`inspector:toggle`, also in the command palette): grid, cursor, modes, recent keys and the bytes they send
 - Blinking cursor, Shift+click extends a selection, Cmd+Shift+V pastes the last mouse selection
 - Save screen/scrollback/selection to a file (Cmd+Shift+J pastes its path, Cmd+Ctrl+Shift+J copies it, Cmd+Alt+Shift+J opens it)
-- Selection: drag, double-click word, triple-click line; Cmd+C/V; optional copy-on-select
+- Selection like macOS text: drag (a cell counts once the mouse passes its middle), double-click a word or triple-click a line and keep dragging to grow by words/lines, Shift+click extends, dragging past the top or bottom scrolls, Option+drag selects a rectangle, a click in the command you're typing moves the cursor there like in a text field (`cursor_click_to_move`, needs shell integration); double-click speed follows System Settings; Cmd+C/V; optional copy-on-select
 - Fonts: JetBrains Mono and Fira Code built in, plus any installed monospace font by name
 - Themes: `ring`, `ring-light`, `ember`, `graphite`, or your own
 - Custom prompt for zsh and bash, without editing your dotfiles
@@ -83,6 +100,7 @@ Press **Cmd+,** to create and open `~/.config/ringmaster/`. **Cmd+Shift+,** relo
 
 - `config.toml`: font, theme, colors, shell, working directory, prompt, splits, mouse, window size. `ring +show-config` prints every option with comments.
 - `themes/<name>.toml`: your own colors (see `themes/example.toml.txt`).
+- Sidebar rows: `sidebar_space_row = "name | branch machine"` and `sidebar_agent_row = "agent | place"` pick what a row shows (before `|` the text, after it the dim detail); tokens are listed in `ring +show-config`, `$key` shows a terminal's label (`ring label t3 task="fix login"`).
 - `keybinds`: Ghostty syntax, on top of the defaults:
   ```
   keybind = ctrl+shift+c=copy_to_clipboard
@@ -115,6 +133,8 @@ The bar at the bottom shows the 5-hour and weekly plan limits of Claude Code and
 - Codex: Ringmaster asks `codex app-server` every 5 minutes, using Codex's own login.
 
 ## Icons
+
+Program marks in `assets/programs/` (git, node, cargo, vim, docker...) come from [Simple Icons](https://simpleicons.org) (CC0) and [Lucide](https://lucide.dev) (ISC, `assets/programs/LICENSE-Lucide.txt`), rendered by `scripts/make_program_icons.sh`.
 
 Agent and model logos in `assets/agents/` come from [LobeHub icons](https://github.com/lobehub/lobe-icons) (MIT, `assets/agents/LICENSE-LobeHub.txt`), rendered to PNG by `scripts/make_agent_icons.sh`. The brands are their owners' trademarks; Ringmaster shows them only to name the program running in a terminal.
 

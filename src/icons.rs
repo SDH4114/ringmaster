@@ -1,8 +1,11 @@
-//! Logos of coding agents (harnesses) and model makers, shown on agent
-//! cards, tabs, pane headers, toasts, lists and the "+" menu. The PNGs in assets/agents
-//! come from LobeHub icons (MIT; see assets/agents/LICENSE-LobeHub.txt),
-//! made by scripts/make_agent_icons.sh. The brands are their owners'
-//! trademarks; Ringmaster only uses them to name the program that runs.
+//! Logos of coding agents (harnesses), model makers and other programs
+//! (git, node, cargo...), shown on agent cards, tabs, pane headers, toasts,
+//! lists and the "+" menu. The PNGs in assets/agents come from LobeHub
+//! icons (MIT; see assets/agents/LICENSE-LobeHub.txt), made by
+//! scripts/make_agent_icons.sh; those in assets/programs from Simple Icons
+//! (CC0) and Lucide (ISC), made by scripts/make_program_icons.sh. The
+//! brands are their owners' trademarks; Ringmaster only uses them to name
+//! the program that runs.
 
 use std::sync::OnceLock;
 
@@ -12,6 +15,9 @@ pub struct Icon {
     pub mono: bool,
     /// Lowercase names that pick it: commands, agent app names, models.
     keys: &'static [&'static str],
+    /// A word of a longer name may pick it (agents, models); a program's
+    /// mark needs the whole command name (`go` must not match "let's go").
+    words: bool,
     png: &'static [u8],
 }
 
@@ -21,7 +27,21 @@ macro_rules! icon {
             id: $id,
             mono: $mono,
             keys: &[$($k),*],
+            words: true,
             png: include_bytes!(concat!("../assets/agents/", $id, ".png")),
+        }
+    };
+}
+
+/// A program that isn't an agent: a monochrome mark, whole names only.
+macro_rules! program {
+    ($id:literal, [$($k:literal),*]) => {
+        Icon {
+            id: $id,
+            mono: true,
+            keys: &[$($k),*],
+            words: false,
+            png: include_bytes!(concat!("../assets/programs/", $id, ".png")),
         }
     };
 }
@@ -63,6 +83,112 @@ pub static ICONS: &[Icon] = &[
     icon!("meta", false, ["meta", "llama"]),
     icon!("minimax", false, ["minimax"]),
     icon!("zhipu", false, ["zhipu", "glm"]),
+    // Other programs in front of a shell.
+    program!("git", ["git"]),
+    program!("gh", ["gh"]),
+    program!("glab", ["glab"]),
+    program!("vim", ["vim", "vi", "view", "vimdiff"]),
+    program!("nvim", ["nvim", "neovim"]),
+    program!("emacs", ["emacs", "emacsclient"]),
+    program!("helix", ["hx", "helix"]),
+    program!("tmux", ["tmux"]),
+    program!("node", ["node", "nodejs", "nodemon"]),
+    program!("bun", ["bun", "bunx"]),
+    program!("deno", ["deno"]),
+    program!(
+        "python",
+        ["python", "python3", "ipython", "pip", "pip3", "python2"]
+    ),
+    program!("uv", ["uv", "uvx"]),
+    program!("poetry", ["poetry"]),
+    program!("ruby", ["ruby", "irb", "bundle", "gem", "rails", "rake"]),
+    program!("go", ["go"]),
+    program!("cargo", ["cargo", "rustc", "rustup"]),
+    program!("java", ["java", "javac", "jshell"]),
+    program!("gradle", ["gradle", "gradlew"]),
+    program!("mvn", ["mvn", "mvnw"]),
+    program!("dotnet", ["dotnet"]),
+    program!("php", ["php", "artisan"]),
+    program!("composer", ["composer"]),
+    program!("elixir", ["iex", "elixir", "mix"]),
+    program!("erlang", ["erl"]),
+    program!("haskell", ["ghci", "ghc", "stack", "cabal"]),
+    program!("ocaml", ["ocaml", "utop", "dune", "opam"]),
+    program!("zig", ["zig"]),
+    program!("swift", ["swift", "swiftc"]),
+    program!("kotlin", ["kotlin", "kotlinc"]),
+    program!("scala", ["scala", "sbt"]),
+    program!("lua", ["lua", "luajit"]),
+    program!("perl", ["perl"]),
+    program!("r", ["r", "rscript"]),
+    program!("julia", ["julia"]),
+    program!("dart", ["dart"]),
+    program!("flutter", ["flutter"]),
+    program!("typescript", ["tsc", "tsx", "ts-node"]),
+    program!("npm", ["npm", "npx"]),
+    program!("pnpm", ["pnpm"]),
+    program!("yarn", ["yarn"]),
+    program!("vite", ["vite"]),
+    program!("next", ["next"]),
+    program!("astro", ["astro"]),
+    program!("nuxt", ["nuxt", "nuxi"]),
+    program!("turbo", ["turbo"]),
+    program!("webpack", ["webpack"]),
+    program!("esbuild", ["esbuild"]),
+    program!("vitest", ["vitest"]),
+    program!("jest", ["jest"]),
+    program!("pytest", ["pytest"]),
+    program!("eslint", ["eslint"]),
+    program!("prettier", ["prettier"]),
+    program!("biome", ["biome"]),
+    program!("ruff", ["ruff"]),
+    program!("expo", ["expo"]),
+    program!("tauri", ["tauri"]),
+    program!("electron", ["electron"]),
+    program!("prisma", ["prisma"]),
+    program!("supabase", ["supabase"]),
+    program!("django", ["django-admin"]),
+    program!("flask", ["flask"]),
+    program!("fastapi", ["fastapi"]),
+    program!("postgres", ["psql", "postgres", "pg_ctl"]),
+    program!("mysql", ["mysql", "mariadb"]),
+    program!("sqlite", ["sqlite3", "sqlite"]),
+    program!("redis", ["redis-cli", "redis-server"]),
+    program!("mongodb", ["mongosh", "mongo", "mongod"]),
+    program!("docker", ["docker", "docker-compose", "lazydocker"]),
+    program!("podman", ["podman"]),
+    program!("kubernetes", ["kubectl", "k9s", "minikube", "kind"]),
+    program!("helm", ["helm"]),
+    program!("terraform", ["terraform"]),
+    program!("opentofu", ["tofu"]),
+    program!("ansible", ["ansible", "ansible-playbook"]),
+    program!("gcloud", ["gcloud"]),
+    program!("vercel", ["vercel"]),
+    program!("netlify", ["netlify"]),
+    program!("wrangler", ["wrangler"]),
+    program!("fly", ["fly", "flyctl"]),
+    program!("caddy", ["caddy"]),
+    program!("nginx", ["nginx"]),
+    program!(
+        "nix",
+        ["nix", "nix-shell", "nixos-rebuild", "darwin-rebuild"]
+    ),
+    program!("brew", ["brew"]),
+    program!("apt", ["apt", "apt-get", "dpkg"]),
+    program!("dnf", ["dnf", "rpm-ostree"]),
+    program!("pacman", ["pacman", "yay", "paru"]),
+    program!("ffmpeg", ["ffmpeg", "ffprobe"]),
+    program!("cmake", ["cmake"]),
+    program!("make", ["make", "gmake", "just", "ninja"]),
+    program!("jupyter", ["jupyter", "jupyter-lab"]),
+    program!("curl", ["curl", "wget", "http", "httpie", "xh"]),
+    program!("less", ["less", "more", "man", "bat"]),
+    program!("htop", ["htop", "btop", "top", "btm", "glances"]),
+    program!("ssh", ["ssh", "mosh", "et"]),
+    program!("search", ["rg", "grep", "fzf", "fd", "find", "ag"]),
+    program!("nano", ["nano", "micro"]),
+    program!("lazygit", ["lazygit", "gitui", "tig"]),
+    program!("mux", ["zellij", "screen"]),
 ];
 
 /// The icon for a program, agent or model name: a word of it (split at
@@ -84,6 +210,7 @@ pub fn find(name: &str) -> Option<&'static Icon> {
         .collect();
     ICONS
         .iter()
+        .filter(|i| i.words)
         .find(|i| i.keys.iter().any(|k| words.contains(k)))
 }
 
@@ -249,7 +376,14 @@ mod tests {
         assert_eq!(id("opus"), Some("claude"));
         assert_eq!(id("deepseek-v3"), Some("deepseek"));
         assert_eq!(id("zsh"), None);
-        assert_eq!(id("pip"), None, "a word must match whole");
+        assert_eq!(id("pip"), Some("python"));
+        assert_eq!(id("pipx"), None, "a word must match whole");
+        assert_eq!(id("git"), Some("git"));
+        assert_eq!(id("/opt/homebrew/bin/cargo"), Some("cargo"));
+        assert_eq!(id("nvim"), Some("nvim"));
+        assert_eq!(id("rg"), Some("search"));
+        assert_eq!(id("let's go"), None, "programs need the whole name");
+        assert_eq!(id("git-lfs"), None);
         assert_eq!(id(""), None);
     }
 

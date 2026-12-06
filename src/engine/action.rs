@@ -94,6 +94,8 @@ pub enum Action {
     ResizeSplit(Direction, u16),
     EqualizeSplits,
     ToggleSplitZoom,
+    /// Float the focused pane over its tab, or put it back among the tiles.
+    ToggleFloatingPane,
     NewTab,
     GotoTab(TabTarget),
     /// Move the current tab by this many places.
@@ -185,6 +187,10 @@ pub enum Action {
     StopBackground,
     /// A new tab that starts a program in its shell: `start_agent:claude`.
     StartAgent(String),
+    /// A new tab with an agent from a template
+    /// (`~/.config/ringmaster/templates/<name>.md`): its command, then its
+    /// role as the first message once it's ready (`start_template:reviewer`).
+    StartTemplate(String),
     /// Show or open a space preset (`~/.config/ringmaster/spaces/<name>.toml`).
     OpenSpace(String),
     /// Stop the core and start the current version (asks first: its
@@ -196,6 +202,10 @@ pub enum Action {
     NewSpaceDialog,
     /// The "+" menu (terminal, agents, spaces, worktrees).
     NewMenu,
+    /// The welcome sheet (shown on first launch).
+    ShowWelcome,
+    /// What this version brought (shown once after an update).
+    ShowWhatsNew,
     /// The spaces menu (the sidebar's SPACES "+"): make a space, open or
     /// delete a saved one.
     SpaceMenu,
@@ -240,8 +250,11 @@ pub enum Action {
     /// sheets) for this session: `config`/`system` follow macOS, or
     /// `light`/`dark`. The config file is untouched.
     SetWindowTheme(Option<WindowTheme>),
-    /// Says which version this is; Ringmaster has no update source to ask.
+    /// Asks GitHub for a newer release of Ringmaster.
     CheckForUpdates,
+    /// Downloads the newer release, puts it in place of Ringmaster.app
+    /// and restarts.
+    InstallUpdate,
     /// Crash on purpose (`main`, `io`, `render`), to test crash handling.
     /// Ringmaster draws and reads terminals on the main thread, so all three
     /// panic there.
@@ -337,6 +350,7 @@ impl Action {
             }
             "equalize_splits" => Action::EqualizeSplits,
             "toggle_split_zoom" => Action::ToggleSplitZoom,
+            "toggle_floating_pane" => Action::ToggleFloatingPane,
             "new_tab" => Action::NewTab,
             "next_tab" => Action::GotoTab(TabTarget::Offset(1)),
             "previous_tab" => Action::GotoTab(TabTarget::Offset(-1)),
@@ -467,6 +481,8 @@ impl Action {
             "install_cli" => Action::InstallCli,
             "new_space_dialog" => Action::NewSpaceDialog,
             "new_menu" => Action::NewMenu,
+            "show_welcome" => Action::ShowWelcome,
+            "show_whats_new" => Action::ShowWhatsNew,
             "space_menu" => Action::SpaceMenu,
             "connect_agent" => Action::ConnectAgent(
                 param
@@ -493,6 +509,13 @@ impl Action {
                     .map(str::trim)
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| format!("`{s}` needs a preset name"))?
+                    .to_string(),
+            ),
+            "start_template" => Action::StartTemplate(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a template name"))?
                     .to_string(),
             ),
             "start_agent" => Action::StartAgent(
@@ -565,6 +588,7 @@ impl Action {
                 _ => return Err("set_window_theme needs config, system, light or dark".into()),
             }),
             "check_for_updates" => Action::CheckForUpdates,
+            "install_update" => Action::InstallUpdate,
             "crash" => match param.map(str::trim) {
                 Some("main") | Some("io") | Some("render") => Action::Crash,
                 _ => return Err("crash needs main, io or render".into()),

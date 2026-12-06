@@ -313,6 +313,8 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Stop All Background Terminals", StopBackground),
         ("Restart Core (update it; its terminals end)", RestartCore),
         ("Install ring Command (~/.local/bin)", InstallCli),
+        ("What's New", ShowWhatsNew),
+        ("Welcome", ShowWelcome),
         ("Save Space as Preset…", SaveSpacePreset),
         ("Next Space", GotoSpace(TabTarget::Offset(1))),
         ("Previous Space", GotoSpace(TabTarget::Offset(-1))),
@@ -325,6 +327,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Next Split", GotoSplit(SplitTarget::Next)),
         ("Previous Split", GotoSplit(SplitTarget::Previous)),
         ("Zoom Split", ToggleSplitZoom),
+        ("Toggle Floating Pane", ToggleFloatingPane),
         ("Equalize Splits", EqualizeSplits),
         ("Copy", CopyToClipboard),
         ("Paste", PasteFromClipboard),
@@ -393,6 +396,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ),
         ("Window Theme: System", SetWindowTheme(None)),
         ("Check for Updates", CheckForUpdates),
+        ("Install Update and Restart", InstallUpdate),
         ("Quit Ringmaster", Quit),
     ]
 }

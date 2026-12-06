@@ -33,7 +33,11 @@ adjust_cell_height = ""
 # "dracula", "nord", "rose-pine", "kanagawa", "everforest", "one-dark",
 # "solarized-dark", "solarized-light".
 # Your own: ~/.config/ringmaster/themes/<name>.toml. List: ring +list-themes
+# Or pick per appearance: theme = "light:ringmaster-light,dark:nord"
 theme = "ringmaster"
+# Themes with a light and a dark version (ringmaster, gruvbox, catppuccin,
+# solarized) switch with the macOS appearance.
+theme_follow_system = true
 # Space around the text in each pane, in points.
 padding = 10
 # "block", "bar" or "underline"
@@ -99,6 +103,9 @@ scrollback_restore = false
 option_as_alt = false
 # Copy to the clipboard as soon as you select with the mouse.
 copy_on_select = false
+# A click in the command you're typing moves the cursor there, like in a
+# text field (needs shell integration). Option+drag selects a rectangle.
+cursor_click_to_move = true
 # Hide the mouse pointer while typing.
 mouse_hide_while_typing = false
 # How fast the wheel/trackpad scrolls (1.0 = 3 lines per wheel click).
@@ -108,8 +115,13 @@ mouse_scroll_multiplier = 1.0
 mouse_reporting = true
 # Programs may set the clipboard (OSC 52). Reading it is never allowed.
 clipboard_write = true
+# Look for a newer Ringmaster on GitHub at launch and once a day.
+update_check = true
 # Programs may show notifications (OSC 9 / OSC 777).
 desktop_notifications = true
+# A command that ran this many seconds says when it's done, if you aren't
+# looking at its terminal (0 = never).
+command_notify_after = 10
 # Cmd+click opens links; Cmd+hover underlines them.
 link_url = true
 # Characters that end a word for double-click selection.
@@ -126,6 +138,13 @@ core = true
 # every window, and core terminals no window shows. Cmd+\ toggles it.
 sidebar = true
 sidebar_width = 30
+# What a sidebar row shows: tokens before | make its text, those after it
+# the dimmer detail (joined with " · "; a token without a value is left out).
+# Space rows: name, branch, machine, folder, path, tabs.
+# Agent cards: agent, state, place, space, tab, folder, title, terminal,
+# and $<key> for a terminal's label (`ring label t3 task="fix login"`).
+sidebar_space_row = "name | branch machine"
+sidebar_agent_row = "agent | place"
 # The tab row above the panes: "always", "auto" (only when the space has
 # more than one tab) or "never".
 tab_bar = "always"
@@ -160,6 +179,11 @@ usage_claude = true
 usage_codex = true
 usage_style = "bars"
 usage_resets = true
+# Which limits each agent shows, and which agent comes first ("claude
+# codex" or "codex claude"). Click the usage bar for these too.
+usage_five_hour = true
+usage_week = true
+usage_order = "claude codex"
 # Reopen windows, tabs and splits (in the same folders) after quitting
 # with Cmd+Q: "always", "never", or "default" = follow macOS "Close
 # windows when quitting an application" (Desktop & Dock settings).
@@ -256,12 +280,17 @@ pub struct Config {
     pub mouse_reporting: bool,
     pub clipboard_write: bool,
     pub desktop_notifications: bool,
+    pub theme_follow_system: bool,
+    pub update_check: bool,
+    pub command_notify_after: u64,
     pub link_url: bool,
     pub undo_timeout: f32,
     pub core: bool,
     pub sidebar: bool,
     /// In columns.
     pub sidebar_width: u16,
+    pub sidebar_space_row: String,
+    pub sidebar_agent_row: String,
     pub tab_bar: String,
     pub pane_header: String,
     pub tab_bar_status: String,
@@ -277,6 +306,10 @@ pub struct Config {
     pub usage_style: String,
     /// Show when each window starts over.
     pub usage_resets: bool,
+    pub usage_five_hour: bool,
+    pub usage_week: bool,
+    /// Agent ids in the order the bar shows them.
+    pub usage_order: String,
     pub sound_done: String,
     pub sound_blocked: String,
     pub window_save_state: String,
@@ -285,6 +318,7 @@ pub struct Config {
     pub scrollback_lines: usize,
     pub option_as_alt: bool,
     pub copy_on_select: bool,
+    pub cursor_click_to_move: bool,
     pub clear_to_scrollback: bool,
     pub scrollback_restore: bool,
     pub mouse_hide_while_typing: bool,
@@ -326,11 +360,16 @@ impl Default for Config {
             mouse_reporting: true,
             clipboard_write: true,
             desktop_notifications: true,
+            theme_follow_system: true,
+            update_check: true,
+            command_notify_after: 10,
             link_url: true,
             undo_timeout: 5.0,
             core: true,
             sidebar: true,
             sidebar_width: 30,
+            sidebar_space_row: crate::sidebar::SPACE_ROW.into(),
+            sidebar_agent_row: crate::sidebar::AGENT_ROW.into(),
             tab_bar: "always".into(),
             pane_header: "auto".into(),
             tab_bar_status: "zoom space time".into(),
@@ -345,6 +384,9 @@ impl Default for Config {
             usage_codex: true,
             usage_style: "bars".into(),
             usage_resets: true,
+            usage_five_hour: true,
+            usage_week: true,
+            usage_order: "claude codex".into(),
             sound_done: "Glass".into(),
             sound_blocked: "Ping".into(),
             window_save_state: "always".into(),
@@ -353,6 +395,7 @@ impl Default for Config {
             scrollback_lines: 10_000,
             option_as_alt: false,
             copy_on_select: false,
+            cursor_click_to_move: true,
             clear_to_scrollback: false,
             scrollback_restore: false,
             mouse_hide_while_typing: false,
@@ -785,6 +828,56 @@ pub fn load_theme(dir: &Path, name: &str) -> Result<Theme, String> {
     Theme::builtin(name).ok_or_else(|| format!("unknown theme `{name}` (try `ring +list-themes`)"))
 }
 
+/// Built-in themes that come as a light and a dark version.
+const THEME_PAIRS: &[(&str, &str)] = &[
+    ("ringmaster-light", "ringmaster"),
+    ("gruvbox-light", "gruvbox-dark"),
+    ("catppuccin-latte", "catppuccin-mocha"),
+    ("solarized-light", "solarized-dark"),
+];
+
+/// The (light, dark) pair a theme name belongs to.
+fn theme_pair(name: &str) -> Option<(&'static str, &'static str)> {
+    THEME_PAIRS
+        .iter()
+        .copied()
+        .find(|(l, d)| *l == name || *d == name)
+}
+
+/// The theme to use from a `theme` setting: a name, or Ghostty's
+/// `light:<name>,dark:<name>` that follows the macOS appearance (`dark`).
+/// A side left out falls back to the other. With `follow`
+/// (`theme_follow_system`), a theme that has a light and a dark version
+/// (ringmaster, gruvbox, catppuccin, solarized) takes the one that
+/// matches the appearance.
+pub fn theme_for(spec: &str, dark: bool, follow: bool) -> String {
+    let (mut light, mut dark_name) = (None, None);
+    for part in spec.split(',') {
+        match part.trim().split_once(':') {
+            Some(("light", n)) => light = Some(n.trim()),
+            Some(("dark", n)) => dark_name = Some(n.trim()),
+            _ => {}
+        }
+    }
+    match (light, dark_name) {
+        (None, None) => match theme_pair(spec.trim()).filter(|_| follow) {
+            Some((l, d)) => (if dark { d } else { l }).to_string(),
+            None => spec.trim().to_string(),
+        },
+        (l, d) => {
+            let pick = if dark { d.or(l) } else { l.or(d) };
+            pick.unwrap_or_default().to_string()
+        }
+    }
+}
+
+/// A `theme` setting that follows the macOS appearance.
+pub fn theme_follows_system(spec: &str, follow: bool) -> bool {
+    spec.contains("light:")
+        || spec.contains("dark:")
+        || (follow && theme_pair(spec.trim()).is_some())
+}
+
 /// Built-in themes plus the user's theme files.
 pub fn list_themes(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = BUILTIN_THEMES.iter().map(|s| s.to_string()).collect();
@@ -856,7 +949,9 @@ impl UserLayer {
             Err(_) => Config::default(),
         };
 
-        let theme = theme_with_overrides(dir, &config, &config.theme);
+        let follow = config.theme_follow_system;
+        let dark = theme_follows_system(&config.theme, follow) && crate::macos::system_dark();
+        let theme = theme_with_overrides(dir, &config, &theme_for(&config.theme, dark, follow));
 
         let mut keybinds = Keybinds::with_defaults();
         if let Ok(text) = fs::read_to_string(dir.join("keybinds")) {
@@ -894,6 +989,27 @@ pub fn ensure_starter_files() -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_theme_can_follow_the_system_appearance() {
+        assert_eq!(theme_for("nord", true, true), "nord");
+        let spec = "light:ringmaster-light, dark:ringmaster";
+        assert!(theme_follows_system(spec, false) && !theme_follows_system("nord", true));
+        assert_eq!(theme_for(spec, false, false), "ringmaster-light");
+        assert_eq!(theme_for(spec, true, false), "ringmaster");
+        assert_eq!(theme_for("dark:dracula", false, true), "dracula");
+        // A theme with a light and a dark version follows on its own...
+        assert!(theme_follows_system("ringmaster", true));
+        assert_eq!(theme_for("ringmaster", false, true), "ringmaster-light");
+        assert_eq!(
+            theme_for("catppuccin-latte", true, true),
+            "catppuccin-mocha"
+        );
+        assert_eq!(theme_for("gruvbox-dark", true, true), "gruvbox-dark");
+        // ...unless theme_follow_system is off.
+        assert!(!theme_follows_system("ringmaster", false));
+        assert_eq!(theme_for("ringmaster", false, false), "ringmaster");
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ring-test-{name}-{}", std::process::id()));
@@ -954,7 +1070,11 @@ mod tests {
             .unwrap();
         assert_eq!(t.accent, Some(0x0a84ff));
         assert_eq!(Theme::ringmaster().accent, Some(0xeab843));
-        assert_eq!(Theme::builtin("nord").unwrap().accent, None, "nord follows the system");
+        assert_eq!(
+            Theme::builtin("nord").unwrap().accent,
+            None,
+            "nord follows the system"
+        );
         // Old names (from when the app was Silk) still load.
         assert!(Theme::builtin("silk").is_some() && Theme::builtin("silk-light").is_some());
     }

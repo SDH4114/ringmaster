@@ -195,19 +195,16 @@ impl CopyMode {
         let cols = term.cols();
         term.selection = match self.select {
             Select::None => None,
-            Select::Chars(anchor) => Some(Selection {
-                anchor,
-                head: self.cursor,
-            }),
+            Select::Chars(anchor) => Some(Selection::new(anchor, self.cursor)),
             Select::Lines(from) => {
                 let (a, b) = (from.min(self.cursor.line), from.max(self.cursor.line));
-                Some(Selection {
-                    anchor: Point { line: a, col: 0 },
-                    head: Point {
+                Some(Selection::new(
+                    Point { line: a, col: 0 },
+                    Point {
                         line: b,
                         col: cols - 1,
                     },
-                })
+                ))
             }
         };
     }

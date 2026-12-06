@@ -147,9 +147,34 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// What a file dropped on a terminal types (like Terminal.app): its path
+/// with shell characters escaped by a backslash, then a space, so several
+/// drops make a list and agents (Claude Code, Codex) see a path.
+pub fn drop_text(path: &Path) -> String {
+    let mut out = String::new();
+    for c in path.to_string_lossy().chars() {
+        if c.is_whitespace() || "\\'\"`$&|;<>()[]{}*?!#~^,=%".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push(' ');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_paths_are_escaped() {
+        assert_eq!(drop_text(Path::new("/a/b.rs")), "/a/b.rs ");
+        assert_eq!(
+            drop_text(Path::new("/My Files/it's (1).png")),
+            "/My\\ Files/it\\'s\\ \\(1\\).png "
+        );
+        assert_eq!(drop_text(Path::new("/x/$HOME&")), "/x/\\$HOME\\& ");
+    }
 
     #[test]
     fn parses_status_with_renames() {

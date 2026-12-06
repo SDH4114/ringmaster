@@ -31,6 +31,29 @@ pub enum Click<W, P> {
     NewAgent,
     /// Close a space (its terminals end): the × on its row.
     CloseSpace(W),
+    /// Fold or unfold a space's terminals (its chevron).
+    ToggleSpace(W),
+    /// A new terminal in this space (the + on its row).
+    NewTabIn(W),
+    /// Close this tab (the × on a terminal row).
+    CloseTab(W),
+    /// Fold or unfold a split tab's panes.
+    ToggleTab(W),
+    /// Close this pane of a split tab (the × on its row).
+    ClosePane(W, P),
+}
+
+/// What dragging a row moves: rows reorder within their list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Drag<W> {
+    /// A space (the tab its row shows).
+    Space(W),
+    /// An agent, by its pin key.
+    Agent(String),
+    /// An SSH machine.
+    Machine(String),
+    /// A terminal (tab) listed under its space: dragged like a tab.
+    Tab(W),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +75,8 @@ pub enum Kind {
     Space,
     /// A tab listed under its space.
     Tab,
+    /// A pane of a split tab, listed under the tab.
+    Pane,
     /// An agent card: two lines (app and state, then where it is).
     Agent,
     Background,
@@ -71,6 +96,16 @@ pub struct Row<W, P> {
     pub click: Option<Click<W, P>>,
     /// A small button at the row's right end (a heading's "+").
     pub button: Option<(String, Click<W, P>)>,
+    /// The name its logo is found by (an agent's app), when not `text`.
+    pub icon: String,
+    /// Dragging it moves this.
+    pub drag: Option<Drag<W>>,
+    /// An agent kept at the top.
+    pub pinned: bool,
+    /// A space's chevron: unfolded or not, and what clicking it does.
+    pub fold: Option<(bool, Click<W, P>)>,
+    /// A "+" shown under the mouse before the row's button.
+    pub add: Option<Click<W, P>>,
 }
 
 impl<W, P> Row<W, P> {
@@ -85,31 +120,119 @@ impl<W, P> Row<W, P> {
             indent: 0,
             click: None,
             button: None,
+            icon: String::new(),
+            drag: None,
+            pinned: false,
+            fold: None,
+            add: None,
         }
     }
 }
 
+/// Values a row can show, by token name (`name`, `branch`, `$label`...).
+pub type Fields = Vec<(String, String)>;
+
+/// Which values a sidebar row shows (`sidebar_space_row`,
+/// `sidebar_agent_row` in config.toml): tokens before `|` make its text,
+/// those after it the dimmer detail. Values are joined with " · "; a
+/// token without a value is left out with its separator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowLayout {
+    pub main: Vec<String>,
+    pub detail: Vec<String>,
+}
+
+pub const SPACE_ROW: &str = "name | branch machine";
+pub const AGENT_ROW: &str = "agent | place";
+
+impl RowLayout {
+    /// Tokens are separated by spaces or commas.
+    pub fn parse(text: &str) -> RowLayout {
+        let words = |part: &str| -> Vec<String> {
+            part.split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|w| !w.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        let (main, detail) = text.split_once('|').unwrap_or((text, ""));
+        RowLayout {
+            main: words(main),
+            detail: words(detail),
+        }
+    }
+
+    fn render(tokens: &[String], fields: &Fields) -> String {
+        tokens
+            .iter()
+            .filter_map(|t| {
+                fields
+                    .iter()
+                    .find(|(k, _)| k == t)
+                    .map(|(_, v)| v.trim())
+                    .filter(|v| !v.is_empty())
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// The row layouts of the two kinds of rows that have them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layouts {
+    pub space: RowLayout,
+    pub agent: RowLayout,
+}
+
+impl Default for Layouts {
+    fn default() -> Layouts {
+        Layouts {
+            space: RowLayout::parse(SPACE_ROW),
+            agent: RowLayout::parse(AGENT_ROW),
+        }
+    }
+}
+
+/// One pane of a split tab.
+pub struct PaneInfo<P> {
+    pub id: P,
+    pub title: String,
+    pub icon: String,
+    pub detail: String,
+    pub mark: Option<&'static str>,
+    pub focused: bool,
+}
+
 /// One tab of a space.
-pub struct TabInfo<W> {
+pub struct TabInfo<W, P = ()> {
     pub window: W,
     pub title: String,
     pub current: bool,
     /// The tab's most urgent agent mark, if any.
     pub mark: Option<&'static str>,
+    /// What its logo is found by: the agent's app or the program in front.
+    pub icon: String,
+    /// Dim text at the right: its agent's state.
+    pub detail: String,
+    /// Its panes when it is split (two or more share its screen).
+    pub panes: Vec<PaneInfo<P>>,
+    /// A split tab's panes are listed (not folded away).
+    pub expanded: bool,
 }
 
-pub struct SpaceInfo<W> {
+pub struct SpaceInfo<W, P = ()> {
     pub name: String,
-    /// Shown beside the name: git branch, machine.
-    pub detail: String,
+    /// More values for its row layout: branch, machine, folder...
+    pub fields: Fields,
     /// Where a click goes (the tab the space shows).
     pub at: W,
     /// The space being looked at.
     pub current: bool,
     /// The most urgent agent mark among all its tabs.
     pub mark: Option<&'static str>,
-    /// Listed under it (empty when the window draws a tab row).
-    pub tabs: Vec<TabInfo<W>>,
+    /// Its terminals (tabs), listed under it while unfolded.
+    pub tabs: Vec<TabInfo<W, P>>,
+    /// Unfolded: its terminals are listed.
+    pub expanded: bool,
     /// Grouped under the space above (a worktree).
     pub child: bool,
 }
@@ -121,6 +244,12 @@ pub struct AgentInfo<W, P> {
     pub place: String,
     pub progress: Option<u8>,
     pub at: Click<W, P>,
+    /// More values for its row layout: space, tab, folder, `$label`...
+    pub fields: Fields,
+    /// What pins it: its core terminal id (`t5`), else `p<pane>`.
+    pub key: String,
+    /// Its place among the pinned agents.
+    pub pinned: Option<usize>,
 }
 
 /// A configured SSH machine.
@@ -157,11 +286,12 @@ pub fn state_words(state: &str) -> &str {
     }
 }
 
-pub fn build<W: Clone, P: Clone>(
-    spaces: &[SpaceInfo<W>],
+pub fn build<W: Clone, P: Clone + PartialEq>(
+    spaces: &[SpaceInfo<W, P>],
     agents: &[AgentInfo<W, P>],
     background: &[BackgroundInfo],
     machines: &[MachineInfo],
+    layouts: &Layouts,
 ) -> Vec<Row<W, P>> {
     let mut rows = Vec::new();
 
@@ -169,7 +299,15 @@ pub fn build<W: Clone, P: Clone>(
     head.button = Some(("+".into(), Click::NewSpace));
     rows.push(head);
     for space in spaces {
-        let mut row = Row::new(Kind::Space, space.name.clone());
+        let mut fields = space.fields.clone();
+        fields.push(("name".into(), space.name.clone()));
+        let text = RowLayout::render(&layouts.space.main, &fields);
+        let text = if text.is_empty() {
+            space.name.clone()
+        } else {
+            text
+        };
+        let mut row = Row::new(Kind::Space, text);
         (row.mark, row.tone) = match (space.mark, space.current) {
             (Some(m), _) => (m.to_string(), mark_tone(m)),
             (None, true) => (String::new(), Tone::Current),
@@ -178,23 +316,77 @@ pub fn build<W: Clone, P: Clone>(
         if space.current {
             row.tone = Tone::Current;
         }
-        row.detail = space.detail.clone();
+        row.detail = RowLayout::render(&layouts.space.detail, &fields);
         row.indent = usize::from(space.child);
         row.click = Some(Click::Window(space.at.clone()));
+        row.drag = Some(Drag::Space(space.at.clone()));
         row.button = Some(("×".into(), Click::CloseSpace(space.at.clone())));
+        row.add = Some(Click::NewTabIn(space.at.clone()));
+        // A folder with its terminals inside: the row is the folder, the
+        // terminals are rows under it (folded away with the chevron).
+        if !space.tabs.is_empty() {
+            row.fold = Some((space.expanded, Click::ToggleSpace(space.at.clone())));
+            // Unfolded, the current terminal is marked, not the folder.
+            if space.expanded && row.tone == Tone::Current {
+                row.tone = space.mark.map_or(Tone::Normal, mark_tone);
+            }
+        }
         rows.push(row);
+        if !space.expanded {
+            continue;
+        }
         for tab in &space.tabs {
             let mut row = Row::new(Kind::Tab, tab.title.clone());
-            (row.mark, row.tone) = match (tab.mark, tab.current) {
-                (Some(m), _) => (m.to_string(), mark_tone(m)),
-                (None, true) => ("›".to_string(), Tone::Current),
-                (None, false) => (" ".to_string(), Tone::Dim),
+            (row.mark, row.tone) = match tab.mark {
+                Some(m) => (m.to_string(), mark_tone(m)),
+                None => (String::new(), Tone::Normal),
             };
             if tab.current {
                 row.tone = Tone::Current;
             }
+            row.icon = tab.icon.clone();
+            row.detail = tab.detail.clone();
             row.indent = 1 + usize::from(space.child);
             row.click = Some(Click::Window(tab.window.clone()));
+            row.button = Some(("×".into(), Click::CloseTab(tab.window.clone())));
+            row.drag = Some(Drag::Tab(tab.window.clone()));
+            // A split: its panes are listed under it, one step further in
+            // (folded away with its chevron, like a space).
+            if tab.panes.len() > 1 {
+                row.fold = Some((tab.expanded, Click::ToggleTab(tab.window.clone())));
+                if row.detail.is_empty() {
+                    row.detail = format!("{} panes", tab.panes.len());
+                }
+                // Unfolded, the focused pane's row is the current one.
+                if tab.current && tab.expanded {
+                    row.tone = tab.mark.map_or(Tone::Normal, mark_tone);
+                }
+                let indent = row.indent + 1;
+                rows.push(row);
+                if !tab.expanded {
+                    continue;
+                }
+                for pane in &tab.panes {
+                    let mut row = Row::new(Kind::Pane, pane.title.clone());
+                    (row.mark, row.tone) = match pane.mark {
+                        Some(m) => (m.to_string(), mark_tone(m)),
+                        None => (String::new(), Tone::Normal),
+                    };
+                    if tab.current && pane.focused {
+                        row.tone = Tone::Current;
+                    }
+                    row.icon = pane.icon.clone();
+                    row.detail = pane.detail.clone();
+                    row.indent = indent;
+                    row.click = Some(Click::Pane(tab.window.clone(), pane.id.clone()));
+                    row.button = Some((
+                        "×".into(),
+                        Click::ClosePane(tab.window.clone(), pane.id.clone()),
+                    ));
+                    rows.push(row);
+                }
+                continue;
+            }
             rows.push(row);
         }
     }
@@ -217,21 +409,37 @@ pub fn build<W: Clone, P: Clone>(
             row.tone = Tone::Dim;
             rows.push(row);
         }
-        // Most urgent first; stable otherwise.
+        // Pinned ones first (in their order), then the most urgent;
+        // stable otherwise.
         let mut order: Vec<&AgentInfo<W, P>> = agents.iter().collect();
-        order.sort_by_key(|a| std::cmp::Reverse(urgency(&a.state)));
+        order.sort_by_key(|a| {
+            (
+                a.pinned.is_none(),
+                a.pinned.unwrap_or(0),
+                std::cmp::Reverse(urgency(&a.state)),
+            )
+        });
         for a in order {
             let (mark, tone) = mark_for(&a.state);
             let app = if a.app.is_empty() { "agent" } else { &a.app };
-            let mut row = Row::new(Kind::Agent, app);
-            row.mark = mark.to_string();
-            row.tone = tone;
-            row.state = match a.progress {
+            let state = match a.progress {
                 Some(p) => format!("{} {p}%", state_words(&a.state)),
                 None => state_words(&a.state).to_string(),
             };
-            row.detail = a.place.clone();
+            let mut fields = a.fields.clone();
+            fields.push(("agent".into(), app.to_string()));
+            fields.push(("state".into(), state.clone()));
+            fields.push(("place".into(), a.place.clone()));
+            let text = RowLayout::render(&layouts.agent.main, &fields);
+            let mut row = Row::new(Kind::Agent, if text.is_empty() { app.into() } else { text });
+            row.icon = app.to_string();
+            row.mark = mark.to_string();
+            row.tone = tone;
+            row.state = state;
+            row.detail = RowLayout::render(&layouts.agent.detail, &fields);
             row.click = Some(a.at.clone());
+            row.drag = Some(Drag::Agent(a.key.clone()));
+            row.pinned = a.pinned.is_some();
             rows.push(row);
         }
     }
@@ -247,6 +455,7 @@ pub fn build<W: Clone, P: Clone>(
             row.detail = m.target.split('@').next().unwrap_or("").to_string();
         }
         row.click = Some(Click::Machine(m.target.clone()));
+        row.drag = Some(Drag::Machine(m.target.clone()));
         rows.push(row);
     }
 
@@ -332,10 +541,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_folded_space_hides_its_terminals() {
+        let tab = |w: u32| TabInfo::<u32, u64> {
+            window: w,
+            title: format!("t{w}"),
+            current: w == 1,
+            mark: None,
+            icon: String::new(),
+            detail: String::new(),
+            panes: Vec::new(),
+            expanded: true,
+        };
+        let space = |at: u32, expanded: bool, tabs: Vec<TabInfo<u32, u64>>| SpaceInfo {
+            name: format!("s{at}"),
+            fields: Vec::new(),
+            at,
+            current: at == 1,
+            mark: None,
+            tabs,
+            expanded,
+            child: false,
+        };
+        let spaces = vec![
+            space(1, false, vec![tab(1), tab(2)]),
+            space(3, true, vec![tab(3)]),
+            // No terminals: no chevron, a click opens one.
+            space(4, true, Vec::new()),
+        ];
+        let rows: Vec<Row<u32, u64>> = build(&spaces, &[], &[], &[], &Layouts::default());
+        let names: Vec<&str> = rows.iter().take(5).map(|r| r.text.as_str()).collect();
+        assert_eq!(names, ["Spaces", "s1", "s3", "t3", "s4"]);
+        // Folded and current: the folder row itself is marked.
+        assert_eq!(rows[1].tone, Tone::Current);
+        assert_eq!(rows[1].fold, Some((false, Click::ToggleSpace(1))));
+        assert_eq!(rows[3].indent, 1);
+        assert_eq!(rows[4].fold, None);
+    }
+
+    #[test]
+    fn a_split_tab_lists_its_panes_under_it() {
+        let pane = |id: u64, focused: bool| PaneInfo {
+            id,
+            title: format!("p{id}"),
+            icon: String::new(),
+            detail: String::new(),
+            mark: None,
+            focused,
+        };
+        let spaces = |expanded: bool| {
+            vec![SpaceInfo {
+                name: "s".into(),
+                fields: Vec::new(),
+                at: 1u32,
+                current: true,
+                mark: None,
+                tabs: vec![TabInfo {
+                    window: 1,
+                    title: "t".into(),
+                    current: true,
+                    mark: None,
+                    icon: String::new(),
+                    detail: String::new(),
+                    panes: vec![pane(5, false), pane(6, true)],
+                    expanded,
+                }],
+                expanded: true,
+                child: false,
+            }]
+        };
+        let rows = build(&spaces(true), &[], &[], &[], &Layouts::default());
+        let names: Vec<&str> = rows.iter().take(5).map(|r| r.text.as_str()).collect();
+        assert_eq!(names, ["Spaces", "s", "t", "p5", "p6"]);
+        assert_eq!(rows[2].fold, Some((true, Click::ToggleTab(1))));
+        assert_eq!(rows[2].detail, "2 panes");
+        assert_ne!(rows[2].tone, Tone::Current);
+        // Each pane one step further in, closable; a click focuses it.
+        assert_eq!((rows[3].kind, rows[3].indent), (Kind::Pane, 2));
+        assert_eq!(rows[3].click, Some(Click::Pane(1, 5)));
+        assert_eq!(rows[3].button, Some(("×".into(), Click::ClosePane(1, 5))));
+        assert_eq!(rows[4].tone, Tone::Current);
+        // Folded: the panes are gone and the tab row is the current one.
+        let rows = build(&spaces(false), &[], &[], &[], &Layouts::default());
+        assert_eq!(rows[2].tone, Tone::Current);
+        assert!(rows.iter().all(|r| r.kind != Kind::Pane));
+    }
+
+    #[test]
     fn rows_for_spaces_agents_and_background() {
         let spaces = vec![SpaceInfo {
             name: "ring".into(),
-            detail: "main".into(),
+            fields: vec![("branch".into(), "main".into())],
             at: 1,
             current: true,
             mark: Some("●"),
@@ -346,14 +641,23 @@ mod tests {
                     title: "zsh".into(),
                     current: true,
                     mark: None,
+                    icon: String::new(),
+                    detail: String::new(),
+                    panes: Vec::new(),
+                    expanded: true,
                 },
                 TabInfo {
                     window: 2,
                     title: "claude".into(),
                     current: false,
                     mark: Some("●"),
+                    icon: "claude".into(),
+                    detail: "needs you".into(),
+                    panes: Vec::new(),
+                    expanded: true,
                 },
             ],
+            expanded: true,
         }];
         let agents = vec![
             AgentInfo {
@@ -362,6 +666,9 @@ mod tests {
                 place: "api".into(),
                 progress: Some(40),
                 at: Click::Pane(2, 7u64),
+                fields: vec![("$task".into(), "fix login".into())],
+                key: "t1".into(),
+                pinned: None,
             },
             AgentInfo {
                 state: "blocked".into(),
@@ -369,6 +676,9 @@ mod tests {
                 place: "ring".into(),
                 progress: None,
                 at: Click::Pane(2, 8u64),
+                fields: Vec::new(),
+                key: "t2".into(),
+                pinned: None,
             },
         ];
         let bg = vec![BackgroundInfo {
@@ -380,21 +690,30 @@ mod tests {
             target: "me@vps".into(),
             open: false,
         }];
-        let rows = build(&spaces, &agents, &bg, &machines);
+        let rows = build(&spaces, &agents, &bg, &machines, &Layouts::default());
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts[0], "Spaces");
         assert_eq!(rows[0].button, Some(("+".into(), Click::NewSpace)));
         assert_eq!(texts[1], "ring");
-        assert_eq!(rows[1].tone, Tone::Current);
+        // Unfolded: the folder shows what's inside needs you; the current
+        // terminal under it is the one marked current.
+        assert_eq!(rows[1].tone, Tone::Alert);
         assert_eq!(rows[1].mark, "●");
+        assert_eq!(rows[1].fold, Some((true, Click::ToggleSpace(1))));
+        assert_eq!(rows[1].add, Some(Click::NewTabIn(1)));
         assert_eq!(rows[1].detail, "main");
         assert_eq!(
             rows[1].button,
             Some(("×".into(), Click::CloseSpace(1))),
             "a space closes from its row"
         );
-        assert_eq!(rows[2].mark, "›");
+        assert_eq!(rows[2].tone, Tone::Current);
+        assert_eq!(rows[2].kind, Kind::Tab);
+        assert_eq!(rows[2].button, Some(("×".into(), Click::CloseTab(1))));
+        assert_eq!(rows[2].drag, Some(Drag::Tab(1)));
         assert_eq!(rows[3].tone, Tone::Alert);
+        assert_eq!(rows[3].icon, "claude");
+        assert_eq!(rows[3].detail, "needs you");
         let at = texts.iter().position(|t| *t == "Agents").unwrap();
         assert_eq!(rows[at].detail, "1 need you");
         // Blocked comes before working.
@@ -423,6 +742,27 @@ mod tests {
             rows.last().unwrap().click,
             Some(Click::Terminal("t9".into()))
         );
+        // Row layouts pick and order the values; missing ones drop out.
+        let layouts = Layouts {
+            space: RowLayout::parse("branch name | machine"),
+            agent: RowLayout::parse("agent, $task | state nope"),
+        };
+        let rows = build(&spaces, &agents, &bg, &machines, &layouts);
+        assert_eq!(rows[1].text, "main · ring");
+        assert_eq!(rows[1].detail, "");
+        let at = rows.iter().position(|r| r.text == "Agents").unwrap();
+        assert_eq!(rows[at + 1].text, "claude");
+        assert_eq!(rows[at + 2].text, "pi · fix login");
+        assert_eq!(rows[at + 2].icon, "pi", "the logo still comes from the app");
+        assert_eq!(rows[at + 2].detail, "working 40%");
+        // Nothing to show: the name.
+        let layouts = Layouts {
+            space: RowLayout::parse("| branch"),
+            ..Layouts::default()
+        };
+        let rows = build(&spaces, &agents, &bg, &machines, &layouts);
+        assert_eq!(rows[1].text, "ring");
+        assert_eq!(rows[1].detail, "main");
     }
 
     #[test]
@@ -449,5 +789,35 @@ mod tests {
         std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
         assert_eq!(git_branch(&wt).as_deref(), Some("w"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pinned_agents_stay_on_top_in_their_order() {
+        let agent = |key: &str, state: &str, pinned| AgentInfo::<u8, u8> {
+            state: state.into(),
+            app: key.into(),
+            place: String::new(),
+            progress: None,
+            at: Click::NewAgent,
+            fields: Vec::new(),
+            key: key.into(),
+            pinned,
+        };
+        let agents = vec![
+            agent("a", "blocked", None),
+            agent("b", "", Some(1)),
+            agent("c", "working", None),
+            agent("d", "", Some(0)),
+        ];
+        let rows = build(&[], &agents, &[], &[], &Layouts::default());
+        let names: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.kind == Kind::Agent)
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(names, ["d", "b", "a", "c"]);
+        let d = rows.iter().find(|r| r.text == "d").unwrap();
+        assert!(d.pinned);
+        assert_eq!(d.drag, Some(Drag::Agent("d".into())));
     }
 }

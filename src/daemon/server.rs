@@ -124,6 +124,8 @@ struct Core {
     /// Connections of Ringmaster window apps (they run `do` actions).
     apps: HashSet<ConnId>,
     next_waiter: u64,
+    /// `ring window` callers waiting for a window app: query -> (conn, request id).
+    window_queries: HashMap<u64, (ConnId, u64)>,
     user: UserLayer,
     socket: PathBuf,
     /// Lifecycle events for plugin hooks (run on their own thread).
@@ -231,6 +233,7 @@ pub fn run() -> Result<(), String> {
             subscribers: HashSet::new(),
             apps: HashSet::new(),
             next_waiter: 1,
+            window_queries: HashMap::new(),
             user: UserLayer::load(),
             socket,
             hooks: Some(start_plugins()),
@@ -359,7 +362,10 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             if run.task.is_none() {
                 return Reply::Now(Ok(json!(info)));
             }
-            // An agent with a first message: answer once it's delivered.
+            // An agent with a first message: answer once it's delivered
+            // (or now, with `answer_now`; it is delivered all the same).
+            let answer_now = run.answer_now;
+            let now_info = info.clone();
             let shared = shared.clone();
             thread::spawn(move || {
                 let id = info.id.trim_start_matches('t').parse().unwrap_or(0);
@@ -370,8 +376,13 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
                     t.first_message = Some(first.clone());
                     info = t.info();
                 }
-                core.send_to(conn, json!({"id": req_id, "ok": info}).to_string());
+                if !answer_now {
+                    core.send_to(conn, json!({"id": req_id, "ok": info}).to_string());
+                }
             });
+            if answer_now {
+                return Reply::Now(Ok(json!(now_info)));
+            }
             return Reply::Later;
         }
         Op::Ls { all } => Ok(json!(
@@ -587,6 +598,36 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
                 Ok(json!({"sent": core.apps.len()}))
             }
         }
+        Op::Window => {
+            if core.apps.is_empty() {
+                return Reply::Now(Err(err("not_found", "no Ringmaster window is open")));
+            }
+            let q = core.next_waiter;
+            core.next_waiter += 1;
+            core.window_queries.insert(q, (conn, req_id));
+            // Every window app (normally one) is asked; the first answer wins.
+            let line = json!({"ev": "window", "q": q}).to_string();
+            for app in core.apps.iter().copied() {
+                core.send_to(app, line.clone());
+            }
+            drop(core);
+            let shared = shared.clone();
+            thread::spawn(move || {
+                thread::sleep(WINDOW_TIMEOUT);
+                let mut core = shared.lock();
+                if let Some((conn, id)) = core.window_queries.remove(&q) {
+                    let e = err("timeout", "the window app did not answer");
+                    core.send_to(conn, json!({"id": id, "err": e}).to_string());
+                }
+            });
+            return Reply::Later;
+        }
+        Op::WindowState { q, state } => {
+            if let Some((caller, id)) = core.window_queries.remove(&q) {
+                core.send_to(caller, json!({"id": id, "ok": state}).to_string());
+            }
+            Ok(json!(true))
+        }
         Op::Stop => return Reply::Stop,
     };
     match result {
@@ -594,6 +635,9 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
         other => Reply::Now(other),
     }
 }
+
+/// How long `ring window` waits for the window app.
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A result that was already sent from inside `handle`.
 const LATER: Value = Value::String(String::new());
@@ -1451,6 +1495,38 @@ mod live {
         let ev = rx.recv_timeout(Duration::from_secs(2)).expect("do event");
         assert_eq!(ev["action"], "open_space:work");
         assert!(ev["t"].is_null());
+        drop(app);
+        // `ring window`: the core asks the window app and relays its answer.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = std::sync::Arc::new(
+            Client::open(
+                std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+                move |ev| {
+                    if let Some(ev) = ev
+                        && ev["ev"] == "window"
+                    {
+                        let _ = tx.send(ev["q"].as_u64().unwrap());
+                    }
+                },
+            )
+            .unwrap(),
+        );
+        app.call(Op::WindowApp).unwrap();
+        let answer = app.clone();
+        let responder = std::thread::spawn(move || {
+            let q = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("window query");
+            answer
+                .call(Op::WindowState {
+                    q,
+                    state: serde_json::json!({"windows": [{"spaces": []}]}),
+                })
+                .unwrap();
+        });
+        let state = c.call(Op::Window).unwrap();
+        responder.join().unwrap();
+        assert_eq!(state["windows"][0]["spaces"], serde_json::json!([]));
         drop(app);
         // (No Op::Stop: it ends the process, i.e. the test runner.)
         let _ = std::fs::remove_file(&sock);

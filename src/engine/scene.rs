@@ -231,6 +231,11 @@ impl<'a> Frame<'a> {
         self.shift = shift;
     }
 
+    /// The current motion's fade.
+    pub fn fade(&self) -> u8 {
+        self.fade
+    }
+
     /// The current motion's shift (hits move with it).
     pub fn shift(&self) -> (isize, isize) {
         self.shift
