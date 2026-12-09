@@ -159,6 +159,9 @@ pub enum Action {
     ToggleBackgroundOpacity,
     /// Show or hide the sidebar (spaces, agents, background terminals).
     ToggleSidebar,
+    /// Just the terminal, like Ghostty: no sidebar, tab row, usage bar,
+    /// pane headers or lists (again: everything back).
+    ToggleTerminalMode,
     /// Jump to any agent or terminal, in any window (Herdr's Go To).
     GotoPicker,
     /// A new space (its own tabs) in this window, after the current one.
@@ -187,6 +190,13 @@ pub enum Action {
     StopBackground,
     /// A new tab that starts a program in its shell: `start_agent:claude`.
     StartAgent(String),
+    /// Run a quick command (`~/.config/ringmaster/commands.toml`):
+    /// `run_command:Tests`.
+    RunCommand(String),
+    /// The Quick Command window: a new one, or editing / deleting one.
+    NewCommand,
+    EditCommand(String),
+    DeleteCommand(String),
     /// A new tab with an agent from a template
     /// (`~/.config/ringmaster/templates/<name>.md`): its command, then its
     /// role as the first message once it's ready (`start_template:reviewer`).
@@ -467,6 +477,7 @@ impl Action {
             }),
             "toggle_background_opacity" => Action::ToggleBackgroundOpacity,
             "toggle_sidebar" => Action::ToggleSidebar,
+            "toggle_terminal_mode" => Action::ToggleTerminalMode,
             "goto_picker" => Action::GotoPicker,
             "new_space" => Action::NewSpace,
             "keybind_help" => Action::KeybindHelp,
@@ -518,6 +529,19 @@ impl Action {
                     .ok_or_else(|| format!("`{s}` needs a template name"))?
                     .to_string(),
             ),
+            "new_command" => Action::NewCommand,
+            "run_command" | "edit_command" | "delete_command" => {
+                let p = param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a command name"))?
+                    .to_string();
+                match name {
+                    "run_command" => Action::RunCommand(p),
+                    "edit_command" => Action::EditCommand(p),
+                    _ => Action::DeleteCommand(p),
+                }
+            }
             "start_agent" => Action::StartAgent(
                 param
                     .map(str::trim)
@@ -640,6 +664,34 @@ fn unescape(s: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_quick_commands() {
+        assert_eq!(
+            Action::parse("run_command:Run tests"),
+            Ok(Action::RunCommand("Run tests".into()))
+        );
+        assert_eq!(Action::parse("new_command"), Ok(Action::NewCommand));
+        assert_eq!(
+            Action::parse("edit_command: x "),
+            Ok(Action::EditCommand("x".into()))
+        );
+        assert_eq!(
+            Action::parse("delete_command:x"),
+            Ok(Action::DeleteCommand("x".into()))
+        );
+        assert!(Action::parse("run_command").is_err());
+        assert!(Action::parse("run_command: ").is_err());
+    }
+
+    #[test]
+    fn parses_terminal_mode() {
+        assert_eq!(
+            Action::parse("toggle_terminal_mode"),
+            Ok(Action::ToggleTerminalMode)
+        );
+        assert_eq!(Action::parse("toggle_sidebar"), Ok(Action::ToggleSidebar));
+    }
 
     #[test]
     fn parses_params() {

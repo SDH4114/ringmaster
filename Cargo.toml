@@ -1,6 +1,6 @@
 [package]
 name = "ringmaster"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 
 # The app is Ringmaster; its command (CLI, the binary in the bundle) is `ring`.
@@ -18,9 +18,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 block2 = "0.6"
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSEnumerator", "NSError", "NSString", "NSURL"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFString", "CFAttributedString", "CFDictionary", "CFArray"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFString", "CFAttributedString", "CFDictionary", "CFArray", "CFData", "CFNumber"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CGColorSpace", "CGDataProvider", "CGImage", "CGContext", "CGBitmapContext", "CGColor"] }
-objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-graphics", "CTFont", "CTFontDescriptor", "CTLine", "CTStringAttributes"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-graphics", "CTFont", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "CTLine", "CTStringAttributes"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "CALayer", "CATransaction", "CAMetalLayer", "objc2-metal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.1"

@@ -229,6 +229,14 @@ pub struct Surface {
     over: Retained<CAMetalLayer>,
     /// Above the floating panels' glass: menus, palette, settings.
     top: Retained<CAMetalLayer>,
+    /// `over` / `top` with nothing to draw: hidden, their drawables shrunk
+    /// to 1x1 so the full-window surfaces are freed (most frames have no
+    /// floating panel, and a window without bars has nothing over the glass).
+    idle: [std::cell::Cell<bool>; 2],
+    /// What each layer shows now (a hash of its instances, the atlas
+    /// generation and the size): an unchanged layer is not drawn again, so
+    /// an agent's output redraws only the terminal layer, not the bars.
+    shown: [std::cell::Cell<u64>; 3],
 }
 
 pub struct Gpu {
@@ -240,6 +248,8 @@ pub struct Gpu {
     /// Big pictures: (texture, last frame drawn).
     big: HashMap<u64, (Texture, u64)>,
     frame_no: u64,
+    /// Bumped when an atlas is emptied (slots then hold other pictures).
+    atlas_gen: u64,
     insts: Vec<Inst>,
     calls: Vec<Call>,
 }
@@ -283,6 +293,7 @@ impl Gpu {
             pics,
             big: HashMap::new(),
             frame_no: 0,
+            atlas_gen: 0,
             insts: Vec::new(),
             calls: Vec::new(),
         })
@@ -311,6 +322,12 @@ impl Gpu {
             // A frame shows together with the window's own changes
             // (resizing).
             layer.setPresentsWithTransaction(true);
+            // The layers over the glass change rarely (they are drawn only
+            // when they change): two full-window surfaces each instead of
+            // three. The terminal layer keeps three, so typing never waits.
+            if z > 0.0 {
+                layer.setMaximumDrawableCount(2);
+            }
             layer.setOpaque(false);
             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
             // The same colors as the CPU path (device RGB, no matching).
@@ -330,6 +347,8 @@ impl Gpu {
             layer,
             over,
             top,
+            idle: Default::default(),
+            shown: Default::default(),
         })
     }
 
@@ -463,7 +482,36 @@ impl Gpu {
         true
     }
 
-    /// Draws `scene` into the window's layer and shows it.
+    /// Instances for one layer; an atlas that filled up is emptied and the
+    /// layer built again (a new atlas generation: earlier layers' slots
+    /// now hold other pictures, so their fingerprints change too).
+    fn build_layer(&mut self, prims: &[Prim], backgrounds: &[u32], opacity: f32) {
+        if !self.build(prims, backgrounds, opacity, true) {
+            self.atlas_gen += 1;
+            self.build(prims, backgrounds, opacity, false);
+        }
+    }
+
+    /// Identifies what the instances just built would draw.
+    fn fingerprint(&self, width: usize, height: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (width, height, self.atlas_gen).hash(&mut h);
+        // SAFETY: Inst is repr(C) plain data without padding (32 bytes).
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                self.insts.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(self.insts.as_slice()),
+            )
+        };
+        bytes.hash(&mut h);
+        for c in &self.calls {
+            (c.start, c.count, c.texture).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Draws `scene` into the window's layers and shows them.
     pub fn render(&mut self, surface: &Surface, scene: &Scene, backgrounds: &[u32], opacity: f32) {
         let (width, height) = (scene.width, scene.height);
         if width == 0 || height == 0 {
@@ -477,16 +525,36 @@ impl Gpu {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         let size = CGSize::new(width as f64, height as f64);
-        for (layer, prims) in [
+        for (i, (layer, prims)) in [
             (&surface.layer, &scene.prims),
             (&surface.over, &scene.over),
             (&surface.top, &scene.top),
-        ] {
-            if !self.build(prims, backgrounds, opacity, true) {
-                self.build(prims, backgrounds, opacity, false);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(idle) = i.checked_sub(1).map(|j| &surface.idle[j]) {
+                if prims.is_empty() {
+                    if !idle.get() {
+                        idle.set(true);
+                        layer.setHidden(true);
+                        layer.setDrawableSize(CGSize::new(1.0, 1.0));
+                    }
+                    continue;
+                }
+                if idle.get() {
+                    idle.set(false);
+                    layer.setHidden(false);
+                    surface.shown[i].set(0);
+                }
             }
+            self.build_layer(prims, backgrounds, opacity);
             layer.setFrame(surface.root.bounds());
             layer.setContentsScale(surface.root.contentsScale());
+            let print = self.fingerprint(width, height);
+            if surface.shown[i].replace(print) == print {
+                continue;
+            }
             let old = layer.drawableSize();
             if old.width != size.width || old.height != size.height {
                 layer.setDrawableSize(size);
@@ -624,6 +692,78 @@ mod tests {
             .map(|c| (c.start, c.count, c.texture.is_some()))
             .collect();
         assert_eq!(calls, [(0, 3, false), (3, 1, true), (4, 1, false)]);
+    }
+
+    #[test]
+    fn an_unchanged_layer_has_the_same_fingerprint() {
+        let Ok(mut gpu) = Gpu::new() else {
+            eprintln!("no Metal device: skipped");
+            return;
+        };
+        let all = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 50,
+        };
+        let m = Mask::new(2, 2, vec![255; 4]);
+        let pic = Pic::new(2, 2, vec![0xff00_00ff; 4]);
+        let scene_with = |color: u32| {
+            let mut scene = Scene::default();
+            scene.reset(100, 50);
+            let mut f = Frame::scene(&mut scene);
+            f.fill(all, 0, 0, 100, 50, 0x101010);
+            f.mask(all, &m, 3, 4, color);
+            f.pic(all, &pic, (0, 0, 2, 2), 0, 0);
+            scene
+        };
+        let mut print = |scene: &Scene, w: usize, h: usize| {
+            gpu.build_layer(&scene.prims, &[0x101010], 1.0);
+            gpu.fingerprint(w, h)
+        };
+        let a = print(&scene_with(0xff0000), 100, 50);
+        // The same frame again (a new Scene, same content): skipped.
+        assert_eq!(a, print(&scene_with(0xff0000), 100, 50));
+        // A changed color, or another size: drawn.
+        assert_ne!(a, print(&scene_with(0x00ff00), 100, 50));
+        assert_ne!(a, print(&scene_with(0xff0000), 101, 50));
+        // An empty layer is not the same as a drawn one.
+        assert_ne!(a, print(&Scene::default(), 100, 50));
+    }
+
+    #[test]
+    fn a_full_atlas_changes_every_fingerprint() {
+        let Ok(mut gpu) = Gpu::new() else {
+            eprintln!("no Metal device: skipped");
+            return;
+        };
+        let all = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 50,
+        };
+        let small = Mask::new(2, 2, vec![255; 4]);
+        let mut scene = Scene::default();
+        scene.reset(100, 50);
+        Frame::scene(&mut scene).mask(all, &small, 0, 0, 0xffffff);
+        gpu.build_layer(&scene.prims, &[0], 1.0);
+        let before = gpu.fingerprint(100, 50);
+        // Two masks as big as the atlas: the second can't fit, the atlas
+        // is emptied (its slots then hold other masks).
+        let huge = |v: u8| Mask::new(ATLAS_SIZE, ATLAS_SIZE, vec![v; ATLAS_SIZE * ATLAS_SIZE]);
+        let (h1, h2) = (huge(1), huge(2));
+        let mut full = Scene::default();
+        full.reset(100, 50);
+        let mut f = Frame::scene(&mut full);
+        f.mask(all, &h1, 0, 0, 0xffffff);
+        f.mask(all, &h2, 0, 0, 0xffffff);
+        let generation = gpu.atlas_gen;
+        gpu.build_layer(&full.prims, &[0], 1.0);
+        assert_eq!(gpu.atlas_gen, generation + 1);
+        // The small mask's layer, unchanged itself, must be drawn again.
+        gpu.build_layer(&scene.prims, &[0], 1.0);
+        assert_ne!(before, gpu.fingerprint(100, 50));
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub struct Item {
 
 /// The section drawn as a gallery of theme cards (it has no rows).
 pub const GALLERY: &str = "Themes";
+/// The section that lists quick commands (edit, delete, new) instead of
+/// option rows.
+pub const COMMANDS: &str = "Commands";
 
 pub struct Section {
     pub title: &'static str,
@@ -70,7 +73,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "font_family",
                     "Font",
-                    "Monospace font family",
+                    "Terminal and interface",
                     Kind::Choice(fonts),
                 ),
                 item("font_size", "Font size", "In points", num(1.0, 6.0, 48.0)),
@@ -121,6 +124,10 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
         },
         Section {
             title: GALLERY,
+            items: Vec::new(),
+        },
+        Section {
+            title: COMMANDS,
             items: Vec::new(),
         },
         Section {
@@ -392,6 +399,27 @@ pub fn current(cfg: &Config, key: &str) -> String {
 
 /// The value `delta` steps from `now` (wraps for choices, clamps for
 /// numbers, flips for switches), as a TOML literal for config.toml.
+/// The Font row's choices: the fonts on this Mac in a fixed order, so ‹ ›
+/// walk a full circle. The current font joins at the end only when the
+/// list lacks it (a path, an uninstalled family): it once went first,
+/// and as the list was rebuilt after each step, › bounced between the
+/// first two fonts.
+pub fn font_choices(available: &[String], current: &str) -> Vec<String> {
+    let mut fonts: Vec<String> = Vec::new();
+    for f in available {
+        // A name config.toml takes ("Fira Code", not "Fira Code (built in)").
+        let f = f.strip_suffix(" (built in)").unwrap_or(f).to_string();
+        if !fonts.contains(&f) {
+            fonts.push(f);
+        }
+    }
+    let current = current.trim();
+    if !current.is_empty() && !fonts.iter().any(|f| f == current) {
+        fonts.push(current.to_string());
+    }
+    fonts
+}
+
 pub fn step(kind: &Kind, now: &str, delta: i32) -> String {
     match kind {
         Kind::Bool => (now != "on").to_string(),
@@ -479,6 +507,36 @@ pub fn save(key: &str, value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stepping_fonts_walks_a_full_circle() {
+        let on_mac: Vec<String> = [
+            "JetBrains Mono (built in)",
+            "Fira Code (built in)",
+            "Menlo",
+            "PT Mono",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Step › from each pick, rebuilding the list each time like the
+        // Settings screen does: every font comes once, then it wraps.
+        let mut now = "Menlo".to_string();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let kind = Kind::Choice(font_choices(&on_mac, &now));
+            now = step(&kind, &now, 1).trim_matches('"').to_string();
+            seen.push(now.clone());
+        }
+        assert_eq!(seen, ["PT Mono", "JetBrains Mono", "Fira Code", "Menlo"]);
+        // ‹ from the first wraps to the last.
+        let kind = Kind::Choice(font_choices(&on_mac, "JetBrains Mono"));
+        assert_eq!(step(&kind, "JetBrains Mono", -1), "\"PT Mono\"");
+        // A font the list lacks is kept, at the end.
+        let list = font_choices(&on_mac, "/fonts/My.ttf");
+        assert_eq!(list.last().map(String::as_str), Some("/fonts/My.ttf"));
+        assert_eq!(list[0], "JetBrains Mono");
+    }
 
     #[test]
     fn upsert_replaces_only_the_option_line() {

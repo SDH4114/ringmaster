@@ -70,15 +70,21 @@ pub enum Style {
     Heading,
     /// Secondary lines, hints, folders.
     Caption,
+    /// A space's or tab's name.
+    Name,
+    /// The current one's name, or an item's title on a sheet.
+    NameStrong,
+    /// Small bold words in a pill (an agent's state).
+    Badge,
 }
 
 impl Style {
     fn scale(self) -> f64 {
         match self {
-            Style::Body | Style::Emphasis => 1.0,
+            Style::Body | Style::Emphasis | Style::Name | Style::NameStrong => 1.0,
             Style::Title | Style::Input => 1.3,
             Style::Large => 1.6,
-            Style::Heading => 0.84,
+            Style::Heading | Style::Badge => 0.84,
             Style::Caption => 0.88,
         }
     }
@@ -86,7 +92,13 @@ impl Style {
     fn weight(self) -> uifont::Weight {
         match self {
             Style::Body | Style::Caption | Style::Input => uifont::Weight::Regular,
-            _ => uifont::Weight::Bold,
+            Style::Name => uifont::Weight::Regular,
+            Style::Emphasis
+            | Style::Badge
+            | Style::Title
+            | Style::Large
+            | Style::Heading
+            | Style::NameStrong => uifont::Weight::Bold,
         }
     }
 }
@@ -146,12 +158,14 @@ pub struct Painter<'a, 'b, H> {
 }
 
 impl<H: Clone> Painter<'_, '_, H> {
+    /// The interface's cell (not the terminal font's: the interface keeps
+    /// its size when the font family changes).
     pub fn cw(&self) -> usize {
-        self.r.cell_w
+        self.r.ui_w
     }
 
     pub fn ch(&self) -> usize {
-        self.r.cell_h
+        self.r.ui_h
     }
 
     /// Thin line width (1 point).
@@ -403,6 +417,40 @@ impl<H: Clone> Painter<'_, '_, H> {
         } else {
             uifont::Weight::Regular
         };
+        self.text_weighted(clip, x, y, s, color, weight, max)
+    }
+
+    /// A name (a tab's) in the display face, at most `max` cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn name(
+        &mut self,
+        x: usize,
+        y: usize,
+        s: &str,
+        color: u32,
+        strong: bool,
+        max: usize,
+    ) -> usize {
+        let weight = if strong {
+            uifont::Weight::Bold
+        } else {
+            uifont::Weight::Regular
+        };
+        let clip = self.whole();
+        self.text_weighted(clip, x, y, s, color, weight, max)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_weighted(
+        &mut self,
+        clip: Rect,
+        x: usize,
+        y: usize,
+        s: &str,
+        color: u32,
+        weight: uifont::Weight,
+        max: usize,
+    ) -> usize {
         let (px, cw) = (self.ui_px(), self.cw());
         // Layouts budget a cell a character (they were made for the
         // terminal font): text within that many characters is never cut,
@@ -415,8 +463,9 @@ impl<H: Clone> Painter<'_, '_, H> {
         let Some(line) = uifont::line(&shown, px, weight) else {
             return 0;
         };
-        // On the terminal font's baseline, so rows keep their rhythm.
-        let top = (y + self.r.baseline_px()) as isize - line.baseline as isize;
+        // On the interface cell's baseline, so rows keep their rhythm
+        // whatever the terminal font is.
+        let top = (y + self.r.ui_baseline_px()) as isize - line.baseline as isize;
         self.frame
             .mask(clip, &line.mask, x as isize - 1, top, color);
         line.width.div_ceil(cw.max(1))
@@ -606,7 +655,7 @@ impl<H: Clone> Painter<'_, '_, H> {
         let tint = mix(under, color, 0.22);
         self.round(r, r.h / 2, tint);
         let line = self.ch();
-        self.label(x, y, line, s, color, Style::Heading, r.w);
+        self.label(x, y, line, s, color, Style::Badge, r.w);
         r.x
     }
 }
@@ -766,7 +815,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                         h,
                         &row.detail,
                         color,
-                        Style::Heading,
+                        Style::Badge,
                         (r.x + r.w).saturating_sub(x + cw * 3),
                     );
                 }
@@ -1015,10 +1064,13 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     }
                     x += s + px * 8;
                 }
-                let style = if current {
-                    Style::Emphasis
-                } else {
-                    Style::Body
+                // Spaces and their tabs show names in the display face.
+                let named = matches!(row.kind, Kind::Space | Kind::Tab);
+                let style = match (current, named) {
+                    (true, true) => Style::NameStrong,
+                    (false, true) => Style::Name,
+                    (true, false) => Style::Emphasis,
+                    (false, false) => Style::Body,
                 };
                 let color = match row.kind {
                     _ if placeholder => c.dim,
@@ -1123,15 +1175,23 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
             );
         }
         // Buttons with their labels when all fit; else just their
-        // symbols (a narrow sidebar), and only what fits whole.
+        // symbols (a narrow sidebar), and only what fits whole. The first
+        // sits at the left, the others at the right edge (Settings in the
+        // corner, like a macOS sidebar's footer).
         let right = inner.x + inner.w;
         let symbol_of = |label: &str| match label {
             "Go To" => Some("magnifyingglass"),
             "Settings" => Some("gearshape"),
+            "Hide Sidebar" => Some("sidebar.left"),
             _ => None,
         };
+        // Always just a symbol: its name is the tooltip-like label only.
+        let symbol_only = |label: &str| label == "Hide Sidebar";
         let s = p.symbol_px();
         let full_w = |p: &Painter<H>, label: &str| {
+            if symbol_only(label) {
+                return s + cw * 2;
+            }
             let lead = if symbol_of(label).is_some() {
                 s + cw / 2
             } else {
@@ -1141,23 +1201,45 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
         };
         let all: usize = footer.iter().map(|(l, _)| full_w(p, l)).sum();
         let compact = inner.x + all > right;
-        let mut x = inner.x;
-        for (label, h) in footer {
+        let width_of = |p: &Painter<H>, label: &str| {
+            if (compact || symbol_only(label)) && symbol_of(label).is_some() {
+                s + cw * 2
+            } else {
+                full_w(p, label)
+            }
+        };
+        // x of each button: the first from the left, the rest packed
+        // against the right edge; one that would overlap is left out.
+        let mut spots: Vec<Option<usize>> = vec![None; footer.len()];
+        let mut left_end = inner.x;
+        if let Some((label, _)) = footer.first() {
+            let bw = width_of(p, label);
+            if inner.x + bw <= right {
+                spots[0] = Some(inner.x);
+                left_end = inner.x + bw;
+            }
+        }
+        let mut edge = right;
+        for (i, (label, _)) in footer.iter().enumerate().skip(1).rev() {
+            let bw = width_of(p, label);
+            match edge.checked_sub(bw) {
+                Some(x) if x >= left_end => {
+                    spots[i] = Some(x);
+                    edge = x;
+                }
+                _ => break,
+            }
+        }
+        for ((label, h), spot) in footer.iter().zip(spots) {
+            let Some(x) = spot else { continue };
             let symbol = symbol_of(label);
-            let icon_only = compact && symbol.is_some();
+            let icon_only = (compact || symbol_only(label)) && symbol.is_some();
             let lead = if symbol.is_some() && !icon_only {
                 s + cw / 2
             } else {
                 0
             };
-            let bw = if icon_only {
-                s + cw * 2
-            } else {
-                full_w(p, label)
-            };
-            if x + bw > right {
-                break;
-            }
+            let bw = width_of(p, label);
             let r = Rect {
                 x,
                 y: fy + ch / 2,
@@ -1184,7 +1266,6 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 p.text(x + cw + lead, r.y, label, tint, false, 20);
             }
             p.hit(r, h.clone());
-            x += r.w;
         }
     }
     drawn
@@ -1374,7 +1455,7 @@ pub fn notice<H: Clone>(
             line_h,
             &item.title,
             c.fg,
-            Style::Emphasis,
+            Style::NameStrong,
             text_w,
         );
         y += line_h;
@@ -1614,6 +1695,7 @@ pub fn popup<H: Clone>(
     selected: Option<usize>,
     row_hit: &dyn Fn(usize) -> H,
     remove_hit: &dyn Fn(usize) -> H,
+    edit_hit: &dyn Fn(usize) -> H,
     outside: H,
     inside: H,
 ) {
@@ -1652,6 +1734,7 @@ pub fn popup<H: Clone>(
                     + if keys > 0 { keys + cw * 3 } else { 0 }
                     + if detail > 0 { detail + cw * 3 } else { 0 }
                     + if e.remove.is_some() { x_w } else { 0 }
+                    + if e.edit.is_some() { x_w } else { 0 }
             }
             Kind::Heading => p.label_w(&e.label, Style::Heading),
             Kind::Hint => p.label_w(&e.label, Style::Caption),
@@ -1756,8 +1839,12 @@ pub fn popup<H: Clone>(
                 }
                 x += lead;
                 let remove = e.remove.is_some() && pickable;
+                let edit = e.edit.is_some() && pickable;
                 let mut right = text_right;
                 if remove {
+                    right = right.saturating_sub(x_w);
+                }
+                if edit {
                     right = right.saturating_sub(x_w);
                 }
                 if !e.keys.is_empty() {
@@ -1827,10 +1914,156 @@ pub fn popup<H: Clone>(
                     }
                     p.hit(bx, remove_hit(i));
                 }
+                // The pencil to edit, left of the ×.
+                if edit && lit {
+                    let shift = if remove { x_w } else { 0 };
+                    let bx = Rect {
+                        x: text_right + inner - x_w - shift,
+                        y: row.y + px * 2,
+                        w: x_w - px * 2,
+                        h: eh.saturating_sub(px * 4),
+                    };
+                    if p.hovered(bx) {
+                        let rad = p.radius();
+                        let wash = mix(c.tint, white, 0.25);
+                        p.round(bx, rad, wash);
+                    }
+                    let s = p.symbol_px() * 4 / 5;
+                    if !p.symbol(
+                        "pencil",
+                        bx.x + (bx.w - s) / 2,
+                        bx.y + (bx.h - s) / 2,
+                        s,
+                        white,
+                        crate::symbols::Weight::Medium,
+                    ) {
+                        p.label(bx.x + bx.w / 4, bx.y, bx.h, "✎", white, Style::Body, bx.w);
+                    }
+                    p.hit(bx, edit_hit(i));
+                }
             }
         }
         ry += eh;
     }
+}
+
+/// Byte ranges of `text` in lines at most `room` px wide: broken after
+/// the last space that fits, else mid-word. Never empty.
+pub fn wrap_text<H: Clone>(p: &Painter<H>, text: &str, room: usize) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let ends: Vec<usize> = text[start..]
+            .char_indices()
+            .map(|(i, c)| start + i + c.len_utf8())
+            .collect();
+        // The longest piece that fits (widths only grow), at least a char.
+        let (mut lo, mut hi) = (0, ends.len() - 1);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if p.text_w(&text[start..ends[mid]], false) <= room {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let mut end = ends[lo];
+        if end < text.len()
+            && let Some(sp) = text[start..end].rfind(' ')
+            && sp > 0
+        {
+            end = start + sp + 1;
+        }
+        lines.push((start, end));
+        start = end;
+    }
+    if lines.is_empty() {
+        lines.push((0, 0));
+    }
+    lines
+}
+
+/// A form's text field: its box, the text, a hint when empty, and a caret
+/// when focused. `lines` > 1 wraps the text over up to that many lines
+/// (the ones around the caret); one line scrolls to keep the caret in
+/// view. Returns the box.
+#[allow(clippy::too_many_arguments)]
+fn form_text_field<H: Clone>(
+    p: &mut Painter<H>,
+    bg: u32,
+    x: usize,
+    y: usize,
+    w: usize,
+    field: &crate::palette::Palette,
+    focused: bool,
+    hint: &str,
+    lines: usize,
+) -> Rect {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let lines = lines.max(1);
+    let bx = Rect {
+        x,
+        y: y + ch / 4,
+        w,
+        h: ch * lines + ch / 2,
+    };
+    let edge = if focused { c.tint } else { mix(bg, c.fg, 0.2) };
+    let t = if focused { px * 2 } else { px };
+    let rad = p.radius();
+    p.ring(bx, rad, t, edge, mix(c.bg, c.fg, 0.03));
+    let tx = bx.x + cw;
+    let room = w.saturating_sub(cw * 2);
+    let text = &field.query;
+    let cursor = field.cursor.min(text.len());
+    let top = bx.y + ch / 4;
+    if text.is_empty() {
+        let tone = if focused { mix(bg, c.dim, 0.6) } else { c.dim };
+        p.text(tx, top, hint, tone, false, room / cw.max(1));
+    }
+    // Which piece of the text shows on each line, and where the caret is.
+    let mut caret = (tx, top);
+    if lines > 1 {
+        let all = wrap_text(p, text, room);
+        // The caret's line: a cursor at a break starts the next line.
+        let at = all
+            .iter()
+            .rposition(|(s, _)| *s <= cursor && (*s < cursor || *s == 0 || cursor < text.len()))
+            .unwrap_or(0);
+        let first = (at + 1).saturating_sub(lines);
+        for (row, (s, e)) in all.iter().enumerate().skip(first).take(lines) {
+            let ly = top + (row - first) * ch;
+            let piece = &text[*s..*e];
+            p.text(tx, ly, piece, c.fg, false, piece.chars().count());
+            if row == at {
+                caret = (tx + p.text_w(&text[*s..cursor.max(*s)], false), ly);
+            }
+        }
+    } else {
+        // Scroll so the caret stays in the box: start at the first
+        // character from which the text up to the caret fits.
+        let starts: Vec<usize> = text[..cursor].char_indices().map(|(i, _)| i).collect();
+        let skip = starts.partition_point(|&st| p.text_w(&text[st..cursor], false) > room);
+        let from = starts.get(skip).copied().unwrap_or(cursor);
+        let rest = &text[from..];
+        let ends: Vec<usize> = rest.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+        let n = ends.partition_point(|&e| p.text_w(&rest[..e], false) <= room);
+        let shown = if n == 0 { "" } else { &rest[..ends[n - 1]] };
+        p.text(tx, top, shown, c.fg, false, n);
+        caret = (tx + p.text_w(&text[from..cursor.max(from)], false), top);
+    }
+    if focused {
+        p.fill(
+            Rect {
+                x: caret.0,
+                y: caret.1,
+                w: px * 2,
+                h: ch,
+            },
+            c.accent,
+        );
+    }
+    bx
 }
 
 /// What a click in the New Space window does.
@@ -1895,57 +2128,14 @@ pub fn space_form<H: Clone>(
     let cx = r.x + 2 * cw + label_w;
     let cwide = r.w.saturating_sub(label_w + 4 * cw);
     let mut y = r.y + ch * 3;
-    // A text field: its box, text and (focused) a cursor.
-    let text_field = |p: &mut Painter<H>,
-                      x: usize,
-                      y: usize,
-                      w: usize,
-                      field: &crate::palette::Palette,
-                      focused: bool,
-                      hint: &str| {
-        let bx = Rect {
-            x,
-            y: y + ch / 4,
-            w,
-            h: ch + ch / 2,
-        };
-        let edge = if focused { c.tint } else { mix(bg, c.fg, 0.2) };
-        let t = if focused { px * 2 } else { px };
-        let rad = p.radius();
-        p.ring(bx, rad, t, edge, mix(c.bg, c.fg, 0.03));
-        let ty = bx.y + (bx.h - ch) / 2;
-        let room = w / cw - 2;
-        let text = &field.query;
-        let n = text.chars().count();
-        // Long text shows its end.
-        let skip = n.saturating_sub(room);
-        let shown: String = text.chars().skip(skip).collect();
-        if shown.is_empty() && !focused {
-            p.text(bx.x + cw, ty, hint, c.dim, false, room);
-        } else {
-            p.text(bx.x + cw, ty, &shown, c.fg, false, room);
-            if shown.is_empty() {
-                p.text(bx.x + cw, ty, hint, mix(bg, c.dim, 0.6), false, room);
-            }
-        }
-        if focused {
-            let before: String = text[..field.cursor.min(text.len())]
-                .chars()
-                .skip(skip)
-                .collect();
-            let at = p.text_w(&before, false);
-            p.fill(
-                Rect {
-                    x: bx.x + cw + at,
-                    y: ty,
-                    w: px * 2,
-                    h: ch,
-                },
-                c.accent,
-            );
-        }
-        bx
-    };
+    let text_field =
+        |p: &mut Painter<H>,
+         x: usize,
+         y: usize,
+         w: usize,
+         field: &crate::palette::Palette,
+         focused: bool,
+         hint: &str| { form_text_field(p, bg, x, y, w, field, focused, hint, 1) };
     // ‹ value › with clickable arrows.
     let choice = |p: &mut Painter<H>,
                   y: usize,
@@ -2177,6 +2367,437 @@ pub fn space_form<H: Clone>(
     );
 }
 
+/// A pane's search, for the find bar.
+pub struct FindView<'a> {
+    pub query: &'a str,
+    pub cursor: usize,
+    /// The current match (1-based; 0 = none) and how many there are.
+    pub pos: usize,
+    pub total: usize,
+    /// The pane has the keyboard: the field shows its caret.
+    pub focused: bool,
+}
+
+/// What a click on the find bar does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FindHit {
+    /// ↑: an older match.
+    Older,
+    /// ↓: a newer one.
+    Newer,
+    Close,
+    /// The field (focuses the pane).
+    Field,
+}
+
+/// The find bar (Cmd+F): a glass capsule at the top right of `pane`, in
+/// the look of the Go To field: magnifying glass, the query with its
+/// caret, "3 of 12", ↑ ↓ and ×. Returns its rect.
+pub fn find_bar<H: Clone>(
+    p: &mut Painter<H>,
+    pane: Rect,
+    f: &FindView,
+    hit: &dyn Fn(FindHit) -> H,
+) -> Rect {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let h = ch * 2;
+    let margin = px * 10;
+    let w = (px * 400)
+        .max(cw * 36)
+        .min(pane.w.saturating_sub(margin * 2));
+    let r = Rect {
+        x: (pane.x + pane.w).saturating_sub(w + margin),
+        y: pane.y + margin,
+        w,
+        h,
+    };
+    let bg = mix(c.chrome, c.fg, 0.03);
+    p.panel_radius(r, bg, h / 2);
+    p.hit(r, hit(FindHit::Field));
+    let gs = ch * 9 / 10;
+    let gx = r.x + px * 14;
+    p.symbol(
+        "magnifyingglass",
+        gx,
+        r.y + (h - gs) / 2,
+        gs,
+        c.dim,
+        crate::symbols::Weight::Medium,
+    );
+    // Buttons at the right: ↑ ↓ ×.
+    let b = ch + ch / 3;
+    let by = r.y + (h - b) / 2;
+    let mut right = r.x + r.w - px * 8;
+    for (sym, mark, act) in [
+        ("xmark", "×", FindHit::Close),
+        ("chevron.down", "v", FindHit::Newer),
+        ("chevron.up", "^", FindHit::Older),
+    ] {
+        right -= b;
+        p.icon_button(right, by, b, sym, mark, c.dim, hit(act));
+        right -= px * 2;
+    }
+    // "3 of 12", or "No results" once something is typed.
+    let count = if f.query.is_empty() {
+        String::new()
+    } else if f.total == 0 {
+        "No results".to_string()
+    } else {
+        format!("{} of {}", f.pos, f.total)
+    };
+    let tone = if f.total == 0 { c.alert } else { c.dim };
+    let count_w = p.label_w(&count, Style::Caption);
+    let count_x = right.saturating_sub(count_w + px * 8);
+    if !count.is_empty() {
+        p.label(count_x, r.y, h, &count, tone, Style::Caption, count_w + px);
+    }
+    // The field.
+    let tx = gx + gs + px * 10;
+    let room = count_x.saturating_sub(tx + px * 8);
+    let before = &f.query[..f.cursor.min(f.query.len())];
+    let chars: Vec<char> = f.query.chars().collect();
+    // Long text shows the part around the caret.
+    let mut skip = 0;
+    while skip < chars.len()
+        && p.label_w(&before.chars().skip(skip).collect::<String>(), Style::Body) > room
+    {
+        skip += 1;
+    }
+    let shown: String = chars.iter().skip(skip).collect();
+    if shown.is_empty() {
+        p.label(tx, r.y, h, "Find", mix(bg, c.dim, 0.75), Style::Body, room);
+    } else {
+        p.label(tx, r.y, h, &shown, c.fg, Style::Body, room);
+    }
+    if f.focused {
+        let typed: String = before.chars().skip(skip).collect();
+        let x = tx + p.label_w(&typed, Style::Body);
+        let caret = ch * 11 / 10;
+        p.fill(
+            Rect {
+                // Just past the last letter, never on it.
+                x: x + px,
+                y: r.y + (h - caret) / 2,
+                w: px * 2,
+                h: caret,
+            },
+            c.tint,
+        );
+    }
+    r
+}
+
+/// What a click in the Quick Command window does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CmdHit {
+    Focus(crate::quickcmd::Field),
+    Step(crate::quickcmd::Field, i32),
+    /// The folder's "Choose…" button.
+    Choose,
+    /// The × in the hotkey box.
+    ClearKey,
+}
+
+/// The Quick Command window (a name, the command, its hotkey, folder and
+/// where it runs), centered in `area`; `problem` says why Save can't work.
+/// Buttons come back as `CmdHit::Focus` of their field.
+#[allow(clippy::too_many_arguments)]
+pub fn command_form<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    f: &crate::quickcmd::CommandForm,
+    problem: Option<&str>,
+    hit: &dyn Fn(CmdHit) -> H,
+    outside: H,
+    inside: H,
+) {
+    use crate::quickcmd::{Field, Open};
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let row_h = ch * 2;
+    let rows = [
+        Field::Name,
+        Field::Command,
+        Field::Key,
+        Field::Folder,
+        Field::Open,
+    ];
+    let cells = 70.min(area.w / cw.max(1)).max(34);
+    let w = cells * cw;
+    let label_w = 14 * cw;
+    let cwide = w.saturating_sub(label_w + 4 * cw);
+    // The command wraps, so all of it shows (up to 4 lines, then the
+    // lines around the caret).
+    let cmd_lines = wrap_text(p, &f.command.query, cwide.saturating_sub(cw * 2))
+        .len()
+        .clamp(1, 4);
+    let extra = (cmd_lines - 1) * ch;
+    let h = ch * 3 + rows.len() * row_h + extra + ch * 3 + ch * 3 + ch;
+    let r = Rect {
+        x: area.x + area.w.saturating_sub(w) / 2,
+        y: area.y + area.h.saturating_sub(h) / 3,
+        w,
+        h,
+    };
+    p.hit(area, outside);
+    p.fill_alpha(area, 0x000000, 90);
+    let bg = mix(c.chrome, c.fg, 0.04);
+    p.panel(r, bg);
+    p.hit(r, inside);
+    let title = if f.editing.is_some() {
+        "Edit Command"
+    } else {
+        "New Command"
+    };
+    p.label(
+        r.x + 2 * cw,
+        r.y + ch / 2,
+        ch * 2,
+        title,
+        c.fg,
+        Style::Title,
+        r.w,
+    );
+    let cx = r.x + 2 * cw + label_w;
+    let mut y = r.y + ch * 3;
+    for row in rows {
+        let focused = f.focus == row;
+        let ty = y + (row_h - ch) / 2;
+        let this_h = if row == Field::Command {
+            row_h + extra
+        } else {
+            row_h
+        };
+        let line = Rect {
+            x: r.x + px * 3,
+            y,
+            w: r.w.saturating_sub(px * 6),
+            h: this_h,
+        };
+        if focused {
+            let rad = p.radius();
+            p.round(line, rad, mix(bg, c.fg, 0.05));
+        }
+        p.hit(line, hit(CmdHit::Focus(row)));
+        let label = match row {
+            Field::Name => "Name",
+            Field::Command => "Command",
+            Field::Key => "Hotkey",
+            Field::Folder => "Folder",
+            Field::Open => "Runs in",
+            _ => "",
+        };
+        let tone = if focused { c.fg } else { c.dim };
+        p.text(r.x + 2 * cw, ty, label, tone, false, 13);
+        match row {
+            Field::Name => {
+                form_text_field(p, bg, cx, y, cwide, &f.name, focused, "e.g. Run tests", 1);
+            }
+            Field::Command => {
+                form_text_field(
+                    p,
+                    bg,
+                    cx,
+                    y,
+                    cwide,
+                    &f.command,
+                    focused,
+                    "e.g. cargo test",
+                    cmd_lines,
+                );
+            }
+            Field::Key => {
+                // A box that shows the hotkey, or asks for one while focused.
+                let bx = Rect {
+                    x: cx,
+                    y: y + ch / 4,
+                    w: cwide,
+                    h: ch + ch / 2,
+                };
+                let edge = if focused { c.tint } else { mix(bg, c.fg, 0.2) };
+                let t = if focused { px * 2 } else { px };
+                let rad = p.radius();
+                p.ring(bx, rad, t, edge, mix(c.bg, c.fg, 0.03));
+                let bty = bx.y + (bx.h - ch) / 2;
+                let room = cwide / cw.max(1);
+                let (text, color) = match (f.key.is_empty(), focused) {
+                    (true, true) => ("Press the keys (with ⌘, ⌃ or ⌥)".to_string(), c.dim),
+                    (true, false) => ("None".to_string(), c.dim),
+                    (false, _) => (crate::quickcmd::key_label(&f.key), c.fg),
+                };
+                p.text(
+                    bx.x + cw,
+                    bty,
+                    &text,
+                    color,
+                    !f.key.is_empty(),
+                    room.saturating_sub(5),
+                );
+                if !f.key.is_empty() {
+                    let x = (bx.x + bx.w).saturating_sub(cw * 3);
+                    let xb = Rect {
+                        x,
+                        y: bx.y,
+                        w: cw * 3,
+                        h: bx.h,
+                    };
+                    let tint = if p.hovered(xb) { c.fg } else { c.dim };
+                    p.text(x + cw, bty, "×", tint, false, 1);
+                    p.hit(xb, hit(CmdHit::ClearKey));
+                }
+            }
+            Field::Folder => {
+                let bw = 10 * cw;
+                form_text_field(
+                    p,
+                    bg,
+                    cx,
+                    y,
+                    cwide.saturating_sub(bw + cw),
+                    &f.folder,
+                    focused,
+                    "the current space's folder",
+                    1,
+                );
+                let b = Rect {
+                    x: cx + cwide - bw + px * 8,
+                    y: y + ch / 4,
+                    w: bw - px * 8,
+                    h: ch + ch / 2,
+                };
+                let fill = if p.hovered(b) {
+                    mix(bg, c.fg, 0.17)
+                } else {
+                    mix(bg, c.fg, 0.1)
+                };
+                p.round(b, b.h / 2, fill);
+                let tw = p.label_w("Choose…", Style::Body);
+                p.label(
+                    b.x + b.w.saturating_sub(tw) / 2,
+                    b.y,
+                    b.h,
+                    "Choose…",
+                    c.fg,
+                    Style::Body,
+                    b.w,
+                );
+                p.hit(b, hit(CmdHit::Choose));
+            }
+            Field::Open => {
+                let color = if focused { c.fg } else { c.dim };
+                p.text(cx, ty, "‹", color, true, 1);
+                p.hit(
+                    Rect {
+                        x: cx,
+                        y,
+                        w: 2 * cw,
+                        h: row_h,
+                    },
+                    hit(CmdHit::Step(Field::Open, -1)),
+                );
+                let value = f.open.label();
+                let x = cx + 2 * cw;
+                p.text(x, ty, value, c.fg, focused, value.chars().count());
+                let x = x + p.text_w(value, focused) + cw;
+                p.text(x, ty, "›", color, true, 1);
+                p.hit(
+                    Rect {
+                        x,
+                        y,
+                        w: 2 * cw,
+                        h: row_h,
+                    },
+                    hit(CmdHit::Step(Field::Open, 1)),
+                );
+                let note = match f.open {
+                    Open::Tab => "a new tab in this space",
+                    Open::Split => "a split beside the current pane",
+                    Open::Current => "typed into the focused terminal",
+                    Open::Background => "listed under Background in the sidebar",
+                };
+                let nx = x + 3 * cw;
+                let room = (cx + cwide).saturating_sub(nx) / cw.max(1);
+                p.text(nx, ty, note, c.dim, false, room);
+            }
+            _ => {}
+        }
+        y += this_h;
+    }
+    // A hotkey that something else uses, then what's missing.
+    let mut notes = Vec::new();
+    if let Some(taken) = &f.key_taken {
+        notes.push((format!("This hotkey now runs it instead of {taken}"), c.dim));
+    }
+    if let Some(problem) = problem {
+        notes.push((problem.to_string(), c.alert));
+    }
+    for (i, (note, color)) in notes.iter().take(2).enumerate() {
+        p.text(
+            cx,
+            y + ch / 4 + i * ch,
+            note,
+            *color,
+            false,
+            cwide / cw.max(1),
+        );
+    }
+    y += ch * 3;
+    let bh = ch + ch / 2;
+    let width = |p: &Painter<H>, label: &str| p.label_w(label, Style::Body) + px * 36;
+    let button = |p: &mut Painter<H>, x: usize, label: &str, field: Field, primary: bool| {
+        let b = Rect {
+            x,
+            y,
+            w: width(p, label),
+            h: bh,
+        };
+        let fill = if primary { c.tint } else { mix(bg, c.fg, 0.1) };
+        let fill = if p.hovered(b) {
+            mix(fill, c.fg, 0.12)
+        } else {
+            fill
+        };
+        if f.focus == field {
+            p.ring(b, b.h / 2, px * 2, c.fg, fill);
+        } else {
+            p.round(b, b.h / 2, fill);
+        }
+        let tc = if primary { c.on_tint } else { c.fg };
+        let style = if primary {
+            Style::Emphasis
+        } else {
+            Style::Body
+        };
+        let tw = p.label_w(label, style);
+        p.label(b.x + (b.w - tw) / 2, y, bh, label, tc, style, b.w);
+        p.hit(b, hit(CmdHit::Focus(field)));
+    };
+    if f.shows(Field::Delete) {
+        button(p, r.x + 2 * cw, "Delete", Field::Delete, false);
+    }
+    let save_w = width(p, "Save");
+    let cancel_w = width(p, "Cancel");
+    let right = r.x + r.w - 2 * cw;
+    button(p, right - save_w, "Save", Field::Save, true);
+    button(
+        p,
+        right - save_w - px * 10 - cancel_w,
+        "Cancel",
+        Field::Cancel,
+        false,
+    );
+    p.label(
+        r.x + 2 * cw,
+        y + bh + ch / 4,
+        ch + ch / 2,
+        "Tab next\u{2003} ←→ change\u{2003} ⌫ clear hotkey\u{2003} ↵ save\u{2003} esc cancel",
+        mix(bg, c.dim, 0.8),
+        Style::Caption,
+        r.w,
+    );
+}
+
 /// Where each of `n` tabs starts in the tab row `area` (`right`: its
 /// status items), as `tab_bar` lays them out.
 pub fn tab_xs(area: Rect, n: usize, right: &[String], cw: usize) -> Vec<usize> {
@@ -2281,7 +2902,7 @@ pub fn tab_bar<H: Clone>(
         }
         let room = tab_w.saturating_sub(col + 3);
         let color = if tab.current { c.fg } else { c.dim };
-        p.text(x + col * cw, ty, tab.title, color, tab.current, room);
+        p.name(x + col * cw, ty, tab.title, color, tab.current, room);
         p.hit(r, tab_hit(i, false));
         if tab.current || hovered {
             let size = chip.h.saturating_sub(inset * 2).max(ch);
@@ -2669,11 +3290,16 @@ pub fn command_symbol(title: &str) -> &'static str {
     let t = title.to_lowercase();
     let has = |w: &str| t.contains(w);
     match () {
+        // Quick commands: their own names could match anything below.
+        _ if t.starts_with("run:") || has("quick command") || t.starts_with("edit command:") => {
+            "bolt"
+        }
         _ if has("what's new") => "sparkles",
         _ if has("welcome") => "hand.wave",
         _ if has("split right") || has("split left") => "rectangle.split.2x1",
         _ if has("split") => "rectangle.split.1x2",
         _ if has("new window") => "macwindow.badge.plus",
+        _ if has("terminal mode") => "macwindow",
         _ if has("new tab") || has("terminal") => "plus.square.on.square",
         _ if has("space") && has("new") => "plus.rectangle.on.folder",
         _ if has("space") => "square.stack",
@@ -2890,6 +3516,28 @@ pub enum SetHit {
     Step(usize, i32),
     /// Use theme card `0` (the Themes section).
     Theme(usize),
+    /// Quick command `0` in the Commands section.
+    Command(usize, CmdAct),
+    /// The Commands section's New Command… button.
+    NewCommand,
+}
+
+/// What a quick command's row in Settings was clicked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CmdAct {
+    Select,
+    Edit,
+    Delete,
+}
+
+/// A quick command in the Commands section of Settings.
+pub struct CommandCard<'a> {
+    pub name: &'a str,
+    pub command: &'a str,
+    /// Its hotkey as shown (⇧⌘T), or empty.
+    pub keys: String,
+    /// Where it runs ("New tab").
+    pub place: &'static str,
 }
 
 /// A theme in the Themes section: its name and colors.
@@ -2914,6 +3562,7 @@ pub fn settings<H: Clone>(
     section: usize,
     rows: &[SettingRow],
     cards: &[ThemeCard],
+    commands: Option<&[CommandCard]>,
     selected: usize,
     hit: &dyn Fn(SetHit) -> H,
     footer: &[(&str, H)],
@@ -3023,6 +3672,20 @@ pub fn settings<H: Clone>(
         };
         theme_gallery(p, area, cards, selected, hit);
         &[]
+    };
+    // The Commands section: the quick commands, each editable.
+    let rows = match commands {
+        Some(list) => {
+            let area = Rect {
+                x: cx,
+                y: group_top,
+                w: right.saturating_sub(cx),
+                h: group_bottom.saturating_sub(group_top),
+            };
+            command_list(p, area, list, selected, hit);
+            &[]
+        }
+        None => rows,
     };
     let row_h = ch * 2 + ch / 2;
     let visible = (group_bottom.saturating_sub(group_top) / row_h).max(1);
@@ -3352,8 +4015,172 @@ fn theme_gallery<H: Clone>(
     }
 }
 
+/// The Commands section: a New Command… button, then a row per quick
+/// command (name, hotkey, the command and where it runs) with a pencil
+/// and a trash can; an empty list says what they are.
+fn command_list<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    list: &[CommandCard],
+    selected: usize,
+    hit: &dyn Fn(SetHit) -> H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    // New Command… at the top right, an accent capsule.
+    let label = "New Command…";
+    let bh = ch + ch / 2;
+    let bw = p.label_w(label, Style::Emphasis) + px * 32;
+    let b = Rect {
+        x: (area.x + area.w).saturating_sub(bw),
+        y: area.y,
+        w: bw,
+        h: bh,
+    };
+    let fill = if p.hovered(b) {
+        mix(c.tint, c.fg, 0.12)
+    } else {
+        c.tint
+    };
+    p.round(b, bh / 2, fill);
+    let tw = p.label_w(label, Style::Emphasis);
+    p.label(
+        b.x + (b.w - tw) / 2,
+        b.y,
+        bh,
+        label,
+        c.on_tint,
+        Style::Emphasis,
+        b.w,
+    );
+    p.hit(b, hit(SetHit::NewCommand));
+    let hint = if list.is_empty() {
+        "No quick commands yet. One runs a command in a new tab, a split, this terminal or the background, with a hotkey if you like."
+    } else {
+        "↵ edit\u{2003} ⌫ delete\u{2003} N new"
+    };
+    let room = b.x.saturating_sub(area.x + cw);
+    p.label(area.x, area.y, bh, hint, c.dim, Style::Caption, room);
+    if list.is_empty() {
+        return;
+    }
+    let top = area.y + bh + ch / 2;
+    let row_h = ch * 3;
+    let visible = ((area.y + area.h).saturating_sub(top) / row_h).max(1);
+    let first = selected.saturating_sub(visible - 1);
+    let shown = list.len().saturating_sub(first).min(visible);
+    let group = Rect {
+        x: area.x,
+        y: top,
+        w: area.w,
+        h: shown * row_h,
+    };
+    let rad = p.radius() + px * 4;
+    p.round(group, rad, mix(c.chrome, c.fg, 0.05));
+    for (k, (i, cmd)) in list
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(visible)
+        .enumerate()
+    {
+        let row = Rect {
+            x: group.x,
+            y: top + k * row_h,
+            w: group.w,
+            h: row_h,
+        };
+        if i == selected {
+            p.round(row, rad, c.selected);
+        } else if p.hovered(row) {
+            p.round(row, rad, c.hover);
+        }
+        p.hit(row, hit(SetHit::Command(i, CmdAct::Select)));
+        if k > 0 {
+            p.fill(
+                Rect {
+                    x: row.x + px * 16,
+                    y: row.y,
+                    w: row.w.saturating_sub(px * 32),
+                    h: px,
+                },
+                mix(c.chrome, c.fg, 0.1),
+            );
+        }
+        let s = p.symbol_px();
+        let ix = row.x + px * 14;
+        p.symbol(
+            "bolt.fill",
+            ix,
+            row.y + (row_h / 2).saturating_sub(s) / 2 + px * 2,
+            s,
+            c.tint,
+            crate::symbols::Weight::Medium,
+        );
+        // Buttons at the right: pencil, trash.
+        let bs = ch + ch / 3;
+        let by = row.y + (row_h - bs) / 2;
+        let del_x = (row.x + row.w).saturating_sub(bs + px * 12);
+        let edit_x = del_x.saturating_sub(bs + px * 4);
+        p.icon_button(
+            edit_x,
+            by,
+            bs,
+            "pencil",
+            "✎",
+            c.dim,
+            hit(SetHit::Command(i, CmdAct::Edit)),
+        );
+        p.icon_button(
+            del_x,
+            by,
+            bs,
+            "trash",
+            "×",
+            c.dim,
+            hit(SetHit::Command(i, CmdAct::Delete)),
+        );
+        let tx = ix + s + px * 10;
+        let mut text_right = edit_x.saturating_sub(px * 12);
+        let half = row_h / 2;
+        if !cmd.keys.is_empty() {
+            let kw = p.label_w(&cmd.keys, Style::Body);
+            p.label(
+                text_right.saturating_sub(kw),
+                row.y + px * 4,
+                half,
+                &cmd.keys,
+                c.dim,
+                Style::Body,
+                kw + 1,
+            );
+            text_right = text_right.saturating_sub(kw + cw * 2);
+        }
+        p.label(
+            tx,
+            row.y + px * 4,
+            half,
+            cmd.name,
+            c.fg,
+            Style::Emphasis,
+            text_right.saturating_sub(tx),
+        );
+        let detail = format!("{}  ·  {}", cmd.command, cmd.place);
+        p.label(
+            tx,
+            row.y + half - px * 2,
+            half,
+            &detail,
+            c.dim,
+            Style::Caption,
+            edit_x.saturating_sub(tx + px * 12),
+        );
+    }
+}
+
 fn section_icon(title: &str) -> (&'static str, u32) {
     match title {
+        "Commands" => ("bolt.fill", 0xffd60a),
         "Look" => ("paintbrush.fill", 0xbf5af2),
         "Themes" => ("swatchpalette.fill", 0xff375f),
         "Window" => ("macwindow", 0x0a84ff),
@@ -3514,7 +4341,7 @@ pub mod tests {
     #[test]
     fn sidebar_draws_cards_and_records_hits() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * 32, r.cell_h * 30);
+        let (w, h) = (r.ui_w * 32, r.ui_h * 30);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
         let c = Colors::of(&theme);
@@ -3563,7 +4390,7 @@ pub mod tests {
         // The × shows under the mouse; the rest of the row must still
         // open the terminal (a press is always over a hovered row).
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * 32, r.cell_h * 30);
+        let (w, h) = (r.ui_w * 32, r.ui_h * 30);
         let mut buf = vec![0u32; w * h];
         let c = Colors::of(&theme());
         let mut frame = Frame::pixels(&mut buf, w, h);
@@ -3645,7 +4472,7 @@ pub mod tests {
         ];
         // Wide: everything; narrow: reset times and meters drop, both stay.
         for cells in [120, 46] {
-            let (w, h) = (r.cell_w * cells, r.cell_h * 2);
+            let (w, h) = (r.ui_w * cells, r.ui_h * 2);
             let mut buf = vec![0u32; w * h];
             let mut frame = Frame::pixels(&mut buf, w, h);
             let c = Colors::of(&theme());
@@ -3691,7 +4518,7 @@ pub mod tests {
         f: impl FnOnce(&mut Painter<T>, Rect),
     ) -> (Vec<u32>, usize, usize) {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * cells_w, r.cell_h * cells_h);
+        let (w, h) = (r.ui_w * cells_w, r.ui_h * cells_h);
         let mut buf = vec![0u32; w * h];
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
@@ -3746,6 +4573,7 @@ pub mod tests {
                 Some(6),
                 &|i| T::Tab(i, false),
                 &|i| T::Tab(i, true),
+                &|i| T::Row(format!("edit{i}")),
                 T::None,
                 T::Foot("in"),
             );
@@ -3812,6 +4640,136 @@ pub mod tests {
     }
 
     #[test]
+    fn find_bar_sits_at_the_top_right_with_its_buttons() {
+        let mut hits = Vec::new();
+        let mut bar = Rect::default();
+        let (buf, w, h) = painter_test(70, 8, |p, area| {
+            let view = FindView {
+                query: "error",
+                cursor: 5,
+                pos: 3,
+                total: 12,
+                focused: true,
+            };
+            bar = find_bar(p, area, &view, &|h| T::Row(format!("{h:?}")));
+            hits = std::mem::take(&mut p.hits);
+        });
+        let names: Vec<String> = hits
+            .iter()
+            .filter_map(|h| match &h.1 {
+                T::Row(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        for want in ["Field", "Older", "Newer", "Close"] {
+            assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
+        }
+        assert!(
+            bar.x + bar.w < w && bar.x > w / 4,
+            "at the right: {bar:?} in {w}"
+        );
+        assert!(bar.y < h / 2, "at the top");
+        snapshot("find_bar", &buf, w, h);
+    }
+
+    #[test]
+    fn long_text_wraps_and_keeps_every_character() {
+        let text = "cp -r target/release/Ringmaster.app /Applications/ && ul app ringmaster --open";
+        let mut lines = Vec::new();
+        let mut room = 0;
+        painter_test(40, 4, |p, _| {
+            room = p.cw() * 20;
+            lines = wrap_text(p, text, room)
+                .into_iter()
+                .map(|(s, e)| (s, e, p.text_w(&text[s..e], false)))
+                .collect();
+        });
+        assert!(lines.len() > 2, "{lines:?}");
+        // The pieces join back into the text, in order, none too wide.
+        let joined: String = lines.iter().map(|(s, e, _)| &text[*s..*e]).collect();
+        assert_eq!(joined, text);
+        assert!(lines.iter().all(|(_, _, w)| *w <= room), "{lines:?}");
+        // Breaks come after spaces where a line has one.
+        assert!(
+            text[..lines[0].1].ends_with(' '),
+            "{:?}",
+            &text[..lines[0].1]
+        );
+        painter_test(10, 2, |p, _| assert_eq!(wrap_text(p, "", 100), [(0, 0)]));
+    }
+
+    #[test]
+    fn command_form_wraps_a_long_command() {
+        use crate::quickcmd::{CommandForm, Field};
+        let mut f = CommandForm::new();
+        f.focus = Field::Command;
+        f.name.insert("Install");
+        f.command.insert(
+            "cp -r target/release/Ringmaster.app /Applications/ && ul app ringmaster && echo installed into the Applications folder",
+        );
+        let (buf, w, h) = painter_test(90, 40, |p, area| {
+            command_form(p, area, &f, None, &|_| T::None, T::None, T::None);
+        });
+        snapshot("command_form_long", &buf, w, h);
+    }
+
+    #[test]
+    fn command_form_draws_fields_and_buttons() {
+        use crate::quickcmd::{CommandForm, QuickCommand};
+        let hits_of = |f: &CommandForm, problem: Option<&str>| {
+            let mut hits = Vec::new();
+            let (buf, w, h) = painter_test(90, 36, |p, area| {
+                command_form(
+                    p,
+                    area,
+                    f,
+                    problem,
+                    &|h| T::Row(format!("{h:?}")),
+                    T::None,
+                    T::Foot("in"),
+                );
+                hits = std::mem::take(&mut p.hits);
+            });
+            let names: Vec<String> = hits
+                .iter()
+                .filter_map(|h| match &h.1 {
+                    T::Row(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            (names, buf, w, h)
+        };
+        // A new one: no Delete, no × on an empty hotkey.
+        let (names, ..) = hits_of(&CommandForm::new(), Some("Give it a name"));
+        for want in [
+            "Focus(Save)",
+            "Focus(Cancel)",
+            "Focus(Key)",
+            "Choose",
+            "Step(Open, 1)",
+        ] {
+            assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
+        }
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "Focus(Delete)" || n == "ClearKey")
+        );
+        // Editing one with a hotkey: Delete and the hotkey's ×.
+        let f = CommandForm::edit(&QuickCommand {
+            name: "Tests".into(),
+            command: "cargo test".into(),
+            key: "super+shift+t".into(),
+            dir: "~/giti".into(),
+            open: crate::quickcmd::Open::Split,
+        });
+        let (names, buf, w, h) = hits_of(&f, None);
+        assert!(names.iter().any(|n| n == "Focus(Delete)"), "{names:?}");
+        assert!(names.iter().any(|n| n == "ClearKey"), "{names:?}");
+        snapshot("command_form", &buf, w, h);
+    }
+
+    #[test]
     fn notice_draws_items_and_buttons() {
         let n = crate::notice::welcome();
         let mut hits = Vec::new();
@@ -3840,7 +4798,7 @@ pub mod tests {
     #[test]
     fn tab_bar_hits_and_alert_tint() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * 80, r.cell_h * 2);
+        let (w, h) = (r.ui_w * 80, r.ui_h * 2);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
@@ -3909,7 +4867,7 @@ pub mod tests {
     #[test]
     fn header_and_toasts() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * 70, r.cell_h * 12);
+        let (w, h) = (r.ui_w * 70, r.ui_h * 12);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
@@ -3974,7 +4932,7 @@ pub mod tests {
     #[test]
     fn palette_rows_are_clickable_and_scroll_to_selection() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * 90, r.cell_h * 30);
+        let (w, h) = (r.ui_w * 90, r.ui_h * 30);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
@@ -4027,7 +4985,7 @@ pub mod tests {
     fn settings_controls_step_values() {
         use crate::settings::Kind;
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * 100, r.cell_h * 36);
+        let (w, h) = (r.ui_w * 100, r.ui_h * 36);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
@@ -4074,6 +5032,7 @@ pub mod tests {
             0,
             &rows,
             &[],
+            None,
             1,
             &|s| match s {
                 SetHit::Section(i) => T::Tab(i, true),
@@ -4085,7 +5044,7 @@ pub mod tests {
                     (_, -1) => "minus",
                     _ => "plus",
                 }),
-                SetHit::Theme(_) => T::None,
+                SetHit::Theme(_) | SetHit::Command(..) | SetHit::NewCommand => T::None,
             },
             &[("Close", T::New)],
             T::None,
@@ -4101,9 +5060,70 @@ pub mod tests {
     }
 
     #[test]
+    fn commands_section_lists_commands_with_edit_and_delete() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.ui_w * 110, r.ui_h * 36);
+        let mut buf = vec![0u32; w * h];
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let theme = Theme::ringmaster();
+        let list = [
+            CommandCard {
+                name: "Run tests",
+                command: "cargo test --all-targets",
+                keys: "⇧⌘T".into(),
+                place: "New tab",
+            },
+            CommandCard {
+                name: "Deploy",
+                command: "./deploy.sh",
+                keys: String::new(),
+                place: "Background",
+            },
+        ];
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        settings(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &["Look", "Commands"],
+            1,
+            &[],
+            &[],
+            Some(&list),
+            1,
+            &|s| match s {
+                SetHit::Command(i, CmdAct::Select) => T::Row(format!("row{i}")),
+                SetHit::Command(i, CmdAct::Edit) => T::Row(format!("edit{i}")),
+                SetHit::Command(i, CmdAct::Delete) => T::Row(format!("delete{i}")),
+                SetHit::NewCommand => T::New,
+                _ => T::None,
+            },
+            &[("Done", T::None)],
+            T::None,
+            T::None,
+        );
+        let hits: Vec<T> = p.hits.iter().map(|h| h.1.clone()).collect();
+        for want in ["row0", "edit0", "delete0", "row1", "edit1", "delete1"] {
+            assert!(hits.contains(&T::Row(want.into())), "{want}");
+        }
+        assert!(hits.contains(&T::New), "New Command…");
+        // The pencil and trash sit right of the row's hit, so they win.
+        let at = |t: &str| p.hits.iter().position(|h| h.1 == T::Row(t.into())).unwrap();
+        assert!(at("edit0") > at("row0") && at("delete0") > at("row0"));
+        snapshot("settings_commands", &buf, w, h);
+    }
+
+    #[test]
     fn theme_gallery_shows_cards_and_hits_them() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * 110, r.cell_h * 36);
+        let (w, h) = (r.ui_w * 110, r.ui_h * 36);
         let mut buf = vec![0u32; w * h];
         let mut frame = Frame::pixels(&mut buf, w, h);
         let theme = Theme::ringmaster();
@@ -4136,6 +5156,7 @@ pub mod tests {
             1,
             &[],
             &cards,
+            None,
             last,
             &|s| match s {
                 SetHit::Theme(i) => T::Tab(i, false),
@@ -4162,7 +5183,7 @@ pub mod tests {
     #[test]
     fn side_list_scrolls_and_hits_rows() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * 34, r.cell_h * 10);
+        let (w, h) = (r.ui_w * 34, r.ui_h * 10);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
@@ -4215,7 +5236,7 @@ pub mod tests {
     fn narrow_sidebar_footer_keeps_buttons_inside() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
         // 14 cells: both labels don't fit, so both show as symbols.
-        let (w, h) = (r.cell_w * 14, r.cell_h * 10);
+        let (w, h) = (r.ui_w * 14, r.ui_h * 10);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
@@ -4253,12 +5274,143 @@ pub mod tests {
             foot.iter().all(|h| h.0.x + h.0.w <= w),
             "nothing past the edge"
         );
+        // Settings sits in the right corner, Go To at the left.
+        assert!(foot[0].0.x < r.ui_w, "Go To at the left");
+        let last = foot[1].0;
+        assert!(last.x + last.w >= w - r.ui_w * 2, "Settings at the right");
+    }
+
+    #[test]
+    fn narrow_sidebar_footer_with_three_buttons() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let theme = theme();
+        let footer = [
+            ("Go To", T::Foot("goto")),
+            ("Hide Sidebar", T::Foot("hide")),
+            ("Settings", T::Foot("settings")),
+        ];
+        let to_hit = |c: &Click<u8, u8>| T::Row(format!("{c:?}"));
+        // From the default width down to too narrow for all three.
+        for cells in [26, 18, 14, 10, 6] {
+            let (w, h) = (r.ui_w * cells, r.ui_h * 10);
+            let mut buf = vec![0u32; w * h];
+            let mut frame = Frame::pixels(&mut buf, w, h);
+            let mut p = Painter {
+                r: &mut r,
+                frame: &mut frame,
+                c: Colors::of(&theme),
+                hover: None,
+                tick: 0,
+                hits: Vec::new(),
+                glass: false,
+            };
+            sidebar(
+                &mut p,
+                Rect { x: 0, y: 0, w, h },
+                &[],
+                &footer,
+                &to_hit,
+                T::None,
+            );
+            let foot: Vec<Rect> = p
+                .hits
+                .iter()
+                .filter(|h| matches!(h.1, T::Foot(_)))
+                .map(|h| h.0)
+                .collect();
+            assert!(!foot.is_empty(), "{cells}: something fits");
+            for (i, a) in foot.iter().enumerate() {
+                assert!(a.x + a.w <= w, "{cells}: inside");
+                for b in &foot[i + 1..] {
+                    assert!(a.x + a.w <= b.x, "{cells}: no overlap");
+                }
+            }
+            if cells >= 14 {
+                assert_eq!(foot.len(), 3, "{cells}: all three as symbols");
+                let kinds: Vec<&T> = p
+                    .hits
+                    .iter()
+                    .filter(|h| matches!(h.1, T::Foot(_)))
+                    .map(|h| &h.1)
+                    .collect();
+                assert_eq!(kinds[2], &T::Foot("settings"), "Settings last");
+                let last = foot[2];
+                assert!(last.x + last.w + p.r.ui_w * 2 >= w, "in the corner");
+            }
+        }
+    }
+
+    #[test]
+    fn titles_and_names_are_bold_in_the_one_family() {
+        use crate::uifont::Weight;
+        for st in [
+            Style::Title,
+            Style::Large,
+            Style::Heading,
+            Style::NameStrong,
+            Style::Badge,
+        ] {
+            assert_eq!(st.weight(), Weight::Bold, "{st:?}");
+        }
+        assert_eq!(Style::Name.weight(), Weight::Regular);
+        assert_eq!(Style::Badge.scale(), Style::Heading.scale());
+        for st in [Style::Body, Style::Caption, Style::Input] {
+            assert_eq!(st.weight(), Weight::Regular, "{st:?}");
+        }
+        assert_eq!(Style::Emphasis.weight(), Weight::Bold);
+    }
+
+    #[test]
+    fn wide_sidebar_footer_pins_the_rest_to_the_right() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.ui_w * 40, r.ui_h * 10);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        let footer = [
+            ("Go To", T::Foot("goto")),
+            ("Hide Sidebar", T::Foot("hide")),
+            ("Settings", T::Foot("settings")),
+        ];
+        let to_hit = |c: &Click<u8, u8>| T::Row(format!("{c:?}"));
+        sidebar(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &[],
+            &footer,
+            &to_hit,
+            T::None,
+        );
+        let at = |k: &'static str| {
+            p.hits
+                .iter()
+                .find(|h| h.1 == T::Foot(k))
+                .map(|h| h.0)
+                .unwrap_or_else(|| panic!("{k} drawn"))
+        };
+        let (goto, hide, settings) = (at("goto"), at("hide"), at("settings"));
+        assert!(goto.x < hide.x && hide.x < settings.x, "left to right");
+        // Settings ends where the hide button's right neighbor starts:
+        // packed against the right edge, not after Go To.
+        assert_eq!(hide.x + hide.w, settings.x);
+        assert!(settings.x + settings.w <= w);
+        let cw = p.r.ui_w;
+        assert!(settings.x + settings.w + cw * 2 >= w, "in the corner");
     }
 
     #[test]
     fn empty_screen_buttons() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
-        let (w, h) = (r.cell_w * 60, r.cell_h * 20);
+        let (w, h) = (r.ui_w * 60, r.ui_h * 20);
         let mut buf = vec![0u32; w * h];
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
@@ -4279,7 +5431,7 @@ pub mod tests {
         );
         let b = p.hits.iter().find(|h| h.1 == T::New).expect("button").0;
         let mid = b.x + b.w / 2;
-        assert!(mid.abs_diff(w / 2) <= r.cell_w, "centered");
+        assert!(mid.abs_diff(w / 2) <= r.ui_w, "centered");
         snapshot("empty_screen", &buf, w, h);
     }
 }

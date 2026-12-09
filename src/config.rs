@@ -266,6 +266,13 @@ pub struct Config {
     pub background_opacity: f32,
     pub background_blur: u32,
     pub liquid_glass: bool,
+    /// Old options (a display face for titles, a separate interface
+    /// font): read so older files still load, not used. The interface uses
+    /// `font_family` everywhere.
+    #[serde(rename = "title_font", skip_serializing)]
+    pub old_title_font: Option<toml::Value>,
+    #[serde(rename = "ui_font", skip_serializing)]
+    pub old_ui_font: Option<toml::Value>,
     pub split_divider_color: String,
     pub shell: String,
     pub shell_login: bool,
@@ -346,6 +353,8 @@ impl Default for Config {
             background_opacity: 0.9,
             background_blur: 20,
             liquid_glass: true,
+            old_title_font: None,
+            old_ui_font: None,
             split_divider_color: String::new(),
             shell: String::new(),
             shell_login: true,
@@ -871,6 +880,13 @@ pub fn theme_for(spec: &str, dark: bool, follow: bool) -> String {
     }
 }
 
+/// Picking theme `name` by hand while `theme_follow_system` is on: true
+/// when following would show its other half right now (ringmaster-light
+/// picked in Dark Mode), so following has to stop for the pick to show.
+pub fn pick_stops_following(name: &str, follow: bool, dark: bool) -> bool {
+    follow && theme_pair(name.trim()).is_some() && theme_for(name, dark, true) != name.trim()
+}
+
 /// A `theme` setting that follows the macOS appearance.
 pub fn theme_follows_system(spec: &str, follow: bool) -> bool {
     spec.contains("light:")
@@ -959,6 +975,15 @@ impl UserLayer {
                 eprintln!("ring: keybinds {err}");
             }
         }
+        // Quick commands' hotkeys, over the user's own keybinds.
+        match crate::quickcmd::load_from(&dir.join("commands.toml")) {
+            Ok(commands) => {
+                for err in keybinds.apply(&crate::quickcmd::keybind_lines(&commands)) {
+                    eprintln!("ring: commands.toml hotkey {err}");
+                }
+            }
+            Err(e) => eprintln!("ring: {e}"),
+        }
 
         UserLayer {
             config,
@@ -1019,6 +1044,16 @@ mod tests {
     }
 
     #[test]
+    fn old_font_options_still_load() {
+        // Settings wrote these in 1.2.0 betas; the file must still parse.
+        let old: Config =
+            toml::from_str("title_font = \"Cinzel\"\nui_font = \"terminal\"\nfont_size = 15\n")
+                .unwrap();
+        assert_eq!(old.font_size, 15.0);
+        assert!(!DEFAULT_CONFIG.contains("title_font") && !DEFAULT_CONFIG.contains("ui_font"));
+    }
+
+    #[test]
     fn default_config_file_matches_defaults() {
         let parsed: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         let d = Config::default();
@@ -1033,6 +1068,19 @@ mod tests {
         assert_eq!(parsed.mouse_reporting, d.mouse_reporting);
         assert_eq!(parsed.tab_inherit_cwd, d.tab_inherit_cwd);
         assert_eq!(parsed.link_url, d.link_url);
+    }
+
+    #[test]
+    fn a_picked_theme_stops_following_only_when_it_would_be_hidden() {
+        // The bug: ringmaster-light picked in Dark Mode stayed dark.
+        assert!(pick_stops_following("ringmaster-light", true, true));
+        assert!(pick_stops_following("gruvbox-dark", true, false));
+        // The half that already shows: following goes on.
+        assert!(!pick_stops_following("ringmaster-light", true, false));
+        assert!(!pick_stops_following("ringmaster", true, true));
+        // Not following, or a theme without a pair: nothing to stop.
+        assert!(!pick_stops_following("ringmaster-light", false, true));
+        assert!(!pick_stops_following("dracula", true, false));
     }
 
     #[test]

@@ -40,7 +40,7 @@ cp -R target/release/Ringmaster.app /Applications/
 ## Features
 - GPU rendering with Metal (falls back to the CPU where there is no GPU; `RING_RENDERER=cpu` forces it)
 - Your shell (zsh, bash, fish, nu... by name) in a real PTY; 16/256/truecolor, bold/dim/underline/inverse/strikethrough
-- An Apple-style interface, gold on black by default (a theme's `accent` sets the interface color; themes without one follow your macOS accent color): SF Pro and SF Symbols, macOS-style menus, a Spotlight-like command palette, a Finder-like sidebar, settings laid out like System Settings, notification-style toasts; panels spring in (only fade with Reduce Motion); light themes get light glass; on macOS 26+ the sidebar, tab row, bottom bar and menus sit on Liquid Glass (`liquid_glass = false` in config.toml, or Settings > Look, turns it off). The terminal keeps your monospaced font.
+- An Apple-style interface, gold on black by default (a theme's `accent` sets the interface color; themes without one follow your macOS accent color): one font for the terminal and the interface (the Font setting), SF Symbols, macOS-style menus, a Spotlight-like command palette, a Finder-like sidebar, settings laid out like System Settings, notification-style toasts; panels spring in (only fade with Reduce Motion); light themes get light glass; on macOS 26+ the sidebar, tab row, bottom bar and menus sit on Liquid Glass (`liquid_glass = false` in config.toml, or Settings > Look, turns it off). The terminal keeps your monospaced font.
 - The SPACES "+" opens a menu: make a new space (New Space… asks for folder, agent and panes; Empty Space opens a shell), or open a saved space. Saved spaces show their folder; the × (or Backspace) deletes one after asking. Bind it with `space_menu`.
 - Spaces are projects (like in Codex or Claude Code desktop) and are remembered in `spaces.toml`: they stay when their terminals close, when the window closes (Ringmaster keeps running; the Dock icon brings the window back), after a relaunch or a crash. Close Space removes one.
 - Spaces are project folders in the sidebar: each holds tabs; a space with no terminals stays (New Terminal, Start Agent, Close Space) until you close it (Cmd+W there, or × on its row). The SPACES "+" opens a New Space window (folder, agent, panes, save as preset)
@@ -88,7 +88,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Blinking cursor, Shift+click extends a selection, Cmd+Shift+V pastes the last mouse selection
 - Save screen/scrollback/selection to a file (Cmd+Shift+J pastes its path, Cmd+Ctrl+Shift+J copies it, Cmd+Alt+Shift+J opens it)
 - Selection like macOS text: drag (a cell counts once the mouse passes its middle), double-click a word or triple-click a line and keep dragging to grow by words/lines, Shift+click extends, dragging past the top or bottom scrolls, Option+drag selects a rectangle, a click in the command you're typing moves the cursor there like in a text field (`cursor_click_to_move`, needs shell integration); double-click speed follows System Settings; Cmd+C/V; optional copy-on-select
-- Fonts: JetBrains Mono and Fira Code built in, plus any installed monospace font by name
+- Fonts: JetBrains Mono, Fira Code, Hack, IBM Plex Mono and Source Code Pro built in, plus any installed monospace font by name; the interface keeps its size whichever you pick
 - Themes: `ring`, `ring-light`, `ember`, `graphite`, or your own
 - Custom prompt for zsh and bash, without editing your dotfiles
 - Native macOS menu bar (Ringmaster, File, Edit, View, Window, Help) and right-click menu; shortcuts shown in menus follow your keybinds
@@ -101,6 +101,7 @@ Press **Cmd+,** to create and open `~/.config/ringmaster/`. **Cmd+Shift+,** relo
 - `config.toml`: font, theme, colors, shell, working directory, prompt, splits, mouse, window size. `ring +show-config` prints every option with comments.
 - `themes/<name>.toml`: your own colors (see `themes/example.toml.txt`).
 - Sidebar rows: `sidebar_space_row = "name | branch machine"` and `sidebar_agent_row = "agent | place"` pick what a row shows (before `|` the text, after it the dim detail); tokens are listed in `ring +show-config`, `$key` shows a terminal's label (`ring label t3 task="fix login"`).
+- `commands.toml`: quick commands (name, command, hotkey, folder, where it runs: tab, split, current or background). Make them in **+ > New Command…**; run them from the + menu, the palette or their hotkey.
 - `keybinds`: Ghostty syntax, on top of the defaults:
   ```
   keybind = ctrl+shift+c=copy_to_clipboard
@@ -123,7 +124,7 @@ cargo test
 ```
 
 ## Fonts
-Bundled fonts are under the SIL Open Font License 1.1: JetBrains Mono (`assets/fonts/JetBrainsMono-OFL.txt`) and Fira Code (`assets/fonts/FiraCode-OFL.txt`).
+Bundled fonts are under the SIL Open Font License 1.1: JetBrains Mono (`assets/fonts/JetBrainsMono-OFL.txt`), Fira Code (`assets/fonts/FiraCode-OFL.txt`), IBM Plex Mono (`assets/fonts/IBMPlexMono-OFL.txt`) and Source Code Pro (`assets/fonts/SourceCodePro-OFL.txt`); Hack is under the MIT and Bitstream Vera licenses (`assets/fonts/Hack-LICENSE.txt`).
 
 ## Usage bar
 
@@ -140,4 +141,4 @@ Agent and model logos in `assets/agents/` come from [LobeHub icons](https://gith
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Bundled fonts (JetBrains Mono, Fira Code) are under the SIL Open Font License; agent logos come from LobeHub icons (MIT), see `assets/`.
+MIT, see [LICENSE](LICENSE). Bundled fonts are under the SIL Open Font License (Hack: MIT and Bitstream Vera); agent logos come from LobeHub icons (MIT), see `assets/`.

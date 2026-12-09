@@ -2,6 +2,20 @@
 # (src/notice.rs). Newest first. `symbol` is an SF Symbol name.
 
 [[release]]
+version = "1.2.0"
+items = [
+  { symbol = "memorychip", title = "Much lighter", text = "A window takes about a third of the memory it did, and agents working in the background or in hidden tabs no longer keep Ringmaster drawing." },
+  { symbol = "macwindow", title = "Terminal Mode", text = "Just the terminal, like Ghostty: Cmd+Shift+\\ (or View > Terminal Mode) hides the sidebar, usage bar and pane headers (tabs stay once there are two, like Ghostty); again brings them back." },
+  { symbol = "bolt", title = "Quick commands", text = "Save a command with a name, a hotkey, a folder and where it runs (new tab, split, this terminal or the background): + menu > New Command…. Run it from the + menu, the palette or its hotkey." },
+  { symbol = "sidebar.left", title = "Fold the sidebar away", text = "Drag its edge far to the left (or press Cmd+\\) and the sidebar slides away; drag the window's edge to bring it back." },
+  { symbol = "textformat.alt", title = "More fonts, steady interface", text = "Hack, IBM Plex Mono and Source Code Pro are built in. Changing the font changes the terminal only: the sidebar and bars keep their size." },
+  { symbol = "textformat.size", title = "One font everywhere", text = "The font you pick in Settings > Look > Font is the whole app's font now: the terminal, sidebar, tabs, menus, Settings and every window." },
+  { symbol = "pencil", title = "Edit and delete quick commands", text = "Settings > Commands lists them with a pencil and a trash can (Enter edits, Backspace deletes, N makes a new one); in the + menu the pencil sits next to the ×." },
+  { symbol = "magnifyingglass", title = "A new find bar", text = "Cmd+F opens a glass search field in the corner of the terminal, like Go To: match count, ↑ ↓ to walk the matches (or Enter / Shift+Enter), and the usual text editing and paste." },
+  { symbol = "doc.on.clipboard", title = "Paste in any language", text = "Pasting and dictating Cyrillic, accents or emoji works when Ringmaster is opened from the Dock (it came out as ???)." },
+]
+
+[[release]]
 version = "1.1.0"
 items = [
   { symbol = "hand.draw", title = "Drag panes and tabs anywhere", text = "Onto another pane, the tab row, a space in the sidebar or out of the window. Drop a tab on a pane to split them; Esc cancels." },

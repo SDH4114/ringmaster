@@ -377,6 +377,8 @@ impl MenuBar {
             .collect();
         let theme_menu = submenu("Theme", &theme_refs);
         let fullscreen = b.action("Toggle Full Screen", Action::ToggleFullscreen);
+        let sidebar = b.action("Show/Hide Sidebar", Action::ToggleSidebar);
+        let bare = b.action("Terminal Mode", Action::ToggleTerminalMode);
         let view = submenu(
             "View",
             &[
@@ -391,6 +393,8 @@ impl MenuBar {
                 &sep(),
                 &theme_menu,
                 &sep(),
+                &sidebar,
+                &bare,
                 &fullscreen,
             ],
         );
@@ -964,6 +968,22 @@ mod tests {
             ))
         );
         assert_eq!(shortcut(&kb, &Action::Reset), None);
+    }
+
+    #[test]
+    fn sidebar_and_terminal_mode_shortcuts() {
+        let kb = Keybinds::with_defaults();
+        assert_eq!(
+            shortcut(&kb, &Action::ToggleSidebar),
+            Some(Accelerator::new(Modifiers::META, Code::Backslash))
+        );
+        assert_eq!(
+            shortcut(&kb, &Action::ToggleTerminalMode),
+            Some(Accelerator::new(
+                Modifiers::META | Modifiers::SHIFT,
+                Code::Backslash
+            ))
+        );
     }
 
     #[test]

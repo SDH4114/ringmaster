@@ -1,7 +1,8 @@
-//! Interface text in the system font (SF Pro), drawn by CoreText into an
-//! alpha mask. The terminal keeps its own monospaced font; only Ringmaster's
-//! interface (sidebar, tab row, menus, settings) uses this. CoreText picks
-//! fallback fonts for symbols SF Pro lacks.
+//! Interface text, drawn by CoreText into an alpha mask: the sidebar, tab
+//! row, menus, settings and every sheet. It uses the same family as the
+//! terminal (`font_family`, set with `set_font`), so the whole app has one
+//! font; SF Pro only when that family can't be made. CoreText picks
+//! fallback fonts for characters the family lacks (Cyrillic, symbols).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,7 +19,7 @@ use crate::engine::scene::Mask;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Weight {
     Regular,
-    /// Section headings, the current item, buttons.
+    /// Titles, section headings, the current item, buttons.
     Bold,
 }
 
@@ -36,6 +37,75 @@ type Key = (String, u32, Weight);
 thread_local! {
     static LINES: RefCell<HashMap<Key, Option<Rc<Line>>>> = RefCell::new(HashMap::new());
     static FONTS: RefCell<HashMap<(u32, Weight), CFRetained<CTFont>>> = RefCell::new(HashMap::new());
+    /// The interface's family: None = SF Pro.
+    static BODY: RefCell<Option<Body>> = const { RefCell::new(None) };
+}
+
+/// Where the body font comes from.
+#[derive(Clone, PartialEq)]
+enum Body {
+    /// An installed family, by name.
+    Named(String),
+    /// A bundled font or a file: regular and bold bytes.
+    Data(Vec<u8>, Option<Vec<u8>>),
+}
+
+/// Sets the interface's family: the terminal's `font_family` (a bundled
+/// font, a file, or an installed family). Drawn text is redrawn after it.
+pub fn set_font(family: &str) {
+    let family = family.trim();
+    let want = match family.to_lowercase().as_str() {
+        "" | "system" | "sf pro" => None,
+        _ => Some(match crate::engine::fonts::bundled_faces(family) {
+            Some((regular, bold)) => Body::Data(regular, bold),
+            None => Body::Named(family.to_string()),
+        }),
+    };
+    if BODY.with(|b| *b.borrow() == want) {
+        return;
+    }
+    BODY.with(|b| *b.borrow_mut() = want);
+    FONTS.with(|f| f.borrow_mut().clear());
+    LINES.with(|c| c.borrow_mut().clear());
+}
+
+/// The body font at `px`, or None for SF Pro (also when the family can't
+/// be made).
+fn body_font(px: f64, bold: bool) -> Option<CFRetained<CTFont>> {
+    let body = BODY.with(|b| b.borrow().clone())?;
+    match body {
+        Body::Data(regular, bold_face) => {
+            let bytes = match (&bold_face, bold) {
+                (Some(b), true) => b,
+                _ => &regular,
+            };
+            let data = objc2_core_foundation::CFData::from_bytes(bytes);
+            // SAFETY: font data from our bundle or a font file; plain
+            // constructors.
+            let desc =
+                unsafe { objc2_core_text::CTFontManagerCreateFontDescriptorFromData(&data) }?;
+            Some(unsafe { CTFont::with_font_descriptor(&desc, px, std::ptr::null()) })
+        }
+        Body::Named(family) => {
+            let name = CFString::from_str(&family);
+            // SAFETY: plain constructor; unknown names fall back to a
+            // default font, so check the family.
+            let font = unsafe { CTFont::with_name(&name, px, std::ptr::null()) };
+            let got = unsafe { font.family_name() }.to_string();
+            if !got.eq_ignore_ascii_case(&family) {
+                return None;
+            }
+            if !bold {
+                return Some(font);
+            }
+            let trait_bold = objc2_core_text::CTFontSymbolicTraits::TraitBold;
+            // SAFETY: a valid font; null matrix keeps its own.
+            let heavy = unsafe {
+                font.copy_with_symbolic_traits(0.0, std::ptr::null(), trait_bold, trait_bold)
+            };
+            Some(heavy.unwrap_or(font))
+        }
+    }
 }
 
 /// Lines kept before the cache starts over (labels change slowly; clocks
@@ -48,12 +118,17 @@ fn font(px: f64, weight: Weight) -> Option<CFRetained<CTFont>> {
         if let Some(font) = f.borrow().get(&key) {
             return Some(font.clone());
         }
-        let kind = match weight {
-            Weight::Regular => CTFontUIFontType::System,
-            Weight::Bold => CTFontUIFontType::EmphasizedSystem,
+        let font = match body_font(px, weight == Weight::Bold) {
+            Some(font) => font,
+            None => {
+                let kind = match weight {
+                    Weight::Bold => CTFontUIFontType::EmphasizedSystem,
+                    _ => CTFontUIFontType::System,
+                };
+                // SAFETY: a plain constructor; None language = the user's.
+                unsafe { CTFont::new_ui_font_for_language(kind, px, None) }?
+            }
         };
-        // SAFETY: a plain constructor; None language = the user's.
-        let font = unsafe { CTFont::new_ui_font_for_language(kind, px, None) }?;
         f.borrow_mut().insert(key, font.clone());
         Some(font)
     })
@@ -190,6 +265,34 @@ mod tests {
         assert!(bold >= l.width, "bold is no narrower");
         assert!(width("iiii", 26.0, Weight::Regular) < width("MMMM", 26.0, Weight::Regular));
         assert_eq!(width("", 26.0, Weight::Regular), 0);
+    }
+
+    #[test]
+    fn the_interface_uses_the_terminal_family() {
+        // Each test runs on its own thread: SF Pro until a family is set.
+        let sf = width("Spaces", 26.0, Weight::Regular);
+        set_font("JetBrains Mono");
+        let mono = width("Spaces", 26.0, Weight::Regular);
+        assert_ne!(sf, mono, "the bundled family, not SF Pro");
+        // Monospace: every letter as wide.
+        assert_eq!(
+            width("iiii", 26.0, Weight::Regular),
+            width("MMMM", 26.0, Weight::Regular)
+        );
+        assert!(width("Spaces", 26.0, Weight::Bold) >= mono, "a bold face");
+        // Cyrillic comes from a fallback font, drawn all the same.
+        let ru = line("Проект", 26.0, Weight::Regular).expect("drawn");
+        assert!(ru.mask.data.iter().any(|&a| a > 200));
+        // An installed family by name (proportional, unlike the mono).
+        set_font("Helvetica Neue");
+        let helvetica = width("Spaces", 26.0, Weight::Regular);
+        assert_ne!(helvetica, mono);
+        assert_ne!(helvetica, sf);
+        // Unknown or "system": SF Pro, not CoreText's default font.
+        for back in ["No Such Font 12345", "system", ""] {
+            set_font(back);
+            assert_eq!(width("Spaces", 26.0, Weight::Regular), sf, "{back:?}");
+        }
     }
 
     #[test]

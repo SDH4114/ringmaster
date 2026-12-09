@@ -250,6 +250,16 @@ pub fn with_plugins() -> Vec<(String, Action)> {
     for p in crate::presets::list().0 {
         all.push((format!("Open Space: {}", p.name), Action::OpenSpace(p.name)));
     }
+    for c in crate::quickcmd::load() {
+        all.push((
+            format!("Run: {}", c.name),
+            Action::RunCommand(c.name.clone()),
+        ));
+        all.push((
+            format!("Edit Command: {}", c.name),
+            Action::EditCommand(c.name),
+        ));
+    }
     for (name, cmd) in crate::agents::KNOWN {
         all.push((
             format!("Start Agent: {name}"),
@@ -355,6 +365,8 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Float on Top", ToggleWindowFloatOnTop),
         ("Toggle Background Opacity", ToggleBackgroundOpacity),
         ("Toggle Sidebar", ToggleSidebar),
+        ("Toggle Terminal Mode", ToggleTerminalMode),
+        ("New Quick Command…", NewCommand),
         ("Go To Agent or Terminal…", GotoPicker),
         ("Copy Mode", CopyMode),
         ("Swap Split Left", SwapSplit(Direction::Left)),
@@ -454,6 +466,14 @@ mod tests {
         let mut p = Palette::new();
         p.insert(text);
         p
+    }
+
+    #[test]
+    fn terminal_mode_is_in_the_palette() {
+        let e = entries();
+        let i = filter(&e, "terminal mode");
+        assert_eq!(e[i[0]].1, Action::ToggleTerminalMode);
+        assert!(e.iter().any(|(_, a)| *a == Action::ToggleSidebar));
     }
 
     #[test]

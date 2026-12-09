@@ -291,6 +291,9 @@ pub struct Saved {
     /// "changes").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open: Vec<String>,
+    /// Terminal mode (just the terminal, like Ghostty) is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_mode: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -626,6 +629,27 @@ mod tests {
         // An edge the block can't use falls back to its default.
         let odd: Saved = toml::from_str("[[places]]\nblock = \"usage\"\nat = \"left\"\n").unwrap();
         assert_eq!(odd.place(Block::Usage), Block::Usage.default_place());
+    }
+
+    #[test]
+    fn terminal_mode_is_kept_and_off_by_default() {
+        // Old ui.toml files have no such key: off.
+        let old: Saved = toml::from_str("pinned = [\"t1\"]\n").unwrap();
+        assert!(!old.terminal_mode);
+        // Off writes nothing (old versions read the file unchanged).
+        assert!(
+            !toml::to_string(&Saved::default())
+                .unwrap()
+                .contains("terminal_mode")
+        );
+        let on = Saved {
+            terminal_mode: true,
+            ..Saved::default()
+        };
+        let text = toml::to_string(&on).unwrap();
+        assert!(text.contains("terminal_mode = true"), "{text}");
+        let back: Saved = toml::from_str(&text).unwrap();
+        assert!(back.terminal_mode);
     }
 
     #[test]

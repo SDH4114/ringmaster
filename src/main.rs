@@ -22,6 +22,7 @@ mod popup;
 mod present;
 mod presets;
 mod projects;
+mod quickcmd;
 mod rename;
 mod session;
 mod settings;
@@ -180,6 +181,8 @@ struct Pane {
 /// Search in a pane's scrollback (Ghostty's start_search & co).
 struct Search {
     query: String,
+    /// Where typing goes in `query` (a byte offset).
+    cursor: usize,
     matches: Vec<Span>,
     current: Option<Span>,
     /// Matches must be found again (new query or new output).
@@ -191,6 +194,7 @@ struct Search {
 impl Search {
     fn new(query: String) -> Search {
         Search {
+            cursor: query.len(),
             query,
             matches: Vec::new(),
             current: None,
@@ -200,9 +204,34 @@ impl Search {
     }
 
     fn set_query(&mut self, query: String) {
+        self.cursor = query.len();
         self.query = query;
         self.dirty = true;
         self.reselect = true;
+    }
+
+    /// Edits the field like the palette's (cursor, words, paste); a
+    /// changed query is searched again.
+    fn edit(&mut self, change: impl FnOnce(&mut palette::Palette)) {
+        let mut field = palette::Palette::new();
+        field.query = self.query.clone();
+        field.cursor = self.cursor.min(self.query.len());
+        change(&mut field);
+        self.cursor = field.cursor;
+        if field.query != self.query {
+            self.query = field.query;
+            self.dirty = true;
+            self.reselect = true;
+        }
+    }
+
+    /// (current match, 1-based or 0 for none; how many).
+    fn position(&self) -> (usize, usize) {
+        let pos = self
+            .current
+            .and_then(|c| self.matches.iter().position(|m| *m == c))
+            .map_or(0, |i| i + 1);
+        (pos, self.matches.len())
     }
 
     fn refresh(&mut self, term: &mut Term) {
@@ -247,14 +276,6 @@ impl Search {
         self.current = Some(m);
         term.reveal_line(m.start.line);
         true
-    }
-
-    fn label(&self) -> String {
-        let pos = self
-            .current
-            .and_then(|c| self.matches.iter().position(|m| *m == c))
-            .map_or(0, |i| i + 1);
-        format!("{}   {pos}/{}", self.query, self.matches.len())
     }
 }
 
@@ -381,6 +402,11 @@ struct Win {
     popup: Option<popup::Popup>,
     /// The New Space window, when open.
     space_form: Option<spaceform::SpaceForm>,
+    /// The Quick Command window, when open.
+    cmd_form: Option<quickcmd::CommandForm>,
+    /// Settings as it was when the Quick Command window opened from it:
+    /// shown again when the window closes.
+    settings_back: Option<(usize, usize)>,
     /// The welcome or What's New sheet, when shown.
     notice: Option<notice::Notice>,
     /// Where a drag would land, and the lifted copy of what is held (its
@@ -420,6 +446,14 @@ struct Win {
     appear: motion::Appear,
     /// When to draw the next frame of a panel coming in.
     appear_next: Option<Instant>,
+    /// Fully covered, minimized or on another Space (AppKit occlusion):
+    /// no frames are drawn until it shows again.
+    occluded: bool,
+    /// Terminal mode: just the panes, like Ghostty (no sidebar, tab row,
+    /// usage bar, pane headers or lists; they come back as they were).
+    bare: bool,
+    /// The sidebar folding to the left (false) or opening (true) since.
+    side_slide: Option<(Instant, bool)>,
     /// The Files and Changes lists, when open (each its own block; both
     /// can be open).
     files: Option<PanelView>,
@@ -508,9 +542,14 @@ enum Ui {
     PopupRow(usize),
     /// The × on a drawn menu row (deletes a saved space).
     PopupRemove(usize),
+    PopupEdit(usize),
     PopupClose,
     /// The New Space window.
     Form(chrome::FormHit),
+    CmdForm(chrome::CmdHit),
+    CmdFormClose,
+    /// The find bar of a pane.
+    Find(PaneId, chrome::FindHit),
     FormClose,
     /// A floating pane's terminal (clicks go to the pane, not the
     /// interface under it).
@@ -653,8 +692,8 @@ impl Win {
     }
 
     fn usage_px(&self) -> usize {
-        if self.usage_bar {
-            self.renderer.cell_h * 2
+        if self.usage_bar && !self.bare {
+            self.renderer.ui_h * 2
         } else {
             0
         }
@@ -666,7 +705,7 @@ impl Win {
 
     /// What each block asks for (only the shown ones).
     fn dock_wants(&self) -> Vec<dock::Want> {
-        let (cw, ch) = (self.renderer.cell_w, self.renderer.cell_h);
+        let (cw, ch) = (self.renderer.ui_w, self.renderer.ui_h);
         let height = self.window.inner_size().height as usize;
         let mut wants = Vec::new();
         let side = self.sidebar_px();
@@ -691,7 +730,7 @@ impl Win {
             });
         }
         for kind in PANEL_KINDS {
-            if self.panel(kind).is_none() {
+            if self.panel(kind).is_none() || self.bare {
                 continue;
             }
             let block = panel_block(kind);
@@ -716,7 +755,7 @@ impl Win {
             h: size.height as usize,
         };
         let tab_h = if self.tab_bar_shown() {
-            self.renderer.cell_h + self.renderer.cell_h / 2
+            self.renderer.ui_h + self.renderer.ui_h / 2
         } else {
             0
         };
@@ -806,9 +845,14 @@ impl Win {
         self.tab_bar_rect().map_or(0, |r| r.h)
     }
 
+    /// Terminal Mode keeps the tab row like Ghostty: shown once the space
+    /// has more than one tab.
     fn tab_bar_shown(&self) -> bool {
-        self.tab_bar
-            && (!self.tab_bar_auto || self.book.tabs_of(self.book.current_space()).len() > 1)
+        let several = self.book.tabs_of(self.book.current_space()).len() > 1;
+        if self.bare {
+            return several;
+        }
+        self.tab_bar && (!self.tab_bar_auto || several)
     }
 
     /// The tab row's rectangle, if shown.
@@ -817,11 +861,75 @@ impl Win {
     }
 
     fn sidebar_px(&self) -> usize {
-        if self.sidebar_cols == 0 {
+        if self.sidebar_cols == 0 || self.bare {
             return 0;
         }
-        self.sidebar_cols * self.renderer.cell_w
-            + self.renderer.padding_px().max(self.renderer.cell_w / 2)
+        let full = self.sidebar_cols * self.renderer.ui_w
+            + self.renderer.padding_px().max(self.renderer.ui_w / 2);
+        (full as f32 * self.side_shown()).round() as usize
+    }
+
+    /// How much of the sidebar shows while it folds or opens (0 to 1).
+    fn side_shown(&self) -> f32 {
+        let Some((since, opening)) = self.side_slide else {
+            return 1.0;
+        };
+        let t = since.elapsed().as_secs_f64() / motion::FOLD.as_secs_f64();
+        motion::fold(t, opening) as f32
+    }
+
+    /// Starts folding the sidebar away or opening it (`cols` wide).
+    fn slide_sidebar(&mut self, show: bool, cols: usize) {
+        if show == (self.sidebar_cols > 0 && self.side_slide.is_none_or(|(_, o)| o)) {
+            return;
+        }
+        // Folding from wherever an opening got to, and back.
+        let from = if self.sidebar_cols == 0 {
+            0.0
+        } else {
+            self.side_shown()
+        };
+        if show {
+            self.sidebar_cols = cols;
+        }
+        let animate = !macos::reduce_motion()
+            && matches!(
+                self.place(dock::Block::Sidebar),
+                dock::Place::Edge(dock::Edge::Left | dock::Edge::Right)
+            );
+        if !animate {
+            self.side_slide = None;
+            if !show {
+                self.sidebar_cols = 0;
+            }
+            self.relayout();
+            self.window.request_redraw();
+            return;
+        }
+        // Start partway when reversing, so the width doesn't jump.
+        let t0 = motion::fold_resume(f64::from(from), show);
+        let start = Instant::now()
+            .checked_sub(motion::FOLD.mul_f64(t0))
+            .unwrap_or_else(Instant::now);
+        self.side_slide = Some((start, show));
+        self.window.request_redraw();
+    }
+
+    /// Ends a finished fold/open; true while one is still moving.
+    fn settle_slide(&mut self) -> bool {
+        let Some((since, opening)) = self.side_slide else {
+            return false;
+        };
+        if since.elapsed() < motion::FOLD {
+            return true;
+        }
+        self.side_slide = None;
+        if !opening {
+            self.sidebar_cols = 0;
+        }
+        // The panes take their final size once (not on every frame).
+        self.relayout();
+        false
     }
 
     fn sidebar_rect(&self) -> Option<Rect> {
@@ -844,13 +952,14 @@ impl Win {
     /// when the tab is split.
     fn header_px(&self) -> usize {
         let show = self.peek.is_some()
-            || match self.pane_header {
-                HeaderMode::Never => false,
-                HeaderMode::Always => true,
-                HeaderMode::Auto => !self.zoomed && self.layout.panes().len() > 1,
-            };
+            || !self.bare
+                && match self.pane_header {
+                    HeaderMode::Never => false,
+                    HeaderMode::Always => true,
+                    HeaderMode::Auto => !self.zoomed && self.layout.panes().len() > 1,
+                };
         if show {
-            self.renderer.cell_h + self.renderer.cell_h / 2
+            self.renderer.ui_h + self.renderer.ui_h / 2
         } else {
             0
         }
@@ -1318,6 +1427,9 @@ struct App {
     hover_ui: Option<Rect>,
     /// Dragging the sidebar's edge, or a split divider (its index).
     sidebar_drag: bool,
+    /// The sidebar's width (columns) when its edge was grabbed: a drag
+    /// that folds it keeps this for when it comes back.
+    side_drag_from: usize,
     split_drag: Option<usize>,
     /// A pane header, tab or floating pane's corner held with the mouse.
     ui_drag: Option<UiDrag>,
@@ -1352,6 +1464,9 @@ struct App {
     restart_after_core: bool,
     /// Agent commands the user's shell has (None until checked).
     agents_found: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    /// The menu bar is built without shortcuts while the Quick Command
+    /// window records a hotkey (menus would take ⌘ keys first).
+    recording_key: bool,
     /// The next pane is local whatever space is current (a new space or
     /// window being made).
     local_next: bool,
@@ -1478,6 +1593,7 @@ impl App {
             core_refresh_at: None,
             hover_ui: None,
             sidebar_drag: false,
+            side_drag_from: 0,
             split_drag: None,
             ui_drag: None,
             ui: dock::load(&dock::path()),
@@ -1506,6 +1622,7 @@ impl App {
             pending_type: HashMap::new(),
             restart_after_core: false,
             agents_found: Arc::new(std::sync::Mutex::new(None)),
+            recording_key: false,
             local_next: false,
             adopt_next: None,
             modifiers: ModifiersState::empty(),
@@ -1998,6 +2115,9 @@ impl App {
             glass: glass::Panels::default(),
             appear: motion::Appear::default(),
             appear_next: None,
+            occluded: false,
+            bare: quick.is_none() && self.ui.terminal_mode,
+            side_slide: None,
             files: (quick.is_none() && self.ui.is_open(dock::Block::Files))
                 .then(PanelView::default),
             changes: (quick.is_none() && self.ui.is_open(dock::Block::Changes))
@@ -2007,6 +2127,8 @@ impl App {
             usage_bar: quick.is_none() && usage_bar_on(&cfg),
             popup: None,
             space_form: None,
+            cmd_form: None,
+            settings_back: None,
             notice: None,
             drop: None,
             ghost: None,
@@ -3616,11 +3738,22 @@ impl App {
 
     fn draw(&mut self) {
         let Some(wid) = self.active else { return };
+        if self.wins.get(&wid).is_some_and(|w| w.occluded) {
+            return;
+        }
+        let side_moving = self.wins.get_mut(&wid).is_some_and(|w| w.settle_slide());
         let started = Instant::now();
         let gallery = self.settings_gallery(wid);
         if gallery {
             self.load_theme_cards();
         }
+        // The Commands section lists commands.toml as it is now.
+        let show_commands = self.settings_shows(wid, settings::COMMANDS);
+        let settings_commands = if show_commands {
+            quickcmd::load()
+        } else {
+            Vec::new()
+        };
         // Logos of what runs in each pane of this window.
         let pane_icons: HashMap<PaneId, &'static icons::Icon> = self
             .wins
@@ -3768,6 +3901,9 @@ impl App {
         let ghost_now = w.ghost.clone();
         // Pane headers: (pane, rect, title, folder, agent mark/tone/words).
         let head_h = w.header_px();
+        // Terminal mode is just the terminal: no status over the text (the
+        // window title still shows it).
+        let bare = w.bare;
         let pane_area = w.area();
         let peek = w.peek;
         let peek_rect = w.peek_rect();
@@ -3923,12 +4059,13 @@ impl App {
                     renderer.draw_cell_box(frame, rect, copy.cursor.col, row, theme.cursor);
                 }
                 renderer.draw_overlay(frame, rect, &copy.label(), theme);
-            } else if let Some(search) = &pane.search {
-                renderer.draw_overlay(frame, rect, &search.label(), theme);
+            } else if pane.search.is_some() {
+                // The find bar is drawn with the interface.
             } else if focused && let Some((table, _)) = self.key_tables.last() {
                 // Which key table is active, like a vim mode indicator.
                 renderer.draw_overlay(frame, rect, table, theme);
             } else if head_h == 0
+                && !bare
                 && let Some((_, symbol, words)) = pane.badge()
             {
                 renderer.draw_overlay(frame, rect, &format!("{symbol} {words}"), theme);
@@ -4073,7 +4210,7 @@ impl App {
         }
         let places = w.places;
         // Something still sliding into place: draw the next frame soon.
-        let mut sliding = false;
+        let mut sliding = side_moving;
         // Everything from here (the interface) is drawn above the glass.
         frame.set_layer(u8::from(glass_on));
         {
@@ -4286,6 +4423,7 @@ impl App {
                     },
                     Ui::Tab(TabHit::New),
                     Ui::None,
+                    // Terminal Mode has no Files/Changes to open.
                     &[
                         ("+", false, Ui::NewMenu),
                         (
@@ -4298,7 +4436,7 @@ impl App {
                             panel_open(panels::Kind::Changes),
                             Ui::Act(Action::TogglePanel(panels_kind_name(panels::Kind::Changes))),
                         ),
-                    ],
+                    ][..if w.bare { 1 } else { 3 }],
                 );
             }
             for kind in PANEL_KINDS {
@@ -4460,6 +4598,27 @@ impl App {
                     r.w,
                 );
             }
+            // Find bars over the panes that search (Cmd+F).
+            for (id, rect) in rects.iter() {
+                let Some(s) = w.panes.get(id).and_then(|p| p.search.as_ref()) else {
+                    continue;
+                };
+                let (pos, total) = s.position();
+                let view = chrome::FindView {
+                    query: &s.query,
+                    cursor: s.cursor,
+                    pos,
+                    total,
+                    focused: *id == w.focused && w.has_focus,
+                };
+                let l = w
+                    .appear
+                    .look(&format!("find{id}"), now, (0, -pt(8.0)), calm);
+                p.frame.set_motion(l.fade, l.shift);
+                let id = *id;
+                chrome::find_bar(&mut p, *rect, &view, &|h| Ui::Find(id, h));
+                p.frame.set_motion(255, (0, 0));
+            }
             if w.has_focus && !toast_list.is_empty() {
                 let views: Vec<chrome::Toast> = toast_list
                     .iter()
@@ -4496,6 +4655,27 @@ impl App {
                 chrome::space_form(&mut p, whole, form, &Ui::Form, Ui::FormClose, Ui::None);
                 p.frame.set_motion(255, (0, 0));
             }
+            if let Some(form) = &w.cmd_form {
+                let whole = Rect {
+                    x: 0,
+                    y: 0,
+                    w: width,
+                    h: height,
+                };
+                let l = w.appear.look("cmdform", now, (0, pt(16.0)), calm);
+                p.frame.set_motion(l.fade, l.shift);
+                let problem = form.problem(&quickcmd::load());
+                chrome::command_form(
+                    &mut p,
+                    whole,
+                    form,
+                    problem.as_deref(),
+                    &Ui::CmdForm,
+                    Ui::CmdFormClose,
+                    Ui::None,
+                );
+                p.frame.set_motion(255, (0, 0));
+            }
             if let Some(n) = &w.notice {
                 let whole = Rect {
                     x: 0,
@@ -4527,6 +4707,7 @@ impl App {
                     pop.selected,
                     &Ui::PopupRow,
                     &Ui::PopupRemove,
+                    &Ui::PopupEdit,
                     Ui::PopupClose,
                     Ui::None,
                 );
@@ -4683,6 +4864,20 @@ impl App {
             } else {
                 Vec::new()
             };
+            let commands = &settings_commands;
+            let command_cards: Vec<chrome::CommandCard> = commands
+                .iter()
+                .map(|c| chrome::CommandCard {
+                    name: &c.name,
+                    command: &c.command,
+                    keys: if c.key.is_empty() {
+                        String::new()
+                    } else {
+                        quickcmd::key_label(&c.key)
+                    },
+                    place: c.open.label(),
+                })
+                .collect();
             chrome::settings(
                 &mut p,
                 full,
@@ -4690,6 +4885,7 @@ impl App {
                 section,
                 &views,
                 &cards,
+                show_commands.then_some(&command_cards[..]),
                 selected,
                 &Ui::Set,
                 &footer,
@@ -4830,14 +5026,20 @@ impl App {
         }
         let requests = std::mem::take(&mut p.term.requests);
         let focused_output = id == w.focused && w.has_focus;
+        let title_changed = p.term.title_changed;
         if p.term.title_changed {
             p.term.title_changed = false;
             if id == w.focused {
                 w.update_title();
             }
         }
-        // winit merges many redraw requests into one frame.
-        w.window.request_redraw();
+        // winit merges many redraw requests into one frame. Output of a
+        // pane no one sees (another tab) draws nothing; a new title does
+        // (the sidebar and tab row show it).
+        let shown = w.peek == Some(id) || w.rects().iter().any(|(r, _)| *r == id);
+        if title_changed || !requests.is_empty() || shown {
+            w.window.request_redraw();
+        }
         if focused_output {
             self.restart_blink();
         }
@@ -4963,6 +5165,31 @@ impl App {
             }
         }
         self.redraw_all();
+    }
+
+    /// Terminal mode on or off in every window (not the quick terminal),
+    /// kept for new windows and the next launch.
+    fn set_terminal_mode(&mut self, on: bool) {
+        let quick = self.quick;
+        for (id, w) in self.wins.iter_mut() {
+            if Some(*id) == quick || w.bare == on {
+                continue;
+            }
+            w.bare = on;
+            // A fold under way ends where it was going.
+            if let Some((_, false)) = w.side_slide.take() {
+                w.sidebar_cols = 0;
+            }
+            w.relayout();
+            w.window.request_redraw();
+        }
+        if self.ui.terminal_mode != on {
+            self.ui.terminal_mode = on;
+            self.save_ui();
+        }
+        if !on {
+            self.refresh_core_infos();
+        }
     }
 
     /// Animation frame for spinners (10 a second).
@@ -6344,13 +6571,16 @@ impl App {
         if self.notice_key(event_loop, event) {
             return;
         }
+        if self.cmd_form_key(event_loop, event) {
+            return;
+        }
         if self.form_key(event_loop, event) {
             return;
         }
         if self.palette_key(event_loop, event) {
             return;
         }
-        if self.settings_key(event) {
+        if self.settings_key(event_loop, event) {
             return;
         }
         if self.copy_mode_key(event) {
@@ -6567,7 +6797,10 @@ impl App {
     fn search_key(&mut self, event: &KeyEvent) -> bool {
         use winit::keyboard::NamedKey;
         let shift = self.modifiers.shift_key();
-        let plain = !(self.modifiers.super_key() || self.modifiers.control_key());
+        let cmd = self.modifiers.super_key();
+        let plain = !(cmd || self.modifiers.control_key());
+        let edit = self.edit_key(event);
+        let paste = cmd && input::physical_char(event.physical_key) == Some('v');
         let Some(w) = win!(self) else { return false };
         let Some(p) = w.panes.get_mut(&w.focused) else {
             return false;
@@ -6577,20 +6810,32 @@ impl App {
         };
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => p.search = None,
+            // Enter / ↑: older matches; Shift+Enter / ↓: newer ones.
             Key::Named(NamedKey::Enter) => {
                 search.navigate(&mut p.term, !shift);
             }
-            Key::Named(NamedKey::Backspace) => {
-                let mut q = search.query.clone();
-                q.pop();
-                search.set_query(q);
+            Key::Named(NamedKey::ArrowUp) => {
+                search.navigate(&mut p.term, true);
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                search.navigate(&mut p.term, false);
+            }
+            _ if paste => {
+                let Some(t) = pbpaste() else { return true };
+                let line = t.lines().next().unwrap_or("").to_string();
+                search.edit(|f| f.insert(&line));
+            }
+            _ if edit.is_some() => {
+                let e = edit.unwrap_or(palette::Edit::End);
+                search.edit(|f| {
+                    f.edit(e);
+                });
             }
             _ => match event.text.as_deref() {
                 Some(t) if plain && !t.chars().any(char::is_control) => {
-                    let q = format!("{}{t}", search.query);
-                    search.set_query(q);
+                    search.edit(|f| f.insert(t));
                 }
-                // Arrows, Tab and the like do nothing while searching.
+                // Tab and the like do nothing while searching.
                 _ => return plain,
             },
         }
@@ -6644,6 +6889,7 @@ impl App {
                 | Action::InstallUpdate
                 | Action::Crash
                 | Action::ToggleSidebar
+                | Action::ToggleTerminalMode
                 | Action::GotoPicker
                 | Action::ToggleQuickTerminal
                 | Action::ToggleFullscreen
@@ -6658,6 +6904,10 @@ impl App {
                 | Action::PeekTerminal(_)
                 | Action::StopBackground
                 | Action::StartAgent(_)
+                | Action::RunCommand(_)
+                | Action::NewCommand
+                | Action::EditCommand(_)
+                | Action::DeleteCommand(_)
                 | Action::StartTemplate(_)
                 | Action::OpenSpace(_)
                 | Action::RestartCore
@@ -6992,6 +7242,66 @@ impl App {
                 self.redraw_all();
                 return true;
             }
+            Action::RunCommand(name) => {
+                let commands = quickcmd::load();
+                let Some(c) = quickcmd::find(&commands, name).cloned() else {
+                    self.error_toast("No such quick command", name);
+                    return false;
+                };
+                if let Err(e) = self.run_quick_command(&c) {
+                    self.error_toast(&format!("Couldn't run {}", c.name), &e);
+                }
+                self.redraw_all();
+                return true;
+            }
+            Action::NewCommand => {
+                self.open_command_form(quickcmd::CommandForm::new());
+                return true;
+            }
+            Action::EditCommand(name) => {
+                let commands = quickcmd::load();
+                let Some(c) = quickcmd::find(&commands, name) else {
+                    self.error_toast("No such quick command", name);
+                    return false;
+                };
+                let form = quickcmd::CommandForm::edit(c);
+                self.open_command_form(form);
+                return true;
+            }
+            Action::DeleteCommand(name) => {
+                if !self.confirmed {
+                    let Some(w) = win_ref!(self) else {
+                        return false;
+                    };
+                    let (wid, proxy, action) = (w.window.id(), self.proxy.clone(), action.clone());
+                    macos::confirm_sheet(
+                        &w.window,
+                        &format!("Delete the quick command \u{201c}{name}\u{201d}?"),
+                        "It goes from ~/.config/ringmaster/commands.toml, with its hotkey.",
+                        "Delete",
+                        move || {
+                            let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
+                        },
+                    );
+                    return true;
+                }
+                let mut commands = quickcmd::load();
+                let before = commands.len();
+                commands.retain(|c| &c.name != name);
+                if commands.len() == before {
+                    return false;
+                }
+                if self.save_commands(&commands) {
+                    self.push_toast(format!("Deleted {name}"), String::new(), "done", None);
+                    if let Some(w) = win_ref!(self)
+                        && w.cmd_form.as_ref().and_then(|f| f.editing.as_ref()) == Some(name)
+                    {
+                        self.close_command_form();
+                    }
+                }
+                self.redraw_all();
+                return true;
+            }
             Action::StartTemplate(name) => {
                 if let Err(e) = self.start_template(name) {
                     self.error_toast("Couldn't start the template", &e);
@@ -7182,20 +7492,38 @@ impl App {
                 return true;
             }
             Action::ToggleSidebar => {
-                let show = !self
-                    .open_windows()
-                    .any(|(id, w)| Some(*id) != self.quick && w.sidebar_cols > 0);
-                let cols = self.user.config.sidebar_width.max(10) as usize;
                 let quick = self.quick;
+                let cols = self.user.config.sidebar_width.max(10) as usize;
+                // In terminal mode the sidebar key brings the interface
+                // back, with the sidebar.
+                let bare = self
+                    .open_windows()
+                    .any(|(id, w)| Some(*id) != quick && w.bare);
+                let show = bare
+                    || !self.open_windows().any(|(id, w)| {
+                        Some(*id) != quick
+                            && w.sidebar_cols > 0
+                            && w.side_slide.is_none_or(|(_, opening)| opening)
+                    });
+                if bare {
+                    self.set_terminal_mode(false);
+                }
                 for (id, w) in self.wins.iter_mut() {
                     if Some(*id) != quick {
-                        w.sidebar_cols = if show { cols } else { 0 };
-                        w.relayout();
+                        w.slide_sidebar(show, cols);
                     }
                 }
                 if show {
                     self.refresh_core_infos();
                 }
+                return true;
+            }
+            Action::ToggleTerminalMode => {
+                let quick = self.quick;
+                let on = !self
+                    .open_windows()
+                    .any(|(id, w)| Some(*id) != quick && w.bare);
+                self.set_terminal_mode(on);
                 return true;
             }
             Action::RenameSpace => {
@@ -7691,6 +8019,10 @@ impl App {
             | Action::PeekTerminal(_)
             | Action::StopBackground
             | Action::StartAgent(_)
+            | Action::RunCommand(_)
+            | Action::NewCommand
+            | Action::EditCommand(_)
+            | Action::DeleteCommand(_)
             | Action::StartTemplate(_)
             | Action::OpenSpace(_)
             | Action::RestartCore
@@ -7716,6 +8048,7 @@ impl App {
             | Action::ToggleSecureInput
             | Action::PromptTitle { .. }
             | Action::ToggleSidebar
+            | Action::ToggleTerminalMode
             | Action::GotoPicker
             | Action::CopyMode
             | Action::Plugin(_)
@@ -7755,7 +8088,13 @@ impl App {
 
     fn install_menu_bar(&mut self) {
         let themes = config::list_themes(&config::config_dir());
-        let bar = menu::MenuBar::build(&self.user.keybinds, &themes, &self.theme_name);
+        let none = engine::keybind::Keybinds::default();
+        let keys = if self.recording_key {
+            &none
+        } else {
+            &self.user.keybinds
+        };
+        let bar = menu::MenuBar::build(keys, &themes, &self.theme_name);
         bar.install();
         bar.set_secure_input(self.secure_input);
         self.menu_bar = Some(bar);
@@ -7831,6 +8170,26 @@ impl App {
                 entries.push(e);
             }
         }
+        // Quick commands, then a row that makes one.
+        entries.push(Entry::separator());
+        entries.push(Entry::heading("Commands"));
+        for c in quickcmd::load() {
+            let mut e = Entry::item(c.name.clone(), Action::RunCommand(c.name.clone()));
+            e.keys = if c.key.is_empty() {
+                String::new()
+            } else {
+                quickcmd::key_label(&c.key)
+            };
+            e.detail = c.command.clone();
+            e.remove = Some(Action::DeleteCommand(c.name.clone()));
+            e.edit = Some(Action::EditCommand(c.name.clone()));
+            e.symbol = Some("bolt");
+            entries.push(e);
+        }
+        entries.push(Entry {
+            symbol: Some("plus"),
+            ..item("New Command…", Action::NewCommand)
+        });
         entries.push(Entry::separator());
         let saved = Self::saved_space_entries();
         if !saved.is_empty() {
@@ -7958,7 +8317,7 @@ impl App {
         let (mx, my) = (self.mouse.x as usize, self.mouse.y as usize);
         let Some(w) = win!(self) else { return };
         let width = w.window.inner_size().width as usize;
-        let cell = w.renderer.cell_w;
+        let cell = w.renderer.ui_w;
         let button = w
             .hits
             .iter()
@@ -7975,7 +8334,7 @@ impl App {
             Some(r) => popup::Popup::new(entries, (r.x + r.w, r.y + r.h)),
             None if at_mouse => {
                 // Under the row that was clicked (tab row or sidebar).
-                let top = my - my % w.renderer.cell_h.max(1) + w.renderer.cell_h * 3 / 2;
+                let top = my - my % w.renderer.ui_h.max(1) + w.renderer.ui_h * 3 / 2;
                 let mut pop = popup::Popup::new(entries, (mx + cell, top));
                 if mx < width / 2 {
                     pop.from_left = true;
@@ -7994,6 +8353,308 @@ impl App {
     }
 
     /// Opens the New Space window, starting in the current space's folder.
+    /// Runs a quick command where it says: a new tab or a split (typed
+    /// into its shell once it's ready, so it stays a shell afterwards), the
+    /// focused terminal, or a background terminal in the core.
+    fn run_quick_command(&mut self, c: &quickcmd::QuickCommand) -> Result<(), String> {
+        let empty = win_ref!(self).is_none_or(|w| w.empty);
+        let here = if empty {
+            self.user.config.start_dir()
+        } else {
+            self.space_folder()
+                .unwrap_or_else(|| self.inherited_cwd(self.user.config.tab_inherit_cwd))
+        };
+        let cwd = quickcmd::folder(c, here);
+        if !cwd.is_dir() {
+            return Err(format!("no folder {}", cwd.display()));
+        }
+        let open = match c.open {
+            // Nothing to split or type into in an empty window.
+            quickcmd::Open::Split | quickcmd::Open::Current if empty => quickcmd::Open::Tab,
+            o => o,
+        };
+        match open {
+            quickcmd::Open::Tab => {
+                let id = self.new_tab(cwd, None, empty)?;
+                self.type_into(id, c.command.trim());
+            }
+            quickcmd::Open::Split => {
+                let id = self
+                    .split_at(engine::layout::Direction::Right, cwd, None)
+                    .ok_or("couldn't split the pane")?;
+                self.type_into(id, c.command.trim());
+            }
+            quickcmd::Open::Current => {
+                let w = win!(self).ok_or("no window")?;
+                let id = w.focused;
+                let p = w.panes.get_mut(&id).ok_or("no terminal in focus")?;
+                if p.read_only {
+                    return Err("the terminal is read-only".into());
+                }
+                p.pty
+                    .write(format!("{}\r", quickcmd::current_line(c)).as_bytes());
+                w.window.request_redraw();
+            }
+            quickcmd::Open::Background => {
+                let spec = daemon::server::default_spec(
+                    &self.user,
+                    &[c.command.trim().to_string()],
+                    cwd.clone(),
+                );
+                let client = self.core_client()?;
+                client
+                    .call(daemon::proto::Op::Run(daemon::proto::Run {
+                        spec: Some(spec),
+                        cwd: Some(cwd.to_string_lossy().into_owned()),
+                        name: Some(c.name.clone()),
+                        notify: false,
+                        ..Default::default()
+                    }))
+                    .map_err(|e| e.message)?;
+                self.push_toast(
+                    format!("{} runs in the background", c.name),
+                    "The sidebar lists it under Background.".into(),
+                    "done",
+                    None,
+                );
+                self.refresh_core_infos();
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the Quick Command window (new or editing) in the active window.
+    fn open_command_form(&mut self, form: quickcmd::CommandForm) {
+        let Some(w) = win!(self) else { return };
+        w.palette = None;
+        w.popup = None;
+        w.settings_back = w.settings.take();
+        w.space_form = None;
+        w.cmd_form = Some(form);
+        w.window.request_redraw();
+        self.set_recording(true);
+    }
+
+    fn close_command_form(&mut self) {
+        if let Some(w) = win!(self) {
+            w.cmd_form = None;
+            if let Some(back) = w.settings_back.take() {
+                w.settings = Some(back);
+            }
+            w.window.request_redraw();
+        }
+        if !self.wins.values().any(|w| w.cmd_form.is_some()) {
+            self.set_recording(false);
+        }
+    }
+
+    /// While the Quick Command window is open the menu bar has no
+    /// shortcuts, so the hotkey field sees ⌘ keys (a menu shortcut never
+    /// reaches the window); Ringmaster's own bindings still run them.
+    fn set_recording(&mut self, on: bool) {
+        if self.recording_key != on {
+            self.recording_key = on;
+            self.install_menu_bar();
+        }
+    }
+
+    /// Writes commands.toml and applies it (hotkeys, palette, menus);
+    /// false (and a toast) if it couldn't be written.
+    fn save_commands(&mut self, commands: &[quickcmd::QuickCommand]) -> bool {
+        if let Err(e) = quickcmd::save_to(&quickcmd::path(), commands) {
+            self.error_toast("Couldn't save the commands", &e);
+            return false;
+        }
+        self.reload_config();
+        true
+    }
+
+    /// A click in the Quick Command window.
+    fn cmd_form_click(&mut self, event_loop: &ActiveEventLoop, h: chrome::CmdHit) {
+        use quickcmd::Field;
+        let Some(w) = win!(self) else { return };
+        let Some(f) = &mut w.cmd_form else { return };
+        match h {
+            chrome::CmdHit::Focus(field @ (Field::Save | Field::Cancel | Field::Delete)) => {
+                f.focus = field;
+                self.cmd_form_run(event_loop, field);
+                return;
+            }
+            chrome::CmdHit::Focus(field) => f.focus = field,
+            chrome::CmdHit::Step(field, d) => {
+                f.focus = field;
+                f.step(field, d);
+            }
+            chrome::CmdHit::ClearKey => {
+                f.focus = Field::Key;
+                f.clear_key();
+            }
+            chrome::CmdHit::Choose => {
+                let typed = worktree::expand(f.folder.query.trim());
+                let start = if f.folder.query.trim().is_empty() || !typed.is_dir() {
+                    dirs::home_dir().unwrap_or_default()
+                } else {
+                    typed
+                };
+                let (wid, proxy) = (w.window.id(), self.proxy.clone());
+                macos::choose_folder(&w.window, &start, move |path| {
+                    let _ = proxy.send_event(UserEvent::FolderPicked(wid, path));
+                });
+            }
+        }
+        w.window.request_redraw();
+    }
+
+    /// The Quick Command window's buttons.
+    fn cmd_form_run(&mut self, event_loop: &ActiveEventLoop, field: quickcmd::Field) {
+        use quickcmd::Field;
+        let Some(f) = win_ref!(self).and_then(|w| w.cmd_form.as_ref()) else {
+            return;
+        };
+        match field {
+            Field::Cancel => self.close_command_form(),
+            Field::Delete => {
+                if let Some(name) = f.editing.clone() {
+                    self.perform(event_loop, &Action::DeleteCommand(name));
+                }
+            }
+            _ => {
+                let all = quickcmd::load();
+                let Ok(commands) = f.apply(&all) else {
+                    // The window says what's missing; stay open.
+                    if let Some(w) = win_ref!(self) {
+                        w.window.request_redraw();
+                    }
+                    return;
+                };
+                let name = f.name.query.trim().to_string();
+                let key = f.key.trim().to_string();
+                if self.save_commands(&commands) {
+                    self.close_command_form();
+                    let body = if key.is_empty() {
+                        "In the + menu and the palette.".to_string()
+                    } else {
+                        format!("{} runs it.", quickcmd::key_label(&key))
+                    };
+                    self.push_toast(format!("Saved {name}"), body, "done", None);
+                }
+            }
+        }
+        self.redraw_all();
+    }
+
+    /// Keys in the Quick Command window: on Hotkey a key press with ⌘, ⌃
+    /// or ⌥ becomes the hotkey (Backspace clears it); elsewhere like the
+    /// New Space window.
+    fn cmd_form_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
+        use quickcmd::Field;
+        use winit::keyboard::NamedKey;
+        if win_ref!(self).is_none_or(|w| w.cmd_form.is_none()) {
+            return false;
+        }
+        let edit = self.edit_key(event);
+        let (cmd, ctrl, shift) = (
+            self.modifiers.super_key(),
+            self.modifiers.control_key(),
+            self.modifiers.shift_key(),
+        );
+        let mods = input::mods_bits(self.modifiers);
+        let ch = input::physical_char(event.physical_key);
+        let named = match &event.logical_key {
+            Key::Named(n) => Some(*n),
+            _ => None,
+        };
+        let focus = win_ref!(self)
+            .and_then(|w| w.cmd_form.as_ref())
+            .map(|f| f.focus);
+        // Recording: any key with ⌘/⌃/⌥ is the hotkey.
+        if focus == Some(Field::Key)
+            && let Some(key) = quickcmd::record(&event.logical_key, ch, mods)
+        {
+            let taken = engine::keybind::parse_trigger(&key)
+                .ok()
+                .and_then(|t| self.user.keybinds.lookup(&t).map(|b| b.text.clone()));
+            let editing = win_ref!(self)
+                .and_then(|w| w.cmd_form.as_ref())
+                .and_then(|f| f.editing.clone());
+            // Its own hotkey isn't "taken".
+            let taken = taken.filter(|t| {
+                editing
+                    .as_ref()
+                    .is_none_or(|n| *t != format!("run_command:{n}"))
+            });
+            if let Some(f) = win!(self).and_then(|w| w.cmd_form.as_mut()) {
+                f.set_key(key, taken);
+            }
+            self.redraw_all();
+            return true;
+        }
+        let Some(w) = win!(self) else { return false };
+        let Some(f) = &mut w.cmd_form else {
+            return false;
+        };
+        let on_text = matches!(f.focus, Field::Name | Field::Command | Field::Folder);
+        match named {
+            Some(NamedKey::Escape) => {
+                self.close_command_form();
+                return true;
+            }
+            Some(NamedKey::Tab) => f.move_focus(if shift { -1 } else { 1 }),
+            Some(NamedKey::ArrowDown) => f.move_focus(1),
+            Some(NamedKey::ArrowUp) => f.move_focus(-1),
+            Some(NamedKey::Enter) => {
+                let field = match f.focus {
+                    b @ (Field::Cancel | Field::Delete) => b,
+                    _ => Field::Save,
+                };
+                self.cmd_form_run(event_loop, field);
+                return true;
+            }
+            Some(NamedKey::Backspace | NamedKey::Delete) if f.focus == Field::Key => f.clear_key(),
+            Some(NamedKey::ArrowLeft | NamedKey::ArrowRight) if !on_text => {
+                let d = if named == Some(NamedKey::ArrowLeft) {
+                    -1
+                } else {
+                    1
+                };
+                let field = f.focus;
+                f.step(field, d);
+            }
+            Some(NamedKey::Space) if !on_text => {
+                let field = f.focus;
+                if matches!(field, Field::Save | Field::Cancel | Field::Delete) {
+                    self.cmd_form_run(event_loop, field);
+                    return true;
+                }
+                f.step(field, 1);
+            }
+            _ => {
+                if let Some(text) = f.text_mut() {
+                    if let Some(e) = edit {
+                        text.edit(e);
+                    } else if cmd && ch == Some('v') {
+                        if let Some(t) = pbpaste() {
+                            text.insert(&t.replace(['\n', '\r'], ""));
+                        }
+                    } else if cmd {
+                        return false; // Cmd shortcuts still work.
+                    } else if !ctrl
+                        && let Some(t) = event
+                            .text
+                            .as_deref()
+                            .filter(|t| !t.chars().any(char::is_control))
+                    {
+                        text.insert(t);
+                    }
+                } else if cmd {
+                    return false;
+                }
+            }
+        }
+        w.window.request_redraw();
+        true
+    }
+
     fn open_space_form(&mut self) {
         let found = self.agents_found.lock().ok().and_then(|f| f.clone());
         let agents: Vec<(String, String)> = agents::KNOWN
@@ -9012,6 +9673,7 @@ impl App {
 
     fn reload_config(&mut self) {
         self.user = UserLayer::load();
+        uifont::set_font(&self.user.config.font_family);
         self.theme_cards.clear();
         self.set_usage_wanted();
         self.start_status_command();
@@ -9366,7 +10028,7 @@ impl App {
             let w = win!(self).ok_or("no window")?;
             w.close_peek();
             let r = w.peek_rect();
-            let head = w.renderer.cell_h + w.renderer.cell_h / 2;
+            let head = w.renderer.ui_h + w.renderer.ui_h / 2;
             w.renderer.grid_size(r.w, r.h.saturating_sub(head))
         };
         let cwd = self.user.config.start_dir();
@@ -9450,12 +10112,7 @@ impl App {
         let (system_fonts, sounds) = self
             .pick_lists
             .get_or_init(|| (engine::fonts::list_monospace(), sound::system_sounds()));
-        let mut fonts = vec![self.user.config.font_family.clone()];
-        for f in system_fonts {
-            if !fonts.contains(f) {
-                fonts.push(f.clone());
-            }
-        }
+        let fonts = settings::font_choices(system_fonts, &self.user.config.font_family);
         settings::sections(config::list_themes(&dir), fonts, sounds.clone())
     }
 
@@ -9641,12 +10298,54 @@ impl App {
 
     /// Window `wid` shows the Themes section of Settings.
     fn settings_gallery(&self, wid: WindowId) -> bool {
+        self.settings_shows(wid, settings::GALLERY)
+    }
+
+    /// Window `wid` shows the Settings section titled `title`.
+    fn settings_shows(&self, wid: WindowId, title: &str) -> bool {
         let Some((section, _)) = self.wins.get(&wid).and_then(|w| w.settings) else {
             return false;
         };
         settings::sections(Vec::new(), Vec::new(), Vec::new())
             .get(section)
-            .is_some_and(|s| s.title == settings::GALLERY)
+            .is_some_and(|s| s.title == title)
+    }
+
+    /// Keys in the Commands section: arrows pick a command, Enter edits
+    /// it, Backspace deletes it (after asking), N makes a new one.
+    fn commands_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        wid: WindowId,
+        event: &KeyEvent,
+    ) -> bool {
+        use winit::keyboard::NamedKey;
+        let commands = quickcmd::load();
+        let Some((_, row)) = self.wins.get_mut(&wid).and_then(|w| w.settings.as_mut()) else {
+            return false;
+        };
+        let last = commands.len().saturating_sub(1);
+        *row = (*row).min(last);
+        let name = commands.get(*row).map(|c| c.name.clone());
+        let action = match &event.logical_key {
+            Key::Named(NamedKey::ArrowDown) => {
+                *row = (*row + 1).min(last);
+                None
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                *row = row.saturating_sub(1);
+                None
+            }
+            Key::Named(NamedKey::Enter | NamedKey::Space) => name.map(Action::EditCommand),
+            Key::Named(NamedKey::Backspace | NamedKey::Delete) => name.map(Action::DeleteCommand),
+            Key::Character(c) if c.eq_ignore_ascii_case("n") => Some(Action::NewCommand),
+            _ => None,
+        };
+        if let Some(a) = action {
+            self.perform(event_loop, &a);
+        }
+        self.redraw_all();
+        true
     }
 
     fn load_theme_cards(&mut self) {
@@ -9677,15 +10376,37 @@ impl App {
             .unwrap_or(0)
     }
 
+    /// A theme picked by hand shows even when it isn't the half of its pair
+    /// that Match Light and Dark Mode would take now: following stops (it
+    /// once stayed dark after picking ringmaster-light in Dark Mode).
+    fn theme_chosen(&mut self, name: &str) {
+        let follow = self.user.config.theme_follow_system;
+        if !config::pick_stops_following(name, follow, macos::system_dark()) {
+            return;
+        }
+        if let Err(e) = settings::save("theme_follow_system", "false") {
+            eprintln!("ring: settings: {e}");
+            return;
+        }
+        self.push_toast(
+            format!("Using {name}"),
+            "Match Light and Dark Mode is off now; turn it on to follow macOS again.".into(),
+            "done",
+            None,
+        );
+    }
+
     /// Uses theme card `i`: written to config.toml like any setting.
     fn use_theme_card(&mut self, i: usize) {
         let Some((name, _)) = self.theme_cards.get(i) else {
             return;
         };
-        if let Err(e) = settings::save("theme", &settings::theme_value(name)) {
+        let name = name.clone();
+        if let Err(e) = settings::save("theme", &settings::theme_value(&name)) {
             eprintln!("ring: settings: {e}");
             return;
         }
+        self.theme_chosen(&name);
         self.reload_config();
         self.apply_window_settings();
         self.redraw_all();
@@ -9702,6 +10423,9 @@ impl App {
         if let Err(e) = settings::save(item.key, &value) {
             eprintln!("ring: settings: {e}");
             return;
+        }
+        if item.key == "theme" {
+            self.theme_chosen(value.trim_matches('"'));
         }
         // Hear a sound when picking it.
         if item.key.starts_with("sound_") {
@@ -9733,7 +10457,7 @@ impl App {
         }
     }
 
-    fn settings_hit(&mut self, hit: chrome::SetHit) {
+    fn settings_hit(&mut self, event_loop: &ActiveEventLoop, hit: chrome::SetHit) {
         let Some(w) = win!(self) else { return };
         let Some((section, row)) = w.settings.as_mut() else {
             return;
@@ -9758,12 +10482,27 @@ impl App {
                 let s = *section;
                 self.settings_step(s, i, d);
             }
+            chrome::SetHit::Command(i, act) => {
+                *row = i;
+                let name = quickcmd::load().get(i).map(|c| c.name.clone());
+                let action = match act {
+                    chrome::CmdAct::Select => None,
+                    chrome::CmdAct::Edit => name.map(Action::EditCommand),
+                    chrome::CmdAct::Delete => name.map(Action::DeleteCommand),
+                };
+                if let Some(a) = action {
+                    self.perform(event_loop, &a);
+                }
+            }
+            chrome::SetHit::NewCommand => {
+                self.perform(event_loop, &Action::NewCommand);
+            }
         }
         self.redraw_all();
     }
 
     /// Keys while the settings screen is open.
-    fn settings_key(&mut self, event: &KeyEvent) -> bool {
+    fn settings_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
         use winit::keyboard::NamedKey;
         if self.modifiers.super_key() {
             return false;
@@ -9785,6 +10524,14 @@ impl App {
             )
         {
             return self.gallery_key(wid, event);
+        }
+        if self.settings_shows(wid, settings::COMMANDS)
+            && !matches!(
+                event.logical_key,
+                Key::Named(NamedKey::Escape | NamedKey::Tab)
+            )
+        {
+            return self.commands_key(event_loop, wid, event);
         }
         let Some(w) = win!(self) else { return false };
         if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
@@ -9882,8 +10629,35 @@ impl App {
                     .and_then(|p| p.removal_at(i));
                 self.popup_pick(event_loop, a);
             }
+            Ui::PopupEdit(i) => {
+                let a = win_ref!(self)
+                    .and_then(|w| w.popup.as_ref())
+                    .and_then(|p| p.edit_at(i));
+                self.popup_pick(event_loop, a);
+            }
             Ui::PopupClose => self.popup_pick(event_loop, None),
             Ui::Form(h) => self.form_click(event_loop, h),
+            Ui::CmdForm(h) => self.cmd_form_click(event_loop, h),
+            Ui::CmdFormClose => self.close_command_form(),
+            Ui::Find(id, h) => {
+                let Some(w) = win!(self) else { return };
+                if let Some(p) = w.panes.get_mut(&id)
+                    && let Some(s) = &mut p.search
+                {
+                    match h {
+                        chrome::FindHit::Older => {
+                            s.navigate(&mut p.term, true);
+                        }
+                        chrome::FindHit::Newer => {
+                            s.navigate(&mut p.term, false);
+                        }
+                        chrome::FindHit::Close => p.search = None,
+                        chrome::FindHit::Field => {}
+                    }
+                }
+                w.set_focus(id);
+                w.window.request_redraw();
+            }
             Ui::FormClose => {
                 if let Some(w) = win!(self) {
                     w.space_form = None;
@@ -9920,7 +10694,7 @@ impl App {
                 self.palette_enter(event_loop);
                 self.redraw_all();
             }
-            Ui::Set(hit) => self.settings_hit(hit),
+            Ui::Set(hit) => self.settings_hit(event_loop, hit),
             Ui::PanelRow(kind, i) => self.panel_click(kind, i),
             Ui::SettingsClose => {
                 if let Some(w) = win!(self) {
@@ -10048,10 +10822,19 @@ impl App {
         let Some(w) = win_ref!(self) else {
             return false;
         };
+        let grab = 4.0 * w.renderer.scale() as f64;
+        // Folded: the window's edge on its side pulls it back out.
+        if w.sidebar_cols == 0 && w.side_slide.is_none() && !w.bare && self.active != self.quick {
+            let width = w.window.inner_size().width as f64;
+            return match w.place(dock::Block::Sidebar) {
+                dock::Place::Edge(dock::Edge::Left) => self.mouse.x <= grab,
+                dock::Place::Edge(dock::Edge::Right) => self.mouse.x >= width - grab,
+                _ => false,
+            };
+        }
         let Some(side) = w.sidebar_rect() else {
             return false;
         };
-        let grab = 4.0 * w.renderer.scale() as f64;
         let edge = match w.place(dock::Block::Sidebar) {
             dock::Place::Edge(dock::Edge::Left) => (side.x + side.w) as f64,
             dock::Place::Edge(dock::Edge::Right) => side.x as f64,
@@ -10175,7 +10958,7 @@ impl App {
         let inside = win.contains(x, y);
         // A lifted chip under the mouse, `name` on it.
         let chip = |w: &Win, name: String| -> (Rect, String) {
-            let (cw, ch) = (w.renderer.cell_w, w.renderer.cell_h);
+            let (cw, ch) = (w.renderer.ui_w, w.renderer.ui_h);
             let width = (cw * (name.chars().count() + 6)).clamp(cw * 12, cw * 36);
             let h = ch * 2;
             let r = Rect {
@@ -10885,27 +11668,55 @@ impl App {
     /// width is for this session (every window), like a View menu choice.
     fn drag_sidebar(&mut self) {
         let Some(w) = win_ref!(self) else { return };
-        let cell = w.renderer.cell_w.max(1) as f64;
-        let pad = w.renderer.padding_px().max(w.renderer.cell_w / 2) as f64;
+        let cell = w.renderer.ui_w.max(1) as f64;
+        let pad = w.renderer.padding_px().max(w.renderer.ui_w / 2) as f64;
         let width = w.window.inner_size().width as f64;
         let max = (width / cell / 2.0).max(10.0);
         let from_edge = match w.place(dock::Block::Sidebar) {
             dock::Place::Edge(dock::Edge::Right) => width - self.mouse.x,
             _ => self.mouse.x,
         };
-        let cols = ((from_edge - pad) / cell).round().clamp(10.0, max) as usize;
+        let raw = (from_edge - pad) / cell;
+        match sidebar_drag_step(w.sidebar_cols, raw) {
+            SideDrag::Stay => return,
+            SideDrag::Fold => return self.fold_sidebar_by_drag(),
+            SideDrag::Width => {}
+        }
+        let cols = raw.round().clamp(SIDEBAR_MIN, max) as usize;
         if cols == w.sidebar_cols {
             return;
         }
         self.user.config.sidebar_width = cols as u16;
         let quick = self.quick;
+        let opening = w.sidebar_cols == 0;
         for (id, w) in self.wins.iter_mut() {
-            if Some(*id) != quick && w.sidebar_cols > 0 {
+            // Pulled out of a folded sidebar: every window shows it again.
+            if Some(*id) != quick && (w.sidebar_cols > 0 || opening) && !w.bare {
                 w.sidebar_cols = cols;
+                w.side_slide = None;
                 w.window.request_redraw();
             }
         }
+        if opening {
+            self.refresh_core_infos();
+        }
         // Grids follow once the drag settles (as with window resizes).
+        self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
+    }
+
+    /// The sidebar's edge dragged well past its narrowest: it folds away
+    /// (as with Cmd+\), keeping the width it had before the drag.
+    fn fold_sidebar_by_drag(&mut self) {
+        self.sidebar_drag = false;
+        let cols = self.side_drag_from.max(SIDEBAR_MIN as usize);
+        self.user.config.sidebar_width = cols as u16;
+        let quick = self.quick;
+        for (id, w) in self.wins.iter_mut() {
+            if Some(*id) != quick && w.sidebar_cols > 0 {
+                w.sidebar_cols = cols;
+                w.slide_sidebar(false, cols);
+            }
+        }
         self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
     }
 
@@ -11375,8 +12186,49 @@ fn show_text_file(name: &str, text: &str) {
         Err(e) => eprintln!("ring: {}: {e}", path.display()),
     }
 }
+/// The sidebar's narrowest width, in interface columns.
+const SIDEBAR_MIN: f64 = 10.0;
+
+/// What a drag of the sidebar's edge does.
+#[derive(Debug, PartialEq)]
+enum SideDrag {
+    /// Set the width from the mouse.
+    Width,
+    /// Hold still: shown and pressed against its narrowest, or folded and
+    /// not pulled out far enough yet.
+    Stay,
+    /// Fold it away.
+    Fold,
+}
+
+/// A drag of the sidebar's edge to `raw` columns from the window edge,
+/// for a sidebar `cols` wide (0 = folded). Past its narrowest it holds,
+/// then folds at half of that; a folded one comes out once pulled to half.
+fn sidebar_drag_step(cols: usize, raw: f64) -> SideDrag {
+    let half = SIDEBAR_MIN / 2.0;
+    match (cols, raw) {
+        (0, r) if r < half => SideDrag::Stay,
+        (0, _) => SideDrag::Width,
+        (_, r) if r < half => SideDrag::Fold,
+        _ => SideDrag::Width,
+    }
+}
+
+/// `pbcopy` / `pbpaste` in UTF-8: they pick the encoding from the locale,
+/// and Ringmaster.app started from the Dock or Finder has none, so
+/// anything outside ASCII came out as `?` (pasted Cyrillic, dictation).
+fn pb_command(name: &str) -> Command {
+    let mut c = Command::new(format!("/usr/bin/{name}"));
+    utf8_locale(&mut c);
+    c
+}
+
+fn utf8_locale(c: &mut Command) {
+    c.env("LC_ALL", "en_US.UTF-8");
+}
+
 fn pbcopy(text: &str) {
-    match Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+    match pb_command("pbcopy").stdin(Stdio::piped()).spawn() {
         Ok(mut child) => {
             if let Some(stdin) = child.stdin.as_mut() {
                 let _ = stdin.write_all(text.as_bytes());
@@ -11431,7 +12283,7 @@ fn notify(title: &str, body: &str) {
 }
 
 fn pbpaste() -> Option<String> {
-    let out = Command::new("pbpaste").output().ok()?;
+    let out = pb_command("pbpaste").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     if text.is_empty() { None } else { Some(text) }
 }
@@ -11546,6 +12398,15 @@ impl ApplicationHandler<UserEvent> for App {
                 self.delete_worktree(event_loop, wid, main, path, force);
             }
             UserEvent::FolderPicked(wid, path) => {
+                if let Some(w) = self.wins.get_mut(&wid)
+                    && let Some(f) = &mut w.cmd_form
+                {
+                    let home = dirs::home_dir().unwrap_or_default();
+                    f.folder.query = spaceform::tilde(&path, &home);
+                    f.folder.cursor = f.folder.query.len();
+                    f.focus = quickcmd::Field::Open;
+                    w.window.request_redraw();
+                }
                 if let Some(w) = self.wins.get_mut(&wid)
                     && let Some(f) = &mut w.space_form
                 {
@@ -11752,6 +12613,7 @@ impl ApplicationHandler<UserEvent> for App {
                 ElementState::Pressed => {
                     if self.over_sidebar_edge() {
                         self.sidebar_drag = true;
+                        self.side_drag_from = win_ref!(self).map_or(0, |w| w.sidebar_cols);
                     } else if let Some((index, _)) = self.divider_under_mouse() {
                         self.split_drag = Some(index);
                     } else if let Some((r, ui)) = self.ui_hit()
@@ -11788,6 +12650,14 @@ impl ApplicationHandler<UserEvent> for App {
                 ElementState::Released => self.on_mouse_release(),
             },
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
+            WindowEvent::Occluded(hidden) => {
+                if let Some(w) = win!(self) {
+                    w.occluded = hidden;
+                    if !hidden {
+                        w.window.request_redraw();
+                    }
+                }
+            }
             WindowEvent::RedrawRequested => self.draw(),
             _ => {}
         }
@@ -11795,6 +12665,11 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_projects(false);
+        // A window closed with the Quick Command window open: menus get
+        // their shortcuts back.
+        if self.recording_key && !self.wins.values().any(|w| w.cmd_form.is_some()) {
+            self.set_recording(false);
+        }
         // Keep the Edit menu's check mark in step with the focused pane.
         if let (Some(bar), Some(w)) = (
             &self.menu_bar,
@@ -12076,6 +12951,7 @@ fn main() {
         }
     }));
     let mut app = App::new(event_loop.create_proxy());
+    uifont::set_font(&app.user.config.font_family);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("ring: {e}");
         std::process::exit(1);
@@ -12085,6 +12961,57 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a locale (a Dock launch) the clipboard tools turned
+    /// non-ASCII text into `?`. Each direction is checked against a tool
+    /// run with a known UTF-8 locale. Uses the font pasteboard, not the
+    /// user's clipboard.
+    #[test]
+    fn clipboard_tools_keep_non_ascii_text() {
+        let text = "привет, мир — ✓ 日本";
+        // `ours`: a Dock launch (no environment) plus our locale fix.
+        let tool = |name: &str, ours: bool| {
+            let mut c = Command::new(format!("/usr/bin/{name}"));
+            c.env_clear().args(["-pboard", "font"]);
+            if ours {
+                utf8_locale(&mut c);
+            } else {
+                c.env("LANG", "en_US.UTF-8");
+            }
+            c
+        };
+        let copy = |ours: bool| {
+            let mut child = tool("pbcopy", ours).stdin(Stdio::piped()).spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+            child.wait().unwrap();
+        };
+        let paste = |ours: bool| {
+            let out = tool("pbpaste", ours).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        copy(false);
+        assert_eq!(paste(true), text, "pasting");
+        copy(true);
+        assert_eq!(paste(false), text, "copying");
+    }
+
+    #[test]
+    fn dragging_the_sidebar_edge_far_left_folds_it() {
+        // Shown: any width, held at its narrowest, folded past half of it.
+        assert_eq!(sidebar_drag_step(30, 25.0), SideDrag::Width);
+        assert_eq!(sidebar_drag_step(30, 7.0), SideDrag::Width, "held at 10");
+        assert_eq!(sidebar_drag_step(30, 4.9), SideDrag::Fold);
+        assert_eq!(sidebar_drag_step(10, -3.0), SideDrag::Fold);
+        // Folded: the window edge pulls it out past half its narrowest.
+        assert_eq!(sidebar_drag_step(0, 0.5), SideDrag::Stay);
+        assert_eq!(sidebar_drag_step(0, 4.0), SideDrag::Stay);
+        assert_eq!(sidebar_drag_step(0, 6.0), SideDrag::Width);
+    }
 
     #[test]
     fn usage_order_lists_each_agent_once() {

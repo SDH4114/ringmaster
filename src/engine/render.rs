@@ -19,12 +19,34 @@ use super::scene::{Mask, Pic};
 use super::search::{self, Span};
 use crate::config::Theme;
 
-/// Tried in order for characters the main font doesn't have.
+/// Tried in order for characters the main font doesn't have; anything
+/// else comes from macOS's font cascade (`emoji::rasterize_fallback`).
+/// No Arial Unicode here: fontdue parses every outline of a font up front,
+/// and its ~50k glyphs took ~400 MB per window.
 const FALLBACK_FONTS: &[&str] = &[
     "/System/Library/Fonts/Menlo.ttc",
     "/System/Library/Fonts/Apple Symbols.ttf",
-    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
 ];
+
+thread_local! {
+    /// Parsed fonts shared by every window's renderer (fontdue keeps each
+    /// glyph's outline, so one parse per font, not per window).
+    static FONTS: std::cell::RefCell<HashMap<(String, u32), Rc<Font>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// The parsed font for `key`, made by `make` the first time.
+fn shared_font(
+    key: (String, u32),
+    make: impl FnOnce() -> Result<Font, String>,
+) -> Result<Rc<Font>, String> {
+    if let Some(f) = FONTS.with(|m| m.borrow().get(&key).cloned()) {
+        return Ok(f);
+    }
+    let f = Rc::new(make()?);
+    FONTS.with(|m| m.borrow_mut().insert(key, f.clone()));
+    Ok(f)
+}
 
 struct Glyph {
     metrics: Metrics,
@@ -104,17 +126,23 @@ fn blit(
 
 pub struct Renderer {
     /// Main font first, then fallbacks.
-    fonts: Vec<Font>,
+    fonts: Vec<Rc<Font>>,
     /// The family's real bold / italic faces, if it has them.
-    bold: Option<Font>,
-    italic: Option<Font>,
-    bold_italic: Option<Font>,
+    bold: Option<Rc<Font>>,
+    italic: Option<Rc<Font>>,
+    bold_italic: Option<Rc<Font>>,
     /// Font size in points (logical pixels), before scaling.
     font_size: f32,
     padding: f32,
     scale: f32,
     pub cell_w: usize,
     pub cell_h: usize,
+    /// The interface's cell (`fonts::reference_cell`): like the terminal's,
+    /// but the same for every font family.
+    pub ui_w: usize,
+    pub ui_h: usize,
+    /// Interface text's baseline in its cell (the reference font's).
+    ui_baseline: usize,
     /// adjust_cell_width / adjust_cell_height.
     adjust: (CellAdjust, CellAdjust),
     baseline: usize,
@@ -193,9 +221,12 @@ fn to_font(data: &FontData, what: &str) -> Result<Font, String> {
     .map_err(|e| format!("{what}: {e}"))
 }
 
-fn load_file(path: &str) -> Option<Font> {
-    let bytes = fs::read(path).ok()?;
-    Font::from_bytes(bytes, FontSettings::default()).ok()
+fn load_file(path: &str) -> Option<Rc<Font>> {
+    shared_font((path.to_string(), 0), || {
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        Font::from_bytes(bytes, FontSettings::default()).map_err(|e| e.to_string())
+    })
+    .ok()
 }
 
 impl Renderer {
@@ -205,12 +236,16 @@ impl Renderer {
             eprintln!("ring: font: {e}; using {}", fonts::DEFAULT_FAMILY);
             fonts::resolve(fonts::DEFAULT_FAMILY)
         })?;
-        let main = to_font(&resolved.regular, &resolved.name)?;
-        let face =
-            |f: &Option<fonts::FontData>| f.as_ref().and_then(|b| to_font(b, &resolved.name).ok());
-        let bold = face(&resolved.bold);
-        let italic = face(&resolved.italic);
-        let bold_italic = face(&resolved.bold_italic);
+        // Keyed by family and face (the same name resolves to the same file).
+        let load = |tag: &str, b: &FontData| {
+            let key = (format!("{}\u{0}{tag}", resolved.name), b.index);
+            shared_font(key, || to_font(b, &resolved.name))
+        };
+        let main = load("regular", &resolved.regular)?;
+        let face = |tag: &str, f: &Option<FontData>| f.as_ref().and_then(|b| load(tag, b).ok());
+        let bold = face("bold", &resolved.bold);
+        let italic = face("italic", &resolved.italic);
+        let bold_italic = face("bold_italic", &resolved.bold_italic);
         let mut fonts = vec![main];
         fonts.extend(FALLBACK_FONTS.iter().filter_map(|p| load_file(p)));
         let mut r = Renderer {
@@ -223,6 +258,9 @@ impl Renderer {
             scale,
             cell_w: 1,
             cell_h: 1,
+            ui_w: 1,
+            ui_h: 1,
+            ui_baseline: 1,
             baseline: 1,
             cache: HashMap::new(),
             id_cache: HashMap::new(),
@@ -259,6 +297,10 @@ impl Renderer {
         let (aw, ah) = self.adjust;
         self.cell_w = aw.apply(natural_w, self.scale).round().max(1.0) as usize;
         self.cell_h = ah.apply(natural_h, self.scale).ceil().max(1.0) as usize;
+        let (uw, uh, ua) = crate::engine::fonts::reference_cell(px);
+        self.ui_w = uw.round().max(1.0) as usize;
+        self.ui_h = uh.ceil().max(1.0) as usize;
+        self.ui_baseline = (ua + (self.ui_h as f32 - uh) / 2.0).ceil().max(1.0) as usize;
         // Extra height is split above and below the text.
         let extra = self.cell_h as f32 - natural_h;
         self.baseline = (ascent + gap / 2.0 + extra / 2.0).ceil().max(1.0) as usize;
@@ -272,8 +314,15 @@ impl Renderer {
     }
 
     /// Pixels from a cell's top to the text baseline.
+    #[cfg(test)]
     pub fn baseline_px(&self) -> usize {
         self.baseline
+    }
+
+    /// Where interface text sits in an interface cell: the same for every
+    /// terminal font.
+    pub fn ui_baseline_px(&self) -> usize {
+        self.ui_baseline
     }
 
     pub fn set_font_size(&mut self, size: f32) {
@@ -320,8 +369,8 @@ impl Renderer {
         let fonts = &self.fonts;
         let bold = style & flags::BOLD != 0;
         let italic = style & flags::ITALIC != 0;
-        fn has(f: &Option<Font>, c: char) -> Option<&Font> {
-            f.as_ref().filter(|f| f.has_glyph(c))
+        fn has(f: &Option<Rc<Font>>, c: char) -> Option<&Font> {
+            f.as_deref().filter(|f| f.has_glyph(c))
         }
         // The closest real face: (font, is really bold, is really italic).
         let face = match (bold, italic) {
@@ -919,10 +968,10 @@ impl Renderer {
     /// The real face for a style, if the family has it (index 0 = regular).
     fn face_for(&self, style: u8) -> Option<&Font> {
         match (style & flags::BOLD != 0, style & flags::ITALIC != 0) {
-            (false, false) => self.fonts.first(),
-            (true, false) => self.bold.as_ref(),
-            (false, true) => self.italic.as_ref(),
-            (true, true) => self.bold_italic.as_ref(),
+            (false, false) => self.fonts.first().map(|f| &**f),
+            (true, false) => self.bold.as_deref(),
+            (false, true) => self.italic.as_deref(),
+            (true, true) => self.bold_italic.as_deref(),
         }
     }
 
@@ -1225,6 +1274,74 @@ pub fn outline(frame: &mut Frame, clip: Rect, r: Rect, t: usize, color: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The interface keeps its size when the font family changes (it
+    /// jumped with every family), and still follows the font size.
+    #[test]
+    fn the_interface_cell_ignores_the_font_family() {
+        let jb = Renderer::new("JetBrains Mono", 17.0, 0.0, 2.0).unwrap();
+        let fira = Renderer::new("Fira Code", 17.0, 0.0, 2.0).unwrap();
+        assert_ne!(
+            (jb.cell_w, jb.cell_h),
+            (fira.cell_w, fira.cell_h),
+            "the terminal cells differ"
+        );
+        assert_eq!((jb.ui_w, jb.ui_h), (fira.ui_w, fira.ui_h));
+        assert_eq!(
+            (jb.ui_w, jb.ui_h),
+            (jb.cell_w, jb.cell_h),
+            "JetBrains Mono's own cell"
+        );
+        assert_eq!(jb.ui_baseline_px(), fira.ui_baseline_px());
+        assert_eq!(jb.ui_baseline_px(), jb.baseline_px(), "and its baseline");
+        let mut big = Renderer::new("Fira Code", 17.0, 0.0, 2.0).unwrap();
+        big.set_font_size(24.0);
+        assert!(big.ui_h > fira.ui_h, "it follows the size");
+    }
+
+    #[test]
+    fn windows_share_parsed_fonts() {
+        let a = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let b = Renderer::new("JetBrains Mono", 20.0, 0.0, 1.0).expect("font");
+        assert_eq!(a.fonts.len(), b.fonts.len());
+        for (x, y) in a.fonts.iter().zip(&b.fonts) {
+            assert!(Rc::ptr_eq(x, y), "one parse per font, not per renderer");
+        }
+        let same = |x: &Option<Rc<Font>>, y: &Option<Rc<Font>>| match (x, y) {
+            (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+            (None, None) => true,
+            _ => false,
+        };
+        assert!(same(&a.bold, &b.bold) && same(&a.italic, &b.italic));
+        assert!(same(&a.bold_italic, &b.bold_italic));
+        // Another family gets its own fonts (the fallbacks stay shared).
+        let c = Renderer::new("Fira Code", 14.0, 0.0, 2.0).expect("font");
+        assert!(!Rc::ptr_eq(&a.fonts[0], &c.fonts[0]));
+        assert!(Rc::ptr_eq(&a.fonts[1], &c.fonts[1]));
+    }
+
+    #[test]
+    fn no_huge_fallback_font() {
+        // fontdue parses all of a font's outlines up front: Arial Unicode
+        // (~50k glyphs) cost ~400 MB per window.
+        assert!(FALLBACK_FONTS.iter().all(|p| !p.contains("Arial Unicode")));
+        for p in FALLBACK_FONTS {
+            let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            assert!(size < 8 << 20, "{p}: {size} bytes");
+        }
+    }
+
+    #[test]
+    fn characters_no_bundled_font_has_come_from_macos() {
+        // Once drawn from Arial Unicode: CJK, Hangul, rare math, circled
+        // digits (emoji-capable but not in Apple Color Emoji).
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        for c in ['中', '한', 'ア', '∰', '❶', '➓', 'Ж', '→', '⏺', '✻'] {
+            let g = r.glyph(c, 0);
+            let ink = g.mask.data.iter().filter(|&&a| a > 0).count();
+            assert!(ink > 0, "{c} draws nothing");
+        }
+    }
 
     #[test]
     fn slant_leans_top_right() {

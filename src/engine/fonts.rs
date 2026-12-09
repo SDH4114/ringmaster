@@ -15,8 +15,10 @@ type Builtin = (
     Option<&'static [u8]>,
 );
 
-/// Bundled fonts (SIL Open Font License 1.1, see assets/fonts/*-OFL.txt).
-/// Fira Code has no italic, so its italic is a synthetic slant.
+/// Bundled fonts (SIL Open Font License 1.1, see assets/fonts/*-OFL.txt;
+/// Hack: MIT + Bitstream Vera, Hack-LICENSE.txt). Fira Code has no italic,
+/// so its italic is a synthetic slant. JetBrains Mono comes first: it is
+/// the default and the interface's reference cell (`reference_cell`).
 const BUILTIN: &[Builtin] = &[
     (
         "JetBrains Mono",
@@ -35,6 +37,31 @@ const BUILTIN: &[Builtin] = &[
         include_bytes!("../../assets/fonts/FiraCode-Bold.ttf"),
         None,
         None,
+    ),
+    (
+        "Hack",
+        include_bytes!("../../assets/fonts/Hack-Regular.ttf"),
+        include_bytes!("../../assets/fonts/Hack-Bold.ttf"),
+        Some(include_bytes!("../../assets/fonts/Hack-Italic.ttf")),
+        Some(include_bytes!("../../assets/fonts/Hack-BoldItalic.ttf")),
+    ),
+    (
+        "IBM Plex Mono",
+        include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf"),
+        include_bytes!("../../assets/fonts/IBMPlexMono-Bold.ttf"),
+        Some(include_bytes!("../../assets/fonts/IBMPlexMono-Italic.ttf")),
+        Some(include_bytes!(
+            "../../assets/fonts/IBMPlexMono-BoldItalic.ttf"
+        )),
+    ),
+    (
+        "Source Code Pro",
+        include_bytes!("../../assets/fonts/SourceCodePro-Regular.ttf"),
+        include_bytes!("../../assets/fonts/SourceCodePro-Bold.ttf"),
+        Some(include_bytes!("../../assets/fonts/SourceCodePro-It.ttf")),
+        Some(include_bytes!(
+            "../../assets/fonts/SourceCodePro-BoldIt.ttf"
+        )),
     ),
 ];
 
@@ -81,9 +108,47 @@ fn normalize(name: &str) -> String {
         .collect()
 }
 
+/// The interface's cell at `px`: JetBrains Mono's advance and line height,
+/// whatever the terminal font is, so the sidebar, tab row and menus keep
+/// their size when the font family changes (they still follow its size).
+/// Returns (width, height, ascent) in pixels.
+pub fn reference_cell(px: f32) -> (f32, f32, f32) {
+    static RATIOS: std::sync::OnceLock<(f32, f32, f32)> = std::sync::OnceLock::new();
+    let (w, h, a) = *RATIOS.get_or_init(|| {
+        let face = ttf_parser::Face::parse(BUILTIN[0].1, 0).expect("bundled font");
+        let em = face.units_per_em() as f32;
+        let advance = face
+            .glyph_index('M')
+            .and_then(|g| face.glyph_hor_advance(g))
+            .unwrap_or(600) as f32;
+        let height = (face.ascender() - face.descender() + face.line_gap()) as f32;
+        let ascent = face.ascender() as f32 + face.line_gap() as f32 / 2.0;
+        (advance / em, height / em, ascent / em)
+    });
+    (w * px, h * px, a * px)
+}
+
+/// A bundled family (or a font file path): its regular and bold bytes, for
+/// fonts CoreText doesn't know by name. None for installed families.
+pub fn bundled_faces(family: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let family = family.trim();
+    let family = family.strip_suffix("(built in)").unwrap_or(family).trim();
+    let is_builtin = BUILTIN
+        .iter()
+        .any(|(n, ..)| normalize(n) == normalize(family));
+    if !is_builtin && !family.contains('/') {
+        return None;
+    }
+    let f = resolve(family).ok()?;
+    Some((f.regular.bytes, f.bold.map(|b| b.bytes)))
+}
+
 /// Resolves `family` (a family name or a path to a font file).
 pub fn resolve(family: &str) -> Result<FontFamily, String> {
+    // `+list-fonts` marks bundled ones "(built in)"; older Settings wrote
+    // that into config.toml.
     let family = family.trim();
+    let family = family.strip_suffix("(built in)").unwrap_or(family).trim();
     let family = if family.is_empty() {
         DEFAULT_FAMILY
     } else {
@@ -302,16 +367,33 @@ mod tests {
 
     #[test]
     fn builtin_families_have_bold() {
-        for name in ["JetBrains Mono", "jetbrainsmono", "Fira Code"] {
+        for name in [
+            "JetBrains Mono",
+            "jetbrainsmono",
+            "Fira Code",
+            "Hack",
+            "IBM Plex Mono",
+            "Source Code Pro",
+        ] {
             let f = resolve(name).unwrap();
             assert!(f.bold.is_some(), "{name}");
-            if name == "JetBrains Mono" {
+            if name != "Fira Code" && name != "jetbrainsmono" {
                 assert!(f.italic.is_some() && f.bold_italic.is_some());
             }
             assert!(
                 fontdue::Font::from_bytes(f.regular.bytes.as_slice(), Default::default()).is_ok()
             );
         }
+    }
+
+    #[test]
+    fn built_in_label_still_resolves() {
+        // Settings once wrote the `+list-fonts` label into config.toml.
+        assert_eq!(resolve("Fira Code (built in)").unwrap().name, "Fira Code");
+        assert_eq!(
+            resolve(" JetBrains Mono (built in) ").unwrap().name,
+            "JetBrains Mono"
+        );
     }
 
     #[test]

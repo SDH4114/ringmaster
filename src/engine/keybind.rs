@@ -95,6 +95,7 @@ keybind = super+enter=toggle_fullscreen
 keybind = super+shift+enter=toggle_split_zoom
 keybind = super+shift+p=toggle_command_palette
 keybind = super+backslash=toggle_sidebar
+keybind = super+shift+backslash=toggle_terminal_mode
 keybind = super+p=goto_picker
 keybind = super+alt+n=new_space
 keybind = super+/=keybind_help
@@ -280,7 +281,6 @@ impl Keybinds {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn lookup(&self, trigger: &Trigger) -> Option<&Binding> {
         self.map.get(trigger)
     }
@@ -534,6 +534,21 @@ mod tests {
     fn defaults_parse_cleanly() {
         let mut kb = Keybinds::default();
         assert_eq!(kb.apply(GHOSTTY_DEFAULTS), Vec::<String>::new());
+    }
+
+    #[test]
+    fn terminal_mode_and_sidebar_keys() {
+        let kb = Keybinds::with_defaults();
+        assert_eq!(
+            kb.lookup(&t(mods::SUPER | mods::SHIFT, '\\'))
+                .unwrap()
+                .action,
+            Action::ToggleTerminalMode
+        );
+        assert_eq!(
+            kb.lookup(&t(mods::SUPER, '\\')).unwrap().action,
+            Action::ToggleSidebar
+        );
     }
 
     #[test]

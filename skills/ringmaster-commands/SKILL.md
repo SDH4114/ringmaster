@@ -63,6 +63,27 @@ actions. A custom command is a plugin action: see the `ringmaster-plugin`
 skill (`[[actions]]` in `ring-plugin.toml`). Bind it with
 `keybind = <keys>=plugin:<id>.<action>`.
 
+## Quick commands: `~/.config/ringmaster/commands.toml`
+
+A named shell command with an optional hotkey, folder and place to run.
+Made in the Quick Command window ("+" menu > New Command…, `new_command`);
+run from the "+" menu, the palette ("Run: <name>"), its hotkey or
+`ring do run_command:<name>`; `edit_command:<name>`, `delete_command:<name>`.
+
+```toml
+[[command]]
+name = "Tests"
+command = "cargo test"
+key = "super+shift+t"     # keybind syntax; global: works too; optional
+dir = "~/giti/spidey"     # optional, else the current terminal's folder
+open = "split"            # tab (default), split, current, background
+```
+
+`tab`/`split` type the command into a new shell (it stays a shell after);
+`current` types `cd <dir> && <command>` into the focused terminal;
+`background` runs it in the core (sidebar > Background). A hotkey here
+wins over the same key in `keybinds`. Applied on save and on reload.
+
 ## Space presets: `~/.config/ringmaster/spaces/<name>.toml`
 
 A space that opens in a folder with set tabs, splits and programs. Open

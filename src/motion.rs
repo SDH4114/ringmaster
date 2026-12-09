@@ -27,6 +27,24 @@ pub fn spring(t: f64) -> f64 {
     1.0 - decay * ((wd * t).cos() + DAMPING * w0 / wd * (wd * t).sin())
 }
 
+/// How long the sidebar takes to fold away or open.
+pub const FOLD: Duration = Duration::from_millis(220);
+
+/// How much of a folding (`opening` false) or opening block shows after
+/// `t` of `FOLD` (0 to 1): ease-out, fast at first and settling at the end.
+pub fn fold(t: f64, opening: bool) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    if opening { eased } else { 1.0 - eased }
+}
+
+/// Where in a fold (0 to 1) `fold` gives `shown`: a fold that reverses
+/// halfway starts there, so the width doesn't jump.
+pub fn fold_resume(shown: f64, opening: bool) -> f64 {
+    let left = if opening { 1.0 - shown } else { shown };
+    (1.0 - left.clamp(0.0, 1.0).cbrt()).clamp(0.0, 1.0)
+}
+
 /// A panel's look this frame: see-through `fade` (255 = solid), moved by
 /// `shift` pixels; `moving` while it isn't settled yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,6 +122,41 @@ impl Appear {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fold_eases_out_both_ways() {
+        assert_eq!(fold(0.0, false), 1.0);
+        assert_eq!(fold(1.0, false), 0.0);
+        assert_eq!(fold(0.0, true), 0.0);
+        assert_eq!(fold(1.0, true), 1.0);
+        // Out of range clamps (a late frame, a clock step).
+        assert_eq!(fold(1.7, true), 1.0);
+        assert_eq!(fold(-0.2, false), 1.0);
+        // Ease-out: more than half done at half time, always moving one way.
+        assert!(fold(0.5, true) > 0.8);
+        let mut last = 0.0;
+        for i in 1..=20 {
+            let v = fold(f64::from(i) / 20.0, true);
+            assert!(v >= last);
+            last = v;
+        }
+    }
+
+    #[test]
+    fn a_reversed_fold_starts_where_the_width_is() {
+        for shown in [0.0, 0.1, 0.37, 0.5, 0.9, 1.0] {
+            for opening in [true, false] {
+                let t = fold_resume(shown, opening);
+                assert!((0.0..=1.0).contains(&t));
+                let back = fold(t, opening);
+                assert!((back - shown).abs() < 1e-9, "{shown} {opening}: {back}");
+            }
+        }
+        // From fully shown, folding starts at the beginning; opening from
+        // hidden too.
+        assert_eq!(fold_resume(1.0, false), 0.0);
+        assert_eq!(fold_resume(0.0, true), 0.0);
+    }
 
     #[test]
     fn the_spring_settles_with_a_little_overshoot() {

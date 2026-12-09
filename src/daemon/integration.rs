@@ -657,10 +657,16 @@ mod tests {
 
     /// The first ```toml block of a skill.
     fn toml_block(skill: &str) -> String {
+        toml_blocks(skill).remove(0)
+    }
+
+    /// Every ```toml block of a skill, in order.
+    fn toml_blocks(skill: &str) -> Vec<String> {
         let text = SKILLS.iter().find(|(n, _)| *n == skill).unwrap().1;
-        let start = text.find("```toml\n").unwrap() + 8;
-        let end = start + text[start..].find("```").unwrap();
-        text[start..end].to_string()
+        text.split("```toml\n")
+            .skip(1)
+            .map(|b| b[..b.find("```").unwrap()].to_string())
+            .collect()
     }
 
     #[test]
@@ -670,7 +676,14 @@ mod tests {
         assert_eq!(m.actions.len(), 1);
         assert_eq!(m.events[0].on, "agent.blocked");
         crate::config::check_theme_file(&toml_block("ringmaster-theme")).unwrap();
-        let preset = crate::presets::parse(&toml_block("ringmaster-commands"), "x").unwrap();
+        let blocks = toml_blocks("ringmaster-commands");
+        let dir = std::env::temp_dir().join(format!("ring-skill-qc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("commands.toml"), &blocks[0]).unwrap();
+        let commands = crate::quickcmd::load_from(&dir.join("commands.toml")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(commands[0].open, crate::quickcmd::Open::Split);
+        let preset = crate::presets::parse(&blocks[1], "x").unwrap();
         assert_eq!(preset.tabs[0].panes, ["claude", "codex"]);
     }
 

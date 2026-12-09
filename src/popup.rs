@@ -29,6 +29,8 @@ pub struct Entry {
     pub detail: String,
     /// A × on the row runs this (Backspace too, when highlighted).
     pub remove: Option<Action>,
+    /// A pencil on the row runs this (a quick command's Edit…).
+    pub edit: Option<Action>,
     /// An SF Symbol before the label (when there is no logo).
     pub symbol: Option<&'static str>,
 }
@@ -45,6 +47,7 @@ impl Entry {
             digit: None,
             detail: String::new(),
             remove: None,
+            edit: None,
             symbol: None,
         }
     }
@@ -147,6 +150,14 @@ impl Popup {
             .get(i)
             .filter(|e| e.pickable())
             .and_then(|e| e.remove.clone())
+    }
+
+    /// What row `i`'s pencil runs (editing a quick command).
+    pub fn edit_at(&self, i: usize) -> Option<Action> {
+        self.entries
+            .get(i)
+            .filter(|e| e.pickable())
+            .and_then(|e| e.edit.clone())
     }
 
     pub fn chosen_removal(&self) -> Option<Action> {
