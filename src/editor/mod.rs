@@ -35,6 +35,11 @@ Keys (⌘ needs Ringmaster or a kitty-protocol terminal):
   ⌥←→ words      ⌘←→ line ends   ⌘↑↓ file ends    ⌥⌫ word  ⌘⌫ to line start
   ⌘C ⌘X ⌘V copy, cut, paste (whole lines without a selection)
   Ctrl+PageUp/PageDown switch open files   Ctrl+⇧W close file
+  F1 (⌘⇧A) all commands   ⌘⇧O go to symbol   Ctrl+- / Ctrl+⇧- back / forward
+  Ctrl+M matching bracket  Ctrl+⇧→ / Ctrl+⇧← expand / shrink selection
+  Ctrl+J join lines   Ctrl+T transpose   F9 sort lines
+  ⌘K then ⌘U upper case, ⌘L lower case, ⌘D skip occurrence, ⌘X trim spaces
+  Saving trims trailing spaces (not in Markdown) and ends the file with a newline.
 ";
 
 struct Pb;
@@ -89,13 +94,13 @@ fn split_place(arg: &str) -> (PathBuf, Option<(usize, usize)>) {
     }
 }
 
-static RESIZED: AtomicBool = AtomicBool::new(false);
+pub(crate) static RESIZED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_winch(_: libc::c_int) {
     RESIZED.store(true, Ordering::Relaxed);
 }
 
-fn term_size() -> (usize, usize) {
+pub(crate) fn term_size() -> (usize, usize) {
     // SAFETY: TIOCGWINSZ fills a winsize; stdout is the terminal.
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
@@ -107,13 +112,13 @@ fn term_size() -> (usize, usize) {
 }
 
 /// Puts the terminal back as it was (raw mode off, modes reset).
-struct Restore {
-    termios: libc::termios,
+pub(crate) struct Restore {
+    pub(crate) termios: libc::termios,
 }
 
-const ENTER: &str =
+pub(crate) const ENTER: &str =
     "\x1b[?1049h\x1b[>29u\x1b[?7502h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[6 q\x1b[2J";
-const LEAVE: &str =
+pub(crate) const LEAVE: &str =
     "\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?7502l\x1b[<u\x1b[0 q\x1b[?25h\x1b[?1049l";
 
 impl Drop for Restore {
@@ -128,11 +133,11 @@ impl Drop for Restore {
     }
 }
 
-fn raw_mode() -> Result<Restore, String> {
+pub(crate) fn raw_mode() -> Result<Restore, String> {
     // SAFETY: plain termios calls on stdin.
     unsafe {
         if libc::isatty(libc::STDIN_FILENO) == 0 || libc::isatty(libc::STDOUT_FILENO) == 0 {
-            return Err("ring edit needs a terminal".into());
+            return Err("needs a terminal".into());
         }
         let mut t: libc::termios = std::mem::zeroed();
         if libc::tcgetattr(libc::STDIN_FILENO, &mut t) != 0 {
@@ -154,7 +159,7 @@ fn raw_mode() -> Result<Restore, String> {
 }
 
 /// Waits for input up to `timeout` (None = forever); true = readable.
-fn wait_input(timeout: Option<Duration>) -> bool {
+pub(crate) fn wait_input(timeout: Option<Duration>) -> bool {
     let mut fds = libc::pollfd {
         fd: libc::STDIN_FILENO,
         events: libc::POLLIN,
@@ -271,6 +276,7 @@ pub fn run(args: &[String]) -> i32 {
         ed.prompt = Some(edit::Prompt::Finder {
             query: edit::Field::default(),
             selected: 0,
+            mode: edit::Pick::Files,
         });
     }
     let restore = match raw_mode() {

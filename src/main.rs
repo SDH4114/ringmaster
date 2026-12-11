@@ -35,6 +35,7 @@ mod tabstatus;
 mod uifont;
 mod update;
 mod usage;
+mod viewer;
 mod workspace;
 mod worktree;
 
@@ -1537,7 +1538,6 @@ struct App {
     usage: Vec<(String, usage::Usage)>,
     usage_wanted: Arc<std::sync::Mutex<Vec<String>>>,
     status_gen: Arc<std::sync::atomic::AtomicU64>,
-    host: String,
     clock_at: Option<Instant>,
     panel_at: Option<Instant>,
     /// Monospace fonts and system sounds, for the settings screen.
@@ -1672,7 +1672,6 @@ impl App {
             usage: Vec::new(),
             usage_wanted: Arc::new(std::sync::Mutex::new(Vec::new())),
             status_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            host: tabstatus::hostname(),
             clock_at: None,
             panel_at: None,
             quick: None,
@@ -2355,6 +2354,16 @@ impl App {
                     .collect();
             }
             Action::CloseTab(mode) => return in_tabs(self.doomed_tabs(*mode)),
+            // The × of a background terminal ends its program too.
+            Action::StopTerminal(t) => {
+                return self
+                    .core
+                    .as_ref()
+                    .and_then(|c| c.call(daemon::proto::Op::Get { t: t.clone() }).ok())
+                    .and_then(|v| v["foreground"].as_str().map(String::from))
+                    .into_iter()
+                    .collect();
+            }
             Action::CloseSpace => {
                 let Some(w) = win_ref!(self) else {
                     return Vec::new();
@@ -2390,7 +2399,13 @@ impl App {
         names.dedup();
         let what = names.join(", ");
         let proxy = self.proxy.clone();
-        let (title, info, button) = if matches!(action, Action::StopBackground) {
+        let (title, info, button) = if matches!(action, Action::StopTerminal(_)) {
+            (
+                format!("{what} is still running."),
+                "Stopping the terminal will end it.".to_string(),
+                "Stop",
+            )
+        } else if matches!(action, Action::StopBackground) {
             (
                 format!("Stop {} background terminal(s)?", names.len()),
                 format!("{what}: their programs will end."),
@@ -3803,7 +3818,13 @@ impl App {
         let pt = |v: f64| (v * scale).round() as isize;
         let status_items = tabstatus::parse(&self.user.config.tab_bar_status);
         let status_command = self.status_command.clone();
-        let status_host = self.host.clone();
+        // Only a space on an SSH machine shows a host: this Mac's own name
+        // says nothing.
+        let status_host = self
+            .wins
+            .get(&wid)
+            .and_then(|w| w.book.space(w.book.current_space())?.machine.clone())
+            .unwrap_or_default();
         let usage_now = self.usage.clone();
         let usage_cfg = {
             let c = &self.user.config;
@@ -4869,6 +4890,7 @@ impl App {
                 glass: glass_on,
             };
             let footer = [
+                ("Reset to Defaults…", Ui::Act(Action::ResetSettings)),
                 ("Keyboard Shortcuts", Ui::Act(Action::KeybindHelp)),
                 ("Open Config File", Ui::Act(Action::OpenConfig)),
                 ("Done", Ui::SettingsClose),
@@ -4991,7 +5013,9 @@ impl App {
         let id = self.key_win?;
         let w = self.wins.get(&id)?;
         let p = w.panes.get(&w.focused)?;
-        let blink = p.term.cursor_blink.unwrap_or(self.user.config.cursor_blink);
+        // Blinks off in Settings wins over a program (or the shell's
+        // prompt cursor) asking for a blinking one.
+        let blink = self.user.config.cursor_blink && p.term.cursor_blink.unwrap_or(true);
         (w.has_focus && blink && p.term.cursor_on_screen().is_some()).then_some(id)
     }
 
@@ -5691,7 +5715,8 @@ impl App {
         }
     }
 
-    /// A new tab running Ringmaster's editor on `path` (relative to the
+    /// A new tab running Ringmaster's editor (or, for a picture or PDF,
+    /// its viewer) on `path` (relative to the
     /// focused terminal's folder; empty = its file finder). Started
     /// straight in the core (no shell in between, so it opens at once);
     /// without the core it is typed into a new tab's shell.
@@ -5717,7 +5742,13 @@ impl App {
             .filter(|d| d.is_dir())
             .unwrap_or(here);
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ring"));
-        let mut argv = vec!["ring".to_string(), "edit".to_string()];
+        // Pictures and PDFs open in the viewer.
+        let tool = if file.as_deref().is_some_and(viewer::handles) {
+            "view"
+        } else {
+            "edit"
+        };
+        let mut argv = vec!["ring".to_string(), tool.to_string()];
         if let Some(f) = &file {
             argv.push(f.to_string_lossy().into_owned());
         }
@@ -7048,6 +7079,7 @@ impl App {
                 | Action::StopBackground
                 | Action::StartAgent(_)
                 | Action::EditFile(_)
+                | Action::ResetSettings
                 | Action::RunCommand(_)
                 | Action::NewCommand
                 | Action::EditCommand(_)
@@ -7390,6 +7422,38 @@ impl App {
                 self.open_editor(path);
                 return true;
             }
+            Action::ResetSettings => {
+                if !self.confirmed {
+                    let (Some(wid), Some(w)) = (self.active, win_ref!(self)) else {
+                        return false;
+                    };
+                    let proxy = self.proxy.clone();
+                    macos::confirm_sheet(
+                        &w.window,
+                        "Reset every setting to its default?",
+                        "Theme, font, layout, cursor, agents and terminal options go back to how Ringmaster ships. Quick commands, spaces, machines and keybinds stay.",
+                        "Reset",
+                        move || {
+                            let _ = proxy
+                                .send_event(UserEvent::ConfirmClose(wid, Action::ResetSettings));
+                        },
+                    );
+                    return true;
+                }
+                if let Err(e) = settings::reset() {
+                    self.error_toast("Couldn't reset settings", &e);
+                    return false;
+                }
+                self.reload_config();
+                self.push_toast(
+                    "Settings reset".into(),
+                    "Every option is back to its default.".into(),
+                    "done",
+                    None,
+                );
+                self.redraw_all();
+                return true;
+            }
             Action::RunCommand(name) => {
                 let commands = quickcmd::load();
                 let Some(c) = quickcmd::find(&commands, name).cloned() else {
@@ -7661,6 +7725,7 @@ impl App {
                         w.slide_sidebar(show, cols);
                     }
                 }
+                self.remember_sidebar(show);
                 if show {
                     self.refresh_core_infos();
                 }
@@ -8168,6 +8233,7 @@ impl App {
             | Action::StopBackground
             | Action::StartAgent(_)
             | Action::EditFile(_)
+            | Action::ResetSettings
             | Action::RunCommand(_)
             | Action::NewCommand
             | Action::EditCommand(_)
@@ -9280,7 +9346,6 @@ impl App {
                     return;
                 }
                 self.reload_config();
-                self.apply_window_settings();
                 self.redraw_all();
             }
             menu::Command::Pin(key, on) => self.pin_agent(&key, on),
@@ -9843,6 +9908,7 @@ impl App {
         for w in self.wins.values_mut() {
             for p in w.panes.values_mut() {
                 p.term.clear_to_scrollback = cfg.clear_to_scrollback;
+                p.term.set_scrollback_limit(cfg.scrollback_lines);
             }
             set_window_look(
                 &w.window,
@@ -9857,6 +9923,9 @@ impl App {
             }
             w.relayout();
         }
+        // Sidebar, tab row, headers and usage bar: a reload from the file
+        // (Cmd+Shift+,) changes them as Settings does.
+        self.apply_window_settings();
     }
 
     /// The cell under the mouse in `pane` (clamped to that pane).
@@ -10565,7 +10634,6 @@ impl App {
         }
         self.theme_chosen(&name);
         self.reload_config();
-        self.apply_window_settings();
         self.redraw_all();
     }
 
@@ -10588,7 +10656,6 @@ impl App {
             sound::play(value.trim_matches('"'));
         }
         self.reload_config();
-        self.apply_window_settings();
         self.redraw_all();
     }
 
@@ -11860,12 +11927,36 @@ impl App {
         self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
     }
 
+    /// The sidebar shown or folded (Cmd+\\, its edge): kept in config.toml
+    /// like Settings > Layout > Sidebar, so both say the same, a reload
+    /// doesn't bring a folded one back and a relaunch keeps it.
+    fn remember_sidebar(&mut self, shown: bool) {
+        if self.user.config.sidebar != shown {
+            self.user.config.sidebar = shown;
+            if let Err(e) = settings::save("sidebar", if shown { "true" } else { "false" }) {
+                eprintln!("ring: settings: {e}");
+            }
+        }
+    }
+
+    /// A width dragged by hand, kept like the Sidebar width setting.
+    fn remember_sidebar_width(&mut self, cols: usize) {
+        let cols = cols as u16;
+        if self.user.config.sidebar_width != cols {
+            self.user.config.sidebar_width = cols;
+            if let Err(e) = settings::save("sidebar_width", &cols.to_string()) {
+                eprintln!("ring: settings: {e}");
+            }
+        }
+    }
+
     /// The sidebar's edge dragged well past its narrowest: it folds away
-    /// (as with Cmd+\), keeping the width it had before the drag.
+    /// (as with Cmd+\\), keeping the width it had before the drag.
     fn fold_sidebar_by_drag(&mut self) {
         self.sidebar_drag = false;
         let cols = self.side_drag_from.max(SIDEBAR_MIN as usize);
-        self.user.config.sidebar_width = cols as u16;
+        self.remember_sidebar_width(cols);
+        self.remember_sidebar(false);
         let quick = self.quick;
         for (id, w) in self.wins.iter_mut() {
             if Some(*id) != quick && w.sidebar_cols > 0 {
@@ -12846,6 +12937,14 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 ElementState::Released if self.ui_drag.is_some() => self.drop_ui(event_loop),
                 ElementState::Released if self.sidebar_drag || self.split_drag.is_some() => {
+                    if self.sidebar_drag {
+                        // The width (and a sidebar pulled back out) last.
+                        let shown = win_ref!(self).map(|w| w.sidebar_cols);
+                        if let Some(cols) = shown.filter(|c| *c > 0) {
+                            self.remember_sidebar_width(cols);
+                            self.remember_sidebar(true);
+                        }
+                    }
                     self.sidebar_drag = false;
                     self.split_drag = None;
                     self.resize_deadline = Some(Instant::now());
@@ -13145,6 +13244,9 @@ fn main() {
     // The editor runs alone in its pane: nothing else of Ringmaster starts.
     if args.first().map(String::as_str) == Some("edit") {
         std::process::exit(editor::run(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("view") {
+        std::process::exit(viewer::run(&args[1..]));
     }
     // Folders from when the app was Silk move first (CLI calls too).
     rename::migrate();

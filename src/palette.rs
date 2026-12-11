@@ -292,6 +292,7 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("New Window", NewWindow),
         ("New Tab", NewTab),
         ("Open File in Editor…", EditFile(String::new())),
+        ("Reset Settings to Defaults…", ResetSettings),
         ("Split Right", NewSplit(Direction::Right)),
         ("Split Down", NewSplit(Direction::Down)),
         ("Split Left", NewSplit(Direction::Left)),

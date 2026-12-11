@@ -1595,8 +1595,8 @@ pub fn usage_bar<H: Clone>(
     let ty = r.y + r.h.saturating_sub(ch) / 2;
     let right = r.x + r.w;
     let meter = 6;
-    // Less detail until every agent fits: reset times go first, then the
-    // meters.
+    // Less detail until every agent fits: the meters go first (reset
+    // times, when asked for, say more than a meter), then reset times.
     let cells = |bars: bool, resets: bool| -> usize {
         items
             .iter()
@@ -1605,10 +1605,15 @@ pub fn usage_bar<H: Clone>(
             + 1
     };
     let room = r.w / cw.max(1);
-    let (bars, resets) = [(bars, resets), (bars, false), (false, false)]
-        .into_iter()
-        .find(|&(b, rs)| cells(b, rs) <= room)
-        .unwrap_or((false, false));
+    let (bars, resets) = [
+        (bars, resets),
+        (false, resets),
+        (bars, false),
+        (false, false),
+    ]
+    .into_iter()
+    .find(|&(b, rs)| cells(b, rs) <= room)
+    .unwrap_or((false, false));
     let mut x = r.x + cw;
     for (n, item) in items.iter().enumerate() {
         let start = x;
@@ -3300,6 +3305,7 @@ pub fn command_symbol(title: &str) -> &'static str {
             "bolt"
         }
         _ if has("in editor") => "doc.text",
+        _ if has("reset settings") => "arrow.counterclockwise",
         _ if has("what's new") => "sparkles",
         _ if has("welcome") => "hand.wave",
         _ if has("split right") || has("split left") => "rectangle.split.2x1",

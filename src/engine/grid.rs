@@ -1225,29 +1225,46 @@ impl Term {
             row.cells.truncate(used);
             row.cells.shrink_to_fit();
         }
-        if self.scrollback.len() == self.scrollback_limit {
-            self.scrollback.pop_front();
-            self.graphics.drop_lines(1);
-            // Absolute line indexes shifted by one.
-            self.input_start = self.input_start.and_then(|p| {
-                Some(Point {
-                    line: p.line.checked_sub(1)?,
-                    ..p
-                })
-            });
-            if let Some(sel) = &mut self.selection {
-                if sel.anchor.line == 0 || sel.head.line == 0 {
-                    self.selection = None;
-                } else {
-                    sel.anchor.line -= 1;
-                    sel.head.line -= 1;
-                }
-            }
+        if self.scrollback.len() >= self.scrollback_limit {
+            self.drop_oldest();
         } else if self.display_offset > 0 {
             // Keep the scrolled-back view still while output arrives.
             self.display_offset += 1;
         }
         self.scrollback.push_back(row);
+    }
+
+    /// Forgets the oldest scrollback line.
+    fn drop_oldest(&mut self) {
+        if self.scrollback.pop_front().is_none() {
+            return;
+        }
+        self.graphics.drop_lines(1);
+        // Absolute line indexes shifted by one.
+        self.input_start = self.input_start.and_then(|p| {
+            Some(Point {
+                line: p.line.checked_sub(1)?,
+                ..p
+            })
+        });
+        if let Some(sel) = &mut self.selection {
+            if sel.anchor.line == 0 || sel.head.line == 0 {
+                self.selection = None;
+            } else {
+                sel.anchor.line -= 1;
+                sel.head.line -= 1;
+            }
+        }
+    }
+
+    /// A new scrollback size (Settings): a smaller one drops the oldest
+    /// lines right away.
+    pub fn set_scrollback_limit(&mut self, limit: usize) {
+        self.scrollback_limit = limit;
+        while self.scrollback.len() > limit {
+            self.drop_oldest();
+        }
+        self.display_offset = self.display_offset.min(self.scrollback.len());
     }
 
     /// Scroll the region [top, bottom] up by `n` lines.
@@ -2652,6 +2669,21 @@ mod tests {
                 Request::Bell,
             ]
         );
+    }
+
+    #[test]
+    fn a_smaller_scrollback_drops_the_oldest_lines() {
+        let mut t = Term::new(10, 2, 100);
+        let mut p = crate::engine::parser::Parser::new();
+        for i in 0..20 {
+            p.advance(&mut t, format!("{i}\r\n").as_bytes());
+        }
+        let before = t.scrollback_len();
+        t.set_scrollback_limit(5);
+        assert_eq!(t.scrollback_len(), 5);
+        assert!(before > 5);
+        let h = String::from_utf8_lossy(&t.history()).into_owned();
+        assert!(h.contains("14") && !h.contains("13\r"), "{h:?}");
     }
 
     #[test]

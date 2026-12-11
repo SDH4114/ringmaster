@@ -1,7 +1,7 @@
 //! The status area at the right end of the tab row (like Herdr's
 //! `tab_bar_right`): `tab_bar_status = "zoom space time host command"`.
 //! Items: `zoom` (shown while a pane is zoomed), `space` (the space's
-//! name), `time` or `time:<strftime format>`, `host`, `command` (the last
+//! name), `time` or `time:<strftime format>`, `host` (the SSH machine of a space on one), `command` (the last
 //! line of `tab_bar_command`, re-run every `tab_bar_command_interval`
 //! seconds), and any other word as plain text.
 
@@ -74,19 +74,6 @@ pub fn strftime(fmt: &str, t: i64) -> String {
         let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), cfmt.as_ptr(), &tm);
         String::from_utf8_lossy(&buf[..n]).into_owned()
     }
-}
-
-/// This Mac's short host name.
-pub fn hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: gethostname writes a NUL-terminated name into buf.
-    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
-    if !ok {
-        return String::new();
-    }
-    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-    let name = String::from_utf8_lossy(&buf[..end]).into_owned();
-    name.split('.').next().unwrap_or("").to_string()
 }
 
 /// The last non-empty line of a command's output, without terminal

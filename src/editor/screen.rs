@@ -2,7 +2,8 @@
 //! palette, so every Ringmaster theme colors it) and sends only the rows
 //! that changed since the last frame.
 
-use super::edit::{Editor, Prompt, Sel, char_w};
+use super::buffer::Pos;
+use super::edit::{Editor, Pick, Prompt, Sel, char_w};
 use super::syntax::{self, Tok};
 
 fn tok_sgr(t: Tok) -> &'static str {
@@ -85,16 +86,33 @@ impl Screen {
 
         let mut rows: Vec<String> = Vec::with_capacity(h);
         let finder = match &ed.prompt {
-            Some(Prompt::Finder { query, selected }) => Some((query.text.clone(), *selected)),
+            Some(Prompt::Finder {
+                query,
+                selected,
+                mode,
+            }) => Some((query.text.clone(), *selected, *mode)),
             _ => None,
         };
         let finder_rows = finder
             .as_ref()
-            .map(|(q, sel)| finder_rows(ed, q, *sel, w, text_rows));
+            .map(|(q, sel, mode)| finder_rows(ed, q, *sel, *mode, w, text_rows));
         let find_query = match &ed.prompt {
             Some(Prompt::Find { query, .. }) if !query.text.is_empty() => Some(query.text.clone()),
+            // Like Zed: other places with the selected text are lit.
+            None => {
+                let d = ed.doc_ref();
+                let s = d.sels[d.primary];
+                (s.start().line == s.end().line && !s.is_empty())
+                    .then(|| d.buf.slice(s.start(), s.end()))
+                    .filter(|t| t.trim().chars().count() >= 2 && t.chars().count() <= 200)
+            }
             _ => None,
         };
+        // Found once per frame, not per row.
+        let hits: Vec<(Pos, Pos)> = find_query
+            .as_ref()
+            .map(|q| ed.doc_ref().find_all(q, false))
+            .unwrap_or_default();
         let bracket = ed.doc_ref().matching_bracket();
         let doc = ed.doc();
         let top = doc.top;
@@ -131,9 +149,10 @@ impl Screen {
             for (i, s) in doc.sels.iter().enumerate() {
                 mark_sel(&mut looks, s, l, n, i != primary);
             }
-            if let Some(q) = &find_query {
-                for (a, b) in doc.find_all(q, false) {
-                    if a.line == l {
+            {
+                let from = hits.partition_point(|h| h.0.line < l);
+                for &(a, b) in hits[from..].iter().take_while(|h| h.0.line == l) {
+                    {
                         let end = if b.line == l { b.col } else { n };
                         for lk in &mut looks[a.col.min(n)..end.min(n)] {
                             lk.found = true;
@@ -332,8 +351,8 @@ fn status_row(ed: &mut Editor, w: usize) -> String {
                 "   line[:column]  ↵  esc".into(),
             ),
             Prompt::SaveAs(f) => ("Save as: ".into(), f.text.clone(), "   ↵ save  esc".into()),
-            Prompt::Finder { query, .. } => (
-                "Open: ".into(),
+            Prompt::Finder { query, mode, .. } => (
+                finder_label(*mode).into(),
                 query.text.clone(),
                 "   ↑↓ pick  ↵ open  esc".into(),
             ),
@@ -398,42 +417,68 @@ fn finder_rows(
     ed: &mut Editor,
     query: &str,
     selected: usize,
+    mode: Pick,
     w: usize,
     text_rows: usize,
 ) -> Vec<String> {
-    let items = ed.finder_items(query);
+    let items = ed.finder_items(query, mode);
     let show = text_rows.saturating_sub(1).clamp(1, 16);
     let first = selected.saturating_sub(show.saturating_sub(1));
     let mut out = Vec::new();
+    let (title, what) = match mode {
+        Pick::Files => ("Open a file", "files"),
+        Pick::Commands => ("Commands", "commands"),
+        Pick::Symbols => ("Symbols in this file", "symbols"),
+    };
     out.push(format!(
-        "\x1b[0;1m {}\x1b[0;90m  {} files\x1b[0m\x1b[K",
-        if query.is_empty() {
-            "Open a file"
-        } else {
-            "Matches"
-        },
+        "\x1b[0;1m {}\x1b[0;90m  {} {what}\x1b[0m\x1b[K",
+        if query.is_empty() { title } else { "Matches" },
         items.len()
     ));
-    for (i, (label, _)) in items.iter().enumerate().skip(first).take(show) {
-        let text = cut(label, w.saturating_sub(3));
+    for (i, it) in items.iter().enumerate().skip(first).take(show) {
+        let room = w.saturating_sub(3);
+        // The note (keys, line number) at the right, when it fits.
+        let detail = if width(&it.detail) + 2 < room / 2 {
+            it.detail.as_str()
+        } else {
+            ""
+        };
+        let text = cut(&it.label, room.saturating_sub(width(detail) + 2));
+        let gap = room.saturating_sub(width(&text) + width(detail));
         if i == selected {
             out.push(format!(
-                "\x1b[0;7m > {}\x1b[0m",
-                fit(&text, w.saturating_sub(3))
+                "\x1b[0;7m > {text}{}{detail}\x1b[0m",
+                " ".repeat(gap)
             ));
         } else {
-            out.push(format!("\x1b[0m   {text}\x1b[K"));
+            out.push(format!(
+                // Fills the row: no erase (at the last column it would
+                // clear the last cell).
+                "\x1b[0m   {text}{}\x1b[0;90m{detail}\x1b[0m",
+                " ".repeat(gap)
+            ));
         }
     }
     if items.is_empty() {
-        let note = format!(
-            "   no file matches; ↵ makes {}",
-            if query.is_empty() { "nothing" } else { query }
-        );
+        let note = match mode {
+            Pick::Files => format!(
+                "   no file matches; ↵ makes {}",
+                if query.is_empty() { "nothing" } else { query }
+            ),
+            _ => "   nothing matches".into(),
+        };
         out.push(format!("\x1b[0;90m{}\x1b[0m\x1b[K", cut(&note, w)));
     }
     out.push(format!("\x1b[0;90m{}\x1b[0m", "─".repeat(w)));
     out
+}
+
+fn finder_label(mode: Pick) -> &'static str {
+    match mode {
+        Pick::Files => "Open: ",
+        Pick::Commands => "Command: ",
+        Pick::Symbols => "Symbol: ",
+    }
 }
 
 /// Where the cursor sits in a prompt on the status row.
@@ -452,7 +497,7 @@ fn prompt_cursor(ed: &Editor, w: usize, h: usize) -> Option<(usize, usize)> {
         },
         Prompt::GotoLine(f) => ("Go to line: ".len(), f),
         Prompt::SaveAs(f) => ("Save as: ".len(), f),
-        Prompt::Finder { query, .. } => ("Open: ".len(), query),
+        Prompt::Finder { query, mode, .. } => (finder_label(*mode).len(), query),
     };
     let before = if matches!(
         p,

@@ -5,6 +5,9 @@
 version = "1.3.0"
 items = [
   { symbol = "doc.text", title = "A code editor inside", text = "Click a file in Files, use Open File in Editor… in the palette, or run `ring edit file.rs:40`: multiple cursors (Cmd+D, Option-click), find and replace, Cmd+P to open files, move and copy lines, comments, syntax colors for Rust, Python, JS/TS, C/C++, Go, Swift, Markdown and more. Cmd keys go to the editor while it has the focus." },
+  { symbol = "photo", title = "Photos and PDFs", text = "Click a picture or a PDF in Files, or run `ring view file.pdf`: pages with ← →, zoom with + and -, move around with the arrows or the wheel, o opens it in Preview." },
+  { symbol = "command", title = "An editor that does more", text = "F1 lists every editor command; Cmd+Shift+O jumps to a function; Ctrl+Shift+→ grows the selection to the word, string, brackets and lines; Ctrl+M goes to the matching bracket; sort lines, change case, join lines. Saving trims trailing spaces." },
+  { symbol = "arrow.counterclockwise", title = "Reset settings", text = "Settings > Reset to Defaults… puts every setting back. Your commands, spaces and keybinds stay. Switches in Settings now take effect right away, and the Sidebar switch follows the real sidebar." },
   { symbol = "bolt", title = "Faster and cooler", text = "Busy terminals draw at most about 60 times a second and no longer wait for the screen, so agents printing output use less than half the CPU they did. Long scrollback takes less memory." },
   { symbol = "gearshape", title = "Settings, rearranged", text = "General, Appearance, Layout, Status Bar, Usage, Agents, Cursor and Terminal. The tab row's status items (time, host, command...) can be turned on and off in Settings > Status Bar." },
   { symbol = "plus.square.on.square", title = "A + menu that stays put", text = "The + menu keeps one size: a long command no longer stretches it across the window." },

@@ -69,7 +69,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "core",
                     "Keep terminals running",
-                    "Shells live in the Ringmaster core and survive closing windows",
+                    "Shells survive closing windows (new terminals)",
                     Kind::Bool,
                 ),
                 item(
@@ -201,18 +201,11 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Bool,
                 ),
                 item("status:time", "Clock", "The time of day", Kind::Bool),
-                item("status:host", "Host", "This Mac's name", Kind::Bool),
                 item(
-                    "status:command",
-                    "Command output",
-                    "The last line of tab_bar_command in config.toml",
+                    "status:host",
+                    "Server",
+                    "The machine's name in a space on an SSH machine",
                     Kind::Bool,
-                ),
-                item(
-                    "tab_bar_command_interval",
-                    "Command every",
-                    "Seconds between runs of tab_bar_command",
-                    num(1.0, 1.0, 600.0),
                 ),
             ],
         },
@@ -314,14 +307,14 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "cursor_style",
                     "Shape",
-                    "Shape of the text cursor",
+                    "At the shell prompt it's a bar while Bar cursor at prompt is on",
                     choice(&["block", "bar", "underline"]),
                 ),
                 item("cursor_blink", "Blinks", "", Kind::Bool),
                 item(
                     "shell_cursor",
                     "Bar cursor at prompt",
-                    "With shell integration, like Ghostty",
+                    "With shell integration, like Ghostty (new terminals)",
                     Kind::Bool,
                 ),
                 item(
@@ -381,12 +374,60 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "shell_integration",
                     "Shell integration",
-                    "Prompt marks, folder and title from the shell",
+                    "Prompt marks, folder and title (new terminals)",
                     Kind::Bool,
                 ),
             ],
         },
     ]
+}
+
+/// Every config key Settings changes, for Reset to Defaults: options
+/// only (quick commands, machines, keybinds and spaces stay).
+pub fn reset_keys() -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = sections(Vec::new(), Vec::new(), Vec::new())
+        .iter()
+        .flat_map(|s| s.items.iter().map(|i| i.key))
+        .filter(|k| !k.starts_with("status:"))
+        .collect();
+    keys.extend(["tab_bar_status", "tab_bar_command_interval"]);
+    keys
+}
+
+/// `text` without the top-level lines of `keys` (comments, tables and
+/// other options kept as they are).
+pub fn remove_keys(text: &str, keys: &[&str]) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_table = false;
+    for l in text.lines() {
+        let t = l.trim_start();
+        if t.starts_with('[') {
+            in_table = true;
+        }
+        let key = t
+            .split_once('=')
+            .map(|(k, _)| k.trim())
+            .filter(|_| !t.starts_with('#') && !in_table);
+        if key.is_some_and(|k| keys.contains(&k)) {
+            continue;
+        }
+        out.push(l);
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
+/// Reset to Defaults: takes every Settings option out of config.toml, so
+/// the built-in defaults apply again.
+pub fn reset() -> Result<(), String> {
+    let path = crate::config::ensure_starter_files().map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let new = remove_keys(&text, &reset_keys());
+    toml::from_str::<toml::Value>(&new).map_err(|e| format!("config.toml: {e}"))?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, new).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 /// The words of `tab_bar_status` a Status row turns on and off.
@@ -655,6 +696,16 @@ mod tests {
             "{out}"
         );
         assert_eq!(upsert("", "core", "true"), "core = true\n");
+    }
+
+    #[test]
+    fn reset_takes_out_settings_only() {
+        let text = "theme = \"nord\"\nfont_size = 20\nmachines = [\"amiko\"]\nshell = \"zsh\"\n# theme = \"x\"\nkeybind = [\"super+k=clear_screen\"]\ntab_bar_status = \"time\"\n[colors]\nbackground = \"#000000\"\n";
+        let out = remove_keys(text, &reset_keys());
+        assert_eq!(
+            out,
+            "machines = [\"amiko\"]\nshell = \"zsh\"\n# theme = \"x\"\nkeybind = [\"super+k=clear_screen\"]\n[colors]\nbackground = \"#000000\"\n"
+        );
     }
 
     #[test]

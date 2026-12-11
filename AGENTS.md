@@ -48,6 +48,7 @@ src/editor/          `ring edit`: a code editor that runs in a pane (raw tty, ki
   keys.rs            input decoder: kitty CSI u (base layout key for shortcuts), legacy keys, SGR mouse, paste (tested)
   syntax.rs          line tokenizer per language with state carried across lines (block comments, long strings, fences) (tested)
   screen.rs          draws rows with palette SGR colors, sends only changed rows inside ?2026 (tested)
+src/viewer.rs        `ring view`: pictures (NSImage) and PDF pages (CGPDFDocument) drawn at the pane's pixel size, sent as kitty graphics (RGBA + zlib); pages/zoom/pan keys, ← → walk the folder's pictures (tested)
 src/agents.rs        known coding agents for the "+" menu; which are installed (login-shell probe, tested)
 skills/              SKILL.md files (ringmaster-theme, ringmaster-plugin, ringmaster-commands), embedded by daemon/integration.rs
 src/metal.rs         GPU renderer (macOS): Scene -> instanced quads in a CAMetalLayer; shared Gpu (device, pipeline, glyph + picture atlases), per-window Surface
@@ -110,10 +111,10 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 
 ## Commands (verified)
 - Run: `cargo run --release`
-- Test: `cargo test` (360 tests, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
+- Test: `cargo test` (371 tests, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh` (ad-hoc signs the bundle: notifications need the bundle id in the signature); icon: `swift scripts/make_icon.swift assets/icon.png 1024`
-- Editor alone: `ring edit [file[:line[:col]]...]` (`--help` lists keys)
+- Editor alone: `ring edit [file[:line[:col]]...]` (`--help` lists keys); viewer: `ring view <file> [page]`
 - Debug bytes: `RING_TRACE=/tmp/ring.trace cargo run` (`<<` from the shell, `>>` to it)
 - Frame times: `RING_FRAME_TIMES=1 cargo run --release` (stderr: whole frame, the present part, metal/cpu); CPU renderer: `RING_RENDERER=cpu`
 - Core in tests: `RING_SOCKET=/tmp/x/core.sock` (keep the path short: Unix socket paths max ~104 bytes); `ring core stop` waits until it's gone.
@@ -210,6 +211,9 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 - Startup times: `RING_STARTUP_TIMES=1` prints stages (window ready ~0.2–0.35 s); a slow first prompt is the user's shell rc (measured: nvm ~0.6 s, compinit ~0.2 s).
 - Settings sections: General, Appearance, Themes, Layout, Status Bar (pseudo-keys `status:<word>` toggle words of `tab_bar_status`), Usage, Agents, Commands, Cursor, Terminal; `settings::change` returns the key/value to write.
 - The "+" menu (`chrome::popup`) is 40–52 columns wide whatever its detail texts (they're cut with …).
+- Viewer (Haos's call: read PDFs and photos): `ring view` is a program in a pane like `ring edit`, not a GUI widget; `open_editor` (Files panel, `edit_file:`) starts it for `viewer::handles` extensions; the editor's own finder refuses those files with a hint. Each frame renders only the visible part (zoom up to 16x) and replaces image id 1.
+- Editor palette: F1 / ⌘⇧A (⌘⇧P stays the window's) lists `edit::COMMANDS`; ⌘⇧O lists `Doc::symbols` (line-start keywords, Markdown headings); ⌘K chords (U/L/D/X/P); Ctrl+M bracket, Ctrl+⇧→/← expand/shrink (`Doc::grow`: word, quotes, brackets, lines, all), Ctrl+J/T, F9 sort, Ctrl+-/Ctrl+⇧- jump history (`Doc.back/ahead`). Save trims trailing whitespace (not Markdown, not the line the cursor is typing at the end of) and adds a final newline (`Doc::tidy`), like Zed. The selected text's other matches are lit.
+- Settings that apply live: `reload_config` ends with `apply_window_settings` and sets each pane's scrollback limit; the sidebar toggle/drag writes `sidebar`/`sidebar_width` to config.toml (`remember_sidebar*`), so Settings shows the real state. Reset to Defaults (Settings footer, palette, `reset_settings`, confirm sheet) removes only `settings::reset_keys()` lines from config.toml (keybinds, machines, shell, `[colors]`, commands.toml and spaces stay). The status `host` word shows the SSH machine of a machine space only. Stopping a background terminal with a running program asks first.
 - Plugins: `ring plugin new <id>` scaffolds a working plugin, `ring plugin check` lists problems (exit 1), `ring plugin log`; `plugins::check` is the single validator.
 
 ## Gotchas

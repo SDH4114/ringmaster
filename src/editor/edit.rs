@@ -80,6 +80,10 @@ pub struct Doc {
     states: Vec<State>,
     states_version: u64,
     pub mtime: Option<SystemTime>,
+    /// Where jumps (go to line, symbol, bracket, file start/end) left
+    /// from, for Ctrl+- (back) and Ctrl+Shift+- (forward).
+    back: Vec<Pos>,
+    ahead: Vec<Pos>,
 }
 
 pub const TAB_W: usize = 4;
@@ -166,6 +170,8 @@ impl Doc {
             states: Vec::new(),
             states_version: u64::MAX,
             mtime: None,
+            back: Vec::new(),
+            ahead: Vec::new(),
         }
     }
 
@@ -1675,8 +1681,82 @@ pub enum Prompt {
     Finder {
         query: Field,
         selected: usize,
+        mode: Pick,
     },
 }
+
+/// What the finder lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// Files: open ones first, then the folder's.
+    Files,
+    /// The command palette (F1).
+    Commands,
+    /// Definitions in this file (⌘⇧O).
+    Symbols,
+}
+
+/// A finder row: its text, a dim note at the right, what it opens.
+pub struct Item {
+    pub label: String,
+    pub detail: String,
+    pub target: Target,
+}
+
+pub enum Target {
+    File(PathBuf),
+    Command(&'static str),
+    Line(usize),
+}
+
+/// The command palette: id, title, keys.
+pub const COMMANDS: &[(&str, &str, &str)] = &[
+    ("save", "Save", "⌘S"),
+    ("save_as", "Save As…", "⌘⇧S"),
+    ("open", "Open File…", "⌘P"),
+    ("symbol", "Go to Symbol…", "⌘⇧O"),
+    ("line", "Go to Line…", "Ctrl+G"),
+    ("find", "Find", "⌘F"),
+    ("replace", "Find and Replace", "⌘⌥F"),
+    ("bracket", "Go to Matching Bracket", "Ctrl+M"),
+    ("back", "Go Back", "Ctrl+-"),
+    ("forward", "Go Forward", "Ctrl+⇧-"),
+    ("expand", "Expand Selection", "Ctrl+⇧→"),
+    ("shrink", "Shrink Selection", "Ctrl+⇧←"),
+    ("select_line", "Select Line", "⌘L"),
+    ("select_next", "Add Next Occurrence", "⌘D"),
+    ("skip_next", "Skip to Next Occurrence", "⌘K ⌘D"),
+    ("select_all_occurrences", "Select All Occurrences", "⌘⇧L"),
+    ("cursor_above", "Add Cursor Above", "Ctrl+⇧↑"),
+    ("cursor_below", "Add Cursor Below", "Ctrl+⇧↓"),
+    ("comment", "Toggle Comment", "⌘/"),
+    ("duplicate", "Duplicate Line", "⌘⇧D"),
+    ("delete_line", "Delete Line", "⌘⇧K"),
+    ("move_up", "Move Line Up", "⌥↑"),
+    ("move_down", "Move Line Down", "⌥↓"),
+    ("join", "Join Lines", "Ctrl+J"),
+    ("transpose", "Transpose Characters", "Ctrl+T"),
+    ("indent", "Indent", "⌘]"),
+    ("outdent", "Outdent", "⌘["),
+    ("upper", "Convert to Upper Case", "⌘K ⌘U"),
+    ("lower", "Convert to Lower Case", "⌘K ⌘L"),
+    ("title", "Convert to Title Case", ""),
+    ("snake", "Convert to snake_case", ""),
+    ("kebab", "Convert to kebab-case", ""),
+    ("camel", "Convert to camelCase", ""),
+    ("pascal", "Convert to PascalCase", ""),
+    ("sort", "Sort Lines", "F9"),
+    ("sort_nocase", "Sort Lines (Ignore Case)", ""),
+    ("reverse", "Reverse Lines", ""),
+    ("unique", "Remove Duplicate Lines", ""),
+    ("trim", "Trim Trailing Whitespace", "⌘K ⌘X"),
+    ("undo", "Undo", "⌘Z"),
+    ("redo", "Redo", "⌘⇧Z"),
+    ("next_file", "Next File", "Ctrl+PageDown"),
+    ("prev_file", "Previous File", "Ctrl+PageUp"),
+    ("close", "Close File", "Ctrl+⇧W"),
+    ("quit", "Quit", "Ctrl+Q"),
+];
 
 pub struct Editor {
     pub docs: Vec<Doc>,
@@ -1705,6 +1785,12 @@ pub struct Editor {
     pub cols: usize,
     /// Gutter width (set by the screen) for mouse columns.
     pub gutter: usize,
+    /// ⌘K was pressed: the next key finishes a chord.
+    chord: bool,
+    /// Selections before each Expand Selection, for Shrink, and the
+    /// selections it made (a different selection forgets the stack).
+    grown: Vec<Vec<Sel>>,
+    grown_to: Vec<Sel>,
 }
 
 impl Editor {
@@ -1732,6 +1818,9 @@ impl Editor {
             rows: 24,
             cols: 80,
             gutter: 0,
+            chord: false,
+            grown: Vec::new(),
+            grown_to: Vec::new(),
         }
     }
 
@@ -1761,6 +1850,16 @@ impl Editor {
         } else {
             self.root.join(path)
         };
+        // Pictures and PDFs aren't text: the viewer shows them.
+        if crate::viewer::handles(&path) && path.is_file() {
+            let name = path
+                .file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            self.say(format!(
+                "{name} is a picture or PDF: open it with ring view (or from the Files panel)"
+            ));
+            return;
+        }
         let canon = std::fs::canonicalize(&path).unwrap_or(path.clone());
         if let Some(i) = self.docs.iter().position(|d| {
             d.path
@@ -1794,6 +1893,11 @@ impl Editor {
             return;
         }
         let name = self.doc_ref().name();
+        // Like Zed: trailing whitespace off (not in Markdown, where two
+        // spaces break a line) and a newline at the end.
+        let d = self.doc();
+        let markdown = d.lang.name == "Markdown";
+        d.tidy(!markdown, true);
         match self.doc().save() {
             Ok(()) => self.say(format!("Saved {name}")),
             Err(e) => self.say(format!("Not saved: {e}")),
@@ -1816,8 +1920,54 @@ impl Editor {
     }
 
     /// What the finder shows for `query`: (label, path), best first.
-    pub fn finder_items(&mut self, query: &str) -> Vec<(String, PathBuf)> {
-        let mut items: Vec<(String, PathBuf)> = Vec::new();
+    pub fn finder_items(&mut self, query: &str, mode: Pick) -> Vec<Item> {
+        let items: Vec<Item> = match mode {
+            Pick::Files => self.file_items(),
+            Pick::Commands => COMMANDS
+                .iter()
+                .map(|(id, title, keys)| Item {
+                    label: (*title).into(),
+                    detail: (*keys).into(),
+                    target: Target::Command(id),
+                })
+                .collect(),
+            Pick::Symbols => self
+                .doc_ref()
+                .symbols()
+                .into_iter()
+                .map(|(l, text)| Item {
+                    label: text,
+                    detail: format!("{}", l + 1),
+                    target: Target::Line(l),
+                })
+                .collect(),
+        };
+        if query.trim().is_empty() {
+            return items.into_iter().take(200).collect();
+        }
+        let mut scored: Vec<(i32, usize)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| {
+                let label = &it.label;
+                let name = label.rsplit('/').next().unwrap_or(label);
+                // The file's own name counts more than its folders.
+                let s = crate::palette::score(label, query)?;
+                let bonus = crate::palette::score(name, query).map_or(0, |n| n + 10);
+                Some((s + bonus, i))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut items: Vec<Option<Item>> = items.into_iter().map(Some).collect();
+        scored
+            .into_iter()
+            .take(200)
+            .filter_map(|(_, i)| items[i].take())
+            .collect()
+    }
+
+    fn file_items(&mut self) -> Vec<Item> {
+        let mut items: Vec<Item> = Vec::new();
         let root = self.root.clone();
         let rel = |p: &Path| {
             p.strip_prefix(&root)
@@ -1832,37 +1982,192 @@ impl Editor {
             if let Some(p) = &d.path {
                 let label = rel(p);
                 open.push(label.clone());
-                items.push((label, p.clone()));
+                items.push(Item {
+                    label,
+                    detail: "open".into(),
+                    target: Target::File(p.clone()),
+                });
             }
         }
         let files: Vec<String> = self.files().clone();
         for f in files {
             if !open.contains(&f) {
                 let path = root.join(&f);
-                items.push((f, path));
+                items.push(Item {
+                    label: f,
+                    detail: String::new(),
+                    target: Target::File(path),
+                });
             }
         }
-        if query.trim().is_empty() {
-            items.truncate(200);
-            return items;
+        items
+    }
+
+    /// Opens the finder in `mode`.
+    fn finder(&mut self, mode: Pick) {
+        self.prompt = Some(Prompt::Finder {
+            query: Field::default(),
+            selected: 0,
+            mode,
+        });
+    }
+
+    /// Moves the main cursor to `p` (one cursor), remembering where it
+    /// was for Go Back, and shows it a third from the top.
+    fn jump(&mut self, p: Pos) {
+        let (rows, cols) = (self.rows, self.cols);
+        let d = self.doc();
+        d.remember();
+        let p = d.buf.clamp(p);
+        d.sels = vec![Sel::at(p)];
+        d.primary = 0;
+        if p.line < d.top || p.line >= d.top + rows {
+            d.top = p.line.saturating_sub(rows / 3);
         }
-        let mut scored: Vec<(i32, usize)> = items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (label, _))| {
-                let name = label.rsplit('/').next().unwrap_or(label);
-                // The file's own name counts more than its folders.
-                let s = crate::palette::score(label, query)?;
-                let bonus = crate::palette::score(name, query).map_or(0, |n| n + 10);
-                Some((s + bonus, i))
-            })
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        scored
-            .into_iter()
-            .take(200)
-            .map(|(_, i)| items[i].clone())
-            .collect()
+        d.scroll_into_view(rows, cols);
+    }
+
+    /// Ctrl+- / Ctrl+Shift+-: back to where a jump left from, or forward.
+    fn go_back(&mut self, forward: bool) {
+        let (rows, cols) = (self.rows, self.cols);
+        let d = self.doc();
+        let here = d.head();
+        let (from, to) = if forward {
+            (&mut d.ahead, &mut d.back)
+        } else {
+            (&mut d.back, &mut d.ahead)
+        };
+        let Some(p) = from.pop() else {
+            return;
+        };
+        to.push(here);
+        let p = d.buf.clamp(p);
+        d.sels = vec![Sel::at(p)];
+        d.primary = 0;
+        if p.line < d.top || p.line >= d.top + rows {
+            d.top = p.line.saturating_sub(rows / 3);
+        }
+        d.scroll_into_view(rows, cols);
+    }
+
+    /// Runs a palette command.
+    pub fn run_command(&mut self, id: &str) {
+        let d = self.doc();
+        match id {
+            "save" => self.save(),
+            "save_as" => self.prompt = Some(Prompt::SaveAs(Field::default())),
+            "open" => self.finder(Pick::Files),
+            "symbol" => self.finder(Pick::Symbols),
+            "line" => self.prompt = Some(Prompt::GotoLine(Field::default())),
+            "find" | "replace" => {
+                let origin = d.head();
+                self.prompt = Some(Prompt::Find {
+                    query: Field::with(&self.last_query()),
+                    replace: (id == "replace").then(Field::default),
+                    on_replace: false,
+                    origin,
+                });
+            }
+            "bracket" => {
+                d.remember();
+                d.go_to_bracket(false);
+            }
+            "back" => self.go_back(false),
+            "forward" => self.go_back(true),
+            "expand" => self.expand(),
+            "shrink" => self.shrink(),
+            "select_line" => d.select_lines(),
+            "select_next" => {
+                d.select_next();
+            }
+            "skip_next" => d.skip_next(),
+            "select_all_occurrences" => d.select_all_occurrences(),
+            "cursor_above" => d.add_cursor_vertical(-1),
+            "cursor_below" => d.add_cursor_vertical(1),
+            "comment" => d.toggle_comment(),
+            "duplicate" => d.duplicate_lines(true),
+            "delete_line" => d.delete_lines(),
+            "move_up" => d.move_lines(false),
+            "move_down" => d.move_lines(true),
+            "join" => d.join_lines(),
+            "transpose" => d.transpose(),
+            "indent" => d.indent_lines(false),
+            "outdent" => d.indent_lines(true),
+            "upper" => d.convert(Case::Upper),
+            "lower" => d.convert(Case::Lower),
+            "title" => d.convert(Case::Title),
+            "snake" => d.convert(Case::Snake),
+            "kebab" => d.convert(Case::Kebab),
+            "camel" => d.convert(Case::Camel),
+            "pascal" => d.convert(Case::Pascal),
+            "sort" => d.reorder_lines(LineOrder::Sort),
+            "sort_nocase" => d.reorder_lines(LineOrder::SortNoCase),
+            "reverse" => d.reorder_lines(LineOrder::Reverse),
+            "unique" => d.reorder_lines(LineOrder::Unique),
+            "trim" => {
+                let all = d.sels.clone();
+                // Every line, the cursor's too.
+                d.sels = vec![Sel::at(Pos::default())];
+                let changed = d.tidy(true, false);
+                d.sels = all.iter().map(|s| Sel::at(d.buf.clamp(s.head))).collect();
+                d.primary = 0;
+                d.normalize();
+                if !changed {
+                    self.say("No trailing whitespace");
+                }
+            }
+            "undo" => {
+                d.undo();
+            }
+            "redo" => {
+                d.redo();
+            }
+            "next_file" | "prev_file" => {
+                let n = self.docs.len();
+                if n > 1 {
+                    self.cur = if id == "next_file" {
+                        (self.cur + 1) % n
+                    } else {
+                        (self.cur + n - 1) % n
+                    };
+                }
+            }
+            "close" => self.close_doc(),
+            "quit" => self.key(&Key {
+                key: K::Char('q'),
+                mods: m::CTRL,
+                text: None,
+            }),
+            _ => {}
+        }
+    }
+
+    /// Expand Selection, remembering the selections for Shrink.
+    fn expand(&mut self) {
+        let before = self.doc_ref().sels.clone();
+        if before != self.grown_to {
+            self.grown.clear();
+        }
+        self.doc().expand_selection();
+        let after = self.doc_ref().sels.clone();
+        if after != before {
+            self.grown.push(before);
+            self.grown_to = after;
+        }
+    }
+
+    fn shrink(&mut self) {
+        if self.doc_ref().sels != self.grown_to {
+            self.grown.clear();
+            return;
+        }
+        if let Some(prev) = self.grown.pop() {
+            let d = self.doc();
+            d.sels = prev.clone();
+            d.primary = d.sels.len() - 1;
+            d.normalize();
+            self.grown_to = self.doc_ref().sels.clone();
+        }
     }
 
     // --- Input ----------------------------------------------------------
@@ -1893,6 +2198,52 @@ impl Editor {
         let shift = k.mods & SH != 0;
         let mods = k.mods & !SH;
         let page = self.rows.saturating_sub(2).max(1) as isize;
+        // ⌘K chords (Zed's): ⌘K then ⌘U/⌘L/⌘D/⌘X (⌘ optional).
+        if self.chord {
+            self.chord = false;
+            self.message = None;
+            let id = match (&k.key, mods & !S) {
+                (Char('u'), 0) => Some("upper"),
+                (Char('l'), 0) => Some("lower"),
+                (Char('d'), 0) => Some("skip_next"),
+                (Char('x'), 0) => Some("trim"),
+                (Char('p'), 0) => Some("commands"),
+                _ => None,
+            };
+            match id {
+                Some("commands") => self.finder(Pick::Commands),
+                Some(id) => self.run_command(id),
+                None => self.say("No ⌘K command on that key"),
+            }
+            return;
+        }
+        let command = match (&k.key, mods) {
+            (Char('k'), S) if !shift => {
+                self.chord = true;
+                self.say("⌘K: U upper · L lower · D skip · X trim · P commands");
+                return;
+            }
+            (Char('m'), C) => Some(if shift { "bracket_select" } else { "bracket" }),
+            (Char('j'), C) if !shift => Some("join"),
+            (Char('t'), C) if !shift => Some("transpose"),
+            (Right, C) if shift => Some("expand"),
+            (Left, C) if shift => Some("shrink"),
+            (Char('-' | '_'), C) => Some(if shift { "forward" } else { "back" }),
+            (F(9), 0) => Some("sort"),
+            (Up | Down, S) if !shift => {
+                self.doc().remember();
+                None
+            }
+            _ => None,
+        };
+        if let Some(id) = command {
+            if id == "bracket_select" {
+                self.doc().go_to_bracket(true);
+            } else {
+                self.run_command(id);
+            }
+            return;
+        }
         // Moves (⇧ extends).
         let moved = match (&k.key, mods) {
             (Left, 0) | (Right, 0) if !shift && !self.doc_ref().sels.iter().all(Sel::is_empty) => {
@@ -2095,12 +2446,10 @@ impl Editor {
             (Char('g'), C) | (Char('l'), C) => {
                 self.prompt = Some(Prompt::GotoLine(Field::default()))
             }
-            (Char('p'), S) | (Char('o'), S) => {
-                self.prompt = Some(Prompt::Finder {
-                    query: Field::default(),
-                    selected: 0,
-                });
-            }
+            (Char('p'), S) | (Char('o'), S) => self.finder(Pick::Files),
+            (Char('o'), x) if x == S | SH => self.finder(Pick::Symbols),
+            (F(1), _) => self.finder(Pick::Commands),
+            (Char('a'), x) if x == S | SH => self.finder(Pick::Commands),
             (PageUp, C) => {
                 if self.docs.len() > 1 {
                     self.cur = (self.cur + self.docs.len() - 1) % self.docs.len();
@@ -2259,15 +2608,10 @@ impl Editor {
                     let mut parts = f.text.split([':', ',', ' ']).filter(|s| !s.is_empty());
                     let line: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
                     let col: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-                    let d = self.doc();
-                    let p = d
-                        .buf
-                        .clamp(Pos::new(line.saturating_sub(1), col.saturating_sub(1)));
-                    d.sels = vec![Sel::at(p)];
-                    d.primary = 0;
+                    self.jump(Pos::new(line.saturating_sub(1), col.saturating_sub(1)));
                     let (rows, cols) = (self.rows, self.cols);
                     let d = self.doc();
-                    d.top = p.line.saturating_sub(rows / 3);
+                    d.top = d.head().line.saturating_sub(rows / 3);
                     d.scroll_into_view(rows, cols);
                     return;
                 }
@@ -2320,22 +2664,33 @@ impl Editor {
                 }
                 f.key(k);
             }
-            Prompt::Finder { query, selected } => {
+            Prompt::Finder {
+                query,
+                selected,
+                mode,
+            } => {
                 if close {
                     return;
                 }
-                let items = self.finder_items(&query.text);
+                let mode = *mode;
+                let items = self.finder_items(&query.text, mode);
                 match k.key {
                     K::Up => *selected = selected.saturating_sub(1),
                     K::Down => *selected = (*selected + 1).min(items.len().saturating_sub(1)),
                     K::Enter => {
-                        let pick = items.get(*selected).map(|i| i.1.clone()).or_else(|| {
+                        match items.into_iter().nth(*selected).map(|i| i.target) {
+                            Some(Target::File(p)) => self.open(&p),
+                            Some(Target::Command(id)) => self.run_command(id),
+                            Some(Target::Line(l)) => self.jump(Pos::new(l, 0)),
                             // A path that isn't there yet: a new file.
-                            let t = query.text.trim();
-                            (!t.is_empty()).then(|| expand(t, &self.root))
-                        });
-                        if let Some(p) = pick {
-                            self.open(&p);
+                            None if mode == Pick::Files => {
+                                let t = query.text.trim();
+                                if !t.is_empty() {
+                                    let p = expand(t, &self.root);
+                                    self.open(&p);
+                                }
+                            }
+                            None => {}
                         }
                         return;
                     }
@@ -2559,6 +2914,567 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
                 out.push(rel.to_string_lossy().into_owned());
             }
         }
+    }
+}
+
+/// Text case conversions (Zed's "convert to ..." commands).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Case {
+    Upper,
+    Lower,
+    Title,
+    Snake,
+    Kebab,
+    Camel,
+    Pascal,
+}
+
+/// Words of an identifier or phrase: splits at `_`, `-`, spaces and
+/// lower-to-upper steps (`fooBar` -> foo, Bar).
+fn ident_words(s: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in s.chars() {
+        if c == '_' || c == '-' || c.is_whitespace() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_uppercase() && prev_lower && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn capitalized(w: &str) -> String {
+    let mut c = w.chars();
+    match c.next() {
+        Some(f) => f
+            .to_uppercase()
+            .chain(c.flat_map(char::to_lowercase))
+            .collect(),
+        None => String::new(),
+    }
+}
+
+pub fn convert_case(s: &str, case: Case) -> String {
+    match case {
+        Case::Upper => s.to_uppercase(),
+        Case::Lower => s.to_lowercase(),
+        // Title keeps the spacing of a phrase.
+        Case::Title => {
+            let mut out = String::new();
+            let mut start = true;
+            for c in s.chars() {
+                if start && c.is_alphabetic() {
+                    out.extend(c.to_uppercase());
+                    start = false;
+                } else {
+                    if c.is_whitespace() {
+                        start = true;
+                    }
+                    out.extend(c.to_lowercase());
+                }
+            }
+            out
+        }
+        Case::Snake | Case::Kebab | Case::Camel | Case::Pascal => {
+            // Only an identifier-like run is rewritten; leading and
+            // trailing spaces stay.
+            let lead: String = s.chars().take_while(|c| c.is_whitespace()).collect();
+            let trail: String = s.chars().rev().take_while(|c| c.is_whitespace()).collect();
+            let words = ident_words(s);
+            let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+            let body = match case {
+                Case::Snake => lower.join("_"),
+                Case::Kebab => lower.join("-"),
+                Case::Camel => lower
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| if i == 0 { w.clone() } else { capitalized(w) })
+                    .collect(),
+                _ => lower.iter().map(|w| capitalized(w)).collect(),
+            };
+            if body.is_empty() {
+                return s.to_string();
+            }
+            format!("{lead}{body}{}", trail.chars().rev().collect::<String>())
+        }
+    }
+}
+
+/// How lines are reordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineOrder {
+    Sort,
+    SortNoCase,
+    Reverse,
+    Unique,
+}
+
+fn is_open(c: char) -> bool {
+    matches!(c, '(' | '[' | '{')
+}
+
+fn closer_of(c: char) -> char {
+    match c {
+        '(' => ')',
+        '[' => ']',
+        _ => '}',
+    }
+}
+
+impl Doc {
+    /// Notes the main cursor before a jump (Go Back returns there).
+    fn remember(&mut self) {
+        let h = self.head();
+        if self.back.last() != Some(&h) {
+            self.back.push(h);
+            if self.back.len() > 100 {
+                self.back.remove(0);
+            }
+        }
+        self.ahead.clear();
+    }
+
+    /// ⌘K ⌘D: the main selection moves on to the next occurrence instead
+    /// of adding it.
+    pub fn skip_next(&mut self) {
+        let old = self.sels[self.primary];
+        if old.is_empty() {
+            self.select_next();
+            return;
+        }
+        if self.select_next() && self.sels.len() > 1 {
+            let next = self.sels[self.primary];
+            self.sels.retain(|s| *s != old);
+            self.primary = self.sels.iter().position(|s| *s == next).unwrap_or(0);
+        }
+    }
+
+    /// The bracket matching the one at `p` (either side).
+    fn bracket_match(&self, p: Pos) -> Option<Pos> {
+        let c = self.buf.char_at(p)?;
+        let (open, close, fwd) = match c {
+            '(' | '[' | '{' => (c, closer_of(c), true),
+            ')' => ('(', ')', false),
+            ']' => ('[', ']', false),
+            '}' => ('{', '}', false),
+            _ => return None,
+        };
+        let mut depth = 0i32;
+        let mut q = p;
+        for _ in 0..200_000 {
+            let ch = self.buf.char_at(q)?;
+            if ch == open {
+                depth += if fwd { 1 } else { -1 };
+            } else if ch == close {
+                depth += if fwd { -1 } else { 1 };
+            }
+            if depth == 0 {
+                return Some(q);
+            }
+            let next = if fwd { self.right(q) } else { self.left(q) };
+            if next == q {
+                return None;
+            }
+            q = next;
+        }
+        None
+    }
+
+    /// The nearest bracket pair around `[a, b)`: (open, close) positions.
+    fn enclosing(&self, a: Pos, b: Pos) -> Option<(Pos, Pos)> {
+        let mut q = a;
+        // Closers met on the way left that still need their opener.
+        let mut waiting: Vec<char> = Vec::new();
+        for _ in 0..200_000 {
+            let prev = self.left(q);
+            if prev == q {
+                return None;
+            }
+            q = prev;
+            let Some(c) = self.buf.char_at(q) else {
+                continue;
+            };
+            if matches!(c, ')' | ']' | '}') {
+                waiting.push(c);
+            } else if is_open(c) {
+                if waiting.last() == Some(&closer_of(c)) {
+                    waiting.pop();
+                } else if waiting.is_empty() {
+                    let close = self.bracket_match(q)?;
+                    if close >= b {
+                        return Some((q, close));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Ctrl+M: the cursors jump to the matching bracket, or to the
+    /// bracket of the pair they're in (Zed's move to enclosing bracket).
+    pub fn go_to_bracket(&mut self, extend: bool) {
+        self.motion(extend, |d, s| {
+            let h = s.head;
+            let at = |p: Pos| d.bracket_match(p);
+            let to = at(h)
+                .or_else(|| {
+                    (h.col > 0)
+                        .then(|| at(Pos::new(h.line, h.col - 1)))
+                        .flatten()
+                })
+                .or_else(|| d.enclosing(h, h).map(|(_, close)| close));
+            (to.unwrap_or(h), None)
+        });
+    }
+
+    /// The next bigger range around `[a, b)`: word, inside quotes, inside
+    /// brackets, with the brackets, the lines, everything.
+    fn grow(&self, a: Pos, b: Pos) -> (Pos, Pos) {
+        let bigger = |x: Pos, y: Pos| x <= a && y >= b && (x, y) != (a, b);
+        if a == b {
+            let (x, y) = Doc::word_at_static(&self.buf, a);
+            if x != y {
+                return (x, y);
+            }
+        }
+        // Inside quotes on this line.
+        if a.line == b.line {
+            let line: Vec<char> = self.buf.line(a.line).chars().collect();
+            for q in ['"', '\'', '`'] {
+                let left = (0..a.col.min(line.len())).rev().find(|&i| line[i] == q);
+                let right = (b.col..line.len()).find(|&i| line[i] == q);
+                if let (Some(l), Some(r)) = (left, right) {
+                    // An odd count of quotes before = inside a string.
+                    let before = line[..l].iter().filter(|&&c| c == q).count();
+                    if before % 2 == 0 {
+                        let inner = (Pos::new(a.line, l + 1), Pos::new(a.line, r));
+                        if bigger(inner.0, inner.1) {
+                            return inner;
+                        }
+                        let outer = (Pos::new(a.line, l), Pos::new(a.line, r + 1));
+                        if bigger(outer.0, outer.1) {
+                            return outer;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((open, close)) = self.enclosing(a, b) {
+            let inner = (self.right(open), close);
+            if bigger(inner.0, inner.1) {
+                return inner;
+            }
+            return (open, self.right(close));
+        }
+        // Around a pair right at the selection's edges.
+        if let (Some(o), Some(c)) = (self.buf.char_before(a), self.buf.char_at(b))
+            && is_open(o)
+            && c == closer_of(o)
+        {
+            return (self.left(a), self.right(b));
+        }
+        let lines = (
+            Pos::new(a.line, 0),
+            Pos::new(b.line, self.buf.line_len(b.line)),
+        );
+        if bigger(lines.0, lines.1) {
+            return lines;
+        }
+        let last = self.buf.line_count() - 1;
+        (Pos::new(0, 0), Pos::new(last, self.buf.line_len(last)))
+    }
+
+    /// Ctrl+Shift+→: every selection grows to the next bigger range.
+    pub fn expand_selection(&mut self) {
+        self.buf.break_merge();
+        let grown: Vec<Sel> = self
+            .sels
+            .iter()
+            .map(|s| {
+                let (a, b) = self.grow(s.start(), s.end());
+                Sel {
+                    anchor: a,
+                    head: b,
+                    goal: None,
+                }
+            })
+            .collect();
+        self.sels = grown;
+        self.normalize();
+    }
+
+    /// Ctrl+J: each selection's lines (or a cursor's line and the next)
+    /// joined into one, separated by a space.
+    pub fn join_lines(&mut self) {
+        let n = self.buf.line_count();
+        self.change(Kind::Other, |d, s| {
+            let a = s.start().line;
+            let mut b = s.end().line;
+            if s.is_empty() || b == a {
+                b = a + 1;
+            }
+            if b >= n {
+                return None;
+            }
+            let first = d.buf.line(a).trim_end().to_string();
+            let mut text = first.clone();
+            for l in a + 1..=b {
+                let t = d.buf.line(l).trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if !text.is_empty() && !text.ends_with(' ') {
+                    text.push(' ');
+                }
+                text.push_str(t);
+            }
+            let at = first.chars().count();
+            Some((
+                Edit {
+                    start: Pos::new(a, 0),
+                    end: Pos::new(b, d.buf.line_len(b)),
+                    text,
+                },
+                After::At(at),
+            ))
+        });
+    }
+
+    /// Ctrl+T: swaps the characters around each cursor (at a line's end,
+    /// the last two).
+    pub fn transpose(&mut self) {
+        self.change(Kind::Other, |d, s| {
+            if !s.is_empty() {
+                return None;
+            }
+            let h = s.head;
+            let len = d.buf.line_len(h.line);
+            if len < 2 || h.col == 0 {
+                return None;
+            }
+            let col = h.col.min(len - 1);
+            let line: Vec<char> = d.buf.line(h.line).chars().collect();
+            let text: String = [line[col], line[col - 1]].iter().collect();
+            Some((
+                Edit {
+                    start: Pos::new(h.line, col - 1),
+                    end: Pos::new(h.line, col + 1),
+                    text,
+                },
+                After::End,
+            ))
+        });
+    }
+
+    /// Converts each selection (or the word at a cursor), keeping it
+    /// selected.
+    pub fn convert(&mut self, case: Case) {
+        self.change(Kind::Other, |d, s| {
+            let (a, b) = if s.is_empty() {
+                Doc::word_at_static(&d.buf, s.head)
+            } else {
+                (s.start(), s.end())
+            };
+            if a == b {
+                return None;
+            }
+            let old = d.buf.slice(a, b);
+            let text = if a.line == b.line {
+                convert_case(&old, case)
+            } else {
+                // Line by line, so identifiers never join across lines.
+                old.split('\n')
+                    .map(|l| convert_case(l, case))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            if text == old {
+                return None;
+            }
+            Some((
+                Edit {
+                    start: a,
+                    end: b,
+                    text,
+                },
+                After::Select,
+            ))
+        });
+    }
+
+    /// Sorts, reverses or dedups the selected lines (a cursor alone: the
+    /// whole file).
+    pub fn reorder_lines(&mut self, how: LineOrder) {
+        let whole = self.sels.len() == 1 && self.sels[0].start().line == self.sels[0].end().line;
+        if whole {
+            let last = self.buf.line_count() - 1;
+            let keep = self.sels.clone();
+            self.sels = vec![Sel {
+                anchor: Pos::new(0, 0),
+                head: Pos::new(last, self.buf.line_len(last)),
+                goal: None,
+            }];
+            self.reorder_blocks(how);
+            self.sels = keep
+                .into_iter()
+                .map(|s| Sel::at(self.buf.clamp(s.head)))
+                .collect();
+            self.primary = 0;
+            self.normalize();
+            return;
+        }
+        self.reorder_blocks(how);
+    }
+
+    fn reorder_blocks(&mut self, how: LineOrder) {
+        self.change_lines(|d, a, b| {
+            let mut lines: Vec<String> = (a..=b).map(|l| d.buf.line(l).to_string()).collect();
+            let before = lines.clone();
+            match how {
+                LineOrder::Sort => lines.sort(),
+                LineOrder::SortNoCase => lines.sort_by_key(|l| l.to_lowercase()),
+                LineOrder::Reverse => lines.reverse(),
+                LineOrder::Unique => {
+                    let mut seen = std::collections::HashSet::new();
+                    lines.retain(|l| seen.insert(l.clone()));
+                }
+            }
+            (lines != before).then_some((a, b, lines, 0))
+        });
+    }
+
+    /// Removes spaces and tabs at line ends (not on lines a cursor sits
+    /// at the end of: that's typing in progress) and makes sure the file
+    /// ends with a newline. One undo step; false = nothing to do.
+    pub fn tidy(&mut self, trim: bool, final_newline: bool) -> bool {
+        let busy: Vec<usize> = self
+            .sels
+            .iter()
+            .filter(|s| s.is_empty() && s.head.col == self.buf.line_len(s.head.line))
+            .map(|s| s.head.line)
+            .collect();
+        let mut edits = Vec::new();
+        let n = self.buf.line_count();
+        for l in 0..n {
+            if !trim || busy.contains(&l) {
+                continue;
+            }
+            let line = self.buf.line(l);
+            let kept = line.trim_end_matches([' ', '\t']).chars().count();
+            let len = line.chars().count();
+            if kept < len {
+                edits.push(Edit {
+                    start: Pos::new(l, kept),
+                    end: Pos::new(l, len),
+                    text: String::new(),
+                });
+            }
+        }
+        let last = n - 1;
+        if final_newline && !(n == 1 && self.buf.line_len(0) == 0) && self.buf.line_len(last) > 0 {
+            let end = Pos::new(last, self.buf.line_len(last));
+            match edits.last_mut() {
+                // That line's trailing spaces go too: one edit.
+                Some(e) if e.start.line == last => e.text.push('\n'),
+                _ => edits.push(Edit {
+                    start: end,
+                    end,
+                    text: "\n".into(),
+                }),
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        let before = self.pairs();
+        self.buf.edit(&edits, before, Kind::Other);
+        let sels: Vec<Sel> = self
+            .sels
+            .iter()
+            .map(|s| Sel {
+                anchor: self.buf.clamp(s.anchor),
+                head: self.buf.clamp(s.head),
+                goal: None,
+            })
+            .collect();
+        self.sels = sels;
+        self.normalize();
+        self.buf.seal(self.pairs());
+        true
+    }
+
+    /// Lines that start a definition (functions, types, headings), for
+    /// Go to Symbol: (line, text).
+    pub fn symbols(&self) -> Vec<(usize, String)> {
+        const STARTS: &[&str] = &[
+            "fn ",
+            "pub fn ",
+            "pub(crate) fn ",
+            "async fn ",
+            "pub async fn ",
+            "struct ",
+            "pub struct ",
+            "enum ",
+            "pub enum ",
+            "trait ",
+            "pub trait ",
+            "impl ",
+            "impl<",
+            "mod ",
+            "pub mod ",
+            "type ",
+            "pub type ",
+            "macro_rules!",
+            "def ",
+            "async def ",
+            "class ",
+            "function ",
+            "async function ",
+            "export ",
+            "interface ",
+            "func ",
+            "const ",
+            "pub const ",
+            "static ",
+            "pub static ",
+            "let ",
+            "var ",
+        ];
+        let markdown = self.lang.name == "Markdown";
+        let mut out = Vec::new();
+        for (l, line) in self.buf.lines.iter().enumerate() {
+            let t = line.trim_start();
+            let depth = line.len() - t.len();
+            let hit = if markdown {
+                t.starts_with('#')
+            } else {
+                // Definitions near the top level; `let`/`var` only at it.
+                depth <= 8
+                    && STARTS.iter().any(|s| t.starts_with(s))
+                    && !(depth > 0 && (t.starts_with("let ") || t.starts_with("var ")))
+            };
+            if hit {
+                let text: String = t
+                    .trim_end_matches(['{', ' ', ':'])
+                    .chars()
+                    .take(120)
+                    .collect();
+                out.push((l, text));
+            }
+        }
+        out
     }
 }
 
@@ -2953,5 +3869,146 @@ mod tests {
     fn combining_marks_take_no_column() {
         assert_eq!(display_col("e\u{301}x", 3, 4), 2);
         assert_eq!(char_w('\u{1}', 0, 4), 1, "controls draw as one cell");
+    }
+
+    fn at(e: &mut Editor, line: usize, col: usize) {
+        e.doc().sels = vec![Sel::at(Pos::new(line, col))];
+        e.doc().primary = 0;
+    }
+
+    fn selected(e: &Editor) -> String {
+        let d = e.doc_ref();
+        let s = d.sels[d.primary];
+        d.buf.slice(s.start(), s.end())
+    }
+
+    #[test]
+    fn case_conversions() {
+        assert_eq!(convert_case("fooBarBaz", Case::Snake), "foo_bar_baz");
+        assert_eq!(convert_case("foo_bar", Case::Camel), "fooBar");
+        assert_eq!(convert_case("foo-bar", Case::Pascal), "FooBar");
+        assert_eq!(convert_case("FooBar", Case::Kebab), "foo-bar");
+        assert_eq!(
+            convert_case("hello wide world", Case::Title),
+            "Hello Wide World"
+        );
+        assert_eq!(convert_case("abc", Case::Upper), "ABC");
+        let mut e = ed("let my_var = 1;");
+        at(&mut e, 0, 6);
+        press(&mut e, K::Char('k'), m::SUPER);
+        press(&mut e, K::Char('u'), m::SUPER);
+        assert_eq!(text(&e), "let MY_VAR = 1;");
+        assert_eq!(selected(&e), "MY_VAR");
+        e.run_command("camel");
+        assert_eq!(text(&e), "let myVar = 1;");
+    }
+
+    #[test]
+    fn join_transpose_and_sort() {
+        let mut e = ed("a(\n    b,\n    c\n)");
+        at(&mut e, 0, 0);
+        press(&mut e, K::Char('j'), m::CTRL);
+        assert_eq!(text(&e), "a( b,\n    c\n)");
+        assert_eq!(cursor(&e), (0, 2));
+        let mut e = ed("ab");
+        at(&mut e, 0, 1);
+        press(&mut e, K::Char('t'), m::CTRL);
+        assert_eq!(text(&e), "ba");
+        let mut e = ed("c\nb\na\nb");
+        press(&mut e, K::F(9), 0);
+        assert_eq!(text(&e), "a\nb\nb\nc");
+        e.run_command("unique");
+        assert_eq!(text(&e), "a\nb\nc");
+        e.run_command("reverse");
+        assert_eq!(text(&e), "c\nb\na");
+        // Undo takes the whole sort back in one step.
+        press(&mut e, K::Char('z'), m::SUPER);
+        assert_eq!(text(&e), "a\nb\nc");
+    }
+
+    #[test]
+    fn brackets_and_expanding_selection() {
+        let mut e = ed("f(a, g(\"hi there\"), b)");
+        // Inside the string: word, string, quotes, call args, call...
+        at(&mut e, 0, 10);
+        let steps = [
+            "hi",
+            "hi there",
+            "\"hi there\"",
+            "(\"hi there\")",
+            "a, g(\"hi there\"), b",
+            "(a, g(\"hi there\"), b)",
+            "f(a, g(\"hi there\"), b)",
+        ];
+        for want in steps {
+            press(&mut e, K::Right, m::CTRL | m::SHIFT);
+            assert_eq!(selected(&e), want);
+        }
+        // Shrink walks back.
+        press(&mut e, K::Left, m::CTRL | m::SHIFT);
+        assert_eq!(selected(&e), "(a, g(\"hi there\"), b)");
+        press(&mut e, K::Left, m::CTRL | m::SHIFT);
+        assert_eq!(selected(&e), "a, g(\"hi there\"), b");
+        // Ctrl+M: to the matching bracket and back; from inside, to the
+        // enclosing pair's closer.
+        at(&mut e, 0, 1);
+        press(&mut e, K::Char('m'), m::CTRL);
+        assert_eq!(cursor(&e), (0, 21));
+        press(&mut e, K::Char('m'), m::CTRL);
+        assert_eq!(cursor(&e), (0, 1));
+        at(&mut e, 0, 3);
+        press(&mut e, K::Char('m'), m::CTRL);
+        assert_eq!(cursor(&e), (0, 21));
+        // Go back returns to where the jump started.
+        press(&mut e, K::Char('-'), m::CTRL);
+        assert_eq!(cursor(&e), (0, 3));
+    }
+
+    #[test]
+    fn skip_occurrence_and_palette() {
+        let mut e = ed("x x x");
+        at(&mut e, 0, 0);
+        press(&mut e, K::Char('d'), m::SUPER);
+        assert_eq!(selected(&e), "x");
+        press(&mut e, K::Char('k'), m::SUPER);
+        press(&mut e, K::Char('d'), m::SUPER);
+        let d = e.doc_ref();
+        assert_eq!(d.sels.len(), 1);
+        assert_eq!(d.sels[0].start(), Pos::new(0, 2));
+        // F1 lists commands; typing filters; Enter runs one.
+        let mut e = ed("b\na");
+        press(&mut e, K::F(1), 0);
+        typ(&mut e, "sort lines");
+        let items = e.finder_items("sort lines", Pick::Commands);
+        assert_eq!(items[0].label, "Sort Lines");
+        press(&mut e, K::Enter, 0);
+        assert!(e.prompt.is_none());
+        assert_eq!(text(&e), "a\nb");
+    }
+
+    #[test]
+    fn symbols_list_definitions() {
+        let e = ed(
+            "use x;\n\npub fn main() {\n    let a = 1;\n}\nstruct S;\nimpl S {\n    fn go(&self) {}\n}",
+        );
+        let names: Vec<String> = e.doc_ref().symbols().into_iter().map(|s| s.1).collect();
+        assert_eq!(
+            names,
+            ["pub fn main()", "struct S;", "impl S", "fn go(&self) {}"]
+        );
+    }
+
+    #[test]
+    fn tidy_trims_and_ends_with_a_newline() {
+        let mut e = ed("a  \nb\t\nc");
+        at(&mut e, 0, 0);
+        assert!(e.doc().tidy(true, true));
+        assert_eq!(text(&e), "a\nb\nc\n");
+        assert!(!e.doc().tidy(true, true));
+        // The line being typed at its end keeps its spaces.
+        let mut e = ed("a  \nb  ");
+        at(&mut e, 1, 3);
+        e.doc().tidy(true, true);
+        assert_eq!(text(&e), "a\nb  \n");
     }
 }

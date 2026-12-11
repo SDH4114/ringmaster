@@ -194,6 +194,9 @@ pub enum Action {
     /// `edit_file:src/main.rs` (relative to the focused terminal's
     /// folder); `edit_file` alone opens its file finder.
     EditFile(String),
+    /// Puts every Settings option back to its default (asks first; quick
+    /// commands, machines, keybinds and spaces stay).
+    ResetSettings,
     /// Run a quick command (`~/.config/ringmaster/commands.toml`):
     /// `run_command:Tests`.
     RunCommand(String),
@@ -332,6 +335,7 @@ impl Action {
             "quit" => Action::Quit,
             "open_config" => Action::OpenConfig,
             "reload_config" => Action::ReloadConfig,
+            "reset_settings" => Action::ResetSettings,
             "toggle_fullscreen" => Action::ToggleFullscreen,
             "new_split" => {
                 let p = param.unwrap_or("auto").trim();

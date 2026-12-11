@@ -28,6 +28,7 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
                          open window, e.g. new_tab, open_space:work,
                          new_split:right, start_agent:claude, goto_space:2
   ring edit [file[:line]...]  a code editor in this terminal (ring edit --help)
+  ring view <file> [page]     pictures and PDFs in this terminal (ring view --help)
   ring window            open windows, spaces, tabs and panes as JSON
   ring skills [name]     how an agent makes Ringmaster themes, plugins, commands
   ring usage             5-hour and weekly plan limits of Claude Code and Codex
