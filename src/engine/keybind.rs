@@ -350,6 +350,20 @@ impl Keybinds {
             .collect()
     }
 
+    /// The bindings whose trigger passes `keep` (sequences, tables and
+    /// globals are dropped): the menu bar while a program takes ⌘ keys.
+    pub fn only(&self, keep: impl Fn(&Trigger) -> bool) -> Keybinds {
+        Keybinds {
+            map: self
+                .map
+                .iter()
+                .filter(|(t, _)| keep(t))
+                .map(|(t, b)| (t.clone(), b.clone()))
+                .collect(),
+            ..Keybinds::default()
+        }
+    }
+
     /// Keys bound to `action`, fewest modifiers first (stable order), for
     /// showing in menus.
     pub fn triggers_for(&self, action: &Action) -> Vec<Trigger> {
@@ -440,6 +454,31 @@ fn parse_keys(s: &str) -> Result<Vec<Trigger>, String> {
     parts.iter().map(|p| parse_trigger(p)).collect()
 }
 
+/// ⌘ keys Ringmaster keeps while a program asked for ⌘ keys (mode
+/// ?7502, `ring edit`): quitting, windows, tabs, spaces, settings, the
+/// palette and the sidebar. Every other ⌘ key goes to the program.
+pub fn kept_from_programs(t: &Trigger) -> bool {
+    if t.mods & mods::SUPER == 0 {
+        return false;
+    }
+    if t.mods & mods::CTRL != 0 {
+        return true; // ⌃⌘: full screen and Ringmaster's own.
+    }
+    let shift = t.mods & mods::SHIFT != 0;
+    let alt = t.mods & mods::ALT != 0;
+    match &t.key {
+        KeyName::Char(c) => match c {
+            'q' | 'w' | 't' | 'n' | 'h' | 'm' | ',' | '`' | '\\' => true,
+            '1'..='9' => !shift,
+            '[' | ']' => shift,
+            'p' => shift,
+            _ => false,
+        },
+        // ⌥⌘ arrows move between splits.
+        KeyName::Named(n) => alt && n.starts_with("arrow_"),
+    }
+}
+
 pub fn parse_trigger(s: &str) -> Result<Trigger, String> {
     let mut mods = 0u8;
     let mut rest = s;
@@ -522,6 +561,46 @@ fn parse_key(s: &str) -> Result<KeyName, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_get_editing_keys_but_not_window_keys() {
+        let t = |s: &str| parse_trigger(s).unwrap();
+        for kept in [
+            "super+q",
+            "super+w",
+            "super+t",
+            "super+n",
+            "super+1",
+            "super+comma",
+            "super+shift+bracket_left",
+            "super+shift+p",
+            "super+alt+arrow_left",
+            "super+ctrl+f",
+            "super+backslash",
+        ] {
+            assert!(kept_from_programs(&t(kept)), "{kept}");
+        }
+        for given in [
+            "super+s",
+            "super+z",
+            "super+shift+z",
+            "super+d",
+            "super+f",
+            "super+c",
+            "super+v",
+            "super+a",
+            "super+slash",
+            "super+l",
+            "super+shift+k",
+            "super+arrow_left",
+            "super+enter",
+            "super+bracket_left",
+            "ctrl+g",
+            "alt+arrow_up",
+        ] {
+            assert!(!kept_from_programs(&t(given)), "{given}");
+        }
+    }
 
     fn t(mods: u8, c: char) -> Trigger {
         Trigger {

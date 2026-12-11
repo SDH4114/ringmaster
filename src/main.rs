@@ -7,6 +7,7 @@ mod chrome;
 mod config;
 mod daemon;
 mod dock;
+mod editor;
 mod engine;
 mod glass;
 mod icons;
@@ -437,6 +438,10 @@ struct Win {
     /// Its last frame (logical) while neither zoomed nor full screen: what
     /// the session saves, so a zoomed window unzooms to its own size.
     normal_frame: Option<session::Frame>,
+    /// When the window's size last changed: frames shortly after are shown
+    /// in step with the window (Core Animation transaction), others aren't
+    /// (that wait blocked the main thread on every frame).
+    resized_at: Option<Instant>,
     /// Goes full screen at this time: at launch AppKit ignores it until the
     /// window has been on screen for a moment (restored sessions).
     fullscreen_at: Option<Instant>,
@@ -446,6 +451,10 @@ struct Win {
     appear: motion::Appear,
     /// When to draw the next frame of a panel coming in.
     appear_next: Option<Instant>,
+    /// When the last frame was drawn, and a frame waiting for terminal
+    /// output (`OUTPUT_GATHER` / `OUTPUT_FRAME`).
+    drawn_at: Option<Instant>,
+    output_next: Option<Instant>,
     /// Fully covered, minimized or on another Space (AppKit occlusion):
     /// no frames are drawn until it shows again.
     occluded: bool,
@@ -1467,6 +1476,9 @@ struct App {
     /// The menu bar is built without shortcuts while the Quick Command
     /// window records a hotkey (menus would take ⌘ keys first).
     recording_key: bool,
+    /// The menu bar is built for a program that takes ⌘ keys (the focused
+    /// pane set mode ?7502): only the shortcuts Ringmaster keeps.
+    program_keys: bool,
     /// The next pane is local whatever space is current (a new space or
     /// window being made).
     local_next: bool,
@@ -1543,6 +1555,9 @@ struct App {
     /// Keys of a key sequence typed so far (`ctrl+a>n`), and the bytes
     /// they would have sent.
     pending_keys: Vec<engine::keybind::Trigger>,
+    /// The last key press: output right after it (the echo) is drawn at
+    /// once, not paced.
+    key_at: Option<Instant>,
     pending_bytes: Vec<u8>,
     /// Active key tables, innermost last; true = one-shot.
     key_tables: Vec<(String, bool)>,
@@ -1623,6 +1638,7 @@ impl App {
             restart_after_core: false,
             agents_found: Arc::new(std::sync::Mutex::new(None)),
             recording_key: false,
+            program_keys: false,
             local_next: false,
             adopt_next: None,
             modifiers: ModifiersState::empty(),
@@ -1664,6 +1680,7 @@ impl App {
             opaque_override: false,
             confirmed: false,
             pending_keys: Vec::new(),
+            key_at: None,
             key_log: std::collections::VecDeque::new(),
             pending_bytes: Vec::new(),
             key_tables: Vec::new(),
@@ -2111,10 +2128,13 @@ impl App {
             empty: false,
             retired: false,
             normal_frame: None,
+            resized_at: None,
             fullscreen_at: None,
             glass: glass::Panels::default(),
             appear: motion::Appear::default(),
             appear_next: None,
+            drawn_at: None,
+            output_next: None,
             occluded: false,
             bare: quick.is_none() && self.ui.terminal_mode,
             side_slide: None,
@@ -3741,6 +3761,10 @@ impl App {
         if self.wins.get(&wid).is_some_and(|w| w.occluded) {
             return;
         }
+        if let Some(w) = self.wins.get_mut(&wid) {
+            w.drawn_at = Some(Instant::now());
+            w.output_next = None;
+        }
         let side_moving = self.wins.get_mut(&wid).is_some_and(|w| w.settle_slide());
         let started = Instant::now();
         let gallery = self.settings_gallery(wid);
@@ -4908,7 +4932,10 @@ impl App {
         match &w.presenter {
             Presenter::Gpu(surface) => {
                 if let Some(g) = &mut self.gpu {
-                    g.render(surface, &scene, &backgrounds, opacity);
+                    let sync = w
+                        .resized_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+                    g.render(surface, &scene, &backgrounds, opacity, sync);
                 }
             }
             Presenter::Cpu(p) => p.present(&w.pixels, width, height, &backgrounds, opacity),
@@ -4941,6 +4968,13 @@ impl App {
         // asking right away would draw faster than the screen shows).
         w.appear_next =
             (w.appear.end_frame(now) || sliding).then(|| now + Duration::from_millis(8));
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static FIRST: AtomicBool = AtomicBool::new(true);
+            if FIRST.swap(false, Ordering::Relaxed) {
+                startup_mark("first frame drawn");
+            }
+        }
         if std::env::var_os("RING_FRAME_TIMES").is_some() {
             let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
@@ -5014,6 +5048,24 @@ impl App {
                 p.pty.write(&replies);
             }
         }
+        if startup_marks_on() {
+            thread_local! {
+                static SEEN: std::cell::RefCell<std::collections::HashSet<(PaneId, bool)>> = Default::default();
+            }
+            let prompt = !p.term.prompt_lines().is_empty();
+            for (stage, now) in [(false, true), (true, prompt)] {
+                if now && SEEN.with(|s| s.borrow_mut().insert((id, stage))) {
+                    startup_mark(&format!(
+                        "pane {id:?}: {}",
+                        if stage {
+                            "first prompt"
+                        } else {
+                            "first output"
+                        }
+                    ));
+                }
+            }
+        }
         if self.pending_type.contains_key(&id) {
             self.flush_typed(Instant::now());
         }
@@ -5037,8 +5089,22 @@ impl App {
         // pane no one sees (another tab) draws nothing; a new title does
         // (the sidebar and tab row show it).
         let shown = w.peek == Some(id) || w.rects().iter().any(|(r, _)| *r == id);
-        if title_changed || !requests.is_empty() || shown {
+        let typing = focused_output
+            && self
+                .key_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(150));
+        if title_changed || !requests.is_empty() || typing {
             w.window.request_redraw();
+        } else if shown && w.output_next.is_none() {
+            // Programs write a screen in many small pieces (an agent's
+            // spinner: dozens a second). Gather them a moment and draw at
+            // most OUTPUT_FPS frames a second instead of one per piece.
+            let now = Instant::now();
+            let next = w
+                .drawn_at
+                .map_or(now, |t| t + OUTPUT_FRAME)
+                .max(now + OUTPUT_GATHER);
+            w.output_next = Some(next);
         }
         if focused_output {
             self.restart_blink();
@@ -5390,7 +5456,7 @@ impl App {
                     fields.push(("path".into(), path.replace(&home, "~")));
                     // A machine space's folder is on this Mac: no branch.
                     if space.machine.is_none()
-                        && let Some(b) = sidebar::git_branch(d)
+                        && let Some(b) = sidebar::git_branch_cached(d)
                     {
                         fields.push(("branch".into(), format!("⎇ {b}")));
                     }
@@ -5623,6 +5689,76 @@ impl App {
                 false
             }
         }
+    }
+
+    /// A new tab running Ringmaster's editor on `path` (relative to the
+    /// focused terminal's folder; empty = its file finder). Started
+    /// straight in the core (no shell in between, so it opens at once);
+    /// without the core it is typed into a new tab's shell.
+    fn open_editor(&mut self, path: &str) {
+        let here = if win_ref!(self).is_some_and(|w| !w.empty) {
+            self.inherited_cwd(true)
+        } else {
+            self.user.config.start_dir()
+        };
+        let file = (!path.is_empty()).then(|| {
+            let p = std::path::Path::new(path);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                here.join(p)
+            }
+        });
+        // The project folder: the file's folder (its repository is found
+        // by the editor), else here.
+        let cwd = file
+            .as_ref()
+            .and_then(|f| f.parent().map(std::path::Path::to_path_buf))
+            .filter(|d| d.is_dir())
+            .unwrap_or(here);
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ring"));
+        let mut argv = vec!["ring".to_string(), "edit".to_string()];
+        if let Some(f) = &file {
+            argv.push(f.to_string_lossy().into_owned());
+        }
+        let name = file
+            .as_ref()
+            .and_then(|f| f.file_name())
+            .map_or("Editor".to_string(), |n| n.to_string_lossy().into_owned());
+        let mut spec = daemon::server::default_spec(&self.user, &argv, cwd.clone());
+        spec.program = exe;
+        spec.argv = argv.clone();
+        let started = if self.user.config.core {
+            self.core_client().and_then(|c| {
+                c.call(daemon::proto::Op::Run(daemon::proto::Run {
+                    spec: Some(spec),
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                    name: Some(name),
+                    window: true,
+                    notify: false,
+                    ..Default::default()
+                }))
+                .map_err(|e| e.message)
+            })
+        } else {
+            Err("no core".into())
+        };
+        let space = win_ref!(self).is_none_or(|w| w.empty);
+        let opened = match started {
+            Ok(v) => {
+                let t = v["id"].as_str().unwrap_or_default().to_string();
+                self.new_tab(cwd, Some(t), space).map(|_| ())
+            }
+            Err(_) => self.new_tab(cwd, None, space).map(|id| {
+                let quoted: Vec<String> =
+                    argv[1..].iter().map(|a| panels::shell_quote(a)).collect();
+                self.type_into(id, &format!("ring {}", quoted.join(" ")));
+            }),
+        };
+        if let Err(e) = opened {
+            self.error_toast("Couldn't open the editor", &e);
+        }
+        self.redraw_all();
     }
 
     /// Starts a plugin pane's command in the core, then shows it as a
@@ -6602,7 +6738,14 @@ impl App {
         .into_iter()
         .flatten()
         .collect();
-        let binding = if is_modifier_key(&event.logical_key) {
+        // A program that asked for ⌘ keys (mode ?7502) gets them, except
+        // the few Ringmaster keeps (quit, windows, tabs...).
+        let to_program = mods & engine::keybind::mods::SUPER != 0
+            && win_ref!(self)
+                .and_then(|w| w.panes.get(&w.focused))
+                .is_some_and(|p| p.term.program_keys)
+            && !candidates.iter().any(engine::keybind::kept_from_programs);
+        let binding = if is_modifier_key(&event.logical_key) || to_program {
             // Shift/Ctrl/... alone never end or break a key sequence.
             None
         } else {
@@ -6625,7 +6768,7 @@ impl App {
                 return;
             }
         }
-        if self.search_key(event) {
+        if !to_program && self.search_key(event) {
             return;
         }
 
@@ -6904,6 +7047,7 @@ impl App {
                 | Action::PeekTerminal(_)
                 | Action::StopBackground
                 | Action::StartAgent(_)
+                | Action::EditFile(_)
                 | Action::RunCommand(_)
                 | Action::NewCommand
                 | Action::EditCommand(_)
@@ -7240,6 +7384,10 @@ impl App {
                     Err(e) => self.error_toast("Couldn't start it", &e),
                 }
                 self.redraw_all();
+                return true;
+            }
+            Action::EditFile(path) => {
+                self.open_editor(path);
                 return true;
             }
             Action::RunCommand(name) => {
@@ -8019,6 +8167,7 @@ impl App {
             | Action::PeekTerminal(_)
             | Action::StopBackground
             | Action::StartAgent(_)
+            | Action::EditFile(_)
             | Action::RunCommand(_)
             | Action::NewCommand
             | Action::EditCommand(_)
@@ -8089,8 +8238,12 @@ impl App {
     fn install_menu_bar(&mut self) {
         let themes = config::list_themes(&config::config_dir());
         let none = engine::keybind::Keybinds::default();
+        let kept;
         let keys = if self.recording_key {
             &none
+        } else if self.program_keys {
+            kept = self.user.keybinds.only(engine::keybind::kept_from_programs);
+            &kept
         } else {
             &self.user.keybinds
         };
@@ -10078,6 +10231,10 @@ impl App {
             .root
             .clone()
             .unwrap_or_else(|| self.user.config.start_dir());
+        if kind == panels::Kind::Files {
+            self.open_editor(&row.path.to_string_lossy());
+            return;
+        }
         let cmd = panels::preview_command(kind, &row);
         if let Err(e) = self.peek_command(&cmd, cwd, &row.text) {
             self.error_toast("Couldn't show it", &e);
@@ -10418,9 +10575,8 @@ impl App {
         let Some(item) = sections.get(section).and_then(|s| s.items.get(row)) else {
             return;
         };
-        let now = settings::current(&self.user.config, item.key);
-        let value = settings::step(&item.kind, &now, delta);
-        if let Err(e) = settings::save(item.key, &value) {
+        let (key, value) = settings::change(&self.user.config, item, delta);
+        if let Err(e) = settings::save(key, &value) {
             eprintln!("ring: settings: {e}");
             return;
         }
@@ -12166,6 +12322,41 @@ fn usage_bar_on(cfg: &config::Config) -> bool {
 }
 
 /// RING_NO_ACTIVATE=1: windows open without taking the focus.
+static STARTUP: std::sync::OnceLock<(Instant, bool)> = std::sync::OnceLock::new();
+
+fn startup_marks_on() -> bool {
+    STARTUP
+        .get_or_init(|| {
+            (
+                Instant::now(),
+                std::env::var_os("RING_STARTUP_TIMES").is_some(),
+            )
+        })
+        .1
+}
+
+/// `RING_STARTUP_TIMES=1`: prints how long launch took up to `stage`
+/// (stderr): the first window, each pane's first output and prompt.
+fn startup_mark(stage: &str) {
+    let (t0, on) = STARTUP.get_or_init(|| {
+        (
+            Instant::now(),
+            std::env::var_os("RING_STARTUP_TIMES").is_some(),
+        )
+    });
+    if *on {
+        eprintln!(
+            "ring: startup {:>7.1} ms  {stage}",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+}
+
+/// Frames for terminal output: gathered for a moment, at most ~60 a second
+/// (typing echo is drawn at once).
+const OUTPUT_GATHER: Duration = Duration::from_millis(3);
+const OUTPUT_FRAME: Duration = Duration::from_millis(16);
+
 fn no_activate() -> bool {
     std::env::var_os("RING_NO_ACTIVATE").is_some()
 }
@@ -12322,13 +12513,16 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = p.send_event(UserEvent::Reopen);
             }
         });
+        startup_mark("resumed: threads started");
         self.update_idle_core();
+        startup_mark("core version check");
         // Ringmaster ran here before (for the welcome / What's New).
         let used_before = projects::path().exists() || session::path().exists();
         let restored = session::enabled(&self.user.config.window_save_state)
             .then(session::take)
             .flatten()
             .is_some_and(|s| self.restore_session(event_loop, s));
+        startup_mark("session restore");
         let cwd = self.user.config.start_dir();
         let opened = if restored {
             Ok(())
@@ -12337,14 +12531,18 @@ impl ApplicationHandler<UserEvent> for App {
         };
         match opened {
             Ok(_) => {
+                startup_mark("first window open");
                 self.theme_name = self.configured_theme();
                 self.install_menu_bar();
+                startup_mark("menu bar");
                 self.register_globals();
                 self.start_status_command();
                 self.place_saved_projects();
+                startup_mark("saved projects");
                 self.open_launch_presets(event_loop, restored);
                 self.launch_notice(used_before);
                 self.check_core_after_launch(event_loop);
+                startup_mark("core check");
                 // Hooks, status line and skills installed while the app
                 // was called Silk become Ringmaster's.
                 match daemon::integration::migrate_from_silk() {
@@ -12359,6 +12557,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Ok(None) => {}
                     Err(e) => eprintln!("ring: Claude Code hooks: {e}"),
                 }
+                startup_mark("integrations");
             }
             Err(e) => {
                 eprintln!("ring: {e}");
@@ -12521,6 +12720,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(_) => {
                 self.resize_deadline = Some(Instant::now() + RESIZE_SETTLE);
                 if let Some(w) = win!(self) {
+                    w.resized_at = Some(Instant::now());
                     w.remember_frame();
                     w.window.request_redraw();
                 }
@@ -12568,7 +12768,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.modifiers = m.state();
                 self.update_hover_link();
             }
-            WindowEvent::KeyboardInput { event, .. } => self.on_key(event_loop, &event),
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.key_at = Some(Instant::now());
+                self.on_key(event_loop, &event)
+            }
             WindowEvent::CursorMoved { position, .. } => self.on_mouse_move(position),
             // Files dragged in from Finder: their paths are typed into the
             // terminal under the mouse (else the focused one).
@@ -12669,6 +12872,17 @@ impl ApplicationHandler<UserEvent> for App {
         // their shortcuts back.
         if self.recording_key && !self.wins.values().any(|w| w.cmd_form.is_some()) {
             self.set_recording(false);
+        }
+        // A program that takes ⌘ keys (`ring edit`) got or lost the focus:
+        // menu shortcuts would eat its keys before the window sees them.
+        let program_keys = self
+            .key_win
+            .and_then(|id| self.wins.get(&id))
+            .and_then(|w| w.panes.get(&w.focused))
+            .is_some_and(|p| p.term.program_keys);
+        if program_keys != self.program_keys {
+            self.program_keys = program_keys;
+            self.install_menu_bar();
         }
         // Keep the Edit menu's check mark in step with the focused pane.
         if let (Some(bar), Some(w)) = (
@@ -12825,9 +13039,17 @@ impl ApplicationHandler<UserEvent> for App {
                 None => {}
             }
         }
-        // Panels coming in (appear animations).
+        // Panels coming in (appear animations), terminal output to show.
         let mut appear_wake: Option<Instant> = None;
         for w in self.wins.values_mut() {
+            match w.output_next {
+                Some(t) if t <= now => {
+                    w.output_next = None;
+                    w.window.request_redraw();
+                }
+                Some(t) => appear_wake = Some(appear_wake.map_or(t, |a| a.min(t))),
+                None => {}
+            }
             match w.appear_next {
                 Some(t) if t <= now => {
                     w.appear_next = None;
@@ -12918,7 +13140,12 @@ fn run_cli(args: &[String]) -> bool {
 }
 
 fn main() {
+    startup_mark("main");
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The editor runs alone in its pane: nothing else of Ringmaster starts.
+    if args.first().map(String::as_str) == Some("edit") {
+        std::process::exit(editor::run(&args[1..]));
+    }
     // Folders from when the app was Silk move first (CLI calls too).
     rename::migrate();
     if let Some(code) = daemon::cli::run(&args) {
@@ -12950,8 +13177,11 @@ fn main() {
             let _ = p.send_event(UserEvent::Menu(event.id));
         }
     }));
+    startup_mark("event loop");
     let mut app = App::new(event_loop.create_proxy());
+    startup_mark("App::new (config, themes)");
     uifont::set_font(&app.user.config.font_family);
+    startup_mark("interface font");
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("ring: {e}");
         std::process::exit(1);

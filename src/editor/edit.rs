@@ -1,0 +1,2957 @@
+//! The editor's state and commands: open files, cursors (several at
+//! once), moving, selecting and changing text, find and replace, go to
+//! line, the file finder. No terminal here: `screen.rs` draws it and
+//! `mod.rs` feeds it keys.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use super::buffer::{Buffer, Edit, Kind, Pos};
+use super::keys::{K, Key, MouseKind, m};
+use super::syntax::{self, Lang, State};
+
+/// A selection: from `anchor` to `head` (the cursor). Empty = a cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sel {
+    pub anchor: Pos,
+    pub head: Pos,
+    /// The display column up/down moves aim for.
+    pub goal: Option<usize>,
+}
+
+impl Sel {
+    pub fn at(p: Pos) -> Sel {
+        Sel {
+            anchor: p,
+            head: p,
+            goal: None,
+        }
+    }
+
+    pub fn start(&self) -> Pos {
+        self.anchor.min(self.head)
+    }
+
+    pub fn end(&self) -> Pos {
+        self.anchor.max(self.head)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+
+    fn pair(&self) -> (Pos, Pos) {
+        (self.anchor, self.head)
+    }
+
+    fn from_pair((anchor, head): (Pos, Pos)) -> Sel {
+        Sel {
+            anchor,
+            head,
+            goal: None,
+        }
+    }
+}
+
+/// Where the cursor goes after an edit, relative to its new text.
+#[derive(Clone, Copy, Debug)]
+enum After {
+    /// After the new text.
+    End,
+    /// This many chars into it.
+    At(usize),
+    /// The new text selected.
+    Select,
+}
+
+pub struct Doc {
+    pub path: Option<PathBuf>,
+    pub buf: Buffer,
+    pub lang: &'static Lang,
+    pub sels: Vec<Sel>,
+    pub primary: usize,
+    /// First line and first display column shown.
+    pub top: usize,
+    pub left: usize,
+    pub crlf: bool,
+    pub tabs: bool,
+    pub indent_w: usize,
+    /// Syntax state at the start of each line, known up to `states.len()`.
+    states: Vec<State>,
+    states_version: u64,
+    pub mtime: Option<SystemTime>,
+}
+
+pub const TAB_W: usize = 4;
+
+/// Display width of a char at display column `col`.
+pub fn char_w(c: char, col: usize, tab: usize) -> usize {
+    if c == '\t' {
+        tab - col % tab
+    } else {
+        // Combining marks and joiners take no cell; controls draw as one
+        // (a replacement mark).
+        unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
+    }
+}
+
+/// Display column of char column `col` in `line`.
+pub fn display_col(line: &str, col: usize, tab: usize) -> usize {
+    let mut x = 0;
+    for c in line.chars().take(col) {
+        x += char_w(c, x, tab);
+    }
+    x
+}
+
+/// Char column at display column `x` (the char that covers it).
+pub fn char_col(line: &str, x: usize, tab: usize) -> usize {
+    let mut at = 0;
+    for (i, c) in line.chars().enumerate() {
+        let w = char_w(c, at, tab);
+        if at + w > x {
+            // Past the middle of a wide char: after it.
+            return if x - at > w / 2 && w > 1 { i + 1 } else { i };
+        }
+        at += w;
+    }
+    line.chars().count()
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Class {
+    Space,
+    Word,
+    Punct,
+}
+
+fn class(c: char) -> Class {
+    if c.is_whitespace() {
+        Class::Space
+    } else if is_word(c) {
+        Class::Word
+    } else {
+        Class::Punct
+    }
+}
+
+impl Doc {
+    pub fn new(path: Option<PathBuf>, text: &str) -> Doc {
+        let crlf = text.contains("\r\n");
+        let text = if crlf {
+            text.replace("\r\n", "\n")
+        } else {
+            text.to_string()
+        };
+        let lang = path
+            .as_ref()
+            .map_or(&syntax::PLAIN, |p| syntax::for_path(&p.to_string_lossy()));
+        let buf = Buffer::new(&text);
+        let (tabs, indent_w) = detect_indent(&buf, lang.tabs);
+        Doc {
+            path,
+            buf,
+            lang,
+            sels: vec![Sel::at(Pos::default())],
+            primary: 0,
+            top: 0,
+            left: 0,
+            crlf,
+            tabs,
+            indent_w,
+            states: Vec::new(),
+            states_version: u64::MAX,
+            mtime: None,
+        }
+    }
+
+    pub fn open(path: &Path) -> Result<Doc, String> {
+        let meta = std::fs::metadata(path);
+        let text = match std::fs::read(path) {
+            Ok(bytes) => {
+                if bytes.len() > 64 << 20 {
+                    return Err(format!("{}: too big to edit (over 64 MB)", path.display()));
+                }
+                if bytes.iter().take(8192).any(|b| *b == 0) {
+                    return Err(format!("{}: a binary file", path.display()));
+                }
+                String::from_utf8(bytes)
+                    .map_err(|_| format!("{}: not UTF-8 text", path.display()))?
+            }
+            // A new file: empty until saved.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let mut d = Doc::new(Some(path.to_path_buf()), &text);
+        d.mtime = meta.ok().and_then(|m| m.modified().ok());
+        Ok(d)
+    }
+
+    pub fn name(&self) -> String {
+        self.path.as_ref().map_or("untitled".into(), |p| {
+            p.file_name()
+                .map_or(p.to_string_lossy(), |n| n.to_string_lossy())
+                .into_owned()
+        })
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        let shown = self.path.clone().ok_or("no file name")?;
+        // Through a link: write the file it points to, keep the link.
+        let path = std::fs::canonicalize(&shown).unwrap_or_else(|_| shown.clone());
+        let mut text = self.buf.text();
+        if self.crlf {
+            text = text.replace('\n', "\r\n");
+        }
+        // Write beside it, then move over it: never a half-written file.
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let tmp = dir.join(format!(
+            ".{}.ring-save",
+            path.file_name()
+                .map_or("file".into(), |n| n.to_string_lossy())
+        ));
+        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {e}", path.display())
+        })?;
+        self.buf.mark_saved();
+        self.mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if self.lang.name == "Text" {
+            self.lang = syntax::for_path(&shown.to_string_lossy());
+            self.states.clear();
+        }
+        Ok(())
+    }
+
+    pub fn head(&self) -> Pos {
+        self.sels[self.primary].head
+    }
+
+    fn tab(&self) -> usize {
+        if self.tabs {
+            self.indent_w.max(1)
+        } else {
+            TAB_W
+        }
+    }
+
+    pub fn tab_width(&self) -> usize {
+        self.tab()
+    }
+
+    pub fn indent_unit(&self) -> String {
+        if self.tabs {
+            "\t".into()
+        } else {
+            " ".repeat(self.indent_w)
+        }
+    }
+
+    /// Syntax state at the start of line `l` (lines above are colored on
+    /// the way and remembered).
+    pub fn state_at(&mut self, l: usize) -> State {
+        if self.states_version != self.buf.version {
+            let keep = self.buf.dirty_from.min(self.states.len());
+            self.states.truncate(keep);
+            self.buf.dirty_from = usize::MAX;
+            self.states_version = self.buf.version;
+        }
+        if self.states.is_empty() {
+            self.states.push(State::Normal);
+        }
+        while self.states.len() <= l && self.states.len() <= self.buf.line_count() {
+            let i = self.states.len() - 1;
+            let (_, next) = syntax::line(self.lang, self.buf.line(i), self.states[i]);
+            self.states.push(next);
+        }
+        self.states.get(l).copied().unwrap_or_default()
+    }
+
+    /// Sorts selections and merges ones that overlap or meet.
+    fn normalize(&mut self) {
+        let primary = self.sels[self.primary];
+        let buf = &self.buf;
+        for s in &mut self.sels {
+            s.anchor = buf.clamp(s.anchor);
+            s.head = buf.clamp(s.head);
+        }
+        self.sels.sort_by_key(|s| (s.start(), s.end()));
+        let mut out: Vec<Sel> = Vec::with_capacity(self.sels.len());
+        for s in self.sels.drain(..) {
+            if let Some(last) = out.last_mut()
+                && (s.start() < last.end()
+                    || s.start() == last.start()
+                    || (s.is_empty() && s.start() == last.end()))
+            {
+                let start = last.start().min(s.start());
+                let end = last.end().max(s.end());
+                let forward = last.head >= last.anchor;
+                *last = if forward {
+                    Sel {
+                        anchor: start,
+                        head: end,
+                        goal: last.goal,
+                    }
+                } else {
+                    Sel {
+                        anchor: end,
+                        head: start,
+                        goal: last.goal,
+                    }
+                };
+                continue;
+            }
+            out.push(s);
+        }
+        self.sels = out;
+        self.primary = self
+            .sels
+            .iter()
+            .position(|s| s.start() <= primary.head && primary.head <= s.end())
+            .unwrap_or(self.sels.len() - 1);
+    }
+
+    fn pairs(&self) -> Vec<(Pos, Pos)> {
+        self.sels.iter().map(Sel::pair).collect()
+    }
+
+    /// One edit per selection (from `f`), applied together as one undo
+    /// step; cursors land where `After` says.
+    fn change(&mut self, kind: Kind, f: impl Fn(&Doc, &Sel) -> Option<(Edit, After)>) {
+        self.normalize();
+        let mut planned: Vec<(usize, Edit, After)> = Vec::new();
+        for (i, s) in self.sels.iter().enumerate() {
+            if let Some((e, a)) = f(self, s) {
+                planned.push((i, e, a));
+            }
+        }
+        if planned.is_empty() {
+            return;
+        }
+        planned.sort_by_key(|p| (p.1.start, p.1.end));
+        // Edits that would overlap (two cursors deleting the same char)
+        // are dropped after the first.
+        let mut kept: Vec<(usize, Edit, After)> = Vec::new();
+        for p in planned {
+            if kept.last().is_some_and(|k| p.1.start < k.1.end) {
+                continue;
+            }
+            kept.push(p);
+        }
+        let before = self.pairs();
+        let edits: Vec<Edit> = kept.iter().map(|k| k.1.clone()).collect();
+        // Cursors without an edit move with the text around them: by
+        // offsets, through the length change of every edit before them.
+        let moved: Vec<usize> = kept.iter().map(|k| k.0).collect();
+        let spans: Vec<(usize, usize, usize)> = kept
+            .iter()
+            .map(|k| {
+                (
+                    self.buf.offset(k.1.start),
+                    self.buf.offset(k.1.end),
+                    k.1.text.chars().count(),
+                )
+            })
+            .collect();
+        let others: Vec<(usize, usize, usize)> = self
+            .sels
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !moved.contains(i))
+            .map(|(i, s)| (i, self.buf.offset(s.anchor), self.buf.offset(s.head)))
+            .collect();
+        let ranges = self.buf.edit(&edits, before, kind);
+        let shift = |at: usize| -> usize {
+            let mut out = at as isize;
+            for (a, b, n) in &spans {
+                if *b <= at {
+                    out += *n as isize - (*b - *a) as isize;
+                }
+            }
+            out.max(0) as usize
+        };
+        let mut sels = self.sels.clone();
+        for (k, r) in kept.iter().zip(&ranges) {
+            let (start, end) = *r;
+            sels[k.0] = match k.2 {
+                After::End => Sel::at(end),
+                After::At(n) => Sel::at(self.buf.pos(self.buf.offset(start) + n)),
+                After::Select => Sel {
+                    anchor: start,
+                    head: end,
+                    goal: None,
+                },
+            };
+        }
+        for (i, a, h) in others {
+            sels[i] = Sel {
+                anchor: self.buf.pos(shift(a)),
+                head: self.buf.pos(shift(h)),
+                goal: None,
+            };
+        }
+        self.sels = sels;
+        self.normalize();
+        self.buf.seal(self.pairs());
+    }
+
+    fn set_sels(&mut self, pairs: Vec<(Pos, Pos)>) {
+        if pairs.is_empty() {
+            return;
+        }
+        self.sels = pairs.into_iter().map(Sel::from_pair).collect();
+        self.primary = self.sels.len() - 1;
+        self.normalize();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        match self.buf.undo() {
+            Some(p) => {
+                self.set_sels(p);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        match self.buf.redo() {
+            Some(p) => {
+                self.set_sels(p);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // --- Moving -------------------------------------------------------
+
+    fn left(&self, p: Pos) -> Pos {
+        if p.col > 0 {
+            Pos::new(p.line, p.col - 1)
+        } else if p.line > 0 {
+            Pos::new(p.line - 1, self.buf.line_len(p.line - 1))
+        } else {
+            p
+        }
+    }
+
+    fn right(&self, p: Pos) -> Pos {
+        if p.col < self.buf.line_len(p.line) {
+            Pos::new(p.line, p.col + 1)
+        } else if p.line + 1 < self.buf.line_count() {
+            Pos::new(p.line + 1, 0)
+        } else {
+            p
+        }
+    }
+
+    /// The start of the word before `p` (macOS ⌥←): skips spaces, then
+    /// one run of word chars or of punctuation.
+    pub fn word_left(&self, p: Pos) -> Pos {
+        if p.col == 0 {
+            return self.left(p);
+        }
+        let chars: Vec<char> = self.buf.line(p.line).chars().collect();
+        let mut i = p.col;
+        while i > 0 && class(chars[i - 1]) == Class::Space {
+            i -= 1;
+        }
+        if i == 0 {
+            return Pos::new(p.line, 0);
+        }
+        let c = class(chars[i - 1]);
+        while i > 0 && class(chars[i - 1]) == c {
+            i -= 1;
+        }
+        Pos::new(p.line, i)
+    }
+
+    pub fn word_right(&self, p: Pos) -> Pos {
+        let chars: Vec<char> = self.buf.line(p.line).chars().collect();
+        if p.col >= chars.len() {
+            return self.right(p);
+        }
+        let mut i = p.col;
+        while i < chars.len() && class(chars[i]) == Class::Space {
+            i += 1;
+        }
+        if i == chars.len() {
+            return Pos::new(p.line, i);
+        }
+        let c = class(chars[i]);
+        while i < chars.len() && class(chars[i]) == c {
+            i += 1;
+        }
+        Pos::new(p.line, i)
+    }
+
+    fn first_non_blank(&self, line: usize) -> usize {
+        self.buf
+            .line(line)
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .count()
+    }
+
+    /// ⌘← / Home: the first non-blank char, or the line's start when
+    /// already there.
+    fn smart_home(&self, p: Pos) -> Pos {
+        let first = self.first_non_blank(p.line);
+        Pos::new(p.line, if p.col == first { 0 } else { first })
+    }
+
+    fn vertical(&self, s: &Sel, lines: isize) -> (Pos, usize) {
+        let p = s.head;
+        let tab = self.tab();
+        let goal = s
+            .goal
+            .unwrap_or_else(|| display_col(self.buf.line(p.line), p.col, tab));
+        let target = p.line as isize + lines;
+        if target < 0 {
+            return (Pos::new(0, 0), goal);
+        }
+        if target as usize >= self.buf.line_count() {
+            return (self.buf.last(), goal);
+        }
+        let l = target as usize;
+        (Pos::new(l, char_col(self.buf.line(l), goal, tab)), goal)
+    }
+
+    /// Moves every cursor by `how`; `extend` keeps the anchors.
+    fn motion(&mut self, extend: bool, how: impl Fn(&Doc, &Sel) -> (Pos, Option<usize>)) {
+        self.buf.break_merge();
+        let new: Vec<Sel> = self
+            .sels
+            .iter()
+            .map(|s| {
+                let (head, goal) = how(self, s);
+                Sel {
+                    anchor: if extend { s.anchor } else { head },
+                    head,
+                    goal,
+                }
+            })
+            .collect();
+        self.sels = new;
+        self.normalize();
+    }
+
+    pub fn select_all(&mut self) {
+        self.sels = vec![Sel {
+            anchor: Pos::default(),
+            head: self.buf.last(),
+            goal: None,
+        }];
+        self.primary = 0;
+    }
+
+    /// One cursor (the main one), its selection kept; a second Esc
+    /// drops the selection.
+    pub fn collapse(&mut self) {
+        if self.sels.len() > 1 {
+            self.sels = vec![self.sels[self.primary]];
+            self.primary = 0;
+        } else {
+            let h = self.sels[0].head;
+            self.sels[0] = Sel::at(h);
+        }
+    }
+
+    pub fn add_cursor_vertical(&mut self, lines: isize) {
+        let s = if lines < 0 {
+            *self
+                .sels
+                .iter()
+                .min_by_key(|s| s.head)
+                .unwrap_or(&self.sels[0])
+        } else {
+            *self
+                .sels
+                .iter()
+                .max_by_key(|s| s.head)
+                .unwrap_or(&self.sels[0])
+        };
+        let (p, goal) = self.vertical(&s, lines);
+        if p.line == s.head.line {
+            return;
+        }
+        self.sels.push(Sel {
+            anchor: p,
+            head: p,
+            goal: Some(goal),
+        });
+        self.primary = self.sels.len() - 1;
+        self.normalize();
+    }
+
+    // --- Words and occurrences ---------------------------------------
+
+    /// ⌘D: selects the word at each cursor, or adds the next occurrence
+    /// of the main selection.
+    pub fn select_next(&mut self) -> bool {
+        if self.sels.iter().all(Sel::is_empty) {
+            for s in &mut self.sels {
+                let (a, b) = Doc::word_at_static(&self.buf, s.head);
+                *s = Sel {
+                    anchor: a,
+                    head: b,
+                    goal: None,
+                };
+            }
+            self.normalize();
+            return true;
+        }
+        let s = self.sels[self.primary];
+        let needle = self.buf.slice(s.start(), s.end());
+        if needle.is_empty() {
+            return false;
+        }
+        let last_end = self.sels.iter().map(Sel::end).max().unwrap_or(s.end());
+        let found = self
+            .find(&needle, last_end, true, true)
+            .filter(|(a, _)| !self.sels.iter().any(|s| s.start() == *a));
+        match found {
+            Some((a, b)) => {
+                self.sels.push(Sel {
+                    anchor: a,
+                    head: b,
+                    goal: None,
+                });
+                self.primary = self.sels.len() - 1;
+                self.normalize();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn word_at_static(buf: &Buffer, p: Pos) -> (Pos, Pos) {
+        let chars: Vec<char> = buf.line(p.line).chars().collect();
+        let is = |i: usize| chars.get(i).is_some_and(|c| is_word(*c));
+        let mut a = p.col.min(chars.len());
+        if !is(a) && a > 0 && is(a - 1) {
+            a -= 1;
+        }
+        if !is(a) {
+            return (p, p);
+        }
+        let mut b = a;
+        while a > 0 && is(a - 1) {
+            a -= 1;
+        }
+        while is(b) {
+            b += 1;
+        }
+        (Pos::new(p.line, a), Pos::new(p.line, b))
+    }
+
+    /// ⌘⇧L: every occurrence of the main selection (or word) selected.
+    pub fn select_all_occurrences(&mut self) {
+        let s = self.sels[self.primary];
+        let (a, b) = if s.is_empty() {
+            Doc::word_at_static(&self.buf, s.head)
+        } else {
+            (s.start(), s.end())
+        };
+        let needle = self.buf.slice(a, b);
+        if needle.is_empty() {
+            return;
+        }
+        let all = self.find_all(&needle, true);
+        if all.is_empty() {
+            return;
+        }
+        self.sels = all
+            .into_iter()
+            .map(|(a, b)| Sel {
+                anchor: a,
+                head: b,
+                goal: None,
+            })
+            .collect();
+        self.primary = self.sels.iter().position(|x| x.start() == a).unwrap_or(0);
+        self.normalize();
+    }
+
+    /// Smart case: a query with capitals matches case; else it doesn't.
+    fn matcher(query: &str, exact: bool) -> (Vec<char>, bool) {
+        let case = exact || query.chars().any(char::is_uppercase);
+        let q: Vec<char> = if case {
+            query.chars().collect()
+        } else {
+            query.to_lowercase().chars().collect()
+        };
+        (q, case)
+    }
+
+    fn line_hits(line: &str, q: &[char], case: bool) -> Vec<usize> {
+        let chars: Vec<char> = if case {
+            line.chars().collect()
+        } else {
+            line.chars().flat_map(char::to_lowercase).collect()
+        };
+        // Lowercasing can change length (rare); fall back to exact.
+        let chars = if chars.len() == line.chars().count() {
+            chars
+        } else {
+            line.chars().collect()
+        };
+        let mut out = Vec::new();
+        if q.is_empty() || q.len() > chars.len() {
+            return out;
+        }
+        let mut i = 0;
+        while i + q.len() <= chars.len() {
+            if chars[i..i + q.len()] == *q {
+                out.push(i);
+                i += q.len();
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Every match of a one-line `query`.
+    pub fn find_all(&self, query: &str, exact: bool) -> Vec<(Pos, Pos)> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        if query.contains('\n') {
+            return self.find_all_multiline(query);
+        }
+        let (q, case) = Self::matcher(query, exact);
+        let mut out = Vec::new();
+        for (l, line) in self.buf.lines.iter().enumerate() {
+            for c in Self::line_hits(line, &q, case) {
+                out.push((Pos::new(l, c), Pos::new(l, c + q.len())));
+            }
+        }
+        out
+    }
+
+    fn find_all_multiline(&self, query: &str) -> Vec<(Pos, Pos)> {
+        let text = self.buf.text();
+        let n = query.chars().count();
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(i) = text[from..].find(query) {
+            let at = text[..from + i].chars().count();
+            out.push((self.buf.pos(at), self.buf.pos(at + n)));
+            from += i + query.len().max(1);
+        }
+        out
+    }
+
+    /// The next (or previous) match from `from`, wrapping around.
+    pub fn find(&self, query: &str, from: Pos, forward: bool, exact: bool) -> Option<(Pos, Pos)> {
+        let all = self.find_all(query, exact);
+        if forward {
+            all.iter()
+                .find(|(a, _)| *a >= from)
+                .or(all.first())
+                .copied()
+        } else {
+            all.iter()
+                .rev()
+                .find(|(_, b)| *b < from)
+                .or(all.last())
+                .copied()
+        }
+    }
+
+    // --- Changing -----------------------------------------------------
+
+    /// Types `text` at every cursor (replacing selections), with bracket
+    /// and quote pairs.
+    pub fn type_text(&mut self, text: &str) {
+        let one: Option<char> = {
+            let mut it = text.chars();
+            match (it.next(), it.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        };
+        if let Some(c) = one {
+            // Typing a closing char over the same one just steps over it.
+            if matches!(c, ')' | ']' | '}' | '"' | '\'' | '`')
+                && self
+                    .sels
+                    .iter()
+                    .all(|s| s.is_empty() && self.buf.char_at(s.head) == Some(c))
+                && (matches!(c, ')' | ']' | '}') || self.closer_was_typed(c))
+            {
+                self.motion(false, |d, s| (d.right(s.head), None));
+                return;
+            }
+            let pair = match c {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '{' => Some('}'),
+                '"' => Some('"'),
+                '`' => Some('`'),
+                '\'' => Some('\''),
+                _ => None,
+            };
+            if let Some(close) = pair {
+                let lang = self.lang.name;
+                self.change(Kind::Typing, |d, s| {
+                    if !s.is_empty() {
+                        // Wrap the selection.
+                        let inner = d.buf.slice(s.start(), s.end());
+                        return Some((
+                            Edit {
+                                start: s.start(),
+                                end: s.end(),
+                                text: format!("{c}{inner}{close}"),
+                            },
+                            After::Select,
+                        ));
+                    }
+                    let next = d.buf.char_at(s.head);
+                    let prev = d.buf.char_before(s.head);
+                    let free = next
+                        .is_none_or(|n| n.is_whitespace() || n == '\n' || ")]}>,;:".contains(n));
+                    let quote = matches!(c, '"' | '\'' | '`');
+                    let word_before = prev.is_some_and(is_word);
+                    let skip_pair = !free
+                        || (quote && word_before)
+                        || (c == '\'' && matches!(lang, "Rust" | "Text" | "Markdown"))
+                        || (c == '`' && lang == "Text");
+                    let text = if skip_pair {
+                        c.to_string()
+                    } else {
+                        format!("{c}{close}")
+                    };
+                    Some((
+                        Edit {
+                            start: s.head,
+                            end: s.head,
+                            text,
+                        },
+                        After::At(1),
+                    ))
+                });
+                return;
+            }
+        }
+        let text = text.to_string();
+        self.change(Kind::Typing, move |_, s| {
+            Some((
+                Edit {
+                    start: s.start(),
+                    end: s.end(),
+                    text: text.clone(),
+                },
+                After::End,
+            ))
+        });
+    }
+
+    /// The char after the cursor was put there by a pair (it closes an
+    /// opener just before): typing it steps over.
+    fn closer_was_typed(&self, c: char) -> bool {
+        self.sels.iter().all(|s| {
+            let line: Vec<char> = self.buf.line(s.head.line).chars().collect();
+            line[..s.head.col].iter().filter(|x| **x == c).count() % 2 == 1
+        })
+    }
+
+    /// Enter: a new line keeping the indent; one more after an opener,
+    /// and the closer on its own line between a pair.
+    pub fn newline(&mut self) {
+        let unit = self.indent_unit();
+        let lang = self.lang.name;
+        self.change(Kind::Other, move |d, s| {
+            let line = d.buf.line(s.start().line);
+            let indent: String = line
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            let before = d.buf.char_before(s.start()).filter(|c| *c != '\n');
+            let after = d.buf.char_at(s.end());
+            let opens = matches!(before, Some('{' | '[' | '('))
+                || (lang == "Python" && before == Some(':'))
+                || (lang == "Lua" && line.trim_end().ends_with("then"));
+            let between = matches!(
+                (before, after),
+                (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')'))
+            );
+            let text = if between {
+                let inner = format!("\n{indent}{unit}");
+                return Some((
+                    Edit {
+                        start: s.start(),
+                        end: s.end(),
+                        text: format!("{inner}\n{indent}"),
+                    },
+                    After::At(inner.chars().count()),
+                ));
+            } else if opens {
+                format!("\n{indent}{unit}")
+            } else {
+                format!("\n{indent}")
+            };
+            Some((
+                Edit {
+                    start: s.start(),
+                    end: s.end(),
+                    text,
+                },
+                After::End,
+            ))
+        });
+    }
+
+    /// Backspace: the selection, else the char before (both halves of an
+    /// empty pair; an indent step in leading spaces).
+    pub fn backspace(&mut self) {
+        let w = self.indent_w.max(1);
+        self.change(Kind::Deleting, move |d, s| {
+            if !s.is_empty() {
+                return Some((
+                    Edit {
+                        start: s.start(),
+                        end: s.end(),
+                        text: String::new(),
+                    },
+                    After::End,
+                ));
+            }
+            let p = s.head;
+            if p == Pos::default() {
+                return None;
+            }
+            let prev = d.buf.char_before(p);
+            let next = d.buf.char_at(p);
+            let pair = matches!(
+                (prev, next),
+                (Some('('), Some(')'))
+                    | (Some('['), Some(']'))
+                    | (Some('{'), Some('}'))
+                    | (Some('"'), Some('"'))
+                    | (Some('\''), Some('\''))
+                    | (Some('`'), Some('`'))
+            );
+            if pair {
+                return Some((
+                    Edit {
+                        start: d.left(p),
+                        end: d.right(p),
+                        text: String::new(),
+                    },
+                    After::End,
+                ));
+            }
+            let line = d.buf.line(p.line);
+            let lead = line.chars().take(p.col).all(|c| c == ' ');
+            if lead && p.col > 0 && !d.tabs {
+                let back = match p.col % w {
+                    0 => w,
+                    r => r,
+                };
+                return Some((
+                    Edit {
+                        start: Pos::new(p.line, p.col - back.min(p.col)),
+                        end: p,
+                        text: String::new(),
+                    },
+                    After::End,
+                ));
+            }
+            Some((
+                Edit {
+                    start: d.left(p),
+                    end: p,
+                    text: String::new(),
+                },
+                After::End,
+            ))
+        });
+    }
+
+    /// Deletes from each cursor to where `to` says (or the selection).
+    fn delete_to(&mut self, to: impl Fn(&Doc, Pos) -> Pos) {
+        self.change(Kind::Deleting, |d, s| {
+            let (a, b) = if s.is_empty() {
+                let t = to(d, s.head);
+                (t.min(s.head), t.max(s.head))
+            } else {
+                (s.start(), s.end())
+            };
+            (a != b).then(|| {
+                (
+                    Edit {
+                        start: a,
+                        end: b,
+                        text: String::new(),
+                    },
+                    After::End,
+                )
+            })
+        });
+    }
+
+    /// Lines the selections cover, merged into blocks (a selection that
+    /// ends at a line's start doesn't take that line).
+    fn line_blocks(&self) -> Vec<(usize, usize)> {
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        for s in &self.sels {
+            let first = s.start().line;
+            let mut last = s.end().line;
+            if !s.is_empty() && s.end().col == 0 && last > first {
+                last -= 1;
+            }
+            match blocks.last_mut() {
+                Some(b) if first <= b.1 + 1 => b.1 = b.1.max(last),
+                _ => blocks.push((first, last)),
+            }
+        }
+        blocks
+    }
+
+    /// Replaces whole line blocks: `f` gets the block's lines and gives
+    /// new lines; cursors move by `shift` lines (keeping columns).
+    fn change_lines(
+        &mut self,
+        f: impl Fn(&Doc, usize, usize) -> Option<(usize, usize, Vec<String>, isize)>,
+    ) {
+        self.normalize();
+        let blocks = self.line_blocks();
+        let mut plans = Vec::new();
+        for (a, b) in blocks {
+            if let Some(p) = f(self, a, b) {
+                plans.push(((a, b), p));
+            }
+        }
+        if plans.is_empty() {
+            return;
+        }
+        let before = self.pairs();
+        let edits: Vec<Edit> = plans
+            .iter()
+            .map(|(_, (from, to, lines, _))| Edit {
+                start: Pos::new(*from, 0),
+                end: Pos::new(*to, self.buf.line_len(*to)),
+                text: lines.join("\n"),
+            })
+            .collect();
+        // Line counts after each block change shift the blocks below.
+        let mut grow: Vec<(usize, isize, isize, (usize, usize))> = Vec::new();
+        for (blk, (from, to, lines, shift)) in &plans {
+            let delta = lines.len() as isize - (to - from + 1) as isize;
+            grow.push((*from, delta, *shift, *blk));
+        }
+        self.buf.edit(&edits, before, Kind::Other);
+        let move_line = |l: usize| -> isize {
+            let mut d = 0;
+            for (from, delta, shift, blk) in &grow {
+                if l >= blk.0 && l <= blk.1 {
+                    d += shift;
+                } else if l > *from && l > blk.1 {
+                    d += delta;
+                }
+            }
+            d
+        };
+        // The end of a selection at the start of the line after a block
+        // (`line_blocks` leaves that line out) belongs to the block.
+        let new_line = |p: Pos, is_end: bool| -> usize {
+            let l = if is_end && p.col == 0 && p.line > 0 {
+                p.line as isize + move_line(p.line - 1)
+            } else {
+                p.line as isize + move_line(p.line)
+            };
+            l.max(0) as usize
+        };
+        for s in &mut self.sels {
+            let empty = s.is_empty();
+            let a_end = !empty && s.anchor > s.head;
+            let h_end = !empty && s.head > s.anchor;
+            s.anchor.line = new_line(s.anchor, a_end);
+            s.head.line = new_line(s.head, h_end);
+            s.goal = None;
+        }
+        self.normalize();
+        self.buf.seal(self.pairs());
+    }
+
+    /// ⌥↑ / ⌥↓: moves the selected lines.
+    pub fn move_lines(&mut self, down: bool) {
+        let n = self.buf.line_count();
+        self.change_lines(|d, a, b| {
+            if down {
+                if b + 1 >= n {
+                    return None;
+                }
+                let mut lines = vec![d.buf.line(b + 1).to_string()];
+                lines.extend((a..=b).map(|l| d.buf.line(l).to_string()));
+                Some((a, b + 1, lines, 1))
+            } else {
+                if a == 0 {
+                    return None;
+                }
+                let mut lines: Vec<String> = (a..=b).map(|l| d.buf.line(l).to_string()).collect();
+                lines.push(d.buf.line(a - 1).to_string());
+                Some((a - 1, b, lines, -1))
+            }
+        });
+    }
+
+    /// ⇧⌥↓ / ⌘⇧D: copies the selected lines below (or above).
+    pub fn duplicate_lines(&mut self, down: bool) {
+        self.change_lines(|d, a, b| {
+            let block: Vec<String> = (a..=b).map(|l| d.buf.line(l).to_string()).collect();
+            let mut lines = block.clone();
+            lines.extend(block);
+            let n = (b - a + 1) as isize;
+            Some((a, b, lines, if down { n } else { 0 }))
+        });
+    }
+
+    /// ⌘⇧K: deletes the lines the cursors are on.
+    pub fn delete_lines(&mut self) {
+        self.normalize();
+        let blocks = self.line_blocks();
+        let n = self.buf.line_count();
+        self.change(Kind::Other, |d, s| {
+            // Cursors in one block make the same edit; `change` keeps one.
+            let (a, b) = *blocks
+                .iter()
+                .find(|(a, b)| s.start().line >= *a && s.start().line <= *b)?;
+            let (start, end) = if b + 1 < n {
+                (Pos::new(a, 0), Pos::new(b + 1, 0))
+            } else if a > 0 {
+                (
+                    Pos::new(a - 1, d.buf.line_len(a - 1)),
+                    Pos::new(b, d.buf.line_len(b)),
+                )
+            } else {
+                (Pos::new(a, 0), Pos::new(b, d.buf.line_len(b)))
+            };
+            Some((
+                Edit {
+                    start,
+                    end,
+                    text: String::new(),
+                },
+                After::End,
+            ))
+        });
+        // Cursors on the next line's indent, like Zed.
+        let firsts: Vec<usize> = self.sels.iter().map(|s| s.head.line).collect();
+        for (s, l) in self.sels.iter_mut().zip(firsts) {
+            let col = self
+                .buf
+                .line(l)
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .count();
+            *s = Sel::at(Pos::new(l, col));
+        }
+    }
+
+    /// ⌘] / ⌘[ / ⇥ on a multi-line selection: indents or outdents the
+    /// selected lines.
+    pub fn indent_lines(&mut self, outdent: bool) {
+        let unit = self.indent_unit();
+        let w = self.indent_w.max(1);
+        self.normalize();
+        // Lines that change, with their length before (indenting moves no
+        // lines, so line numbers stay).
+        let blocks = self.line_blocks();
+        let before: Vec<(usize, usize)> = blocks
+            .iter()
+            .flat_map(|&(a, b)| a..=b)
+            .map(|l| (l, self.buf.line_len(l)))
+            .collect();
+        // Cursors as they were: `change_lines` clamps columns to the
+        // shorter lines.
+        let (sels, primary) = (self.sels.clone(), self.primary);
+        self.change_lines(|d, a, b| {
+            let lines = (a..=b)
+                .map(|l| {
+                    let line = d.buf.line(l);
+                    if outdent {
+                        let strip = if line.starts_with('\t') {
+                            1
+                        } else {
+                            line.chars().take(w).take_while(|c| *c == ' ').count()
+                        };
+                        line.chars().skip(strip).collect()
+                    } else if line.trim().is_empty() {
+                        line.to_string()
+                    } else {
+                        format!("{unit}{line}")
+                    }
+                })
+                .collect();
+            Some((a, b, lines, 0))
+        });
+        // Columns move by what was added to or taken from their line. A
+        // selection's start at a line's start stays there (the line stays
+        // selected whole); the end of a selection at the start of the
+        // line after a block is not in the block.
+        self.sels = sels;
+        self.primary = primary;
+        let buf = &self.buf;
+        for s in &mut self.sels {
+            let empty = s.is_empty();
+            let (start, end) = (s.start(), s.end());
+            for p in [&mut s.anchor, &mut s.head] {
+                let Some(&(_, old)) = before.iter().find(|(l, _)| *l == p.line) else {
+                    continue;
+                };
+                if !empty && p.col == 0 && (*p == start || *p == end) {
+                    continue;
+                }
+                let delta = buf.line_len(p.line) as isize - old as isize;
+                p.col = ((p.col as isize + delta).max(0) as usize).min(buf.line_len(p.line));
+            }
+        }
+        self.normalize();
+    }
+
+    /// ⌘/: comments the selected lines out, or back in when all are.
+    pub fn toggle_comment(&mut self) {
+        let mark = self.lang.line_comment.first().copied().unwrap_or("");
+        let block = match self.lang.name {
+            "CSS" => Some(("/* ", " */")),
+            "HTML" | "Markdown" => Some(("<!-- ", " -->")),
+            _ => None,
+        };
+        if mark.is_empty() && block.is_none() {
+            return;
+        }
+        self.change_lines(|d, a, b| {
+            let lines: Vec<&str> = (a..=b).map(|l| d.buf.line(l)).collect();
+            if let Some((open, close)) = block {
+                // Each line wrapped on its own, after its indent.
+                let split = |l: &str| -> (String, String) {
+                    let lead = l.chars().take_while(|c| c.is_whitespace()).count();
+                    (
+                        l.chars().take(lead).collect(),
+                        l.chars().skip(lead).collect(),
+                    )
+                };
+                let all = lines
+                    .iter()
+                    .filter(|l| !l.trim().is_empty())
+                    .all(|l| l.trim_start().starts_with(open.trim()));
+                let new = lines
+                    .iter()
+                    .map(|l| {
+                        let (indent, body) = split(l);
+                        if body.is_empty() {
+                            l.to_string()
+                        } else if all {
+                            let body = body
+                                .strip_prefix(open)
+                                .or_else(|| body.strip_prefix(open.trim()))
+                                .unwrap_or(&body);
+                            let body = body
+                                .strip_suffix(close)
+                                .or_else(|| body.strip_suffix(close.trim()))
+                                .unwrap_or(body);
+                            format!("{indent}{body}")
+                        } else {
+                            format!("{indent}{open}{body}{close}")
+                        }
+                    })
+                    .collect();
+                return Some((a, b, new, 0));
+            }
+            let code: Vec<&&str> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+            if code.is_empty() {
+                return None;
+            }
+            let all = code.iter().all(|l| l.trim_start().starts_with(mark));
+            let indent = code
+                .iter()
+                .map(|l| l.chars().take_while(|c| c.is_whitespace()).count())
+                .min()
+                .unwrap_or(0);
+            let new = lines
+                .iter()
+                .map(|l| {
+                    if l.trim().is_empty() {
+                        return l.to_string();
+                    }
+                    if all {
+                        let lead = l.chars().take_while(|c| c.is_whitespace()).count();
+                        let head: String = l.chars().take(lead).collect();
+                        let rest: String = l.chars().skip(lead).collect();
+                        let rest = rest.strip_prefix(mark).unwrap_or(&rest);
+                        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                        format!("{head}{rest}")
+                    } else {
+                        let head: String = l.chars().take(indent).collect();
+                        let rest: String = l.chars().skip(indent).collect();
+                        format!("{head}{mark} {rest}")
+                    }
+                })
+                .collect();
+            Some((a, b, new, 0))
+        });
+    }
+
+    /// ⌘↩ / ⌘⇧↩: a new line below (above) the cursor's, cursor on it.
+    pub fn open_line(&mut self, above: bool) {
+        self.change(Kind::Other, |d, s| {
+            let l = s.head.line;
+            let indent: String = d
+                .buf
+                .line(l)
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            if above {
+                let text = format!("{indent}\n");
+                Some((
+                    Edit {
+                        start: Pos::new(l, 0),
+                        end: Pos::new(l, 0),
+                        text,
+                    },
+                    After::At(indent.chars().count()),
+                ))
+            } else {
+                let end = Pos::new(l, d.buf.line_len(l));
+                Some((
+                    Edit {
+                        start: end,
+                        end,
+                        text: format!("\n{indent}"),
+                    },
+                    After::End,
+                ))
+            }
+        });
+    }
+
+    /// ⌘L: the cursor's whole line selected; again: the next one too.
+    pub fn select_lines(&mut self) {
+        let last = self.buf.line_count() - 1;
+        for s in &mut self.sels {
+            let first = s.start().line;
+            let end = s.end().line + 1;
+            let head = if end > last {
+                Pos::new(last, self.buf.line_len(last))
+            } else {
+                Pos::new(end, 0)
+            };
+            *s = Sel {
+                anchor: Pos::new(first, 0),
+                head,
+                goal: None,
+            };
+        }
+        self.normalize();
+    }
+
+    /// Text of the selections, one per line; without a selection, whole
+    /// lines (`true`).
+    pub fn copy_text(&self) -> (String, bool) {
+        if self.sels.iter().all(Sel::is_empty) {
+            let mut lines: Vec<usize> = self.sels.iter().map(|s| s.head.line).collect();
+            lines.dedup();
+            let text: Vec<&str> = lines.iter().map(|l| self.buf.line(*l)).collect();
+            return (format!("{}\n", text.join("\n")), true);
+        }
+        let parts: Vec<String> = self
+            .sels
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| self.buf.slice(s.start(), s.end()))
+            .collect();
+        (parts.join("\n"), false)
+    }
+
+    /// ⌘X: copies, then deletes the selections (whole lines without one).
+    pub fn cut(&mut self) -> (String, bool) {
+        let copied = self.copy_text();
+        if copied.1 {
+            self.delete_lines();
+        } else {
+            self.delete_to(|_, p| p);
+        }
+        copied
+    }
+
+    /// ⌘V: one piece per cursor when the counts match; a whole-line copy
+    /// goes above the cursor's line.
+    pub fn paste(&mut self, text: &str, whole_lines: bool) {
+        let text = &text.replace("\r\n", "\n").replace('\r', "\n");
+        let n = self.sels.len();
+        let pieces: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let per_cursor = n > 1 && !whole_lines && pieces.len() == n;
+        let cells: Vec<String> = if per_cursor {
+            pieces
+        } else {
+            vec![text.to_string(); n]
+        };
+        self.normalize();
+        let order: Vec<Pos> = self.sels.iter().map(|s| s.start()).collect();
+        self.change(Kind::Other, |_, s| {
+            let k = order.iter().position(|p| *p == s.start()).unwrap_or(0);
+            let piece = cells.get(k).cloned().unwrap_or_default();
+            if whole_lines && s.is_empty() {
+                let at = Pos::new(s.head.line, 0);
+                let n = piece.chars().count();
+                return Some((
+                    Edit {
+                        start: at,
+                        end: at,
+                        text: piece,
+                    },
+                    After::At(n + s.head.col),
+                ));
+            }
+            Some((
+                Edit {
+                    start: s.start(),
+                    end: s.end(),
+                    text: piece,
+                },
+                After::End,
+            ))
+        });
+    }
+
+    /// Replaces the main selection when it is a match of `query`, then
+    /// selects the next match.
+    pub fn replace_one(&mut self, query: &str, with: &str) {
+        let s = self.sels[self.primary];
+        let here = self.buf.slice(s.start(), s.end());
+        let (q, case) = Self::matcher(query, false);
+        let here_norm: Vec<char> = if case {
+            here.chars().collect()
+        } else {
+            here.to_lowercase().chars().collect()
+        };
+        if !s.is_empty() && here_norm == q {
+            self.sels = vec![s];
+            self.primary = 0;
+            let w = with.to_string();
+            self.change(Kind::Other, move |_, s| {
+                Some((
+                    Edit {
+                        start: s.start(),
+                        end: s.end(),
+                        text: w.clone(),
+                    },
+                    After::End,
+                ))
+            });
+        }
+        let from = self.head();
+        if let Some((a, b)) = self.find(query, from, true, false) {
+            self.sels = vec![Sel {
+                anchor: a,
+                head: b,
+                goal: None,
+            }];
+            self.primary = 0;
+        }
+    }
+
+    /// Every match of `query` replaced; returns how many.
+    pub fn replace_all(&mut self, query: &str, with: &str) -> usize {
+        let all = self.find_all(query, false);
+        if all.is_empty() {
+            return 0;
+        }
+        let edits: Vec<Edit> = all
+            .iter()
+            .map(|(a, b)| Edit {
+                start: *a,
+                end: *b,
+                text: with.to_string(),
+            })
+            .collect();
+        let before = self.pairs();
+        let ranges = self.buf.edit(&edits, before, Kind::Other);
+        let last = ranges.last().map(|r| r.1).unwrap_or_default();
+        self.sels = vec![Sel::at(last)];
+        self.primary = 0;
+        self.buf.seal(self.pairs());
+        all.len()
+    }
+
+    /// The bracket matching the one at (or just before) the cursor.
+    pub fn matching_bracket(&self) -> Option<(Pos, Pos)> {
+        let h = self.head();
+        let try_at = |p: Pos| -> Option<(Pos, Pos)> {
+            let c = self.buf.char_at(p)?;
+            let (open, close, fwd) = match c {
+                '(' => ('(', ')', true),
+                '[' => ('[', ']', true),
+                '{' => ('{', '}', true),
+                ')' => ('(', ')', false),
+                ']' => ('[', ']', false),
+                '}' => ('{', '}', false),
+                _ => return None,
+            };
+            let mut depth = 0i32;
+            let mut q = p;
+            // A few thousand lines at most.
+            for _ in 0..200_000 {
+                let ch = self.buf.char_at(q)?;
+                if ch == open {
+                    depth += if fwd { 1 } else { -1 };
+                } else if ch == close {
+                    depth += if fwd { -1 } else { 1 };
+                }
+                if depth == 0 {
+                    return Some((p, q));
+                }
+                let next = if fwd { self.right(q) } else { self.left(q) };
+                if next == q {
+                    return None;
+                }
+                q = next;
+            }
+            None
+        };
+        try_at(h).or_else(|| {
+            (h.col > 0)
+                .then(|| try_at(Pos::new(h.line, h.col - 1)))
+                .flatten()
+        })
+    }
+
+    /// Scrolls so the main cursor is in view of `rows` x `cols`.
+    pub fn scroll_into_view(&mut self, rows: usize, cols: usize) {
+        let h = self.head();
+        let margin = 3.min(rows / 3);
+        if h.line < self.top + margin {
+            self.top = h.line.saturating_sub(margin);
+        } else if h.line + margin >= self.top + rows {
+            self.top = (h.line + margin + 1).saturating_sub(rows);
+        }
+        self.top = self.top.min(self.buf.line_count().saturating_sub(1));
+        let x = display_col(self.buf.line(h.line), h.col, self.tab());
+        if x < self.left {
+            self.left = x.saturating_sub(4);
+        } else if x >= self.left + cols.saturating_sub(1) {
+            self.left = x + 5 - cols.min(x + 5);
+        }
+    }
+}
+
+/// Tabs or spaces, and how many: from the first indented lines.
+fn detect_indent(buf: &Buffer, default_tabs: bool) -> (bool, usize) {
+    let mut tabs = 0;
+    let mut spaces = [0usize; 9];
+    for line in buf.lines.iter().take(2000) {
+        if line.starts_with('\t') {
+            tabs += 1;
+        } else {
+            let n = line.chars().take_while(|c| *c == ' ').count();
+            if n > 0 && line.chars().nth(n).is_some_and(|c| !c.is_whitespace()) && n <= 8 {
+                spaces[n] += 1;
+            }
+        }
+    }
+    let spaced: usize = spaces.iter().sum();
+    if tabs > spaced || (tabs == 0 && spaced == 0 && default_tabs) {
+        return (true, TAB_W);
+    }
+    // The smallest common step: 2 if most indents are even and some are 2.
+    let w = if spaces[2] > 0 && spaces[2] * 3 >= spaced.max(1) / 2 && spaces[1] == 0 {
+        2
+    } else {
+        4
+    };
+    (false, w)
+}
+
+// --- The editor around the docs -------------------------------------
+
+pub trait Clipboard {
+    fn get(&mut self) -> String;
+    fn set(&mut self, text: &str);
+}
+
+/// A one-line text field (prompts).
+#[derive(Clone, Debug, Default)]
+pub struct Field {
+    pub text: String,
+    pub cursor: usize,
+}
+
+impl Field {
+    pub fn with(text: &str) -> Field {
+        Field {
+            text: text.into(),
+            cursor: text.chars().count(),
+        }
+    }
+
+    /// Handles an editing key; false = not for the field.
+    pub fn key(&mut self, k: &Key) -> bool {
+        let n = self.text.chars().count();
+        let byte = |s: &str, i: usize| s.char_indices().nth(i).map_or(s.len(), |(b, _)| b);
+        match (&k.key, k.mods) {
+            (K::Left, 0) => self.cursor = self.cursor.saturating_sub(1),
+            (K::Right, 0) => self.cursor = (self.cursor + 1).min(n),
+            (K::Left, m::SUPER) | (K::Home, _) => self.cursor = 0,
+            (K::Right, m::SUPER) | (K::End, _) => self.cursor = n,
+            (K::Char('a'), m::CTRL) => self.cursor = 0,
+            (K::Char('e'), m::CTRL) => self.cursor = n,
+            (K::Backspace, 0) if self.cursor > 0 => {
+                let b = byte(&self.text, self.cursor - 1);
+                self.text.remove(b);
+                self.cursor -= 1;
+            }
+            (K::Backspace, m::SUPER) | (K::Char('u'), m::CTRL) => {
+                let b = byte(&self.text, self.cursor);
+                self.text.replace_range(..b, "");
+                self.cursor = 0;
+            }
+            (K::Backspace, m::ALT) => {
+                let chars: Vec<char> = self.text.chars().collect();
+                let mut i = self.cursor;
+                while i > 0 && chars[i - 1] == ' ' {
+                    i -= 1;
+                }
+                while i > 0 && chars[i - 1] != ' ' {
+                    i -= 1;
+                }
+                let (a, b) = (byte(&self.text, i), byte(&self.text, self.cursor));
+                self.text.replace_range(a..b, "");
+                self.cursor = i;
+            }
+            (K::Delete, 0) if self.cursor < n => {
+                let b = byte(&self.text, self.cursor);
+                self.text.remove(b);
+            }
+            (K::Backspace, _) | (K::Delete, _) => {}
+            _ => match &k.text {
+                Some(t) if k.mods & (m::CTRL | m::SUPER) == 0 => self.insert(t),
+                _ => return false,
+            },
+        }
+        true
+    }
+
+    pub fn insert(&mut self, t: &str) {
+        let t: String = t.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        let b = self
+            .text
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(self.text.len(), |(b, _)| b);
+        self.text.insert_str(b, &t);
+        self.cursor += t.chars().count();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Prompt {
+    /// Find (and replace when `replace` is Some); `on_replace`: typing
+    /// goes to the replace field.
+    Find {
+        query: Field,
+        replace: Option<Field>,
+        on_replace: bool,
+        /// Cursors when find opened, for Esc.
+        origin: Pos,
+    },
+    GotoLine(Field),
+    SaveAs(Field),
+    /// The file finder: open files first, then the folder's files.
+    Finder {
+        query: Field,
+        selected: usize,
+    },
+}
+
+pub struct Editor {
+    pub docs: Vec<Doc>,
+    pub cur: usize,
+    pub prompt: Option<Prompt>,
+    pub message: Option<(String, Instant)>,
+    pub quit: bool,
+    /// Ctrl+Q once with unsaved changes arms it; again quits.
+    quit_armed: bool,
+    /// Ctrl+Shift+W once on a modified file arms it; again closes it.
+    close_armed: bool,
+    /// Save As onto another file that exists: Enter again overwrites it.
+    overwrite_armed: Option<PathBuf>,
+    /// What the last copy put on the clipboard, when it copied whole lines.
+    line_clip: Option<String>,
+    pub clipboard: Box<dyn Clipboard>,
+    /// The folder the finder lists (the project).
+    pub root: PathBuf,
+    files: Option<Vec<String>>,
+    /// The last click (time, place, count) for double/triple clicks.
+    click: Option<(Instant, Pos, u8)>,
+    /// A mouse drag selecting text: the first selection's anchor range.
+    drag: Option<(Pos, Pos, u8)>,
+    /// Text area size (set by the screen).
+    pub rows: usize,
+    pub cols: usize,
+    /// Gutter width (set by the screen) for mouse columns.
+    pub gutter: usize,
+}
+
+impl Editor {
+    pub fn new(docs: Vec<Doc>, root: PathBuf, clipboard: Box<dyn Clipboard>) -> Editor {
+        let docs = if docs.is_empty() {
+            vec![Doc::new(None, "")]
+        } else {
+            docs
+        };
+        Editor {
+            docs,
+            cur: 0,
+            prompt: None,
+            message: None,
+            quit: false,
+            quit_armed: false,
+            close_armed: false,
+            overwrite_armed: None,
+            line_clip: None,
+            clipboard,
+            root,
+            files: None,
+            click: None,
+            drag: None,
+            rows: 24,
+            cols: 80,
+            gutter: 0,
+        }
+    }
+
+    pub fn doc(&mut self) -> &mut Doc {
+        &mut self.docs[self.cur]
+    }
+
+    pub fn doc_ref(&self) -> &Doc {
+        &self.docs[self.cur]
+    }
+
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), Instant::now()));
+    }
+
+    /// The message line, if it is fresh.
+    pub fn message(&self) -> Option<&str> {
+        self.message
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(6))
+            .map(|(m, _)| m.as_str())
+    }
+
+    pub fn open(&mut self, path: &Path) {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        };
+        let canon = std::fs::canonicalize(&path).unwrap_or(path.clone());
+        if let Some(i) = self.docs.iter().position(|d| {
+            d.path
+                .as_ref()
+                .is_some_and(|p| std::fs::canonicalize(p).unwrap_or(p.clone()) == canon)
+        }) {
+            self.cur = i;
+            return;
+        }
+        match Doc::open(&path) {
+            Ok(d) => {
+                // An untouched empty "untitled" makes room.
+                if self.docs.len() == 1
+                    && self.docs[0].path.is_none()
+                    && !self.docs[0].buf.modified()
+                {
+                    self.docs[0] = d;
+                    self.cur = 0;
+                } else {
+                    self.docs.push(d);
+                    self.cur = self.docs.len() - 1;
+                }
+            }
+            Err(e) => self.say(e),
+        }
+    }
+
+    fn save(&mut self) {
+        if self.doc_ref().path.is_none() {
+            self.prompt = Some(Prompt::SaveAs(Field::default()));
+            return;
+        }
+        let name = self.doc_ref().name();
+        match self.doc().save() {
+            Ok(()) => self.say(format!("Saved {name}")),
+            Err(e) => self.say(format!("Not saved: {e}")),
+        }
+    }
+
+    fn any_modified(&self) -> bool {
+        self.docs.iter().any(|d| d.buf.modified())
+    }
+
+    /// Files under the root for the finder (found once).
+    fn files(&mut self) -> &Vec<String> {
+        if self.files.is_none() {
+            let mut out = Vec::new();
+            walk(&self.root, &self.root, &mut out, 0);
+            out.sort();
+            self.files = Some(out);
+        }
+        self.files.as_ref().unwrap_or_else(|| unreachable!())
+    }
+
+    /// What the finder shows for `query`: (label, path), best first.
+    pub fn finder_items(&mut self, query: &str) -> Vec<(String, PathBuf)> {
+        let mut items: Vec<(String, PathBuf)> = Vec::new();
+        let root = self.root.clone();
+        let rel = |p: &Path| {
+            p.strip_prefix(&root)
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+        };
+        let mut open: Vec<String> = Vec::new();
+        for (i, d) in self.docs.iter().enumerate() {
+            if i == self.cur {
+                continue;
+            }
+            if let Some(p) = &d.path {
+                let label = rel(p);
+                open.push(label.clone());
+                items.push((label, p.clone()));
+            }
+        }
+        let files: Vec<String> = self.files().clone();
+        for f in files {
+            if !open.contains(&f) {
+                let path = root.join(&f);
+                items.push((f, path));
+            }
+        }
+        if query.trim().is_empty() {
+            items.truncate(200);
+            return items;
+        }
+        let mut scored: Vec<(i32, usize)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (label, _))| {
+                let name = label.rsplit('/').next().unwrap_or(label);
+                // The file's own name counts more than its folders.
+                let s = crate::palette::score(label, query)?;
+                let bonus = crate::palette::score(name, query).map_or(0, |n| n + 10);
+                Some((s + bonus, i))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .take(200)
+            .map(|(_, i)| items[i].clone())
+            .collect()
+    }
+
+    // --- Input ----------------------------------------------------------
+
+    pub fn key(&mut self, k: &Key) {
+        if !(k.key == K::Char('q') && k.mods == m::CTRL) {
+            self.quit_armed = false;
+        }
+        if !(k.key == K::Char('w') && k.mods == m::CTRL | m::SHIFT) {
+            self.close_armed = false;
+        }
+        // Ctrl+Q quits from anywhere, an open prompt too.
+        if self.prompt.is_some() && !(k.key == K::Char('q') && k.mods == m::CTRL) {
+            self.prompt_key(k);
+            return;
+        }
+        self.editor_key(k);
+        let (rows, cols) = (self.rows, self.cols);
+        self.doc().scroll_into_view(rows, cols);
+    }
+
+    fn editor_key(&mut self, k: &Key) {
+        use K::*;
+        const S: u8 = m::SUPER;
+        const SH: u8 = m::SHIFT;
+        const A: u8 = m::ALT;
+        const C: u8 = m::CTRL;
+        let shift = k.mods & SH != 0;
+        let mods = k.mods & !SH;
+        let page = self.rows.saturating_sub(2).max(1) as isize;
+        // Moves (⇧ extends).
+        let moved = match (&k.key, mods) {
+            (Left, 0) | (Right, 0) if !shift && !self.doc_ref().sels.iter().all(Sel::is_empty) => {
+                let left = k.key == Left;
+                self.doc()
+                    .motion(false, |_, s| (if left { s.start() } else { s.end() }, None));
+                true
+            }
+            (Left, 0) => {
+                self.doc().motion(shift, |d, s| (d.left(s.head), None));
+                true
+            }
+            (Right, 0) => {
+                self.doc().motion(shift, |d, s| (d.right(s.head), None));
+                true
+            }
+            (Left, A) => {
+                self.doc().motion(shift, |d, s| (d.word_left(s.head), None));
+                true
+            }
+            (Right, A) => {
+                self.doc()
+                    .motion(shift, |d, s| (d.word_right(s.head), None));
+                true
+            }
+            (Left, S) | (Home, 0) | (Char('a'), C) => {
+                self.doc()
+                    .motion(shift, |d, s| (d.smart_home(s.head), None));
+                true
+            }
+            (Right, S) | (End, 0) | (Char('e'), C) => {
+                self.doc().motion(shift, |d, s| {
+                    (Pos::new(s.head.line, d.buf.line_len(s.head.line)), None)
+                });
+                true
+            }
+            (Up, 0) => {
+                self.doc().motion(shift, |d, s| {
+                    let (p, g) = d.vertical(s, -1);
+                    (p, Some(g))
+                });
+                true
+            }
+            (Down, 0) => {
+                self.doc().motion(shift, |d, s| {
+                    let (p, g) = d.vertical(s, 1);
+                    (p, Some(g))
+                });
+                true
+            }
+            (PageUp, 0) => {
+                self.doc().motion(shift, |d, s| {
+                    let (p, g) = d.vertical(s, -page);
+                    (p, Some(g))
+                });
+                let d = self.doc();
+                d.top = d.top.saturating_sub(page as usize);
+                true
+            }
+            (PageDown, 0) => {
+                self.doc().motion(shift, |d, s| {
+                    let (p, g) = d.vertical(s, page);
+                    (p, Some(g))
+                });
+                let d = self.doc();
+                d.top = (d.top + page as usize).min(d.buf.line_count().saturating_sub(1));
+                true
+            }
+            (Up, S) | (Home, S) => {
+                self.doc().motion(shift, |_, _| (Pos::default(), None));
+                true
+            }
+            (Down, S) | (End, S) => {
+                self.doc().motion(shift, |d, _| (d.buf.last(), None));
+                true
+            }
+            _ => false,
+        };
+        if moved {
+            return;
+        }
+        let d = self.doc();
+        match (&k.key, k.mods) {
+            (Up, x) if x == C | SH => d.add_cursor_vertical(-1),
+            (Down, x) if x == C | SH => d.add_cursor_vertical(1),
+            (Up, A) => d.move_lines(false),
+            (Down, A) => d.move_lines(true),
+            (Up, x) if x == A | SH => d.duplicate_lines(false),
+            (Down, x) if x == A | SH => d.duplicate_lines(true),
+            (Char('d'), x) if x == S | SH => d.duplicate_lines(true),
+            (Char('k'), x) if x == S | SH => d.delete_lines(),
+            (Enter, S) => d.open_line(false),
+            (Enter, x) if x == S | SH => d.open_line(true),
+            (Enter, _) => d.newline(),
+            (Tab, 0) => {
+                if d.sels.iter().any(|s| s.start().line != s.end().line) {
+                    d.indent_lines(false);
+                } else {
+                    let unit = d.indent_unit();
+                    if d.tabs {
+                        d.type_text(&unit);
+                    } else {
+                        // To the next indent stop.
+                        let w = d.indent_w.max(1);
+                        let tab = d.tab_width();
+                        let h = d.head();
+                        let x = display_col(d.buf.line(h.line), h.col, tab);
+                        d.type_text(&" ".repeat(w - x % w));
+                    }
+                }
+            }
+            (Tab, SH) => d.indent_lines(true),
+            (Char(']'), S) => d.indent_lines(false),
+            (Char('['), S) => d.indent_lines(true),
+            (Char('/'), S) => d.toggle_comment(),
+            (Backspace, 0) | (Backspace, SH) | (Char('h'), C) => d.backspace(),
+            (Backspace, A) | (Char('w'), C) => d.delete_to(|d, p| d.word_left(p)),
+            (Backspace, S) | (Char('u'), C) => d.delete_to(|d, p| {
+                if p.col == 0 {
+                    d.left(p)
+                } else {
+                    Pos::new(p.line, 0)
+                }
+            }),
+            (Delete, 0) | (Char('d'), C) => d.delete_to(|d, p| d.right(p)),
+            (Delete, A) => d.delete_to(|d, p| d.word_right(p)),
+            (Char('k'), C) => d.delete_to(|d, p| {
+                let end = d.buf.line_len(p.line);
+                if p.col == end {
+                    d.right(p)
+                } else {
+                    Pos::new(p.line, end)
+                }
+            }),
+            (Char('z'), S) => {
+                if !d.undo() {
+                    self.say("Nothing to undo");
+                }
+            }
+            (Char('z'), x) if x == S | SH => {
+                if !d.redo() {
+                    self.say("Nothing to redo");
+                }
+            }
+            (Char('y'), S) => {
+                d.redo();
+            }
+            (Char('a'), S) => d.select_all(),
+            (Char('l'), S) => d.select_lines(),
+            (Char('d'), S) => {
+                if !d.select_next() {
+                    self.say("No more matches");
+                }
+            }
+            (Char('l'), x) if x == S | SH => d.select_all_occurrences(),
+            (Char('c'), S) => {
+                let (text, lines) = d.copy_text();
+                self.clipboard.set(&text);
+                self.line_clip = lines.then_some(text);
+            }
+            (Char('x'), S) => {
+                let (text, lines) = d.cut();
+                self.clipboard.set(&text);
+                self.line_clip = lines.then_some(text);
+            }
+            (Char('v'), S) => {
+                let text = self.clipboard.get();
+                let lines = self.line_clip.as_deref() == Some(text.as_str());
+                self.doc().paste(&text, lines);
+            }
+            (Char('s'), S) => self.save(),
+            (Char('s'), x) if x == S | SH => {
+                let now = self
+                    .doc_ref()
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.prompt = Some(Prompt::SaveAs(Field::with(&now)));
+            }
+            (Char('f'), x) if x == S || x == S | A => {
+                let replace = k.mods & A != 0;
+                let d = self.doc_ref();
+                let s = d.sels[d.primary];
+                let seed = if !s.is_empty() && s.start().line == s.end().line {
+                    d.buf.slice(s.start(), s.end())
+                } else {
+                    self.last_query()
+                };
+                let origin = d.head();
+                self.prompt = Some(Prompt::Find {
+                    query: Field::with(&seed),
+                    replace: replace.then(Field::default),
+                    on_replace: false,
+                    origin,
+                });
+            }
+            (Char('g'), S) => self.find_step(true),
+            (Char('g'), x) if x == S | SH => self.find_step(false),
+            (Char('g'), C) | (Char('l'), C) => {
+                self.prompt = Some(Prompt::GotoLine(Field::default()))
+            }
+            (Char('p'), S) | (Char('o'), S) => {
+                self.prompt = Some(Prompt::Finder {
+                    query: Field::default(),
+                    selected: 0,
+                });
+            }
+            (PageUp, C) => {
+                if self.docs.len() > 1 {
+                    self.cur = (self.cur + self.docs.len() - 1) % self.docs.len();
+                }
+            }
+            (PageDown, C) => {
+                if self.docs.len() > 1 {
+                    self.cur = (self.cur + 1) % self.docs.len();
+                }
+            }
+            (Char('q'), C) => {
+                if self.any_modified() && !self.quit_armed {
+                    self.quit_armed = true;
+                    self.say("Unsaved changes: ⌘S saves, Ctrl+Q again quits without saving");
+                } else {
+                    self.quit = true;
+                }
+            }
+            (Char('w'), x) if x == C | SH => self.close_doc(),
+            (Esc, _) => self.doc().collapse(),
+            _ => {
+                if let Some(t) = &k.text
+                    && k.mods & (S | C) == 0
+                {
+                    let t = t.clone();
+                    self.doc().type_text(&t);
+                }
+            }
+        }
+    }
+
+    fn close_doc(&mut self) {
+        if self.doc_ref().buf.modified() && !self.close_armed {
+            self.close_armed = true;
+            self.say("Unsaved changes: Ctrl+Shift+W again closes without saving");
+            return;
+        }
+        self.close_armed = false;
+        let name = self.doc_ref().name();
+        self.docs.remove(self.cur);
+        self.say(format!("Closed {name}"));
+        if self.docs.is_empty() {
+            self.quit = true;
+            self.docs.push(Doc::new(None, ""));
+        }
+        self.cur = self.cur.min(self.docs.len() - 1);
+    }
+
+    fn last_query(&self) -> String {
+        LAST_QUERY.with(|q| q.borrow().clone())
+    }
+
+    fn find_step(&mut self, forward: bool) {
+        let q = self.last_query();
+        if q.is_empty() {
+            return;
+        }
+        let d = self.doc_ref();
+        let s = d.sels[d.primary];
+        let from = if forward { s.end() } else { s.start() };
+        let hit = d.find(&q, from, forward, false);
+        match hit {
+            Some((a, b)) => {
+                let d = self.doc();
+                d.sels = vec![Sel {
+                    anchor: a,
+                    head: b,
+                    goal: None,
+                }];
+                d.primary = 0;
+                let (rows, cols) = (self.rows, self.cols);
+                self.doc().scroll_into_view(rows, cols);
+            }
+            None => self.say(format!("No match for {q}")),
+        }
+    }
+
+    fn prompt_key(&mut self, k: &Key) {
+        let Some(mut prompt) = self.prompt.take() else {
+            return;
+        };
+        let close = k.key == K::Esc;
+        match &mut prompt {
+            Prompt::Find {
+                query,
+                replace,
+                on_replace,
+                origin,
+            } => {
+                if close {
+                    // Esc keeps the match selected, like Zed; with nothing
+                    // found the cursor goes back.
+                    if query.text.is_empty() {
+                        let o = *origin;
+                        let d = self.doc();
+                        d.sels = vec![Sel::at(o)];
+                        d.primary = 0;
+                    }
+                    return;
+                }
+                let q = query.text.clone();
+                match (&k.key, k.mods) {
+                    (K::Tab, _) if replace.is_some() => *on_replace = !*on_replace,
+                    (K::Enter, 0) | (K::Char('g'), m::SUPER)
+                        if !*on_replace || replace.is_none() =>
+                    {
+                        LAST_QUERY.with(|l| *l.borrow_mut() = q.clone());
+                        self.find_step(true);
+                    }
+                    (K::Enter, m::SHIFT) | (K::Char('g'), 9) => {
+                        LAST_QUERY.with(|l| *l.borrow_mut() = q.clone());
+                        self.find_step(false);
+                    }
+                    (K::Enter, 0) if replace.is_some() => {
+                        let with = replace.as_ref().map(|r| r.text.clone()).unwrap_or_default();
+                        LAST_QUERY.with(|l| *l.borrow_mut() = q.clone());
+                        self.doc().replace_one(&q, &with);
+                    }
+                    (K::Enter, m::SUPER) if replace.is_some() => {
+                        let with = replace.as_ref().map(|r| r.text.clone()).unwrap_or_default();
+                        let n = self.doc().replace_all(&q, &with);
+                        self.say(format!("Replaced {n}"));
+                    }
+                    _ => {
+                        let typing_query = !*on_replace || replace.is_none();
+                        let field = match (typing_query, replace.as_mut()) {
+                            (false, Some(r)) => r,
+                            _ => &mut *query,
+                        };
+                        if field.key(k) && typing_query {
+                            // Search as you type, from where find opened.
+                            let q = query.text.clone();
+                            LAST_QUERY.with(|l| *l.borrow_mut() = q.clone());
+                            let o = *origin;
+                            let hit = self.doc_ref().find(&q, o, true, false);
+                            if let Some((a, b)) = hit {
+                                let d = self.doc();
+                                d.sels = vec![Sel {
+                                    anchor: a,
+                                    head: b,
+                                    goal: None,
+                                }];
+                                d.primary = 0;
+                            }
+                        }
+                    }
+                }
+                let (rows, cols) = (self.rows, self.cols);
+                self.doc().scroll_into_view(rows, cols);
+            }
+            Prompt::GotoLine(f) => {
+                if close {
+                    return;
+                }
+                if k.key == K::Enter {
+                    let mut parts = f.text.split([':', ',', ' ']).filter(|s| !s.is_empty());
+                    let line: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+                    let col: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+                    let d = self.doc();
+                    let p = d
+                        .buf
+                        .clamp(Pos::new(line.saturating_sub(1), col.saturating_sub(1)));
+                    d.sels = vec![Sel::at(p)];
+                    d.primary = 0;
+                    let (rows, cols) = (self.rows, self.cols);
+                    let d = self.doc();
+                    d.top = p.line.saturating_sub(rows / 3);
+                    d.scroll_into_view(rows, cols);
+                    return;
+                }
+                if !(k
+                    .text
+                    .as_ref()
+                    .is_some_and(|t| !t.chars().all(|c| c.is_ascii_digit() || ":, ".contains(c))))
+                {
+                    f.key(k);
+                }
+            }
+            Prompt::SaveAs(f) => {
+                if close {
+                    return;
+                }
+                if k.key == K::Enter {
+                    let t = f.text.trim();
+                    if t.is_empty() {
+                        return;
+                    }
+                    let path = expand(t, &self.root);
+                    if self.overwrite_armed.as_ref().is_some_and(|p| *p != path) {
+                        self.overwrite_armed = None;
+                    }
+                    let current = self.doc_ref().path.clone();
+                    let other = current.as_ref() != Some(&path);
+                    if other && path.exists() && self.overwrite_armed.as_ref() != Some(&path) {
+                        self.say(format!(
+                            "{} exists: Enter again replaces it",
+                            path.display()
+                        ));
+                        self.overwrite_armed = Some(path);
+                        self.prompt = Some(prompt);
+                        return;
+                    }
+                    self.overwrite_armed = None;
+                    self.doc().path = Some(path);
+                    let name = self.doc_ref().name();
+                    match self.doc().save() {
+                        Ok(()) => self.say(format!("Saved {name}")),
+                        Err(e) => {
+                            // Keep the file it was (its name, ⌘S target)
+                            // and the prompt, to fix the name.
+                            self.doc().path = current;
+                            self.say(format!("Not saved: {e}"));
+                            self.prompt = Some(prompt);
+                        }
+                    }
+                    return;
+                }
+                f.key(k);
+            }
+            Prompt::Finder { query, selected } => {
+                if close {
+                    return;
+                }
+                let items = self.finder_items(&query.text);
+                match k.key {
+                    K::Up => *selected = selected.saturating_sub(1),
+                    K::Down => *selected = (*selected + 1).min(items.len().saturating_sub(1)),
+                    K::Enter => {
+                        let pick = items.get(*selected).map(|i| i.1.clone()).or_else(|| {
+                            // A path that isn't there yet: a new file.
+                            let t = query.text.trim();
+                            (!t.is_empty()).then(|| expand(t, &self.root))
+                        });
+                        if let Some(p) = pick {
+                            self.open(&p);
+                        }
+                        return;
+                    }
+                    _ => {
+                        if query.key(k) {
+                            *selected = 0;
+                        }
+                    }
+                }
+            }
+        }
+        self.prompt = Some(prompt);
+    }
+
+    pub fn paste_event(&mut self, text: &str) {
+        match &mut self.prompt {
+            Some(Prompt::Find {
+                query,
+                replace,
+                on_replace,
+                ..
+            }) => match (on_replace, replace) {
+                (true, Some(r)) => r.insert(text),
+                _ => query.insert(text),
+            },
+            Some(Prompt::GotoLine(f) | Prompt::SaveAs(f))
+            | Some(Prompt::Finder { query: f, .. }) => f.insert(text),
+            None => {
+                self.doc().paste(text, false);
+                let (rows, cols) = (self.rows, self.cols);
+                self.doc().scroll_into_view(rows, cols);
+            }
+        }
+    }
+
+    /// A mouse report at a screen cell (row 0 = the first text line).
+    pub fn mouse(&mut self, kind: MouseKind, col: usize, row: usize, mods: u8) {
+        if matches!(kind, MouseKind::WheelUp | MouseKind::WheelDown) {
+            let d = self.doc();
+            let step = 3;
+            if kind == MouseKind::WheelUp {
+                d.top = d.top.saturating_sub(step);
+            } else {
+                d.top = (d.top + step).min(d.buf.line_count().saturating_sub(1));
+            }
+            return;
+        }
+        if matches!(kind, MouseKind::WheelLeft | MouseKind::WheelRight) {
+            let d = self.doc();
+            if kind == MouseKind::WheelLeft {
+                d.left = d.left.saturating_sub(4);
+            } else {
+                d.left += 4;
+            }
+            return;
+        }
+        if row >= self.rows {
+            return;
+        }
+        let gutter = self.gutter;
+        let d = &mut self.docs[self.cur];
+        let line = (d.top + row).min(d.buf.line_count() - 1);
+        let in_gutter = col < gutter;
+        let x = (col.saturating_sub(gutter)) + d.left;
+        let tab = d.tab_width();
+        let mut p = Pos::new(line, char_col(d.buf.line(line), x, tab));
+        if d.top + row >= d.buf.line_count() {
+            p = d.buf.last();
+        }
+        match kind {
+            MouseKind::Press => {
+                self.prompt = match self.prompt.take() {
+                    Some(Prompt::Find { .. }) | None => None,
+                    other => other,
+                };
+                let now = Instant::now();
+                let count = match self.click {
+                    Some((t, at, n))
+                        if now.duration_since(t) < Duration::from_millis(400) && at == p =>
+                    {
+                        n % 3 + 1
+                    }
+                    _ => 1,
+                };
+                self.click = Some((now, p, count));
+                let d = &mut self.docs[self.cur];
+                d.buf.break_merge();
+                let count = if in_gutter { 3 } else { count };
+                let (a, b) = match count {
+                    2 => Doc::word_at_static(&d.buf, p),
+                    3 => {
+                        let next = if line + 1 < d.buf.line_count() {
+                            Pos::new(line + 1, 0)
+                        } else {
+                            Pos::new(line, d.buf.line_len(line))
+                        };
+                        (Pos::new(line, 0), next)
+                    }
+                    _ => (p, p),
+                };
+                if mods & m::ALT != 0 {
+                    // ⌥-click adds a cursor.
+                    d.sels.push(Sel {
+                        anchor: a,
+                        head: b,
+                        goal: None,
+                    });
+                    d.primary = d.sels.len() - 1;
+                    d.normalize();
+                } else if mods & m::SHIFT != 0 {
+                    let s = &mut d.sels[d.primary];
+                    s.head = p;
+                    s.goal = None;
+                    let keep = d.sels[d.primary];
+                    d.sels = vec![keep];
+                    d.primary = 0;
+                } else {
+                    d.sels = vec![Sel {
+                        anchor: a,
+                        head: b,
+                        goal: None,
+                    }];
+                    d.primary = 0;
+                }
+                self.drag = Some((a, b, count));
+            }
+            MouseKind::Drag => {
+                let Some((a, b, count)) = self.drag else {
+                    return;
+                };
+                let d = &mut self.docs[self.cur];
+                let (pa, pb) = match count {
+                    2 => Doc::word_at_static(&d.buf, p),
+                    3 => {
+                        let next = if line + 1 < d.buf.line_count() {
+                            Pos::new(line + 1, 0)
+                        } else {
+                            Pos::new(line, d.buf.line_len(line))
+                        };
+                        (Pos::new(line, 0), next)
+                    }
+                    _ => (p, p),
+                };
+                let s = &mut d.sels[d.primary];
+                if pa < a {
+                    s.anchor = b;
+                    s.head = pa;
+                } else {
+                    s.anchor = a;
+                    s.head = pb.max(b);
+                }
+                s.goal = None;
+                // Dragging past the top or bottom scrolls.
+                if row == 0 {
+                    d.top = d.top.saturating_sub(1);
+                } else if row + 1 >= self.rows {
+                    d.top = (d.top + 1).min(d.buf.line_count().saturating_sub(1));
+                }
+            }
+            MouseKind::Release => self.drag = None,
+            _ => {}
+        }
+    }
+}
+
+thread_local! {
+    /// The last find query (⌘G repeats it).
+    static LAST_QUERY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// `~/x` and relative paths made absolute.
+fn expand(text: &str, root: &Path) -> PathBuf {
+    if let Some(rest) = text.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    let p = PathBuf::from(text);
+    if p.is_absolute() { p } else { root.join(p) }
+}
+
+/// Folders the finder never lists.
+const SKIP: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".cache",
+    ".idea",
+    ".vscode",
+    "DerivedData",
+    ".build",
+    "Pods",
+];
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
+    if depth > 12 || out.len() >= 30_000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            if name.starts_with('.') && name != ".github" || SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            walk(root, &e.path(), out, depth + 1);
+        } else if t.is_file() || t.is_symlink() {
+            if name == ".DS_Store" {
+                continue;
+            }
+            if let Ok(rel) = e.path().strip_prefix(root) {
+                out.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Doc {
+    fn replace_all_preview(&self, q: &str) -> usize {
+        self.find_all(q, false).len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Clip(String);
+    impl Clipboard for Clip {
+        fn get(&mut self) -> String {
+            self.0.clone()
+        }
+        fn set(&mut self, t: &str) {
+            self.0 = t.into();
+        }
+    }
+
+    fn ed(text: &str) -> Editor {
+        let mut e = Editor::new(
+            vec![Doc::new(Some("/tmp/x.rs".into()), text)],
+            "/tmp".into(),
+            Box::new(Clip(String::new())),
+        );
+        e.rows = 20;
+        e.cols = 80;
+        e
+    }
+
+    fn press(e: &mut Editor, key: K, mods: u8) {
+        e.key(&Key {
+            key,
+            mods,
+            text: None,
+        });
+    }
+
+    fn typ(e: &mut Editor, s: &str) {
+        for c in s.chars() {
+            let key = match c {
+                '\n' => K::Enter,
+                c => K::Char(c),
+            };
+            e.key(&Key {
+                key,
+                mods: 0,
+                text: (c != '\n').then(|| c.to_string()),
+            });
+        }
+    }
+
+    fn cursor(e: &Editor) -> (usize, usize) {
+        let h = e.doc_ref().head();
+        (h.line, h.col)
+    }
+
+    fn text(e: &Editor) -> String {
+        e.doc_ref().buf.text()
+    }
+
+    #[test]
+    fn types_with_pairs_and_indents() {
+        let mut e = ed("");
+        typ(&mut e, "fn main() {\nlet x = (1");
+        assert_eq!(text(&e), "fn main() {\n    let x = (1)\n}");
+        typ(&mut e, ")");
+        assert_eq!(
+            text(&e),
+            "fn main() {\n    let x = (1)\n}",
+            "steps over the closer"
+        );
+        assert_eq!(cursor(&e), (1, 15));
+        press(&mut e, K::Backspace, 0);
+        typ(&mut e, ")");
+        assert_eq!(text(&e), "fn main() {\n    let x = (1)\n}");
+        // Undo takes back the typing.
+        press(&mut e, K::Char('z'), m::SUPER);
+        assert!(text(&e).len() < 30);
+    }
+
+    #[test]
+    fn word_moves_like_macos() {
+        let mut e = ed("let foo_bar = baz(1);");
+        press(&mut e, K::Right, m::ALT);
+        assert_eq!(cursor(&e), (0, 3));
+        press(&mut e, K::Right, m::ALT);
+        assert_eq!(cursor(&e), (0, 11));
+        press(&mut e, K::Right, m::ALT);
+        assert_eq!(cursor(&e), (0, 13));
+        press(&mut e, K::Left, m::ALT | m::SHIFT);
+        assert_eq!(e.doc_ref().sels[0].anchor, Pos::new(0, 13));
+        assert_eq!(cursor(&e), (0, 12));
+        press(&mut e, K::Backspace, m::ALT);
+        assert_eq!(text(&e), "let foo_bar  baz(1);", "deletes the selection");
+    }
+
+    #[test]
+    fn cmd_d_adds_next_occurrences_and_types_at_all() {
+        let mut e = ed("a x a y a");
+        press(&mut e, K::Char('d'), m::SUPER);
+        assert_eq!(e.doc_ref().sels.len(), 1);
+        press(&mut e, K::Char('d'), m::SUPER);
+        press(&mut e, K::Char('d'), m::SUPER);
+        assert_eq!(e.doc_ref().sels.len(), 3);
+        typ(&mut e, "bb");
+        assert_eq!(text(&e), "bb x bb y bb");
+        press(&mut e, K::Esc, 0);
+        assert_eq!(e.doc_ref().sels.len(), 1);
+        press(&mut e, K::Char('z'), m::SUPER);
+        assert_eq!(text(&e), "a x a y a");
+    }
+
+    #[test]
+    fn line_moves_duplicates_and_deletes() {
+        let mut e = ed("one\ntwo\nthree");
+        press(&mut e, K::Down, m::ALT);
+        assert_eq!(text(&e), "two\none\nthree");
+        assert_eq!(cursor(&e), (1, 0));
+        press(&mut e, K::Down, m::ALT | m::SHIFT);
+        assert_eq!(text(&e), "two\none\none\nthree");
+        assert_eq!(cursor(&e).0, 2);
+        press(&mut e, K::Char('k'), m::SUPER | m::SHIFT);
+        assert_eq!(text(&e), "two\none\nthree");
+        press(&mut e, K::Char('z'), m::SUPER);
+        assert_eq!(text(&e), "two\none\none\nthree");
+    }
+
+    #[test]
+    fn comments_and_indents_lines() {
+        let mut e = ed("    a();\n    b();");
+        press(&mut e, K::Char('a'), m::SUPER);
+        press(&mut e, K::Char('/'), m::SUPER);
+        assert_eq!(text(&e), "    // a();\n    // b();");
+        press(&mut e, K::Char('/'), m::SUPER);
+        assert_eq!(text(&e), "    a();\n    b();");
+        press(&mut e, K::Char(']'), m::SUPER);
+        assert_eq!(text(&e), "        a();\n        b();");
+        press(&mut e, K::Tab, m::SHIFT);
+        assert_eq!(text(&e), "    a();\n    b();");
+    }
+
+    #[test]
+    fn block_comments_for_markup() {
+        let mut e = Editor::new(
+            vec![Doc::new(Some("/tmp/a.html".into()), "  <b>x</b>")],
+            "/tmp".into(),
+            Box::new(Clip(String::new())),
+        );
+        press(&mut e, K::Char('/'), m::SUPER);
+        assert_eq!(text(&e), "  <!-- <b>x</b> -->");
+        press(&mut e, K::Char('/'), m::SUPER);
+        assert_eq!(text(&e), "  <b>x</b>");
+    }
+
+    #[test]
+    fn copy_cut_paste_lines_and_selections() {
+        let mut e = ed("alpha\nbeta");
+        press(&mut e, K::Char('c'), m::SUPER);
+        press(&mut e, K::Down, 0);
+        press(&mut e, K::Char('v'), m::SUPER);
+        assert_eq!(text(&e), "alpha\nalpha\nbeta", "a line copy pastes above");
+        assert_eq!(cursor(&e), (2, 0), "the cursor stays on its line");
+        press(&mut e, K::Char('x'), m::SUPER);
+        assert_eq!(
+            text(&e),
+            "alpha\nalpha",
+            "⌘X without a selection cuts the line"
+        );
+        assert_eq!(e.clipboard.get(), "beta\n");
+        // A selection: copied as it is.
+        press(&mut e, K::Up, 0);
+        press(&mut e, K::Right, m::SUPER | m::SHIFT);
+        press(&mut e, K::Char('c'), m::SUPER);
+        assert_eq!(e.clipboard.get(), "alpha");
+    }
+
+    #[test]
+    fn find_replace_and_goto() {
+        let mut e = ed("foo bar foo\nFoo");
+        press(&mut e, K::Char('f'), m::SUPER);
+        typ(&mut e, "foo");
+        assert_eq!(e.doc_ref().sels[0].start(), Pos::new(0, 0));
+        press(&mut e, K::Enter, 0);
+        assert_eq!(e.doc_ref().sels[0].start(), Pos::new(0, 8));
+        press(&mut e, K::Enter, 0);
+        assert_eq!(e.doc_ref().sels[0].start(), Pos::new(1, 0), "smart case");
+        press(&mut e, K::Esc, 0);
+        assert!(e.prompt.is_none());
+        assert_eq!(e.doc_ref().replace_all_preview("foo"), 3);
+        e.prompt = Some(Prompt::Find {
+            query: Field::with("foo"),
+            replace: Some(Field::with("x")),
+            on_replace: true,
+            origin: Pos::default(),
+        });
+        press(&mut e, K::Enter, m::SUPER);
+        assert_eq!(text(&e), "x bar x\nx");
+        press(&mut e, K::Esc, 0);
+        press(&mut e, K::Char('g'), m::CTRL);
+        typ(&mut e, "2");
+        press(&mut e, K::Enter, 0);
+        assert_eq!(cursor(&e), (1, 0));
+    }
+
+    #[test]
+    fn mouse_clicks_select() {
+        let mut e = ed("hello world\nsecond");
+        e.gutter = 4;
+        e.mouse(MouseKind::Press, 4 + 7, 0, 0);
+        e.mouse(MouseKind::Release, 4 + 7, 0, 0);
+        assert_eq!(cursor(&e), (0, 7));
+        e.mouse(MouseKind::Press, 4 + 7, 0, 0);
+        let s = e.doc_ref().sels[0];
+        assert_eq!(
+            (s.start(), s.end()),
+            (Pos::new(0, 6), Pos::new(0, 11)),
+            "double click: word"
+        );
+        e.mouse(MouseKind::Press, 4 + 2, 1, m::ALT);
+        assert_eq!(e.doc_ref().sels.len(), 2, "⌥-click adds a cursor");
+    }
+
+    #[test]
+    fn saves_atomically_and_keeps_crlf() {
+        let dir = std::env::temp_dir().join(format!("ring-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one\r\ntwo\r\n").unwrap();
+        let mut d = Doc::open(&f).unwrap();
+        assert!(d.crlf);
+        d.type_text("X");
+        assert!(d.buf.modified());
+        d.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "Xone\r\ntwo\r\n");
+        assert!(!d.buf.modified());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn select(e: &mut Editor, a: (usize, usize), b: (usize, usize)) {
+        e.doc().sels = vec![Sel {
+            anchor: Pos::new(a.0, a.1),
+            head: Pos::new(b.0, b.1),
+            goal: None,
+        }];
+    }
+
+    #[test]
+    fn moving_a_whole_line_selection_keeps_it() {
+        let mut e = ed("one\ntwo\nthree\nfour\n");
+        e.doc().sels = vec![Sel::at(Pos::new(2, 0))];
+        press(&mut e, K::Char('l'), m::SUPER);
+        press(&mut e, K::Up, m::ALT);
+        typ(&mut e, "Z");
+        assert_eq!(text(&e), "one\nZtwo\nfour\n");
+        let mut e = ed("one\ntwo\nthree\nfour\n");
+        e.doc().sels = vec![Sel::at(Pos::new(1, 0))];
+        press(&mut e, K::Char('l'), m::SUPER);
+        press(&mut e, K::Down, m::ALT);
+        typ(&mut e, "Z");
+        assert_eq!(text(&e), "one\nthree\nZfour\n");
+        // Copying a line up keeps the selection on the upper copy.
+        let mut e = ed("one\ntwo\n");
+        e.doc().sels = vec![Sel::at(Pos::new(0, 0))];
+        press(&mut e, K::Char('l'), m::SUPER);
+        press(&mut e, K::Up, m::ALT | m::SHIFT);
+        typ(&mut e, "Z");
+        assert_eq!(text(&e), "Zone\ntwo\n");
+    }
+
+    #[test]
+    fn indent_moves_columns_by_what_changed() {
+        let mut e = ed("one\ntwo\nthree");
+        select(&mut e, (0, 0), (2, 0));
+        press(&mut e, K::Char(']'), m::SUPER);
+        assert_eq!(text(&e), "    one\n    two\nthree");
+        let s = e.doc_ref().sels[0];
+        assert_eq!((s.start(), s.end()), (Pos::new(0, 0), Pos::new(2, 0)));
+        let mut e = ed(" b cde");
+        e.doc().sels = vec![Sel::at(Pos::new(0, 6))];
+        press(&mut e, K::Tab, m::SHIFT);
+        typ(&mut e, "Z");
+        assert_eq!(text(&e), "b cdeZ");
+        // A cursor inside the indent stays at the line start.
+        let mut e = ed("    x");
+        e.doc().sels = vec![Sel::at(Pos::new(0, 2))];
+        press(&mut e, K::Char('['), m::SUPER);
+        assert_eq!(cursor(&e), (0, 0));
+    }
+
+    #[test]
+    fn ctrl_q_quits_with_a_prompt_open() {
+        let mut e = ed("x");
+        press(&mut e, K::Char('f'), m::SUPER);
+        press(&mut e, K::Char('q'), m::CTRL);
+        assert!(e.quit);
+    }
+
+    #[test]
+    fn cmd_enter_in_plain_find_replaces_nothing() {
+        let mut e = ed("foo bar foo\nfoo");
+        press(&mut e, K::Char('f'), m::SUPER);
+        typ(&mut e, "foo");
+        press(&mut e, K::Enter, m::SUPER);
+        assert_eq!(text(&e), "foo bar foo\nfoo");
+    }
+
+    #[test]
+    fn close_file_asks_once_then_closes() {
+        let mut e = Editor::new(
+            vec![
+                Doc::new(Some("/tmp/a.rs".into()), "a"),
+                Doc::new(Some("/tmp/b.rs".into()), "b"),
+            ],
+            "/tmp".into(),
+            Box::new(Clip(String::new())),
+        );
+        typ(&mut e, "x");
+        press(&mut e, K::Char('w'), m::CTRL | m::SHIFT);
+        assert_eq!(e.docs.len(), 2, "asks first");
+        press(&mut e, K::Char('w'), m::CTRL | m::SHIFT);
+        assert_eq!(e.docs.len(), 1);
+    }
+
+    #[test]
+    fn save_as_asks_before_overwriting_and_keeps_the_path_on_failure() {
+        let dir = std::env::temp_dir().join(format!("ring-saveas-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.txt");
+        let other = dir.join("other.txt");
+        std::fs::write(&old, "mine").unwrap();
+        std::fs::write(&other, "keep me").unwrap();
+        let mut e = Editor::new(
+            vec![Doc::open(&old).unwrap()],
+            dir.clone(),
+            Box::new(Clip(String::new())),
+        );
+        e.prompt = Some(Prompt::SaveAs(Field::default()));
+        typ(&mut e, "other.txt");
+        press(&mut e, K::Enter, 0);
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            "keep me",
+            "asks first"
+        );
+        press(&mut e, K::Enter, 0);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "mine");
+        // A save that fails leaves the file's path as it was.
+        e.prompt = Some(Prompt::SaveAs(Field::default()));
+        typ(&mut e, "no/such/dir.txt");
+        press(&mut e, K::Enter, 0);
+        assert_eq!(e.doc_ref().path.as_deref(), Some(other.as_path()));
+        assert!(e.prompt.is_some(), "stays open to fix the name");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_through_a_link_writes_its_target() {
+        let dir = std::env::temp_dir().join(format!("ring-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&real, "a\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut d = Doc::open(&link).unwrap();
+        d.type_text("X");
+        d.save().unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "Xa\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pasted_windows_line_ends_become_plain() {
+        let mut e = ed("");
+        e.clipboard = Box::new(Clip("a\r\nb\rc".into()));
+        press(&mut e, K::Char('v'), m::SUPER);
+        assert_eq!(text(&e), "a\nb\nc");
+    }
+
+    #[test]
+    fn combining_marks_take_no_column() {
+        assert_eq!(display_col("e\u{301}x", 3, 4), 2);
+        assert_eq!(char_w('\u{1}', 0, 4), 1, "controls draw as one cell");
+    }
+}

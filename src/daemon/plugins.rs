@@ -348,9 +348,287 @@ pub fn startup() {
     }
 }
 
+/// Event names a hook's `on` can take.
+pub const EVENTS: [&str; 8] = [
+    "terminal.created",
+    "terminal.exited",
+    "agent.status",
+    "agent.idle",
+    "agent.working",
+    "agent.done",
+    "agent.blocked",
+    "agent.error",
+];
+
+/// Problems with the plugin in `root` that `parse` can't see: programs
+/// that are missing or not executable, scripts without a shebang, hooks on
+/// events that never come. Empty = ready. `on_path`: whether a bare
+/// program name (`sh`, `python3`) can be found.
+pub fn check(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = manifest_in(root);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("{}: {e}", file.display())],
+    };
+    let m = match parse(&text) {
+        Ok(m) => m,
+        Err(e) => return vec![format!("{}: {e}", MANIFEST)],
+    };
+    let mut out = Vec::new();
+    if m.actions.is_empty() && m.panes.is_empty() && m.events.is_empty() && m.startup.is_empty() {
+        out.push("the plugin has no actions, panes, events or startup commands".into());
+    }
+    let mut commands: Vec<(String, &Vec<String>)> = Vec::new();
+    commands.extend(
+        m.actions
+            .iter()
+            .map(|a| (format!("action {}", a.id), &a.command)),
+    );
+    commands.extend(
+        m.panes
+            .iter()
+            .map(|p| (format!("pane {}", p.id), &p.command)),
+    );
+    commands.extend(
+        m.events
+            .iter()
+            .map(|e| (format!("event {}", e.on), &e.command)),
+    );
+    commands.extend(
+        m.startup
+            .iter()
+            .map(|s| ("startup".to_string(), &s.command)),
+    );
+    for e in &m.events {
+        if !EVENTS.contains(&e.on.as_str()) {
+            out.push(format!(
+                "event {:?} never comes (one of: {})",
+                e.on,
+                EVENTS.join(", ")
+            ));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (what, argv) in commands {
+        let program = &argv[0];
+        // An interpreter's script (`sh hello.sh`) must exist too.
+        let script = argv
+            .get(1)
+            .filter(|a| !a.starts_with('-') && root.join(a).is_file())
+            .map(|a| root.join(a));
+        if program.contains('/') {
+            let path = resolve(root, program);
+            match std::fs::metadata(&path) {
+                Err(_) => out.push(format!("{what}: {} doesn't exist", path.display())),
+                Ok(meta) if meta.permissions().mode() & 0o111 == 0 => out.push(format!(
+                    "{what}: {} is not executable (chmod +x)",
+                    path.display()
+                )),
+                Ok(_) => {
+                    if seen.insert(path.clone()) && !starts_with_shebang_or_binary(&path) {
+                        out.push(format!(
+                            "{what}: {} has no #! line (e.g. #!/bin/sh)",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        } else if !on_path(program) {
+            out.push(format!("{what}: program {program:?} is not on PATH"));
+        }
+        if script.is_none()
+            && let Some(arg) = argv.get(1)
+            && is_interpreter(program)
+            && !arg.starts_with('-')
+            && looks_like_file(arg)
+        {
+            out.push(format!("{what}: {arg} doesn't exist in the plugin folder"));
+        }
+    }
+    out
+}
+
+fn is_interpreter(program: &str) -> bool {
+    let name = program.rsplit('/').next().unwrap_or(program);
+    matches!(
+        name,
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "python"
+            | "python3"
+            | "node"
+            | "ruby"
+            | "perl"
+            | "deno"
+            | "bun"
+    )
+}
+
+fn looks_like_file(arg: &str) -> bool {
+    !arg.contains(char::is_whitespace)
+        && [
+            ".sh", ".py", ".js", ".mjs", ".ts", ".rb", ".pl", ".zsh", ".bash", ".fish",
+        ]
+        .iter()
+        .any(|ext| arg.ends_with(ext))
+}
+
+/// A script starts with `#!`; a compiled program (Mach-O) is fine too.
+fn starts_with_shebang_or_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    let head = &head[..n];
+    head.starts_with(b"#!")
+        || [
+            [0xcf, 0xfa, 0xed, 0xfe],
+            [0xca, 0xfe, 0xba, 0xbe],
+            [0xfe, 0xed, 0xfa, 0xcf],
+        ]
+        .iter()
+        .any(|magic| head == magic)
+}
+
+/// A bare program name found in PATH.
+pub fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(program).is_file()))
+}
+
+/// Makes a working plugin `id` in `folder` (created; must not exist): a
+/// manifest with one action and one event hook, and their scripts.
+pub fn scaffold(folder: &Path, id: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if !valid_id(id, true) {
+        return Err(format!("plugin id {id:?}: letters, digits, . - _ :"));
+    }
+    if folder.exists() {
+        return Err(format!("{} exists already", folder.display()));
+    }
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let name = id.rsplit('.').next().unwrap_or(id);
+    let manifest = format!(
+        r#"id = "{id}"
+name = "{name}"
+version = "0.1.0"
+description = "What this plugin does"
+
+# Command palette (Cmd+Shift+P); keybind: plugin:{id}.hello
+[[actions]]
+id = "hello"
+title = "{name}: say hello"
+command = ["./hello.sh"]
+
+# Runs in the core when an agent finishes. Events: {events}
+[[events]]
+on = "agent.done"
+command = ["./on-done.sh"]
+"#,
+        events = EVENTS.join(", ")
+    );
+    let hello = r#"#!/bin/sh
+# An action: runs with RING_PLUGIN_TERMINAL (the focused terminal) and
+# RING_PLUGIN_CWD (its folder). Talk to Ringmaster through "$RING_BIN_PATH".
+set -u
+echo "hello from $RING_PLUGIN_ID in ${RING_PLUGIN_CWD:-?}"
+# Show it on the terminal the action ran from (a badge and a toast).
+if [ -n "${RING_PLUGIN_TERMINAL:-}" ]; then
+  "$RING_BIN_PATH" status done --t "$RING_PLUGIN_TERMINAL" --app "$RING_PLUGIN_ID" \
+    --msg "hello from $RING_PLUGIN_ID" || echo "no Ringmaster core to tell"
+fi
+"#;
+    let on_done = r#"#!/bin/sh
+# An event hook: RING_PLUGIN_EVENT, RING_PLUGIN_EVENT_JSON and
+# RING_PLUGIN_TERMINAL tell what happened. Keep hooks quick; output goes to
+# the plugin's log (ring plugin log <id>).
+set -eu
+echo "$(date '+%H:%M:%S') $RING_PLUGIN_EVENT ${RING_PLUGIN_TERMINAL:-}"
+"#;
+    let write = |file: &str, text: &str, exec: bool| -> Result<(), String> {
+        let path = folder.join(file);
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if exec {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
+    };
+    write(MANIFEST, &manifest, false)?;
+    write("hello.sh", hello, true)?;
+    write("on-done.sh", on_done, true)?;
+    Ok(())
+}
+
+/// The folder of plugin `id_or_folder`: an installed plugin's id, else a
+/// path to a folder with a manifest.
+pub fn locate(id_or_folder: &str) -> Option<PathBuf> {
+    let (found, broken) = discover();
+    if let Some(p) = found.into_iter().find(|p| p.manifest.id == id_or_folder) {
+        return Some(p.root);
+    }
+    let installed = dir().join(id_or_folder);
+    if broken.iter().any(|(r, _)| *r == installed) {
+        return Some(installed);
+    }
+    let folder = PathBuf::from(id_or_folder);
+    manifest_in(&folder).exists().then_some(folder)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_plugin_passes_its_check_and_problems_are_named() {
+        let base = std::env::temp_dir().join(format!("ring-plugin-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("me.demo");
+        scaffold(&root, "me.demo").unwrap();
+        assert!(scaffold(&root, "me.demo").is_err(), "never overwrites");
+        let everything = |_: &str| true;
+        assert_eq!(check(&root, &everything), Vec::<String>::new());
+        let m = parse(&std::fs::read_to_string(root.join(MANIFEST)).unwrap()).unwrap();
+        assert_eq!(m.actions[0].id, "hello");
+
+        // A typo'd event, a missing script, a script that can't run and an
+        // interpreter that isn't installed.
+        std::fs::write(
+            root.join(MANIFEST),
+            r#"id = "me.demo"
+name = "d"
+version = "0.1.0"
+[[actions]]
+id = "a"
+title = "A"
+command = ["sh", "gone.sh"]
+[[actions]]
+id = "b"
+title = "B"
+command = ["./on-done.sh"]
+[[actions]]
+id = "c"
+title = "C"
+command = ["nosuchtool", "x"]
+[[events]]
+on = "agent.finished"
+command = ["./hello.sh"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("on-done.sh"), "echo no shebang\n").unwrap();
+        let problems = check(&root, &|p| p != "nosuchtool");
+        let all = problems.join("\n");
+        assert!(all.contains("\"agent.finished\" never comes"), "{all}");
+        assert!(all.contains("gone.sh doesn't exist"), "{all}");
+        assert!(all.contains("has no #! line"), "{all}");
+        assert!(all.contains("\"nosuchtool\" is not on PATH"), "{all}");
+        assert_eq!(problems.len(), 4, "{all}");
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn reads_the_old_manifest_name() {

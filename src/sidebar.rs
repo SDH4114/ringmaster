@@ -506,6 +506,37 @@ pub fn short_place(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+/// `git_branch` remembered for 2 s: the sidebar asks for every space on
+/// every frame, and opening files 60 times a second for it showed up in
+/// profiles.
+pub fn git_branch_cached(dir: &std::path::Path) -> Option<String> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    type Cache = HashMap<std::path::PathBuf, (Instant, Option<String>)>;
+    thread_local! {
+        static CACHE: RefCell<Cache> = RefCell::new(HashMap::new());
+    }
+    let now = Instant::now();
+    if let Some(b) = CACHE.with(|c| {
+        c.borrow()
+            .get(dir)
+            .filter(|(at, _)| now.duration_since(*at) < Duration::from_secs(2))
+            .map(|(_, b)| b.clone())
+    }) {
+        return b;
+    }
+    let b = git_branch(dir);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 256 {
+            c.clear();
+        }
+        c.insert(dir.to_path_buf(), (now, b.clone()));
+    });
+    b
+}
+
 /// The git branch checked out in `dir` or a parent (reads `.git/HEAD`,
 /// following a worktree's `.git` file). None outside a repo; a short
 /// commit id when detached.

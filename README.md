@@ -38,6 +38,7 @@ cp -R target/release/Ringmaster.app /Applications/
 ```
 
 ## Features
+- A built-in code editor: click a file in the Files panel, pick Open File in Editor… in the palette, or run `ring edit src/main.rs:40`. Multiple cursors (Cmd+D, Cmd+Shift+L, Option-click), find and replace (Cmd+F, Cmd+Option+F), open files by name (Cmd+P), go to line (Ctrl+G), move/copy/delete lines, toggle comments (Cmd+/), auto-indent and bracket pairs, syntax colors in your theme's palette, undo/redo; it reloads files an agent changed. `ring edit --help` lists the keys
 - GPU rendering with Metal (falls back to the CPU where there is no GPU; `RING_RENDERER=cpu` forces it)
 - Your shell (zsh, bash, fish, nu... by name) in a real PTY; 16/256/truecolor, bold/dim/underline/inverse/strikethrough
 - An Apple-style interface, gold on black by default (a theme's `accent` sets the interface color; themes without one follow your macOS accent color): one font for the terminal and the interface (the Font setting), SF Symbols, macOS-style menus, a Spotlight-like command palette, a Finder-like sidebar, settings laid out like System Settings, notification-style toasts; panels spring in (only fade with Reduce Motion); light themes get light glass; on macOS 26+ the sidebar, tab row, bottom bar and menus sit on Liquid Glass (`liquid_glass = false` in config.toml, or Settings > Look, turns it off). The terminal keeps your monospaced font.

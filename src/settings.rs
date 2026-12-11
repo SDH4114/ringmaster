@@ -29,6 +29,8 @@ pub const GALLERY: &str = "Themes";
 /// The section that lists quick commands (edit, delete, new) instead of
 /// option rows.
 pub const COMMANDS: &str = "Commands";
+/// The section for the right end of the tab row (`tab_bar_status`).
+pub const STATUS: &str = "Status Bar";
 
 pub struct Section {
     pub title: &'static str,
@@ -56,7 +58,42 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
     let num = |step, min, max| Kind::Number { step, min, max };
     vec![
         Section {
-            title: "Look",
+            title: "General",
+            items: vec![
+                item(
+                    "window_save_state",
+                    "Reopen windows",
+                    "After quitting with Cmd+Q",
+                    choice(&["always", "default", "never"]),
+                ),
+                item(
+                    "core",
+                    "Keep terminals running",
+                    "Shells live in the Ringmaster core and survive closing windows",
+                    Kind::Bool,
+                ),
+                item(
+                    "confirm_close",
+                    "Ask before closing",
+                    "When a program still runs",
+                    Kind::Bool,
+                ),
+                item(
+                    "undo_timeout",
+                    "Undo close for",
+                    "Seconds a closed tab can come back",
+                    num(1.0, 0.0, 60.0),
+                ),
+                item(
+                    "update_check",
+                    "Check for updates",
+                    "Looks for a newer Ringmaster on GitHub once a day",
+                    Kind::Bool,
+                ),
+            ],
+        },
+        Section {
+            title: "Appearance",
             items: vec![
                 item(
                     "theme",
@@ -102,19 +139,6 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Bool,
                 ),
                 item(
-                    "padding",
-                    "Padding",
-                    "Space around the terminal text, points",
-                    num(2.0, 0.0, 40.0),
-                ),
-                item(
-                    "cursor_style",
-                    "Cursor",
-                    "Shape of the text cursor",
-                    choice(&["block", "bar", "underline"]),
-                ),
-                item("cursor_blink", "Cursor blinks", "", Kind::Bool),
-                item(
                     "unfocused_split_opacity",
                     "Unfocused splits",
                     "How bright other panes are",
@@ -127,22 +151,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
             items: Vec::new(),
         },
         Section {
-            title: COMMANDS,
-            items: Vec::new(),
-        },
-        Section {
-            title: "Window",
+            title: "Layout",
             items: vec![
-                item(
-                    "update_check",
-                    "Check for updates",
-                    "Looks for a newer Ringmaster on GitHub once a day",
-                    Kind::Bool,
-                ),
                 item(
                     "sidebar",
                     "Sidebar",
-                    "Spaces, agents and background terminals",
+                    "Spaces, agents and background terminals (Cmd+\\)",
                     Kind::Bool,
                 ),
                 item(
@@ -154,32 +168,104 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "tab_bar",
                     "Tab row",
-                    "Tabs above the panes",
+                    "Tabs above the panes (auto = with two tabs or more)",
                     choice(&["always", "auto", "never"]),
                 ),
                 item(
                     "pane_header",
                     "Pane headers",
-                    "Title and buttons above each pane",
+                    "Title and buttons above each pane (auto = when split)",
                     choice(&["auto", "always", "never"]),
                 ),
                 item(
-                    "window_save_state",
-                    "Reopen windows",
-                    "After quitting with Cmd+Q",
-                    choice(&["always", "default", "never"]),
+                    "padding",
+                    "Padding",
+                    "Space around the terminal text, points",
+                    num(2.0, 0.0, 40.0),
                 ),
+            ],
+        },
+        Section {
+            title: STATUS,
+            items: vec![
                 item(
-                    "confirm_close",
-                    "Ask before closing",
-                    "When a program still runs",
+                    "status:zoom",
+                    "Zoom",
+                    "Shows when a pane is zoomed",
                     Kind::Bool,
                 ),
                 item(
-                    "undo_timeout",
-                    "Undo close for",
-                    "Seconds a closed tab can come back",
-                    num(1.0, 0.0, 60.0),
+                    "status:space",
+                    "Space",
+                    "The current space's name",
+                    Kind::Bool,
+                ),
+                item("status:time", "Clock", "The time of day", Kind::Bool),
+                item("status:host", "Host", "This Mac's name", Kind::Bool),
+                item(
+                    "status:command",
+                    "Command output",
+                    "The last line of tab_bar_command in config.toml",
+                    Kind::Bool,
+                ),
+                item(
+                    "tab_bar_command_interval",
+                    "Command every",
+                    "Seconds between runs of tab_bar_command",
+                    num(1.0, 1.0, 600.0),
+                ),
+            ],
+        },
+        Section {
+            title: "Usage",
+            items: vec![
+                item(
+                    "usage_bar",
+                    "Usage bar",
+                    "Plan limits (5 hours, week) at the bottom of the window",
+                    Kind::Bool,
+                ),
+                item(
+                    "usage_claude",
+                    "Claude Code",
+                    "Needs `ring integration install claude` (its status line)",
+                    Kind::Bool,
+                ),
+                item(
+                    "usage_codex",
+                    "Codex",
+                    "Asked from Codex every few minutes",
+                    Kind::Bool,
+                ),
+                item(
+                    "usage_order",
+                    "Order",
+                    "Which agent comes first",
+                    choice(&["claude codex", "codex claude"]),
+                ),
+                item(
+                    "usage_five_hour",
+                    "5-hour limit",
+                    "The limit that starts over every five hours",
+                    Kind::Bool,
+                ),
+                item(
+                    "usage_week",
+                    "Weekly limit",
+                    "The limit that starts over every week",
+                    Kind::Bool,
+                ),
+                item(
+                    "usage_style",
+                    "Look",
+                    "Meters with percents, or percents only",
+                    choice(&["bars", "text"]),
+                ),
+                item(
+                    "usage_resets",
+                    "Reset times",
+                    "When each limit starts over",
+                    Kind::Bool,
                 ),
             ],
         },
@@ -199,12 +285,6 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Bool,
                 ),
                 item(
-                    "command_notify_after",
-                    "Long commands",
-                    "Seconds a command runs before it says it's done (0 = never)",
-                    num(5.0, 0.0, 600.0),
-                ),
-                item(
                     "sound_done",
                     "Sound: finished",
                     "Played when an agent finishes",
@@ -217,57 +297,37 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Choice(sound_choices),
                 ),
                 item(
-                    "usage_bar",
-                    "Usage bar",
-                    "Plan limits (5 hours, week) at the bottom of the window",
+                    "command_notify_after",
+                    "Long commands",
+                    "Seconds a command runs before it says it's done (0 = never)",
+                    num(5.0, 0.0, 600.0),
+                ),
+            ],
+        },
+        Section {
+            title: COMMANDS,
+            items: Vec::new(),
+        },
+        Section {
+            title: "Cursor",
+            items: vec![
+                item(
+                    "cursor_style",
+                    "Shape",
+                    "Shape of the text cursor",
+                    choice(&["block", "bar", "underline"]),
+                ),
+                item("cursor_blink", "Blinks", "", Kind::Bool),
+                item(
+                    "shell_cursor",
+                    "Bar cursor at prompt",
+                    "With shell integration, like Ghostty",
                     Kind::Bool,
                 ),
                 item(
-                    "usage_claude",
-                    "Usage: Claude Code",
-                    "Needs `ring integration install claude` (its status line)",
-                    Kind::Bool,
-                ),
-                item(
-                    "usage_codex",
-                    "Usage: Codex",
-                    "Asked from Codex every few minutes",
-                    Kind::Bool,
-                ),
-                item(
-                    "usage_style",
-                    "Usage look",
-                    "Meters with percents, or percents only",
-                    choice(&["bars", "text"]),
-                ),
-                item(
-                    "usage_resets",
-                    "Usage resets",
-                    "When each limit starts over",
-                    Kind::Bool,
-                ),
-                item(
-                    "usage_order",
-                    "Usage order",
-                    "Which agent comes first in the usage bar",
-                    choice(&["claude codex", "codex claude"]),
-                ),
-                item(
-                    "usage_five_hour",
-                    "Usage: 5-hour limit",
-                    "The limit that starts over every five hours",
-                    Kind::Bool,
-                ),
-                item(
-                    "usage_week",
-                    "Usage: weekly limit",
-                    "The limit that starts over every week",
-                    Kind::Bool,
-                ),
-                item(
-                    "core",
-                    "Keep terminals running",
-                    "Shells live in the Ringmaster core and survive closing windows",
+                    "cursor_click_to_move",
+                    "Click moves cursor",
+                    "Clicking in the command you type moves the cursor there",
                     Kind::Bool,
                 ),
             ],
@@ -288,7 +348,6 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     num(0.25, 0.25, 10.0),
                 ),
                 item("copy_on_select", "Copy on select", "", Kind::Bool),
-                item("cursor_click_to_move", "Click moves cursor", "", Kind::Bool),
                 item(
                     "clear_to_scrollback",
                     "Clear keeps history",
@@ -325,15 +384,54 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "Prompt marks, folder and title from the shell",
                     Kind::Bool,
                 ),
-                item(
-                    "shell_cursor",
-                    "Bar cursor at prompt",
-                    "With shell integration, like Ghostty",
-                    Kind::Bool,
-                ),
             ],
         },
     ]
+}
+
+/// The words of `tab_bar_status` a Status row turns on and off.
+const STATUS_WORDS: [&str; 5] = ["zoom", "space", "time", "host", "command"];
+
+/// Whether `word` is in `status` (`time` also as `time:<format>`).
+fn status_has(status: &str, word: &str) -> bool {
+    status
+        .split_whitespace()
+        .any(|w| w == word || w.split_once(':').is_some_and(|(k, _)| k == word))
+}
+
+/// `status` with `word` on or off, in the usual order (other words kept
+/// where they are, a `time:<format>` kept as it is).
+fn status_toggle(status: &str, word: &str) -> String {
+    let mut words: Vec<String> = status.split_whitespace().map(str::to_string).collect();
+    if status_has(status, word) {
+        words.retain(|w| w != word && !w.starts_with(&format!("{word}:")));
+    } else {
+        // Before the first known word that comes after it, else at the end.
+        let rank = |w: &str| {
+            let k = w.split_once(':').map_or(w, |(k, _)| k);
+            STATUS_WORDS.iter().position(|s| *s == k)
+        };
+        let mine = rank(word);
+        let at = words
+            .iter()
+            .position(|w| rank(w).zip(mine).is_some_and(|(r, m)| r > m))
+            .unwrap_or(words.len());
+        words.insert(at, word.to_string());
+    }
+    words.join(" ")
+}
+
+/// The config.toml line `delta` steps of `item` writes: (key, value).
+/// Status rows (`status:<word>`) all write `tab_bar_status`.
+pub fn change(cfg: &Config, item: &Item, delta: i32) -> (&'static str, String) {
+    if let Some(word) = item.key.strip_prefix("status:") {
+        return (
+            "tab_bar_status",
+            toml_string(&status_toggle(&cfg.tab_bar_status, word)),
+        );
+    }
+    let now = current(cfg, item.key);
+    (item.key, step(&item.kind, &now, delta))
 }
 
 /// The option's current value as shown (and as written, minus quotes).
@@ -393,7 +491,11 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "clipboard_write" => b(cfg.clipboard_write),
         "shell_integration" => b(cfg.shell_integration),
         "shell_cursor" => b(cfg.shell_cursor),
-        _ => String::new(),
+        "tab_bar_command_interval" => n(cfg.tab_bar_command_interval),
+        k => match k.strip_prefix("status:") {
+            Some(word) => b(status_has(&cfg.tab_bar_status, word)),
+            None => String::new(),
+        },
     }
 }
 
@@ -556,6 +658,25 @@ mod tests {
     }
 
     #[test]
+    fn status_rows_toggle_words_of_tab_bar_status() {
+        assert_eq!(status_toggle("zoom space time", "space"), "zoom time");
+        assert_eq!(status_toggle("zoom time", "space"), "zoom space time");
+        assert_eq!(status_toggle("time:%H:%M", "time"), "");
+        assert_eq!(status_toggle("time:%H:%M", "zoom"), "zoom time:%H:%M");
+        assert_eq!(status_toggle("time hello", "host"), "time hello host");
+        assert_eq!(status_toggle("", "command"), "command");
+        assert!(status_has("zoom time:%R", "time"));
+        assert!(!status_has("timer", "time"));
+        let cfg = Config::default();
+        let it = item("status:host", "", "", Kind::Bool);
+        assert_eq!(current(&cfg, "status:host"), "off");
+        assert_eq!(
+            change(&cfg, &it, 1),
+            ("tab_bar_status", "\"zoom space time host\"".to_string())
+        );
+    }
+
+    #[test]
     fn steps_values() {
         assert_eq!(step(&Kind::Bool, "on", 1), "false");
         assert_eq!(step(&Kind::Bool, "off", -1), "true");
@@ -592,8 +713,8 @@ mod tests {
                 if !matches!(it.kind, Kind::Choice(_)) {
                     assert!(!now.is_empty(), "{} has no value", it.key);
                 }
-                let v = step(&it.kind, &now, 1);
-                let text = upsert("", it.key, &v);
+                let (key, v) = change(&cfg, &it, 1);
+                let text = upsert("", key, &v);
                 let parsed: Result<Config, _> = toml::from_str(&text);
                 assert!(parsed.is_ok(), "{}: {text} -> {parsed:?}", it.key);
             }

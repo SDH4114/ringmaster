@@ -27,10 +27,11 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
   ring do <action> [--t T]  run a window action (keybind syntax) in the
                          open window, e.g. new_tab, open_space:work,
                          new_split:right, start_agent:claude, goto_space:2
+  ring edit [file[:line]...]  a code editor in this terminal (ring edit --help)
   ring window            open windows, spaces, tabs and panes as JSON
   ring skills [name]     how an agent makes Ringmaster themes, plugins, commands
   ring usage             5-hour and weekly plan limits of Claude Code and Codex
-  ring plugin list | run <id.action> | link <folder> | unlink <id>
+  ring plugin list|new|check|run|log|link|unlink
                          plugins in ~/.config/ringmaster/plugins (ring-plugin.toml)
   ring ls [--all]        live terminals (--all: finished ones too)
   ring get <t>           one terminal's state and status
@@ -163,6 +164,57 @@ fn plugin_cmd(rest: &[String]) -> Res {
             println!("linked {} -> {}", m.id, folder.display());
             Ok(0)
         }
+        // A working plugin to start from.
+        (Some("new"), Some(id)) => {
+            let folder = match rest.iter().position(|a| a == "--dir") {
+                Some(i) => std::path::PathBuf::from(
+                    rest.get(i + 1).ok_or_else(|| bad("--dir needs a folder"))?,
+                ),
+                None => plugins::dir().join(id),
+            };
+            plugins::scaffold(&folder, id).map_err(bad)?;
+            println!("made {}", folder.display());
+            if !folder.starts_with(plugins::dir()) {
+                println!("install it with: ring plugin link {}", folder.display());
+            }
+            println!("check it with:   ring plugin check {id}");
+            println!("try it with:     ring plugin run {id}.hello");
+            Ok(0)
+        }
+        // Everything that would keep it from working, before it runs.
+        (Some("check"), Some(target)) => {
+            let root = plugins::locate(target)
+                .ok_or_else(|| not_found(format!("no plugin {target} (an id or a folder)")))?;
+            let problems = plugins::check(&root, &plugins::on_path);
+            if problems.is_empty() {
+                println!("ok: {}", root.display());
+                return Ok(0);
+            }
+            for p in &problems {
+                println!("problem: {p}");
+            }
+            Ok(1)
+        }
+        // What its event and startup hooks printed.
+        (Some("log"), Some(id)) => {
+            let (found, _) = plugins::discover();
+            let p = found
+                .into_iter()
+                .find(|p| p.manifest.id == id)
+                .ok_or_else(|| not_found(format!("no plugin {id}")))?;
+            let log = p.state_dir().join("log");
+            match std::fs::read_to_string(&log) {
+                Ok(text) => {
+                    // The end is what matters.
+                    let lines: Vec<&str> = text.lines().collect();
+                    for l in &lines[lines.len().saturating_sub(200)..] {
+                        println!("{l}");
+                    }
+                }
+                Err(_) => println!("no log yet ({})", log.display()),
+            }
+            Ok(0)
+        }
         (Some("unlink"), Some(id)) => {
             let link = plugins::dir().join(id);
             if !link.is_symlink() {
@@ -176,7 +228,7 @@ fn plugin_cmd(rest: &[String]) -> Res {
             Ok(0)
         }
         _ => Err(bad(
-            "usage: ring plugin list | run <id.action> | link <folder> | unlink <id>",
+            "usage: ring plugin list | new <id> [--dir <folder>] | check <id|folder> | run <id.action> | log <id> | link <folder> | unlink <id>",
         )),
     }
 }

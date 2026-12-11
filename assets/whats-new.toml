@@ -2,6 +2,16 @@
 # (src/notice.rs). Newest first. `symbol` is an SF Symbol name.
 
 [[release]]
+version = "1.3.0"
+items = [
+  { symbol = "doc.text", title = "A code editor inside", text = "Click a file in Files, use Open File in Editor… in the palette, or run `ring edit file.rs:40`: multiple cursors (Cmd+D, Option-click), find and replace, Cmd+P to open files, move and copy lines, comments, syntax colors for Rust, Python, JS/TS, C/C++, Go, Swift, Markdown and more. Cmd keys go to the editor while it has the focus." },
+  { symbol = "bolt", title = "Faster and cooler", text = "Busy terminals draw at most about 60 times a second and no longer wait for the screen, so agents printing output use less than half the CPU they did. Long scrollback takes less memory." },
+  { symbol = "gearshape", title = "Settings, rearranged", text = "General, Appearance, Layout, Status Bar, Usage, Agents, Cursor and Terminal. The tab row's status items (time, host, command...) can be turned on and off in Settings > Status Bar." },
+  { symbol = "plus.square.on.square", title = "A + menu that stays put", text = "The + menu keeps one size: a long command no longer stretches it across the window." },
+  { symbol = "puzzlepiece.extension", title = "Plugins made easy", text = "`ring plugin new <id>` makes a working plugin, `ring plugin check` names every mistake in it, `ring plugin log` shows what it printed. Agents learn it from the ringmaster-plugin skill." },
+]
+
+[[release]]
 version = "1.2.0"
 items = [
   { symbol = "memorychip", title = "Much lighter", text = "A window takes about a third of the memory it did, and agents working in the background or in hidden tabs no longer keep Ringmaster drawing." },

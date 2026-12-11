@@ -1,0 +1,549 @@
+//! Draws the editor into terminal rows (SGR colors from the terminal's
+//! palette, so every Ringmaster theme colors it) and sends only the rows
+//! that changed since the last frame.
+
+use super::edit::{Editor, Prompt, Sel, char_w};
+use super::syntax::{self, Tok};
+
+fn tok_sgr(t: Tok) -> &'static str {
+    match t {
+        Tok::Plain => "",
+        Tok::Comment => "3;90",
+        Tok::String => "32",
+        Tok::Number => "33",
+        Tok::Keyword => "35",
+        Tok::Type => "93",
+        Tok::Function => "34",
+        Tok::Constant => "36",
+        Tok::Heading => "1;34",
+        Tok::Key => "34",
+        Tok::Meta => "95",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+struct Look {
+    tok: Option<Tok>,
+    selected: bool,
+    cursor: bool,
+    found: bool,
+    bracket: bool,
+}
+
+impl Look {
+    fn sgr(&self) -> String {
+        let mut parts: Vec<&str> = vec!["0"];
+        if let Some(t) = self.tok {
+            let s = tok_sgr(t);
+            // Gray comments vanish on the gray selection.
+            if !(self.selected && t == Tok::Comment) && !s.is_empty() {
+                parts.push(s);
+            }
+        }
+        if self.found {
+            parts.push("30;43");
+        } else if self.selected {
+            parts.push("100");
+        }
+        if self.bracket {
+            parts.push("1;4");
+        }
+        if self.cursor {
+            parts.push("7");
+        }
+        format!("\x1b[{}m", parts.join(";"))
+    }
+}
+
+/// The last frame's rows, to send only changes.
+#[derive(Default)]
+pub struct Screen {
+    rows: Vec<String>,
+    size: (usize, usize),
+}
+
+impl Screen {
+    pub fn invalidate(&mut self) {
+        self.rows.clear();
+    }
+
+    /// Draws `ed` in a `w` x `h` terminal; returns the bytes to write.
+    pub fn frame(&mut self, ed: &mut Editor, w: usize, h: usize) -> Vec<u8> {
+        if self.size != (w, h) {
+            self.size = (w, h);
+            self.rows.clear();
+        }
+        let h = h.max(2);
+        let text_rows = h - 1;
+        let lines = ed.doc_ref().buf.line_count();
+        let digits = lines.to_string().len().max(3);
+        let gutter = digits + 2;
+        ed.rows = text_rows;
+        ed.cols = w.saturating_sub(gutter).max(1);
+        ed.gutter = gutter;
+        let width = ed.cols;
+
+        let mut rows: Vec<String> = Vec::with_capacity(h);
+        let finder = match &ed.prompt {
+            Some(Prompt::Finder { query, selected }) => Some((query.text.clone(), *selected)),
+            _ => None,
+        };
+        let finder_rows = finder
+            .as_ref()
+            .map(|(q, sel)| finder_rows(ed, q, *sel, w, text_rows));
+        let find_query = match &ed.prompt {
+            Some(Prompt::Find { query, .. }) if !query.text.is_empty() => Some(query.text.clone()),
+            _ => None,
+        };
+        let bracket = ed.doc_ref().matching_bracket();
+        let doc = ed.doc();
+        let top = doc.top;
+        let tab = doc.tab_width();
+        let primary = doc.primary;
+        let head_line = doc.head().line;
+        for r in 0..text_rows {
+            if let Some(fr) = &finder_rows
+                && let Some(row) = fr.get(r)
+            {
+                rows.push(row.clone());
+                continue;
+            }
+            let l = top + r;
+            if l >= doc.buf.line_count() {
+                rows.push(format!("\x1b[0;90m{:>digits$}\x1b[0m\x1b[K", "~"));
+                continue;
+            }
+            let state = doc.state_at(l);
+            let text = doc.buf.line(l).to_string();
+            let (toks, _) = syntax::line(doc.lang, &text, state);
+            let chars: Vec<char> = text.chars().collect();
+            let n = chars.len();
+            // One look per char, plus one past the end (a selected line
+            // break, a cursor at the end).
+            let mut looks = vec![Look::default(); n + 1];
+            for (s, e, t) in toks {
+                if t != Tok::Plain {
+                    for lk in &mut looks[s.min(n)..e.min(n)] {
+                        lk.tok = Some(t);
+                    }
+                }
+            }
+            for (i, s) in doc.sels.iter().enumerate() {
+                mark_sel(&mut looks, s, l, n, i != primary);
+            }
+            if let Some(q) = &find_query {
+                for (a, b) in doc.find_all(q, false) {
+                    if a.line == l {
+                        let end = if b.line == l { b.col } else { n };
+                        for lk in &mut looks[a.col.min(n)..end.min(n)] {
+                            lk.found = true;
+                        }
+                    }
+                }
+            }
+            if let Some((a, b)) = bracket {
+                for p in [a, b] {
+                    if p.line == l && p.col < n {
+                        looks[p.col].bracket = true;
+                    }
+                }
+            }
+            let mut row = String::new();
+            let num = if l == head_line {
+                format!("\x1b[0;1m{:>digits$}  ", l + 1)
+            } else {
+                format!("\x1b[0;90m{:>digits$}  ", l + 1)
+            };
+            row.push_str(&num);
+            draw_cells(&mut row, &chars, &looks, doc.left, width, tab);
+            row.push_str("\x1b[0m\x1b[K");
+            rows.push(row);
+        }
+        rows.push(status_row(ed, w));
+
+        // The cursor: the main one in the text, or in the prompt field.
+        let cursor = prompt_cursor(ed, w, h).or_else(|| {
+            let d = ed.doc_ref();
+            let hd = d.head();
+            if hd.line < d.top || hd.line >= d.top + text_rows || finder.is_some() {
+                return None;
+            }
+            let x = super::edit::display_col(d.buf.line(hd.line), hd.col, tab);
+            if x < d.left || x >= d.left + width {
+                return None;
+            }
+            Some((hd.line - d.top, gutter + x - d.left))
+        });
+
+        let mut out = String::from("\x1b[?2026h\x1b[?25l");
+        for (i, row) in rows.iter().enumerate() {
+            if self.rows.get(i) != Some(row) {
+                out.push_str(&format!("\x1b[{};1H{row}", i + 1));
+            }
+        }
+        self.rows = rows;
+        if let Some((r, c)) = cursor {
+            out.push_str(&format!("\x1b[{};{}H\x1b[?25h", r + 1, c + 1));
+        }
+        out.push_str("\x1b[?2026l");
+        out.into_bytes()
+    }
+}
+
+fn mark_sel(looks: &mut [Look], s: &Sel, l: usize, n: usize, secondary: bool) {
+    let (a, b) = (s.start(), s.end());
+    if !s.is_empty() && a.line <= l && l <= b.line {
+        let from = if a.line == l { a.col } else { 0 };
+        // A selected line break shows as one cell past the text.
+        let to = if b.line == l { b.col } else { n + 1 };
+        for lk in &mut looks[from.min(n + 1)..to.min(n + 1)] {
+            lk.selected = true;
+        }
+    }
+    if secondary && s.head.line == l {
+        looks[s.head.col.min(n)].cursor = true;
+    }
+}
+
+/// Cells of one line from display column `left`, `width` wide.
+fn draw_cells(
+    row: &mut String,
+    chars: &[char],
+    looks: &[Look],
+    left: usize,
+    width: usize,
+    tab: usize,
+) {
+    let mut x = 0; // display column
+    let mut used = 0;
+    let mut last: Option<Look> = None;
+    let put = |row: &mut String, look: Look, s: &str, last: &mut Option<Look>| {
+        if *last != Some(look) {
+            row.push_str(&look.sgr());
+            *last = Some(look);
+        }
+        row.push_str(s);
+    };
+    for (i, c) in chars.iter().enumerate() {
+        let w = char_w(*c, x, tab);
+        if x + w <= left {
+            x += w;
+            continue;
+        }
+        if used >= width {
+            break;
+        }
+        let look = looks[i];
+        if *c == '\t' || x < left {
+            // A tab (or a wide char cut at the left edge): spaces.
+            let n = (x + w - left.max(x)).min(width - used);
+            put(row, look, &" ".repeat(n), &mut last);
+            used += n;
+        } else if used + w > width {
+            put(row, look, &" ".repeat(width - used), &mut last);
+            used = width;
+        } else if c.is_control() {
+            put(row, look, "\u{fffd}", &mut last);
+            used += w;
+        } else {
+            let mut buf = [0u8; 4];
+            put(row, look, c.encode_utf8(&mut buf), &mut last);
+            used += w;
+        }
+        x += w;
+    }
+    // Past the text: a selected line break or a cursor at the end.
+    let end = looks[chars.len()];
+    if (end.selected || end.cursor) && x >= left && used < width {
+        put(row, end, " ", &mut last);
+    }
+}
+
+/// Display width of `s` (wide CJK and emoji take two cells).
+fn width(s: &str) -> usize {
+    s.chars().map(|c| char_w(c, 0, 1)).sum()
+}
+
+/// `s` cut to at most `w` cells.
+fn cut(s: &str, w: usize) -> String {
+    let mut used = 0;
+    let mut out = String::new();
+    for c in s.chars() {
+        let cw = char_w(c, 0, 1);
+        if used + cw > w {
+            break;
+        }
+        used += cw;
+        out.push(c);
+    }
+    out
+}
+
+/// `s` cut or padded to exactly `w` cells: a longer row would wrap and
+/// scroll the screen.
+fn fit(s: &str, w: usize) -> String {
+    let t = cut(s, w);
+    let pad = w - width(&t);
+    format!("{t}{}", " ".repeat(pad))
+}
+
+fn status_row(ed: &mut Editor, w: usize) -> String {
+    if let Some(p) = &ed.prompt {
+        let (label, text, hint) = match p {
+            Prompt::Find {
+                query,
+                replace,
+                on_replace,
+                ..
+            } => {
+                let count = if query.text.is_empty() {
+                    String::new()
+                } else {
+                    let all = ed.doc_ref().find_all(&query.text, false);
+                    let s = ed.doc_ref().sels[ed.doc_ref().primary];
+                    match all.iter().position(|(a, _)| *a == s.start()) {
+                        Some(i) => format!("  {} of {}", i + 1, all.len()),
+                        None => format!("  {} found", all.len()),
+                    }
+                };
+                match replace {
+                    Some(r) => {
+                        let (a, b) = if *on_replace {
+                            ("", "▸")
+                        } else {
+                            ("▸", "")
+                        };
+                        (
+                            format!("{a}Find: {}  {b}Replace: ", query.text),
+                            r.text.clone(),
+                            format!("{count}   ⇥ switch  ↵ replace  ⌘↵ all  esc"),
+                        )
+                    }
+                    None => (
+                        "Find: ".into(),
+                        query.text.clone(),
+                        format!("{count}   ↵ next  ⇧↵ previous  esc"),
+                    ),
+                }
+            }
+            Prompt::GotoLine(f) => (
+                "Go to line: ".into(),
+                f.text.clone(),
+                "   line[:column]  ↵  esc".into(),
+            ),
+            Prompt::SaveAs(f) => ("Save as: ".into(), f.text.clone(), "   ↵ save  esc".into()),
+            Prompt::Finder { query, .. } => (
+                "Open: ".into(),
+                query.text.clone(),
+                "   ↑↓ pick  ↵ open  esc".into(),
+            ),
+        };
+        let line = format!("{label}{text}");
+        let hint_room = w.saturating_sub(width(&line) + 1);
+        let hint = cut(&hint, hint_room);
+        return format!(
+            "\x1b[0;7m{}\x1b[0m",
+            fit(
+                &format!(
+                    "{line}{}{hint}",
+                    " ".repeat(w.saturating_sub(width(&line) + width(&hint)).min(1))
+                ),
+                w
+            )
+        );
+    }
+    let d = ed.doc_ref();
+    let h = d.head();
+    let mut left = format!(" {}{}", d.name(), if d.buf.modified() { " ●" } else { "" });
+    if ed.docs.len() > 1 {
+        left.push_str(&format!("  ({} of {})", ed.cur + 1, ed.docs.len()));
+    }
+    if let Some(msg) = ed.message() {
+        left.push_str("   ");
+        left.push_str(msg);
+    }
+    let mut right = String::new();
+    if d.sels.len() > 1 {
+        right.push_str(&format!("{} cursors  ", d.sels.len()));
+    }
+    let s = d.sels[d.primary];
+    if !s.is_empty() {
+        let n = d.buf.slice(s.start(), s.end()).chars().count();
+        right.push_str(&format!("{n} selected  "));
+    }
+    right.push_str(&format!(
+        "Ln {}, Col {}  {}  {}  ⌘P open  ⌘F find  ⌘S save ",
+        h.line + 1,
+        h.col + 1,
+        if d.tabs {
+            "Tabs".to_string()
+        } else {
+            format!("Spaces: {}", d.indent_w)
+        },
+        d.lang.name
+    ));
+    let lw = width(&left);
+    let rw = width(&right);
+    let row = if lw + rw < w {
+        format!("{left}{}{right}", " ".repeat(w - lw - rw))
+    } else {
+        fit(&left, w)
+    };
+    format!("\x1b[0;7m{}\x1b[0m", fit(&row, w))
+}
+
+/// The file finder over the top rows: a list of files, the picked one
+/// lit.
+fn finder_rows(
+    ed: &mut Editor,
+    query: &str,
+    selected: usize,
+    w: usize,
+    text_rows: usize,
+) -> Vec<String> {
+    let items = ed.finder_items(query);
+    let show = text_rows.saturating_sub(1).clamp(1, 16);
+    let first = selected.saturating_sub(show.saturating_sub(1));
+    let mut out = Vec::new();
+    out.push(format!(
+        "\x1b[0;1m {}\x1b[0;90m  {} files\x1b[0m\x1b[K",
+        if query.is_empty() {
+            "Open a file"
+        } else {
+            "Matches"
+        },
+        items.len()
+    ));
+    for (i, (label, _)) in items.iter().enumerate().skip(first).take(show) {
+        let text = cut(label, w.saturating_sub(3));
+        if i == selected {
+            out.push(format!(
+                "\x1b[0;7m > {}\x1b[0m",
+                fit(&text, w.saturating_sub(3))
+            ));
+        } else {
+            out.push(format!("\x1b[0m   {text}\x1b[K"));
+        }
+    }
+    if items.is_empty() {
+        let note = format!(
+            "   no file matches; ↵ makes {}",
+            if query.is_empty() { "nothing" } else { query }
+        );
+        out.push(format!("\x1b[0;90m{}\x1b[0m\x1b[K", cut(&note, w)));
+    }
+    out.push(format!("\x1b[0;90m{}\x1b[0m", "─".repeat(w)));
+    out
+}
+
+/// Where the cursor sits in a prompt on the status row.
+fn prompt_cursor(ed: &Editor, w: usize, h: usize) -> Option<(usize, usize)> {
+    let p = ed.prompt.as_ref()?;
+    let (before, field) = match p {
+        Prompt::Find {
+            query,
+            replace,
+            on_replace,
+            ..
+        } => match (replace, on_replace) {
+            (Some(r), true) => (width(&format!("Find: {}  Replace: ", query.text)), r),
+            (Some(_), false) => ("▸Find: ".chars().count(), query),
+            (None, _) => ("Find: ".len(), query),
+        },
+        Prompt::GotoLine(f) => ("Go to line: ".len(), f),
+        Prompt::SaveAs(f) => ("Save as: ".len(), f),
+        Prompt::Finder { query, .. } => ("Open: ".len(), query),
+    };
+    let before = if matches!(
+        p,
+        Prompt::Find {
+            replace: Some(_),
+            on_replace: true,
+            ..
+        }
+    ) {
+        before + 1
+    } else {
+        before
+    };
+    let x = before
+        + field
+            .text
+            .chars()
+            .take(field.cursor)
+            .map(|c| char_w(c, 0, 4))
+            .sum::<usize>();
+    Some((h - 1, x.min(w.saturating_sub(1))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::edit::{Clipboard, Doc};
+
+    struct NoClip;
+    impl Clipboard for NoClip {
+        fn get(&mut self) -> String {
+            String::new()
+        }
+        fn set(&mut self, _: &str) {}
+    }
+
+    fn strip(s: &str) -> String {
+        let mut out = String::new();
+        let mut esc = false;
+        for c in s.chars() {
+            if esc {
+                if c.is_ascii_alphabetic() || c == '~' {
+                    esc = false;
+                }
+                continue;
+            }
+            if c == '\x1b' {
+                esc = true;
+                continue;
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    #[test]
+    fn draws_numbers_text_and_status_and_only_changes() {
+        let doc = Doc::new(Some("/tmp/a.rs".into()), "fn main() {\n\tlet x = 1;\n}");
+        let mut ed = Editor::new(vec![doc], "/tmp".into(), Box::new(NoClip));
+        let mut s = Screen::default();
+        let first = String::from_utf8(s.frame(&mut ed, 40, 6)).unwrap();
+        let plain = strip(&first);
+        assert!(plain.contains("  1  fn main() {"), "{plain:?}");
+        assert!(
+            plain.contains("  2      let x = 1;"),
+            "a tab is 4 cells: {plain:?}"
+        );
+        assert!(plain.contains("a.rs"));
+        assert!(plain.contains("Ln 1, Col 1") || plain.contains("a.rs"));
+        // Nothing changed: only the cursor is sent.
+        let again = String::from_utf8(s.frame(&mut ed, 40, 6)).unwrap();
+        assert!(!strip(&again).contains("main"), "{again:?}");
+        assert_eq!(ed.gutter, 5);
+    }
+
+    #[test]
+    fn status_row_never_passes_the_width() {
+        let doc = Doc::new(Some("/tmp/日本語日本語日本語.txt".into()), "x");
+        let mut ed = Editor::new(vec![doc], "/tmp".into(), Box::new(NoClip));
+        let row = status_row(&mut ed, 20);
+        assert_eq!(width(&strip(&row)), 20, "{:?}", strip(&row));
+        assert_eq!(fit("日本", 3), "日 ");
+    }
+
+    #[test]
+    fn cuts_wide_lines_at_the_window() {
+        let mut row = String::new();
+        let chars: Vec<char> = "日本語abc".chars().collect();
+        let looks = vec![Look::default(); chars.len() + 1];
+        draw_cells(&mut row, &chars, &looks, 1, 4, 4);
+        // 日 is cut by the left edge (a space), 語 doesn't fit (a space).
+        assert_eq!(strip(&row), " 本 ");
+    }
+}

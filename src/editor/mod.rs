@@ -1,0 +1,400 @@
+//! `ring edit [file[:line[:col]]...]`: a code editor that runs in a
+//! Ringmaster pane (any terminal works; ⌘ keys need Ringmaster or a
+//! kitty-protocol terminal). Keys like Zed / VS Code on macOS.
+//!
+//! Ringmaster side: the editor sets private mode ?7502, so the window sends
+//! it ⌘ keys (except quit, windows, tabs...: `keybind::kept_from_programs`)
+//! and takes menu shortcuts off while it has the focus.
+
+pub mod buffer;
+pub mod edit;
+pub mod keys;
+pub mod screen;
+pub mod syntax;
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use edit::{Clipboard, Doc, Editor};
+use keys::{Decoder, Event};
+
+pub const HELP: &str = "ring edit: a code editor in the terminal
+
+Usage: ring edit [file[:line[:col]]...]
+
+Keys (⌘ needs Ringmaster or a kitty-protocol terminal):
+  ⌘S save        ⌘⇧S save as     ⌘P open a file   Ctrl+Q quit
+  ⌘Z undo        ⌘⇧Z redo        ⌘F find          ⌘⌥F replace
+  ⌘G next match  ⌘⇧G previous    Ctrl+G go to line
+  ⌘D add next occurrence         ⌘⇧L all occurrences
+  ⌥-click / Ctrl+⇧↑↓ add a cursor  Esc one cursor
+  ⌘/ comment     ⌘] ⌘[ indent    ⌥↑↓ move lines   ⇧⌥↑↓ copy lines
+  ⌘⇧K delete line  ⌘L select line  ⌘↩ line below   ⌘⇧↩ line above
+  ⌥←→ words      ⌘←→ line ends   ⌘↑↓ file ends    ⌥⌫ word  ⌘⌫ to line start
+  ⌘C ⌘X ⌘V copy, cut, paste (whole lines without a selection)
+  Ctrl+PageUp/PageDown switch open files   Ctrl+⇧W close file
+";
+
+struct Pb;
+
+impl Clipboard for Pb {
+    fn get(&mut self) -> String {
+        std::process::Command::new("/usr/bin/pbpaste")
+            .env("LC_ALL", "en_US.UTF-8")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn set(&mut self, text: &str) {
+        use std::process::{Command, Stdio};
+        if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+/// `path:line:col` → (path, line, col), when the file itself has no
+/// colon in its name.
+fn split_place(arg: &str) -> (PathBuf, Option<(usize, usize)>) {
+    if Path::new(arg).exists() {
+        return (PathBuf::from(arg), None);
+    }
+    let mut parts = arg.rsplitn(3, ':');
+    let a = parts.next();
+    let b = parts.next();
+    let c = parts.next();
+    match (c, b, a) {
+        (Some(p), Some(l), Some(col))
+            if l.parse::<usize>().is_ok() && col.parse::<usize>().is_ok() =>
+        {
+            (
+                PathBuf::from(p),
+                Some((l.parse().unwrap_or(1), col.parse().unwrap_or(1))),
+            )
+        }
+        (None, Some(p), Some(l)) if l.parse::<usize>().is_ok() => {
+            (PathBuf::from(p), Some((l.parse().unwrap_or(1), 1)))
+        }
+        _ => (PathBuf::from(arg), None),
+    }
+}
+
+static RESIZED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_winch(_: libc::c_int) {
+    RESIZED.store(true, Ordering::Relaxed);
+}
+
+fn term_size() -> (usize, usize) {
+    // SAFETY: TIOCGWINSZ fills a winsize; stdout is the terminal.
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
+            return (ws.ws_col as usize, ws.ws_row as usize);
+        }
+    }
+    (80, 24)
+}
+
+/// Puts the terminal back as it was (raw mode off, modes reset).
+struct Restore {
+    termios: libc::termios,
+}
+
+const ENTER: &str =
+    "\x1b[?1049h\x1b[>29u\x1b[?7502h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[6 q\x1b[2J";
+const LEAVE: &str =
+    "\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?7502l\x1b[<u\x1b[0 q\x1b[?25h\x1b[?1049l";
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(LEAVE.as_bytes());
+        let _ = out.flush();
+        // SAFETY: restoring the attributes read at start.
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.termios);
+        }
+    }
+}
+
+fn raw_mode() -> Result<Restore, String> {
+    // SAFETY: plain termios calls on stdin.
+    unsafe {
+        if libc::isatty(libc::STDIN_FILENO) == 0 || libc::isatty(libc::STDOUT_FILENO) == 0 {
+            return Err("ring edit needs a terminal".into());
+        }
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut t) != 0 {
+            return Err("can't read the terminal's settings".into());
+        }
+        let saved = t;
+        libc::cfmakeraw(&mut t);
+        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &t) != 0 {
+            return Err("can't set the terminal to raw mode".into());
+        }
+        // Resizes interrupt poll (no SA_RESTART).
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_winch as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
+        Ok(Restore { termios: saved })
+    }
+}
+
+/// Waits for input up to `timeout` (None = forever); true = readable.
+fn wait_input(timeout: Option<Duration>) -> bool {
+    let mut fds = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32);
+    // SAFETY: one pollfd for stdin.
+    let n = unsafe { libc::poll(&mut fds, 1, ms) };
+    n > 0 && fds.revents & (libc::POLLIN | libc::POLLHUP) != 0
+}
+
+/// Files changed on disk (an agent edited them): reloaded when not
+/// changed here, else a note.
+fn check_disk(ed: &mut Editor) {
+    let mut note = None;
+    for d in &mut ed.docs {
+        let Some(path) = &d.path else { continue };
+        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        if d.mtime.is_none_or(|t| t == mtime) {
+            d.mtime.get_or_insert(mtime);
+            continue;
+        }
+        d.mtime = Some(mtime);
+        if d.buf.modified() {
+            note = Some(format!(
+                "{} changed on disk (yours kept; ⌘S overwrites)",
+                d.name()
+            ));
+            continue;
+        }
+        if let Ok(fresh) = Doc::open(path) {
+            let (top, left) = (d.top, d.left);
+            let sels = d.sels.clone();
+            let primary = d.primary;
+            *d = fresh;
+            d.top = top.min(d.buf.line_count().saturating_sub(1));
+            d.left = left;
+            d.sels = sels
+                .into_iter()
+                .map(|mut s| {
+                    s.anchor = d.buf.clamp(s.anchor);
+                    s.head = d.buf.clamp(s.head);
+                    s
+                })
+                .collect();
+            d.primary = primary.min(d.sels.len() - 1);
+            note = Some(format!("{} reloaded from disk", d.name()));
+        }
+    }
+    if let Some(n) = note {
+        ed.say(n);
+    }
+}
+
+pub fn run(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{HELP}");
+        return 0;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut docs = Vec::new();
+    let mut jump: Option<(usize, usize)> = None;
+    for a in args {
+        let (path, place) = split_place(a);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        };
+        if path.is_dir() {
+            continue;
+        }
+        match Doc::open(&path) {
+            Ok(d) => {
+                if jump.is_none() {
+                    jump = place;
+                }
+                docs.push(d);
+            }
+            Err(e) => {
+                eprintln!("ring edit: {e}");
+                return 1;
+            }
+        }
+    }
+    // The project: a folder given, else the git repository, else here.
+    let root = args
+        .iter()
+        .map(|a| cwd.join(a))
+        .find(|p| p.is_dir())
+        .or_else(|| {
+            let start = docs
+                .first()
+                .and_then(|d| d.path.as_ref()?.parent().map(Path::to_path_buf))
+                .unwrap_or(cwd.clone());
+            start
+                .ancestors()
+                .find(|a| a.join(".git").exists())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or(cwd);
+    let open_finder = docs.is_empty();
+    let mut ed = Editor::new(docs, root, Box::new(Pb));
+    if let Some((l, c)) = jump {
+        let d = ed.doc();
+        let p = d
+            .buf
+            .clamp(buffer::Pos::new(l.saturating_sub(1), c.saturating_sub(1)));
+        d.sels = vec![edit::Sel::at(p)];
+    }
+    if open_finder {
+        ed.prompt = Some(edit::Prompt::Finder {
+            query: edit::Field::default(),
+            selected: 0,
+        });
+    }
+    let restore = match raw_mode() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ring edit: {e}");
+            return 1;
+        }
+    };
+    // A panic leaves a usable terminal.
+    let saved = restore.termios;
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(LEAVE.as_bytes());
+        let _ = out.flush();
+        // SAFETY: restoring the attributes read at start.
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &saved);
+        }
+        default_hook(info);
+    }));
+    let code = event_loop(&mut ed);
+    drop(restore);
+    code
+}
+
+fn event_loop(ed: &mut Editor) -> i32 {
+    let mut out = std::io::stdout();
+    let mut stdin = std::io::stdin();
+    let _ = out.write_all(ENTER.as_bytes());
+    let mut screen = screen::Screen::default();
+    let mut decoder = Decoder::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut last_disk = Instant::now();
+    {
+        let (rows, cols) = (term_size().1.saturating_sub(1), term_size().0);
+        ed.rows = rows;
+        ed.cols = cols;
+        let (r, c) = (ed.rows, ed.cols);
+        ed.doc().scroll_into_view(r, c);
+        if ed.doc_ref().head().line > 0 {
+            let l = ed.doc_ref().head().line;
+            ed.doc().top = l.saturating_sub(r / 3);
+        }
+    }
+    loop {
+        let (w, h) = term_size();
+        let frame = screen.frame(ed, w, h);
+        if out.write_all(&frame).and_then(|_| out.flush()).is_err() {
+            return 1;
+        }
+        if ed.quit {
+            return 0;
+        }
+        // A resize that came while drawing: draw again at the new size
+        // (poll would only wake for the next key).
+        if RESIZED.swap(false, Ordering::Relaxed) {
+            screen.invalidate();
+            let _ = out.write_all(b"\x1b[2J");
+            continue;
+        }
+        // Wake for: a lone Esc, a message to clear, files to check.
+        let mut timeout = Duration::from_secs(2);
+        if decoder.pending() {
+            timeout = Duration::from_millis(25);
+        }
+        let ready = wait_input(Some(timeout));
+        if RESIZED.swap(false, Ordering::Relaxed) {
+            screen.invalidate();
+            let _ = out.write_all(b"\x1b[2J");
+        }
+        let mut events = Vec::new();
+        if ready {
+            match stdin.read(&mut buf) {
+                Ok(0) => return 0,
+                Ok(n) => events = decoder.feed(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return 1,
+            }
+        } else {
+            events = decoder.flush();
+        }
+        for e in events {
+            match e {
+                Event::Key(k) => ed.key(&k),
+                Event::Paste(t) => ed.paste_event(&t),
+                Event::Mouse {
+                    kind,
+                    col,
+                    row,
+                    mods,
+                    ..
+                } => ed.mouse(kind, col, row, mods),
+            }
+        }
+        if last_disk.elapsed() >= Duration::from_secs(1) {
+            last_disk = Instant::now();
+            check_disk(ed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_line_and_column_from_arguments() {
+        assert_eq!(
+            split_place("/nope/a.rs:12"),
+            (PathBuf::from("/nope/a.rs"), Some((12, 1)))
+        );
+        assert_eq!(
+            split_place("/nope/a.rs:12:4"),
+            (PathBuf::from("/nope/a.rs"), Some((12, 4)))
+        );
+        assert_eq!(
+            split_place("/nope/a.rs"),
+            (PathBuf::from("/nope/a.rs"), None)
+        );
+        assert_eq!(
+            split_place("/nope/a:b.rs"),
+            (PathBuf::from("/nope/a:b.rs"), None)
+        );
+    }
+}

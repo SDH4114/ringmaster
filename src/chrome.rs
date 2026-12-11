@@ -1682,6 +1682,9 @@ pub fn usage_bar<H: Clone>(
     }
 }
 
+const POPUP_MIN_COLS: usize = 40;
+const POPUP_MAX_COLS: usize = 52;
+
 /// A menu Ringmaster draws (the "+" menu): hangs from `anchor` (its top right
 /// corner, kept inside `area`). Rows run `row_hit(i)`; anywhere else
 /// closes it (`outside`).
@@ -1728,11 +1731,11 @@ pub fn popup<H: Clone>(
         .iter()
         .map(|e| match e.kind {
             Kind::Item => {
+                // Details (a command, a folder) never widen the menu: they
+                // are cut with … in the room the menu has.
                 let keys = p.label_w(&e.keys, Style::Body);
-                let detail = p.label_w(&e.detail, Style::Caption);
                 lead + p.label_w(&e.label, Style::Body)
                     + if keys > 0 { keys + cw * 3 } else { 0 }
-                    + if detail > 0 { detail + cw * 3 } else { 0 }
                     + if e.remove.is_some() { x_w } else { 0 }
                     + if e.edit.is_some() { x_w } else { 0 }
             }
@@ -1742,8 +1745,10 @@ pub fn popup<H: Clone>(
         })
         .max()
         .unwrap_or(0);
-    let w = (want + 2 * (pad + inner))
-        .max(cw * 24)
+    // A fixed width like a macOS menu: 40 cells, more only for a long
+    // label (at most 52), never wider than the window.
+    let w = (want + 2 * (pad + inner) + cw * 12)
+        .clamp(cw * POPUP_MIN_COLS, cw * POPUP_MAX_COLS)
         .min(area.w.saturating_sub(2 * cw));
     let h = entries.iter().map(height).sum::<usize>() + 2 * pad;
     let left = if from_left {
@@ -3294,6 +3299,7 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if t.starts_with("run:") || has("quick command") || t.starts_with("edit command:") => {
             "bolt"
         }
+        _ if has("in editor") => "doc.text",
         _ if has("what's new") => "sparkles",
         _ if has("welcome") => "hand.wave",
         _ if has("split right") || has("split left") => "rectangle.split.2x1",
@@ -4181,10 +4187,14 @@ fn command_list<H: Clone>(
 fn section_icon(title: &str) -> (&'static str, u32) {
     match title {
         "Commands" => ("bolt.fill", 0xffd60a),
-        "Look" => ("paintbrush.fill", 0xbf5af2),
+        "General" => ("gearshape.fill", 0x8e8e93),
+        "Appearance" | "Look" => ("paintbrush.fill", 0xbf5af2),
         "Themes" => ("swatchpalette.fill", 0xff375f),
-        "Window" => ("macwindow", 0x0a84ff),
+        "Layout" | "Window" => ("macwindow", 0x0a84ff),
+        "Status Bar" => ("menubar.rectangle", 0x30d158),
+        "Usage" => ("gauge.with.dots.needle.67percent", 0x64d2ff),
         "Agents" => ("sparkles", 0xff9f0a),
+        "Cursor" => ("character.cursor.ibeam", 0x5e5ce6),
         "Terminal" => ("terminal.fill", 0x636366),
         _ => ("gearshape.fill", 0x8e8e93),
     }
@@ -4599,6 +4609,42 @@ pub mod tests {
             .any(|px| (px & 0xff) > 0xc0 && (px >> 16) & 0xff < 0x90);
         assert!(blue, "codex logo drawn");
         snapshot("popup", &buf, w, h);
+    }
+
+    #[test]
+    fn popup_width_ignores_long_details() {
+        use crate::engine::action::Action;
+        use crate::popup::Entry;
+        let width = |detail: &str| {
+            let entries = vec![
+                Entry::item("Terminal", Action::NewTab),
+                Entry {
+                    detail: detail.into(),
+                    ..Entry::item("Build", Action::NewTab)
+                },
+            ];
+            let mut hits = Vec::new();
+            painter_test(200, 24, |p, area| {
+                popup(
+                    p,
+                    area,
+                    &entries,
+                    (area.w - 10, 20),
+                    false,
+                    None,
+                    &|i| T::Tab(i, false),
+                    &|i| T::Tab(i, true),
+                    &|i| T::Row(format!("edit{i}")),
+                    T::None,
+                    T::Foot("in"),
+                );
+                hits = std::mem::take(&mut p.hits);
+            });
+            hits.iter().find(|h| h.1 == T::Foot("in")).unwrap().0.w
+        };
+        let short = width("~/web");
+        let long = width(&"cargo build --release && scripts/bundle.sh && ".repeat(6));
+        assert_eq!(short, long, "a long command must not widen the menu");
     }
 
     #[test]

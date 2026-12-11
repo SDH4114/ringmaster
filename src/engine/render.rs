@@ -35,6 +35,45 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
 }
 
+thread_local! {
+    /// Shaping faces (rustybuzz) by font content, parsed once: parsing a
+    /// face's GSUB tables took most of a frame's CPU when rows changed
+    /// every frame (an agent's spinner). The font bytes are kept for the
+    /// life of the process (a font is loaded a few times at most).
+    static SHAPERS: std::cell::RefCell<HashMap<(u64, usize, u32), Rc<Shaper>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// A font ready for shaping: its face and a plan for left-to-right Latin
+/// text (ASCII runs only), both made once.
+struct Shaper {
+    face: rustybuzz::Face<'static>,
+    plan: rustybuzz::ShapePlan,
+}
+
+/// The shaper for `data`, made the first time.
+fn shared_shaper(data: &fonts::FontData) -> Option<Rc<Shaper>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.bytes.hash(&mut h);
+    let key = (h.finish(), data.bytes.len(), data.index);
+    if let Some(f) = SHAPERS.with(|m| m.borrow().get(&key).cloned()) {
+        return Some(f);
+    }
+    let bytes: &'static [u8] = Box::leak(data.bytes.clone().into_boxed_slice());
+    let face = rustybuzz::Face::from_slice(bytes, data.index)?;
+    let plan = rustybuzz::ShapePlan::new(
+        &face,
+        rustybuzz::Direction::LeftToRight,
+        Some(rustybuzz::script::LATIN),
+        None,
+        &[],
+    );
+    let face = Rc::new(Shaper { face, plan });
+    SHAPERS.with(|m| m.borrow_mut().insert(key, face.clone()));
+    Some(face)
+}
+
 /// The parsed font for `key`, made by `make` the first time.
 fn shared_font(
     key: (String, u32),
@@ -152,7 +191,7 @@ pub struct Renderer {
     id_cache: HashMap<(u16, u8), Glyph>,
     /// Font bytes per style (regular, bold, italic, bold italic) for
     /// shaping; None where the family has no real face.
-    shape_data: [Option<fonts::FontData>; 4],
+    shape_data: [Option<Rc<Shaper>>; 4],
     /// Ligature shaping per row content.
     shape_cache: HashMap<u64, Rc<Vec<CellGlyph>>>,
     /// Color emoji (loaded on first use) and drawn emoji by (char, width).
@@ -265,10 +304,10 @@ impl Renderer {
             cache: HashMap::new(),
             id_cache: HashMap::new(),
             shape_data: [
-                Some(resolved.regular.clone()),
-                resolved.bold.clone(),
-                resolved.italic.clone(),
-                resolved.bold_italic.clone(),
+                shared_shaper(&resolved.regular),
+                resolved.bold.as_ref().and_then(shared_shaper),
+                resolved.italic.as_ref().and_then(shared_shaper),
+                resolved.bold_italic.as_ref().and_then(shared_shaper),
             ],
             shape_cache: HashMap::new(),
             adjust: Default::default(),
@@ -1025,15 +1064,14 @@ impl Renderer {
     fn shape_run(&self, text: &str, style: u8, out: &mut [CellGlyph]) {
         let idx =
             (style & flags::BOLD != 0) as usize | ((style & flags::ITALIC != 0) as usize) << 1;
-        let (Some(data), Some(font)) = (&self.shape_data[idx], self.face_for(style)) else {
-            return;
-        };
-        let Some(face) = rustybuzz::Face::from_slice(&data.bytes, data.index) else {
+        let (Some(shaper), Some(font)) = (&self.shape_data[idx], self.face_for(style)) else {
             return;
         };
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
-        let shaped = rustybuzz::shape(&face, &[], buffer);
+        buffer.set_direction(rustybuzz::Direction::LeftToRight);
+        buffer.set_script(rustybuzz::script::LATIN);
+        let shaped = rustybuzz::shape_with_plan(&shaper.face, &shaper.plan, buffer);
         let chars: Vec<char> = text.chars().collect();
         let mut covered = vec![false; chars.len()];
         for info in shaped.glyph_infos() {

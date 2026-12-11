@@ -190,6 +190,9 @@ pub struct Term {
     autowrap: bool,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
+    /// The program takes ⌘ keys (private mode 7502, Ringmaster's own:
+    /// `ring edit`); see `keybind::kept_from_programs`.
+    pub program_keys: bool,
     pub cursor_visible: bool,
     /// Shape requested by the app (DECSCUSR); None = use the config.
     pub cursor_shape: Option<CursorShape>,
@@ -257,6 +260,7 @@ impl Term {
             autowrap: true,
             app_cursor: false,
             bracketed_paste: false,
+            program_keys: false,
             cursor_visible: true,
             cursor_shape: None,
             cursor_blink: None,
@@ -498,6 +502,9 @@ impl Term {
             on(self.focus_events),
             on(self.mouse_sgr),
         );
+        if self.program_keys {
+            modes.push_str("\x1b[?7502h");
+        }
         let mouse = match self.mouse_mode {
             MouseMode::Off => None,
             MouseMode::X10 => Some(9),
@@ -1200,9 +1207,23 @@ impl Term {
         }
     }
 
-    fn push_scrollback(&mut self, row: Row) {
+    fn push_scrollback(&mut self, mut row: Row) {
         if self.scrollback_limit == 0 {
             return;
+        }
+        // A line in scrollback keeps only its written cells: most lines are
+        // short, and full-width rows (16 bytes a cell) made an agent's
+        // 10 000 lines tens of MB. Readers treat missing cells as blank, and
+        // reflow drops the same trailing cells anyway. A soft-wrapped row
+        // stays whole (its last cells join the next row's text).
+        if !row.wrapped {
+            let used = row
+                .cells
+                .iter()
+                .rposition(|c| *c != Cell::default())
+                .map_or(0, |p| p + 1);
+            row.cells.truncate(used);
+            row.cells.shrink_to_fit();
         }
         if self.scrollback.len() == self.scrollback_limit {
             self.scrollback.pop_front();
@@ -1442,6 +1463,7 @@ impl Term {
             }
             1049 => self.set_alt_screen(on, true, true),
             2004 => self.bracketed_paste = on,
+            7502 => self.program_keys = on,
             9 | 1000 | 1002 | 1003 => {
                 self.mouse_mode = match (on, mode) {
                     (false, _) => MouseMode::Off,
@@ -2183,6 +2205,11 @@ impl Perform for Term {
                         col: self.cursor.x,
                     });
                 }
+                if rest.starts_with('A') {
+                    // A program that asked for ⌘ keys and was killed never
+                    // gave them back; the shell's prompt does.
+                    self.program_keys = false;
+                }
                 if rest.starts_with('A') && !self.alt_active {
                     self.at_input = true;
                     self.input_start = None;
@@ -2252,6 +2279,37 @@ mod tests {
         assert_eq!(row_text(&term, 0), "abcd");
         assert_eq!(row_text(&term, 1), "ef");
         assert!(term.view_row(0).wrapped);
+    }
+
+    #[test]
+    fn scrollback_keeps_only_written_cells() {
+        let mut term = term_with(80, 2, b"hi\r\n\x1b[41m  \x1b[0m\r\n");
+        Parser::new().advance(&mut term, &[b'x'; 100]);
+        Parser::new().advance(&mut term, b"\r\nend\r\n\r\n");
+        assert_eq!(term.line(0).cells.len(), 2, "short line trimmed");
+        assert_eq!(term.line(1).cells.len(), 2, "colored blanks are kept");
+        assert_eq!(
+            term.line(2).cells.len(),
+            80,
+            "a soft-wrapped row stays whole"
+        );
+        assert_eq!(
+            term.text_range(0, 4),
+            "hi\n\n".to_string() + &"x".repeat(100) + "\n"
+        );
+        // Reflow still rebuilds full-width rows from the short ones.
+        term.resize(40, 2);
+        term.resize(80, 2);
+        assert!(term.screen.iter().all(|r| r.cells.len() == 80));
+        assert_eq!(
+            term.line(0)
+                .cells
+                .iter()
+                .map(|c| c.c)
+                .collect::<String>()
+                .trim_end(),
+            "hi"
+        );
     }
 
     #[test]
@@ -2594,6 +2652,16 @@ mod tests {
                 Request::Bell,
             ]
         );
+    }
+
+    #[test]
+    fn a_prompt_takes_cmd_keys_back_from_a_killed_program() {
+        let mut t = Term::new(10, 3, 100);
+        let mut p = crate::engine::parser::Parser::new();
+        p.advance(&mut t, b"\x1b[?1049h\x1b[?7502h");
+        assert!(t.program_keys);
+        p.advance(&mut t, b"\x1b]133;A\x07");
+        assert!(!t.program_keys);
     }
 
     #[test]

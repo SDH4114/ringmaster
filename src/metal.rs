@@ -319,9 +319,8 @@ impl Gpu {
             layer.setDevice(Some(&self.device));
             layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
             layer.setFramebufferOnly(true);
-            // A frame shows together with the window's own changes
-            // (resizing).
-            layer.setPresentsWithTransaction(true);
+            // Turned on only while the window resizes (`render`'s `sync`).
+            layer.setPresentsWithTransaction(false);
             // The layers over the glass change rarely (they are drawn only
             // when they change): two full-window surfaces each instead of
             // three. The terminal layer keeps three, so typing never waits.
@@ -512,7 +511,18 @@ impl Gpu {
     }
 
     /// Draws `scene` into the window's layers and shows them.
-    pub fn render(&mut self, surface: &Surface, scene: &Scene, backgrounds: &[u32], opacity: f32) {
+    /// `sync`: show the frame in the same Core Animation transaction as
+    /// the window's own changes (while resizing, so content never lags the
+    /// frame). Otherwise the drawable is presented by the GPU queue and
+    /// the main thread doesn't wait for it.
+    pub fn render(
+        &mut self,
+        surface: &Surface,
+        scene: &Scene,
+        backgrounds: &[u32],
+        opacity: f32,
+        sync: bool,
+    ) {
         let (width, height) = (scene.width, scene.height);
         if width == 0 || height == 0 {
             return;
@@ -552,21 +562,32 @@ impl Gpu {
             layer.setFrame(surface.root.bounds());
             layer.setContentsScale(surface.root.contentsScale());
             let print = self.fingerprint(width, height);
-            if surface.shown[i].replace(print) == print {
+            if surface.shown[i].get() == print {
                 continue;
             }
             let old = layer.drawableSize();
             if old.width != size.width || old.height != size.height {
                 layer.setDrawableSize(size);
             }
-            self.encode(layer, width, height);
+            if layer.presentsWithTransaction() != sync {
+                layer.setPresentsWithTransaction(sync);
+            }
+            // Remembered only once shown: a frame that got no drawable is
+            // drawn again next time even if nothing changed.
+            if self.encode(layer, width, height, sync) {
+                surface.shown[i].set(print);
+            } else {
+                surface.shown[i].set(0);
+            }
         }
         CATransaction::commit();
     }
 
-    fn encode(&self, layer: &CAMetalLayer, width: usize, height: usize) {
+    /// Draws the built instances into the layer's next drawable; false
+    /// when nothing was shown.
+    fn encode(&self, layer: &CAMetalLayer, width: usize, height: usize, sync: bool) -> bool {
         let Some(drawable) = layer.nextDrawable() else {
-            return;
+            return false;
         };
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: attachment 0 always exists.
@@ -581,10 +602,10 @@ impl Gpu {
         });
         target.setStoreAction(MTLStoreAction::Store);
         let Some(commands) = self.queue.commandBuffer() else {
-            return;
+            return false;
         };
         let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&pass) else {
-            return;
+            return false;
         };
         encoder.setRenderPipelineState(&self.pipeline);
         if !self.insts.is_empty() {
@@ -628,11 +649,17 @@ impl Gpu {
             }
         }
         encoder.endEncoding();
-        commands.commit();
-        // With presentsWithTransaction: wait until the GPU has the work,
-        // then present inside the same transaction.
-        commands.waitUntilScheduled();
-        drawable.present();
+        if sync {
+            // With presentsWithTransaction: wait until the GPU has the
+            // work, then present inside the same transaction.
+            commands.commit();
+            commands.waitUntilScheduled();
+            drawable.present();
+        } else {
+            commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
+            commands.commit();
+        }
+        true
     }
 }
 

@@ -190,6 +190,10 @@ pub enum Action {
     StopBackground,
     /// A new tab that starts a program in its shell: `start_agent:claude`.
     StartAgent(String),
+    /// A new tab with Ringmaster's editor (`ring edit`) on a file:
+    /// `edit_file:src/main.rs` (relative to the focused terminal's
+    /// folder); `edit_file` alone opens its file finder.
+    EditFile(String),
     /// Run a quick command (`~/.config/ringmaster/commands.toml`):
     /// `run_command:Tests`.
     RunCommand(String),
@@ -542,6 +546,7 @@ impl Action {
                     _ => Action::DeleteCommand(p),
                 }
             }
+            "edit_file" => Action::EditFile(param.map(str::trim).unwrap_or("").to_string()),
             "start_agent" => Action::StartAgent(
                 param
                     .map(str::trim)

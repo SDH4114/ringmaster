@@ -879,6 +879,26 @@ mod tests {
         );
     }
 
+    /// What `ring edit` asks for (flags 29): ⌘ keys reach it as escapes
+    /// with the US key as the base, and no text.
+    #[test]
+    fn kitty_flags_of_the_editor_send_cmd_keys() {
+        let f = kitty::DISAMBIGUATE
+            | kitty::REPORT_ALTERNATES
+            | kitty::ALL_AS_ESCAPES
+            | kitty::REPORT_TEXT;
+        assert_eq!(f, 29);
+        assert_eq!(
+            kenc(ch("s"), ch("s"), Some("s"), mods::SUPER, f),
+            Some(b"\x1b[115::99;9u".to_vec()),
+            "physical key is 'c' in this helper"
+        );
+        assert_eq!(
+            kenc(ch("x"), ch("x"), Some("x"), 0, f),
+            Some(b"\x1b[120::99;;120u".to_vec())
+        );
+    }
+
     #[test]
     fn kitty_all_keys_as_escapes() {
         let f = kitty::DISAMBIGUATE | kitty::ALL_AS_ESCAPES;
