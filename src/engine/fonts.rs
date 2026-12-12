@@ -65,11 +65,20 @@ const BUILTIN: &[Builtin] = &[
     ),
 ];
 
+#[cfg(target_os = "macos")]
 const FONT_DIRS: &[&str] = &[
     "/System/Library/Fonts",
     "/System/Library/Fonts/Supplemental",
     "/Library/Fonts",
 ];
+/// Linux keeps fonts in nested folders (truetype/dejavu/...): scanned
+/// down to `FONT_DEPTH`.
+#[cfg(not(target_os = "macos"))]
+const FONT_DIRS: &[&str] = &["/usr/share/fonts", "/usr/local/share/fonts"];
+#[cfg(target_os = "macos")]
+const FONT_DEPTH: usize = 0;
+#[cfg(not(target_os = "macos"))]
+const FONT_DEPTH: usize = 4;
 /// Large files are CJK/emoji collections, never terminal fonts; skipping
 /// them keeps the scan fast.
 const MAX_FONT_FILE: u64 = 8 * 1024 * 1024;
@@ -130,6 +139,7 @@ pub fn reference_cell(px: f32) -> (f32, f32, f32) {
 
 /// A bundled family (or a font file path): its regular and bold bytes, for
 /// fonts CoreText doesn't know by name. None for installed families.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn bundled_faces(family: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let family = family.trim();
     let family = family.strip_suffix("(built in)").unwrap_or(family).trim();
@@ -246,18 +256,30 @@ fn pick(faces: &[FaceInfo]) -> Option<FontFamily> {
     })
 }
 
+// FONT_DEPTH is 0 on macOS (flat font folders): the depth test is then always false.
+#[allow(clippy::absurd_extreme_comparisons)]
 fn font_files() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = FONT_DIRS.iter().map(PathBuf::from).collect();
     if let Some(home) = dirs::home_dir() {
-        dirs.push(home.join("Library/Fonts"));
+        if cfg!(target_os = "macos") {
+            dirs.push(home.join("Library/Fonts"));
+        } else {
+            dirs.push(home.join(".local/share/fonts"));
+            dirs.push(home.join(".fonts"));
+        }
     }
     let mut files = Vec::new();
-    for dir in dirs {
+    let mut todo: Vec<(PathBuf, usize)> = dirs.into_iter().map(|d| (d, 0)).collect();
+    while let Some((dir, depth)) = todo.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if depth < FONT_DEPTH && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push((path, depth + 1));
+                continue;
+            }
             let ext = path
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
@@ -402,6 +424,17 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn linux_font_by_name() {
+        // DejaVu is on every desktop distribution (and in the test image).
+        let f = resolve("DejaVu Sans Mono").unwrap();
+        assert_eq!(f.name, "DejaVu Sans Mono");
+        assert!(f.bold.is_some());
+        assert!(list_monospace().contains(&"DejaVu Sans Mono".to_string()));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn system_font_by_name() {
         // Menlo ships with every macOS version Ringmaster supports.
         let f = resolve("Menlo").unwrap();
@@ -410,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn sf_mono_and_monaco() {
         assert_eq!(resolve("SF Mono").unwrap().name, "SF Mono");
         assert_eq!(resolve("Monaco").unwrap().name, "Monaco");

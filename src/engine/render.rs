@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use fontdue::{Font, FontSettings, Metrics};
 
@@ -23,9 +24,21 @@ use crate::config::Theme;
 /// else comes from macOS's font cascade (`emoji::rasterize_fallback`).
 /// No Arial Unicode here: fontdue parses every outline of a font up front,
 /// and its ~50k glyphs took ~400 MB per window.
+#[cfg(target_os = "macos")]
 const FALLBACK_FONTS: &[&str] = &[
     "/System/Library/Fonts/Menlo.ttc",
     "/System/Library/Fonts/Apple Symbols.ttf",
+];
+/// DejaVu Sans Mono where Debian/Ubuntu, Fedora and Arch put it (box
+/// drawing, arrows, Cyrillic, Greek); the rest comes from fontconfig.
+#[cfg(not(target_os = "macos"))]
+const FALLBACK_FONTS: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
 ];
 
 thread_local! {
@@ -89,7 +102,7 @@ fn shared_font(
 
 struct Glyph {
     metrics: Metrics,
-    mask: Rc<Mask>,
+    mask: Arc<Mask>,
 }
 
 impl Glyph {
@@ -196,11 +209,11 @@ pub struct Renderer {
     shape_cache: HashMap<u64, Rc<Vec<CellGlyph>>>,
     /// Color emoji (loaded on first use) and drawn emoji by (char, width).
     emoji: Option<emoji::Emoji>,
-    emoji_cache: HashMap<(char, usize), Option<Rc<Pic>>>,
+    emoji_cache: HashMap<(char, usize), Option<Arc<Pic>>>,
     /// Emoji sequences drawn by (text, width).
-    cluster_cache: HashMap<(String, usize), Option<Rc<Pic>>>,
+    cluster_cache: HashMap<(String, usize), Option<Arc<Pic>>>,
     /// Kitty images cut and scaled for a placement.
-    image_cache: HashMap<ImageKey, Rc<Pic>>,
+    image_cache: HashMap<ImageKey, Arc<Pic>>,
 }
 
 /// (image, serial, frame, source rect, width, height).

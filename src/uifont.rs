@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use objc2_core_foundation::{CFAttributedString, CFDictionary, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
@@ -25,7 +26,7 @@ pub enum Weight {
 
 /// One line of text, ready to draw: its coverage and where its baseline is.
 pub struct Line {
-    pub mask: Rc<Mask>,
+    pub mask: Arc<Mask>,
     /// Advance width in pixels (where the next text would start).
     pub width: usize,
     /// From the mask's top to the baseline.

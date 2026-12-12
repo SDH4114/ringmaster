@@ -3,6 +3,7 @@
 
 pub mod action;
 pub mod copymode;
+#[cfg_attr(not(target_os = "macos"), path = "../linux/emoji.rs")]
 pub mod emoji;
 pub mod fonts;
 pub mod grapheme;

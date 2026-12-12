@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
@@ -40,7 +40,7 @@ impl Weight {
 type Key = (&'static str, usize, Weight);
 
 thread_local! {
-    static CACHE: RefCell<HashMap<Key, Option<Rc<Mask>>>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<Key, Option<Arc<Mask>>>> = RefCell::new(HashMap::new());
 }
 
 /// Symbol `name` ("plus", "xmark", "gearshape") fitted in a `px` square,
@@ -61,7 +61,7 @@ pub fn intern(name: &str) -> &'static str {
     n
 }
 
-pub fn mask(name: &'static str, px: usize, weight: Weight) -> Option<Rc<Mask>> {
+pub fn mask(name: &'static str, px: usize, weight: Weight) -> Option<Arc<Mask>> {
     if px == 0 {
         return None;
     }

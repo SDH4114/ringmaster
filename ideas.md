@@ -9,7 +9,8 @@ AGENTS.md (Status); this file is what is still open.
   `ssh -t`: its shells end when the connection or the window goes.
   herdr-core keeps remote terminals alive in a core on that machine
   (`hc machine`). Biggest missing piece.
-- Dragging a pane into a floating spot (today: Toggle Floating Pane).
+- Dragging a floating pane back into the tiles (today: Toggle Floating
+  Pane or its header button).
 - Mods in JavaScript: not taken on purpose (plugins are plain commands).
 
 ## Interface
@@ -24,14 +25,13 @@ AGENTS.md (Status); this file is what is still open.
   take focus).
 - Seen once in test data: one core terminal shown by two windows at once
   (cause not found; fresh restore cycles are fine).
-- Dragging onto another window itself (not its space in the sidebar)
-  isn't a drop target yet; out of the window = a new window.
-- Two "+" in the tab row (new tab after the tabs, the menu at the right):
-  decide whether the left one stays.
-- Icons for Files / Changes like herdr-app (SF Symbols: sidebar.right,
-  arrow.triangle.branch).
-- Liquid Glass: pane headers and the Changes/Files panel on glass too; a
-  close animation for panels (they only animate in).
+- Not verified live (1.4.0): dropping a tab/pane on another window and
+  dropping a pane to float (need real mouse drags), the close animation
+  and glass on the Files/Changes lists (the test window was covered, so
+  it didn't draw). Glass pane headers were seen live.
+- Toasts don't fade out on close yet (their own list, not one panel).
+- PDF viewer: search inside the PDF and selecting text (needs PDFKit),
+  two pages side by side.
 - Older interface code still lays out by cells: move widths to measured SF
   text everywhere (footers, hint rows) for tighter spacing.
 - The Dock-icon reopen of a hidden empty window is untested live.

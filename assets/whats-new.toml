@@ -2,6 +2,18 @@
 # (src/notice.rs). Newest first. `symbol` is an SF Symbol name.
 
 [[release]]
+version = "1.4.0"
+items = [
+  { symbol = "pc", title = "Ringmaster on Linux", text = "Ubuntu, Debian, Fedora and Arch, on x86_64 and ARM64: .deb, .rpm, an Arch PKGBUILD and a tarball. Keys follow Ghostty on Linux (Ctrl+Shift+T new tab, Ctrl+Shift+O split, Ctrl+Shift+C/V copy and paste), right-click menus are drawn by Ringmaster, and the theme follows the desktop's light or dark setting." },
+  { symbol = "cpu", title = "A renderer on its own thread", text = "On Linux every window is drawn with wgpu (Vulkan or OpenGL) on a separate render thread, like Ghostty: the app hands over each frame and goes straight back to your keys, and a slow GPU skips frames instead of falling behind. On a Mac, RING_RENDERER=wgpu tries it." },
+  { symbol = "doc.richtext", title = "PDFs read like in Preview", text = "`ring view` scrolls a PDF as one long column of pages with the wheel, a drag, Space or the arrows, fits the width (w) or the whole page (f), zooms at the mouse with Cmd+wheel, and opens where you left off. Type a page number and Enter to jump; t shows page thumbnails, i turns on night reading." },
+  { symbol = "macwindow.on.rectangle", title = "Drop a pane to float it", text = "Drag a pane by its header and let go over its own place, or anywhere with Option held: it floats right there." },
+  { symbol = "rectangle.on.rectangle", title = "Drag onto another window", text = "Drag a tab or a pane onto another Ringmaster window: it lights up, and the tab or pane moves into its space." },
+  { symbol = "sidebar.right", title = "Icons for Files and Changes", text = "The tab row's Files and Changes buttons are icons now, and the lists show folders, code, pictures and documents with their own symbols." },
+  { symbol = "sparkles", title = "More glass, softer closing", text = "Pane headers sit on Liquid Glass like the tab row, and so do the Files and Changes lists. Menus, the palette, Settings, sheets and the find bar now fade out when they close." },
+]
+
+[[release]]
 version = "1.3.0"
 items = [
   { symbol = "doc.text", title = "A code editor inside", text = "Click a file in Files, use Open File in Editor… in the palette, or run `ring edit file.rs:40`: multiple cursors (Cmd+D, Option-click), find and replace, Cmd+P to open files, move and copy lines, comments, syntax colors for Rust, Python, JS/TS, C/C++, Go, Swift, Markdown and more. Cmd keys go to the editor while it has the focus." },

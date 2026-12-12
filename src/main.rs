@@ -3,23 +3,38 @@
 
 mod agents;
 mod backend;
+#[cfg(not(target_os = "macos"))]
+#[path = "linux/cg.rs"]
+mod cg;
 mod chrome;
 mod config;
 mod daemon;
 mod dock;
 mod editor;
 mod engine;
+#[cfg(not(target_os = "macos"))]
+#[path = "linux/fc.rs"]
+mod fc;
+#[cfg(target_os = "macos")]
 mod glass;
 mod icons;
 mod machines;
-mod macos;
 mod menu;
+#[cfg(target_os = "macos")]
 mod metal;
 mod motion;
+#[cfg(not(target_os = "macos"))]
+#[path = "linux/muda.rs"]
+mod muda;
+// The platform: AppKit on macOS, freedesktop tools on Linux.
 mod notice;
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[cfg_attr(not(target_os = "macos"), path = "linux/os.rs")]
+mod os;
 mod palette;
 mod panels;
 mod popup;
+#[cfg(target_os = "macos")]
 mod present;
 mod presets;
 mod projects;
@@ -30,12 +45,15 @@ mod settings;
 mod sidebar;
 mod sound;
 mod spaceform;
+#[cfg_attr(not(target_os = "macos"), path = "linux/symbols.rs")]
 mod symbols;
 mod tabstatus;
+#[cfg_attr(not(target_os = "macos"), path = "linux/uifont.rs")]
 mod uifont;
 mod update;
 mod usage;
 mod viewer;
+mod wgpu_gpu;
 mod workspace;
 mod worktree;
 
@@ -66,6 +84,7 @@ use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState};
+#[cfg(target_os = "macos")]
 use winit::platform::macos::{EventLoopBuilderExtMacOS, WindowAttributesExtMacOS};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId, WindowLevel};
@@ -103,7 +122,7 @@ const SEL_SCROLL: Duration = Duration::from_millis(50);
 /// The system's double-click interval (System Settings > Mouse), as in
 /// every macOS text view.
 fn multi_click() -> Duration {
-    macos::double_click_interval()
+    os::double_click_interval()
         .filter(|s| *s > 0.05 && *s < 5.0)
         .map_or(MULTI_CLICK, Duration::from_secs_f64)
 }
@@ -123,6 +142,7 @@ enum UserEvent {
     /// A core terminal changed size (in order with its output).
     CoreResize(PaneId, usize, usize),
     /// A menu item was chosen (menu bar or right-click menu).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Menu(muda::MenuId),
     /// "Change … Title" finished for this pane (or its window, if the
     /// flag is set). None = back to the automatic title.
@@ -355,9 +375,25 @@ impl Pane {
 /// How a window shows its frames.
 enum Presenter {
     /// Metal draws the frame's scene (`metal.rs`).
+    #[cfg(target_os = "macos")]
     Gpu(metal::Surface),
     /// The CPU draws pixels, shown as an image (`present.rs`).
+    #[cfg(target_os = "macos")]
     Cpu(present::Presenter),
+    /// wgpu draws the frame's scene on the render thread (`wgpu_gpu.rs`):
+    /// always on Linux, on macOS with `RING_RENDERER=wgpu`.
+    Wgpu(wgpu_gpu::Surface),
+}
+
+impl Presenter {
+    /// The frame is a scene (GPU), not pixels.
+    fn scene(&self) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Presenter::Cpu(_) => false,
+            _ => true,
+        }
+    }
 }
 
 struct Win {
@@ -447,6 +483,7 @@ struct Win {
     /// window has been on screen for a moment (restored sessions).
     fullscreen_at: Option<Instant>,
     /// Its Liquid Glass views.
+    #[cfg(target_os = "macos")]
     glass: glass::Panels,
     /// When each panel drawn over the window opened (appear animations).
     appear: motion::Appear,
@@ -635,6 +672,10 @@ enum Target {
     Row(Option<sidebar::Drag<Spot>>),
     /// Typed into this pane (a dropped file's path).
     Insert(PaneId),
+    /// The pane floats here (its own place, or anywhere with ⌥).
+    Float(Rect),
+    /// A new tab in another window's current space (dropped on it).
+    Window(WindowId),
 }
 
 /// What a drag shows while moving: where it lands and what is held.
@@ -902,7 +943,7 @@ impl Win {
         if show {
             self.sidebar_cols = cols;
         }
-        let animate = !macos::reduce_motion()
+        let animate = !os::reduce_motion()
             && matches!(
                 self.place(dock::Block::Sidebar),
                 dock::Place::Edge(dock::Edge::Left | dock::Edge::Right)
@@ -1443,6 +1484,8 @@ struct App {
     split_drag: Option<usize>,
     /// A pane header, tab or floating pane's corner held with the mouse.
     ui_drag: Option<UiDrag>,
+    /// Another window lit as a drop target (a tab or pane dragged over it).
+    drop_window: Option<WindowId>,
     /// What the user arranged by dragging: block places, pinned agents
     /// (`ui.toml`).
     ui: dock::Saved,
@@ -1455,7 +1498,11 @@ struct App {
     /// set_window_theme for this session (None = follow macOS).
     window_theme: Option<winit::window::Theme>,
     /// Metal, shared by all windows; None = draw on the CPU.
+    #[cfg(target_os = "macos")]
     gpu: Option<metal::Gpu>,
+    /// wgpu and its render thread, made with the first window (it needs
+    /// the event loop's display); Err = it couldn't start.
+    wgpu: Option<Result<wgpu_gpu::Gpu, String>>,
     /// This Mac has Liquid Glass (macOS 26+).
     glass_ok: bool,
     /// Spaces as written to spaces.toml last, and when it was checked.
@@ -1619,7 +1666,9 @@ impl App {
             projects_saved: Vec::new(),
             projects_checked: Instant::now(),
             projects_ready: false,
-            gpu: if std::env::var("RING_RENDERER").is_ok_and(|r| r == "cpu") {
+            wgpu: None,
+            #[cfg(target_os = "macos")]
+            gpu: if std::env::var("RING_RENDERER").is_ok_and(|r| r == "cpu" || r == "wgpu") {
                 None
             } else {
                 metal::Gpu::new()
@@ -1627,10 +1676,15 @@ impl App {
                     .ok()
             },
             glass_ok: {
-                if let Some(rgb) = macos::system_accent() {
+                if let Some(rgb) = os::system_accent() {
                     chrome::set_system_accent(rgb);
                 }
-                glass::available()
+                #[cfg(target_os = "macos")]
+                let ok = glass::available()
+                    && !std::env::var("RING_RENDERER").is_ok_and(|r| r == "wgpu");
+                #[cfg(not(target_os = "macos"))]
+                let ok = false;
+                ok
             },
             history_next: None,
             machine_next: None,
@@ -1675,6 +1729,7 @@ impl App {
             clock_at: None,
             panel_at: None,
             quick: None,
+            drop_window: None,
             global_actions: Vec::new(),
             opaque_override: false,
             confirmed: false,
@@ -2008,6 +2063,35 @@ impl App {
 
     /// Opens a window with one shell in `cwd`. With `tab_of`, the window
     /// becomes a native tab next to that window.
+    /// What draws a new window: Metal (else the CPU) on macOS, wgpu on
+    /// Linux or with `RING_RENDERER=wgpu`.
+    fn make_presenter(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: &Rc<Window>,
+    ) -> Result<Presenter, String> {
+        #[cfg(target_os = "macos")]
+        if !std::env::var("RING_RENDERER").is_ok_and(|r| r == "wgpu") {
+            return Ok(match &self.gpu {
+                Some(gpu) => match gpu.surface(window) {
+                    Ok(s) => Presenter::Gpu(s),
+                    Err(e) => {
+                        eprintln!("ring: {e}; drawing on the CPU");
+                        Presenter::Cpu(present::Presenter::new(window)?)
+                    }
+                },
+                None => Presenter::Cpu(present::Presenter::new(window)?),
+            });
+        }
+        let gpu = self
+            .wgpu
+            .get_or_insert_with(|| wgpu_gpu::Gpu::new(Box::new(event_loop.owned_display_handle())));
+        match gpu {
+            Ok(gpu) => gpu.surface(window).map(Presenter::Wgpu),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
     fn open_window(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -2037,8 +2121,20 @@ impl App {
                 .with_inner_size(size)
                 .with_position(pos)
                 .with_decorations(false)
-                .with_window_level(WindowLevel::AlwaysOnTop)
-                .with_tabbing_identifier("ring-quick");
+                .with_window_level(WindowLevel::AlwaysOnTop);
+            #[cfg(target_os = "macos")]
+            {
+                attrs = attrs.with_tabbing_identifier("ring-quick");
+            }
+        }
+        // Linux: the desktop file's name, so docks and taskbars group the
+        // windows under Ringmaster's icon.
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, "ringmaster", "ringmaster");
+            attrs = WindowAttributesExtX11::with_name(attrs, "ringmaster", "ringmaster");
         }
         let window = Rc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
 
@@ -2052,16 +2148,7 @@ impl App {
                 (cfg.rows as usize * renderer.cell_h + pad) as u32,
             ));
         }
-        let presenter = match &self.gpu {
-            Some(gpu) => match gpu.surface(&window) {
-                Ok(s) => Presenter::Gpu(s),
-                Err(e) => {
-                    eprintln!("ring: {e}; drawing on the CPU");
-                    Presenter::Cpu(present::Presenter::new(&window)?)
-                }
-            },
-            None => Presenter::Cpu(present::Presenter::new(&window)?),
-        };
+        let presenter = self.make_presenter(event_loop, &window)?;
         set_window_look(
             &window,
             &cfg,
@@ -2129,6 +2216,7 @@ impl App {
             normal_frame: None,
             resized_at: None,
             fullscreen_at: None,
+            #[cfg(target_os = "macos")]
             glass: glass::Panels::default(),
             appear: motion::Appear::default(),
             appear_next: None,
@@ -2161,8 +2249,8 @@ impl App {
                 HeaderMode::Never
             },
         };
-        macos::disallow_native_tabs(&win.window);
-        win.ns_id = macos::ns_id(&win.window);
+        os::disallow_native_tabs(&win.window);
+        win.ns_id = os::ns_id(&win.window);
         win.relayout();
         let wid = win.window.id();
         self.wins.insert(wid, win);
@@ -2256,7 +2344,11 @@ impl App {
 
     /// Whether windows show Liquid Glass (GPU, macOS 26+, the setting).
     fn glass_wanted(&self) -> bool {
-        self.gpu.is_some() && self.glass_ok && self.user.config.liquid_glass
+        #[cfg(target_os = "macos")]
+        let gpu = self.gpu.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let gpu = false;
+        gpu && self.glass_ok && self.user.config.liquid_glass
     }
 
     /// The empty window, if there is one (there is at most one: only the
@@ -2418,7 +2510,7 @@ impl App {
                 "Close",
             )
         };
-        macos::confirm_sheet(&w.window, &title, &info, button, move || {
+        os::confirm_sheet(&w.window, &title, &info, button, move || {
             let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
         });
     }
@@ -2433,7 +2525,7 @@ impl App {
             } else {
                 w.window.set_visible(true);
                 w.window.focus_window();
-                macos::activate_app();
+                os::activate_app();
             }
             return true;
         }
@@ -2458,7 +2550,7 @@ impl App {
             w.has_focus = false; // set for real by WindowEvent::Focused
             w.window.focus_window();
         }
-        macos::activate_app();
+        os::activate_app();
         true
     }
 
@@ -3812,7 +3904,7 @@ impl App {
         let mouse = (self.mouse.x, self.mouse.y);
         let tick = self.tick();
         let now = Instant::now();
-        let calm = macos::reduce_motion();
+        let calm = os::reduce_motion();
         // Points to pixels, for how far panels move in.
         let scale = self.wins.get(&wid).map_or(1.0, |w| w.window.scale_factor());
         let pt = |v: f64| (v * scale).round() as isize;
@@ -3885,7 +3977,7 @@ impl App {
         if width == 0 || height == 0 {
             return;
         }
-        let gpu = matches!(w.presenter, Presenter::Gpu(_));
+        let gpu = w.presenter.scene();
         if !gpu {
             w.pixels.resize(width * height, 0);
         }
@@ -4199,11 +4291,28 @@ impl App {
                 hits: Vec::new(),
                 glass: glass_on,
             };
+            // Floating panes' whole frames: a tile header under one stays
+            // in the terminal layer (it must be covered); the others go on
+            // glass above it, like the tab row.
+            let float_frames: Vec<Rect> = frames
+                .iter()
+                .filter(|(id, _)| floats.iter().any(|f| f.0 == *id))
+                .map(|(_, r)| *r)
+                .collect();
             for (id, _) in rects
                 .iter()
                 .filter(|(id, _)| !floats.iter().any(|f| f.0 == *id))
             {
+                let covered = heads
+                    .iter()
+                    .find(|h| h.0 == *id)
+                    .is_some_and(|h| float_frames.iter().any(|f| f.overlaps(&h.1)));
+                let lift = glass_on && peek != Some(*id) && !covered;
+                if lift {
+                    p.frame.set_layer(1);
+                }
                 header(&mut p, *id);
+                p.frame.set_layer(0);
             }
             pane_hits.append(&mut p.hits);
             drop(p);
@@ -4372,6 +4481,7 @@ impl App {
                     };
                     let Some(view) = view else { return };
                     let pal = &theme.palette;
+                    let c_tint = p.c.tint;
                     let rows: Vec<chrome::ListRow> = view
                         .rows
                         .iter()
@@ -4383,11 +4493,25 @@ impl App {
                                 "D" => pal[9],
                                 _ => theme.foreground,
                             },
+                            icon: Some(if r.dir {
+                                if r.mark == "▾" {
+                                    "folder.fill"
+                                } else {
+                                    "folder"
+                                }
+                            } else {
+                                file_symbol(&r.text)
+                            }),
+                            icon_color: if r.dir { c_tint } else { theme.foreground },
                             text: &r.text,
                             depth: r.depth,
                             bold: r.dir,
                         })
                         .collect();
+                    let symbol = match kind {
+                        panels::Kind::Files => chrome::FILES_SYMBOL,
+                        panels::Kind::Changes => chrome::CHANGES_SYMBOL,
+                    };
                     let title = match kind {
                         panels::Kind::Changes => format!("CHANGES  {}", rows.len()),
                         panels::Kind::Files => "FILES".to_string(),
@@ -4397,6 +4521,7 @@ impl App {
                         rect,
                         &title,
                         &view.note,
+                        symbol,
                         &rows,
                         view.scroll,
                         &|i| Ui::PanelRow(kind, i),
@@ -4570,7 +4695,7 @@ impl App {
             // A drag: where it lands (gliding from where it showed
             // last), then the lifted copy at the mouse.
             let shown_zone = match &drop_now {
-                Some(d) if d.target != Target::NewWindow => {
+                Some(d) if !matches!(d.target, Target::NewWindow | Target::Window(_)) => {
                     let to = d.zone;
                     let z = match w.zone_shown {
                         Some(was) if !calm => {
@@ -4630,6 +4755,14 @@ impl App {
                 p.round_alpha(inner, rad.saturating_sub(px), bg, 235);
                 let label = match &drop_now {
                     Some(d) if d.target == Target::NewWindow => "New Window",
+                    Some(DropHint {
+                        target: Target::Window(_),
+                        ..
+                    }) => "Move to Window",
+                    Some(DropHint {
+                        target: Target::Float(_),
+                        ..
+                    }) => "Float Here",
                     _ => name.as_str(),
                 };
                 let lw = p.label_w(label, chrome::Style::Emphasis).min(r.w);
@@ -4660,8 +4793,13 @@ impl App {
                     .appear
                     .look(&format!("find{id}"), now, (0, -pt(8.0)), calm);
                 p.frame.set_motion(l.fade, l.shift);
+                let mark = p.frame.mark();
                 let id = *id;
                 chrome::find_bar(&mut p, *rect, &view, &|h| Ui::Find(id, h));
+                if let Some(m) = mark {
+                    w.appear
+                        .keep(&format!("find{id}"), p.frame.drawn_since(m), (0, -pt(8.0)));
+                }
                 p.frame.set_motion(255, (0, 0));
             }
             if w.has_focus && !toast_list.is_empty() {
@@ -4697,7 +4835,11 @@ impl App {
                 // Rises a little, like a sheet.
                 let l = w.appear.look("form", now, (0, pt(16.0)), calm);
                 p.frame.set_motion(l.fade, l.shift);
+                let mark = p.frame.mark();
                 chrome::space_form(&mut p, whole, form, &Ui::Form, Ui::FormClose, Ui::None);
+                if let Some(m) = mark {
+                    w.appear.keep("form", p.frame.drawn_since(m), (0, pt(16.0)));
+                }
                 p.frame.set_motion(255, (0, 0));
             }
             if let Some(form) = &w.cmd_form {
@@ -4709,6 +4851,7 @@ impl App {
                 };
                 let l = w.appear.look("cmdform", now, (0, pt(16.0)), calm);
                 p.frame.set_motion(l.fade, l.shift);
+                let mark = p.frame.mark();
                 let problem = form.problem(&quickcmd::load());
                 chrome::command_form(
                     &mut p,
@@ -4719,6 +4862,10 @@ impl App {
                     Ui::CmdFormClose,
                     Ui::None,
                 );
+                if let Some(m) = mark {
+                    w.appear
+                        .keep("cmdform", p.frame.drawn_since(m), (0, pt(16.0)));
+                }
                 p.frame.set_motion(255, (0, 0));
             }
             if let Some(n) = &w.notice {
@@ -4730,7 +4877,12 @@ impl App {
                 };
                 let l = w.appear.look("notice", now, (0, pt(16.0)), calm);
                 p.frame.set_motion(l.fade, l.shift);
+                let mark = p.frame.mark();
                 chrome::notice(&mut p, whole, n, &Ui::Notice, Ui::NoticeClose, Ui::None);
+                if let Some(m) = mark {
+                    w.appear
+                        .keep("notice", p.frame.drawn_since(m), (0, pt(16.0)));
+                }
                 p.frame.set_motion(255, (0, 0));
             }
             if let Some(pop) = &w.popup {
@@ -4743,6 +4895,7 @@ impl App {
                 // Drops down from its button.
                 let l = w.appear.look("popup", now, (0, -pt(8.0)), calm);
                 p.frame.set_motion(l.fade, l.shift);
+                let mark = p.frame.mark();
                 chrome::popup(
                     &mut p,
                     whole,
@@ -4756,6 +4909,10 @@ impl App {
                     Ui::PopupClose,
                     Ui::None,
                 );
+                if let Some(m) = mark {
+                    w.appear
+                        .keep("popup", p.frame.drawn_since(m), (0, -pt(8.0)));
+                }
                 p.frame.set_motion(255, (0, 0));
             }
             w.hits = p.hits;
@@ -4846,6 +5003,7 @@ impl App {
             // Comes down a little into place, like Spotlight.
             let l = w.appear.look("palette", now, (0, -pt(12.0)), calm);
             p.frame.set_motion(l.fade, l.shift);
+            let mark = p.frame.mark();
             chrome::palette(
                 &mut p,
                 full,
@@ -4867,6 +5025,10 @@ impl App {
                 Ui::PaletteClose,
                 Ui::None,
             );
+            if let Some(m) = mark {
+                w.appear
+                    .keep("palette", p.frame.drawn_since(m), (0, -pt(12.0)));
+            }
             p.frame.set_motion(255, (0, 0));
             w.hits = p.hits;
         }
@@ -4897,6 +5059,7 @@ impl App {
             ];
             let l = w.appear.look("settings", now, (0, pt(16.0)), calm);
             p.frame.set_motion(l.fade, l.shift);
+            let mark = p.frame.mark();
             let current = &self.theme_name;
             let cards: Vec<chrome::ThemeCard> = if gallery {
                 self.theme_cards
@@ -4938,8 +5101,17 @@ impl App {
                 Ui::SettingsClose,
                 Ui::None,
             );
+            if let Some(m) = mark {
+                w.appear
+                    .keep("settings", p.frame.drawn_since(m), (0, pt(16.0)));
+            }
             p.frame.set_motion(255, (0, 0));
             w.hits = p.hits;
+        }
+        // Closed panels (menus, palette, settings, sheets, find bars) fade
+        // out over everything, taking no clicks.
+        for (drawn, l) in w.appear.leaving(now, calm) {
+            frame.replay(drawn, l.fade, l.shift);
         }
         let opacity = if self.opaque_override {
             1.0
@@ -4952,6 +5124,7 @@ impl App {
         let t_render = Instant::now();
         let backgrounds = [theme.background, chrome_bg];
         match &w.presenter {
+            #[cfg(target_os = "macos")]
             Presenter::Gpu(surface) => {
                 if let Some(g) = &mut self.gpu {
                     let sync = w
@@ -4960,9 +5133,16 @@ impl App {
                     g.render(surface, &scene, &backgrounds, opacity, sync);
                 }
             }
+            #[cfg(target_os = "macos")]
             Presenter::Cpu(p) => p.present(&w.pixels, width, height, &backgrounds, opacity),
+            // The render thread takes the scene; the next frame starts a
+            // new one.
+            Presenter::Wgpu(surface) => {
+                surface.render(std::mem::take(&mut scene), &backgrounds, opacity)
+            }
         }
-        if gpu {
+        #[cfg(target_os = "macos")]
+        if matches!(w.presenter, Presenter::Gpu(_)) {
             let panels = if glass_on {
                 scene.glass.clone()
             } else {
@@ -5003,7 +5183,13 @@ impl App {
                 "ring: frame {:.2} ms (present {:.2} ms, {})",
                 ms(started),
                 ms(t_render),
-                if gpu { "metal" } else { "cpu" }
+                if matches!(w.presenter, Presenter::Wgpu(_)) {
+                    "wgpu, handed to the render thread"
+                } else if gpu {
+                    "metal"
+                } else {
+                    "cpu"
+                }
             );
         }
     }
@@ -6441,7 +6627,7 @@ impl App {
             .map(|(id, place)| format!("{id} ({place})"))
             .collect();
         let proxy = self.proxy.clone();
-        macos::confirm_sheet(
+        os::confirm_sheet(
             &w.window,
             &format!(
                 "{} shell(s) from an earlier Ringmaster window are still running",
@@ -7020,6 +7206,10 @@ impl App {
     /// Runs an Action. Returns false if it had nothing to do (used by
     /// `performable:` bindings).
     fn perform(&mut self, event_loop: &ActiveEventLoop, action: &Action) -> bool {
+        if let Action::MenuItem(id) = action {
+            self.on_menu(event_loop, &muda::MenuId::new(id.as_str()));
+            return true;
+        }
         // A new window/tab/space while an empty window exists (shown or
         // hidden by its red button) fills that window instead.
         if matches!(
@@ -7264,7 +7454,7 @@ impl App {
                         return false;
                     };
                     let (wid, proxy, action) = (w.window.id(), self.proxy.clone(), action.clone());
-                    macos::confirm_sheet(
+                    os::confirm_sheet(
                         &w.window,
                         &format!("Delete the saved space \u{201c}{name}\u{201d}?"),
                         "Only the saved layout goes (its file in ~/.config/ringmaster/spaces). The folder and any open space stay.",
@@ -7304,7 +7494,7 @@ impl App {
                     };
                     let (wid, proxy, action) = (w.window.id(), self.proxy.clone(), action.clone());
                     let dir = daemon::integration::claude_dir();
-                    macos::confirm_sheet(
+                    os::confirm_sheet(
                         &w.window,
                         "Connect Claude Code to Ringmaster?",
                         &format!(
@@ -7380,7 +7570,7 @@ impl App {
                         return false;
                     };
                     let (wid, proxy) = (w.window.id(), self.proxy.clone());
-                    macos::confirm_sheet(
+                    os::confirm_sheet(
                         &w.window,
                         "Restart the Ringmaster core?",
                         &format!(
@@ -7428,7 +7618,7 @@ impl App {
                         return false;
                     };
                     let proxy = self.proxy.clone();
-                    macos::confirm_sheet(
+                    os::confirm_sheet(
                         &w.window,
                         "Reset every setting to its default?",
                         "Theme, font, layout, cursor, agents and terminal options go back to how Ringmaster ships. Quick commands, spaces, machines and keybinds stay.",
@@ -7486,7 +7676,7 @@ impl App {
                         return false;
                     };
                     let (wid, proxy, action) = (w.window.id(), self.proxy.clone(), action.clone());
-                    macos::confirm_sheet(
+                    os::confirm_sheet(
                         &w.window,
                         &format!("Delete the quick command \u{201c}{name}\u{201d}?"),
                         "It goes from ~/.config/ringmaster/commands.toml, with its hotkey.",
@@ -7958,7 +8148,7 @@ impl App {
             }
             // Ringmaster's tabs live inside the window: not yet movable out.
             Action::ToggleMaximize => {
-                macos::toggle_zoom(&w.window);
+                os::toggle_zoom(&w.window);
                 true
             }
             Action::ToggleWindowFloatOnTop => {
@@ -7984,7 +8174,7 @@ impl App {
                 true
             }
             Action::ToggleVisibility => {
-                macos::toggle_app_hidden();
+                os::toggle_app_hidden();
                 true
             }
             Action::ToggleReadonly => {
@@ -8009,7 +8199,7 @@ impl App {
                 true
             }
             Action::OpenConfig => match config::ensure_starter_files() {
-                Ok(path) => Command::new("open").arg("-t").arg(path).spawn().is_ok(),
+                Ok(path) => open_text_command().arg(path).spawn().is_ok(),
                 Err(e) => {
                     eprintln!("ring: open config: {e}");
                     false
@@ -8031,7 +8221,7 @@ impl App {
                 p.term.scroll_to_bottom();
                 true
             }
-            Action::Ignore => true,
+            Action::Ignore | Action::MenuItem(_) => true,
             Action::Unbind => false,
             Action::LinuxOnly(_) => false,
             Action::JumpToPrompt(n) => {
@@ -8293,7 +8483,7 @@ impl App {
         let triggers: Vec<_> = globals.iter().map(|(t, _)| t.clone()).collect();
         self.global_actions = globals.into_iter().map(|(_, b)| b.action).collect();
         let proxy = self.proxy.clone();
-        let failed = macos::hotkeys::register(&triggers, move |i| {
+        let failed = os::hotkeys::register(&triggers, move |i| {
             let _ = proxy.send_event(UserEvent::GlobalKey(i));
         });
         for t in failed {
@@ -8716,7 +8906,7 @@ impl App {
                     typed
                 };
                 let (wid, proxy) = (w.window.id(), self.proxy.clone());
-                macos::choose_folder(&w.window, &start, move |path| {
+                os::choose_folder(&w.window, &start, move |path| {
                     let _ = proxy.send_event(UserEvent::FolderPicked(wid, path));
                 });
             }
@@ -8925,7 +9115,7 @@ impl App {
                     dirs::home_dir().unwrap_or_default()
                 };
                 let (wid, proxy) = (w.window.id(), self.proxy.clone());
-                macos::choose_folder(&w.window, &start, move |path| {
+                os::choose_folder(&w.window, &start, move |path| {
                     let _ = proxy.send_event(UserEvent::FolderPicked(wid, path));
                 });
             }
@@ -9729,7 +9919,7 @@ impl App {
                 "Delete",
             )
         };
-        macos::confirm_sheet(&w.window, &message, &info, ok, move || {
+        os::confirm_sheet(&w.window, &message, &info, ok, move || {
             let _ = proxy.send_event(UserEvent::DeleteWorktree(
                 wid,
                 main.clone(),
@@ -9884,7 +10074,7 @@ impl App {
     fn configured_theme(&mut self) -> String {
         let spec = &self.user.config.theme;
         let follow = self.user.config.theme_follow_system;
-        let dark = config::theme_follows_system(spec, follow) && macos::system_dark();
+        let dark = config::theme_follows_system(spec, follow) && os::system_dark();
         self.dark_seen = dark;
         config::theme_for(spec, dark, follow)
     }
@@ -10055,7 +10245,7 @@ impl App {
             && self.user.config.link_url
             && let Some((_, _, url)) = self.url_under_mouse()
         {
-            if let Err(e) = Command::new("open").arg(&url).spawn() {
+            if let Err(e) = os::open_command().arg(&url).spawn() {
                 eprintln!("ring: open {url}: {e}");
             }
             return;
@@ -10479,10 +10669,18 @@ impl App {
             self.check_updates(true);
             return;
         };
-        let Some(app) = update::app_bundle() else {
+        #[cfg(not(target_os = "macos"))]
+        let found: Option<PathBuf> = None;
+        #[cfg(target_os = "macos")]
+        let found = update::app_bundle();
+        let Some(app) = found else {
             self.error_toast(
                 "Can't update this copy",
-                "It doesn't run from Ringmaster.app (built from source): pull and build instead",
+                if cfg!(target_os = "macos") {
+                    "It doesn't run from Ringmaster.app (built from source): pull and build instead"
+                } else {
+                    "Install the new package from GitHub Releases (or update it with your package manager)"
+                },
             );
             return;
         };
@@ -10607,7 +10805,7 @@ impl App {
     /// once stayed dark after picking ringmaster-light in Dark Mode).
     fn theme_chosen(&mut self, name: &str) {
         let follow = self.user.config.theme_follow_system;
-        if !config::pick_stops_following(name, follow, macos::system_dark()) {
+        if !config::pick_stops_following(name, follow, os::system_dark()) {
             return;
         }
         if let Err(e) = settings::save("theme_follow_system", "false") {
@@ -11161,6 +11359,8 @@ impl App {
         };
         let (x, y) = (self.mouse.x, self.mouse.y);
         let space_hit = self.side_space_at(x, y);
+        let alt = self.modifiers.alt_key();
+        let lit = self.light_drop_window(&d.grab);
         let Some(w) = win!(self) else { return };
         let scale = w.renderer.scale() as f64;
         if !d.moving {
@@ -11246,6 +11446,12 @@ impl App {
                         }
                     }
                     None
+                } else if !inside && let Some(other) = lit {
+                    Some(DropHint {
+                        target: Target::Window(other),
+                        zone: Rect::default(),
+                        line: false,
+                    })
                 } else if !inside {
                     (w.book.tabs.len() > 1).then_some(DropHint {
                         target: Target::NewWindow,
@@ -11319,7 +11525,13 @@ impl App {
                 let space = w.book.current_space();
                 let here = w.window.id();
                 let bar = w.tab_bar_rect();
-                w.drop = if !inside {
+                w.drop = if !inside && let Some(other) = lit {
+                    Some(DropHint {
+                        target: Target::Window(other),
+                        zone: Rect::default(),
+                        line: false,
+                    })
+                } else if !inside {
                     (several || w.book.tabs.len() > 1).then_some(DropHint {
                         target: Target::NewWindow,
                         zone: Rect::default(),
@@ -11335,6 +11547,12 @@ impl App {
                     (several || wid != here || sid != space).then_some(DropHint {
                         target: Target::Space(wid, sid),
                         zone: r,
+                        line: false,
+                    })
+                } else if let Some(zone) = float_zone(w, id, x, y, alt) {
+                    Some(DropHint {
+                        target: Target::Float(zone),
+                        zone,
                         line: false,
                     })
                 } else {
@@ -11425,6 +11643,61 @@ impl App {
         self.ui_drag = Some(d);
     }
 
+    /// While a tab or pane is dragged outside its window: the other
+    /// Ringmaster window under the mouse, lit as where it would land (its
+    /// pane area washed in the accent). None elsewhere.
+    fn light_drop_window(&mut self, grab: &Grab) -> Option<WindowId> {
+        let other = matches!(grab, Grab::Tab(_) | Grab::Pane(_))
+            .then(|| self.window_at_mouse())
+            .flatten();
+        if self.drop_window != other {
+            self.unlight_drop_window();
+            if let Some(o) = other.and_then(|o| self.wins.get_mut(&o)) {
+                o.drop = Some(DropHint {
+                    target: Target::NewTab,
+                    zone: o.area(),
+                    line: false,
+                });
+                o.window.request_redraw();
+            }
+            self.drop_window = other;
+        }
+        other
+    }
+
+    fn unlight_drop_window(&mut self) {
+        if let Some(o) = self.drop_window.take().and_then(|o| self.wins.get_mut(&o)) {
+            o.drop = None;
+            o.zone_shown = None;
+            o.window.request_redraw();
+        }
+    }
+
+    /// Another shown regular window (not the quick terminal, not empty)
+    /// frontmost under the mouse.
+    fn window_at_mouse(&self) -> Option<WindowId> {
+        let here = self.active?;
+        let w = win_ref!(self)?;
+        let (x, y) = (self.mouse.x, self.mouse.y);
+        if Self::win_rect(w).contains(x, y) {
+            return None;
+        }
+        let at = self.screen_mouse()?;
+        let n = os::window_number_at(at.x, at.y);
+        if n == 0 {
+            return None;
+        }
+        self.wins.iter().find_map(|(id, o)| {
+            (*id != here
+                && Some(*id) != self.quick
+                && o.closed_until.is_none()
+                && !o.retired
+                && !o.empty
+                && os::window_number(&o.window) == n)
+                .then_some(*id)
+        })
+    }
+
     /// A space row of the active window's sidebar under the mouse:
     /// where, and which space of which window.
     fn side_space_at(&self, x: f64, y: f64) -> Option<(Rect, WindowId, workspace::SpaceId)> {
@@ -11460,6 +11733,7 @@ impl App {
         let Some(d) = self.ui_drag.take() else {
             return false;
         };
+        self.unlight_drop_window();
         if let Some(w) = win!(self) {
             w.drop = None;
             w.ghost = None;
@@ -11476,6 +11750,7 @@ impl App {
     /// held-back click runs).
     fn drop_ui(&mut self, event_loop: &ActiveEventLoop) {
         let Some(d) = self.ui_drag.take() else { return };
+        self.unlight_drop_window();
         let Some(w) = win!(self) else { return };
         let hint = w.drop.take();
         w.ghost = None;
@@ -11504,11 +11779,41 @@ impl App {
             (Grab::File(path), Some(Target::Insert(id))) => {
                 self.insert_path(id, &path);
             }
+            (Grab::Pane(id), Some(Target::Float(r))) => {
+                let area = w.area();
+                let f = |v: usize, from: usize, len: usize| {
+                    (v.saturating_sub(from) as f32 / len.max(1) as f32).clamp(0.0, 1.0)
+                };
+                let floated = w.layout.float_at(
+                    id,
+                    f(r.x, area.x, area.w),
+                    f(r.y, area.y, area.h),
+                    r.w as f32 / area.w.max(1) as f32,
+                    r.h as f32 / area.h.max(1) as f32,
+                );
+                if floated {
+                    w.zoomed = false;
+                    w.set_focus(id);
+                    w.relayout();
+                }
+            }
             (Grab::Pane(id), Some(Target::NewTab)) => self.pane_to_tab(id, None),
             (Grab::Pane(id), Some(Target::Space(wid, sid))) => {
                 self.pane_to_tab(id, Some((wid, sid)))
             }
             (Grab::Pane(id), Some(Target::NewWindow)) => self.pane_to_window(event_loop, id),
+            (Grab::Pane(id), Some(Target::Window(wid))) => {
+                if let Some(sid) = self.wins.get(&wid).map(|o| o.book.current_space()) {
+                    self.pane_to_tab(id, Some((wid, sid)));
+                    self.focus_window(wid);
+                }
+            }
+            (Grab::Tab(t), Some(Target::Window(wid))) => {
+                if let Some(sid) = self.wins.get(&wid).map(|o| o.book.current_space()) {
+                    self.tab_to_space(t, wid, sid);
+                    self.focus_window(wid);
+                }
+            }
             (Grab::Tab(t), Some(Target::Pane(target, Some(dir)))) => {
                 self.tab_into_pane(t, target, dir)
             }
@@ -12176,7 +12481,16 @@ fn paste(p: &mut Pane, text: &str) {
     p.term.scroll_to_bottom();
 }
 
+/// Secure Keyboard Entry is a macOS feature: never on elsewhere.
+#[cfg(not(target_os = "macos"))]
+mod secure_input {
+    pub fn set(_on: bool) -> bool {
+        false
+    }
+}
+
 /// macOS Secure Keyboard Entry: other apps can't read keystrokes while on.
+#[cfg(target_os = "macos")]
 mod secure_input {
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
@@ -12200,13 +12514,23 @@ mod secure_input {
 }
 
 fn open_path(path: &std::path::Path, as_text: bool) {
-    let mut cmd = Command::new("open");
-    if as_text {
-        cmd.arg("-t");
-    }
+    let mut cmd = if as_text {
+        open_text_command()
+    } else {
+        os::open_command()
+    };
     if let Err(e) = cmd.arg(path).spawn() {
         eprintln!("ring: open {}: {e}", path.display());
     }
+}
+
+/// Opens a file in the default text editor (`open -t`; Linux: xdg-open).
+fn open_text_command() -> Command {
+    let mut cmd = os::open_command();
+    if cfg!(target_os = "macos") {
+        cmd.arg("-t");
+    }
+    cmd
 }
 
 /// Writes `text` to a cache file and opens it in the default text editor.
@@ -12240,8 +12564,8 @@ fn set_window_look(
     } else {
         winit::window::Theme::Light
     }));
-    macos::set_titlebar_background(window, theme.background, opacity);
-    macos::set_blur(
+    os::set_titlebar_background(window, theme.background, opacity);
+    os::set_blur(
         window,
         if opacity < 1.0 && !glass {
             cfg.background_blur
@@ -12253,6 +12577,102 @@ fn set_window_look(
 
 /// Where pane `id`, dragged to (x, y), would land: the tile under the
 /// mouse and its nearest edge (None: its middle, swap places).
+/// An SF Symbol for a file in the Files list, by its extension.
+fn file_symbol(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some(
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "tif" | "tiff" | "bmp"
+            | "ico" | "icns" | "svg",
+        ) => "photo",
+        Some("pdf") => "doc.richtext",
+        Some("md" | "txt" | "rst" | "org") => "doc.text",
+        Some("zip" | "gz" | "tgz" | "xz" | "zst" | "tar" | "7z" | "rar") => "doc.zipper",
+        Some("mp3" | "wav" | "flac" | "m4a" | "ogg" | "aiff") => "waveform",
+        Some("mp4" | "mov" | "mkv" | "webm" | "avi") => "film",
+        Some("toml" | "json" | "yaml" | "yml" | "ini" | "conf" | "lock" | "plist" | "xml") => {
+            "gearshape"
+        }
+        Some(_) if is_code_ext(name) => "chevron.left.forwardslash.chevron.right",
+        _ => "doc",
+    }
+}
+
+fn is_code_ext(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some(
+            "rs" | "py"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "go"
+                | "js"
+                | "ts"
+                | "tsx"
+                | "jsx"
+                | "swift"
+                | "java"
+                | "kt"
+                | "rb"
+                | "lua"
+                | "sh"
+                | "zsh"
+                | "fish"
+                | "html"
+                | "css"
+                | "scss"
+                | "sql"
+                | "zig"
+                | "hs"
+                | "ml"
+                | "cs"
+                | "php"
+                | "vue"
+                | "svelte"
+                | "dart"
+                | "ex"
+                | "exs"
+                | "nim"
+                | "r"
+                | "jl"
+        )
+    )
+}
+
+/// Where a dragged tile would float: over its own place, or anywhere in
+/// the panes with ⌥ held. The size `Layout::float` gives (60 % of the
+/// area), its header under the mouse. None when it can't float (the last
+/// tile) or the mouse is elsewhere.
+fn float_zone(w: &Win, id: PaneId, x: f64, y: f64, alt: bool) -> Option<Rect> {
+    if w.zoomed || w.peek.is_some() || w.layout.is_floating(id) || w.layout.tiled().len() < 2 {
+        return None;
+    }
+    let area = w.area();
+    let own = w.frames().into_iter().find(|(p, _)| *p == id)?.1;
+    if !(own.contains(x, y) || alt && area.contains(x, y)) {
+        return None;
+    }
+    Some(float_rect(area, x, y, w.header_px().max(w.renderer.ui_h)))
+}
+
+/// A floating pane's rect 60 % of `area`, centered on x, its header
+/// (`head` px) under y, kept inside the area.
+fn float_rect(area: Rect, x: f64, y: f64, head: usize) -> Rect {
+    let (fw, fh) = (area.w * 3 / 5, area.h * 3 / 5);
+    let left = (x as usize).saturating_sub(fw / 2).max(area.x);
+    let top = (y as usize).saturating_sub(head / 2).max(area.y);
+    Rect {
+        x: left.min(area.x + area.w - fw),
+        y: top.min(area.y + area.h - fh),
+        w: fw,
+        h: fh,
+    }
+}
+
 fn drop_target(
     w: &Win,
     id: Option<PaneId>,
@@ -12496,21 +12916,12 @@ fn sidebar_drag_step(cols: usize, raw: f64) -> SideDrag {
     }
 }
 
-/// `pbcopy` / `pbpaste` in UTF-8: they pick the encoding from the locale,
-/// and Ringmaster.app started from the Dock or Finder has none, so
-/// anything outside ASCII came out as `?` (pasted Cyrillic, dictation).
-fn pb_command(name: &str) -> Command {
-    let mut c = Command::new(format!("/usr/bin/{name}"));
-    utf8_locale(&mut c);
-    c
-}
-
-fn utf8_locale(c: &mut Command) {
-    c.env("LC_ALL", "en_US.UTF-8");
-}
-
+/// Copies `text` (pbcopy on macOS, wl-copy/xclip/xsel on Linux).
 fn pbcopy(text: &str) {
-    match pb_command("pbcopy").stdin(Stdio::piped()).spawn() {
+    let Some(mut cmd) = os::clipboard_command(false) else {
+        return;
+    };
+    match cmd.stdin(Stdio::piped()).spawn() {
         Ok(mut child) => {
             if let Some(stdin) = child.stdin.as_mut() {
                 let _ = stdin.write_all(text.as_bytes());
@@ -12559,13 +12970,13 @@ fn shell_quote(s: &str) -> String {
 /// A macOS notification (OSC 9 / 777, agents). Only from Ringmaster.app; run
 /// unbundled, the Dock bounce (request_user_attention) is all you get.
 fn notify(title: &str, body: &str) {
-    if !macos::notify(title, body) {
+    if !os::notify(title, body) {
         eprintln!("ring: notification (needs Ringmaster.app): {title}: {body}");
     }
 }
 
 fn pbpaste() -> Option<String> {
-    let out = pb_command("pbpaste").output().ok()?;
+    let out = os::clipboard_command(true)?.output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     if text.is_empty() { None } else { Some(text) }
 }
@@ -12599,7 +13010,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         });
         let proxy = std::sync::Mutex::new(self.proxy.clone());
-        macos::on_reopen(move || {
+        os::on_reopen(move || {
             if let Ok(p) = proxy.lock() {
                 let _ = p.send_event(UserEvent::Reopen);
             }
@@ -12858,6 +13269,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => {
                 self.modifiers = m.state();
                 self.update_hover_link();
+                // ⌥ while dragging a pane turns the drop into "float here".
+                if self.ui_drag.as_ref().is_some_and(|d| d.moving) {
+                    self.drag_ui();
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.key_at = Some(Instant::now());
@@ -12884,6 +13299,10 @@ impl ApplicationHandler<UserEvent> for App {
                 let pressed = state == ElementState::Pressed;
                 if !self.on_other_button(mouse_button::RIGHT, pressed) && pressed {
                     self.on_right_click();
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some(entries) = menu::take_drawn() {
+                        self.place_popup(entries, true, None);
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -13047,7 +13466,7 @@ impl ApplicationHandler<UserEvent> for App {
             .count();
         if need != self.dock_badge {
             self.dock_badge = need;
-            macos::set_dock_badge((need > 0).then(|| need.to_string()).as_deref());
+            os::set_dock_badge((need > 0).then(|| need.to_string()).as_deref());
         }
         // Spinners of working agents move 10 times a second.
         let spin = self.anything_spins();
@@ -13105,7 +13524,7 @@ impl ApplicationHandler<UserEvent> for App {
             !self.theme_picked && config::theme_follows_system(&cfg.theme, cfg.theme_follow_system);
         if follows && now >= self.theme_check_at {
             self.theme_check_at = now + Duration::from_secs(2);
-            if macos::system_dark() != self.dark_seen {
+            if os::system_dark() != self.dark_seen {
                 let name = self.configured_theme();
                 self.apply_theme(name);
             }
@@ -13261,11 +13680,14 @@ fn main() {
     // RING_NO_ACTIVATE=1 starts Ringmaster without taking the focus from the
     // app in front (for looking at it in tests while someone works).
     let activate = !no_activate();
-    let event_loop = match EventLoop::<UserEvent>::with_user_event()
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(target_os = "macos")]
+    builder
         .with_default_menu(false)
-        .with_activate_ignoring_other_apps(activate)
-        .build()
-    {
+        .with_activate_ignoring_other_apps(activate);
+    #[cfg(not(target_os = "macos"))]
+    let _ = activate;
+    let event_loop = match builder.build() {
         Ok(l) => l,
         Err(e) => {
             eprintln!("ring: event loop: {e}");
@@ -13273,12 +13695,15 @@ fn main() {
         }
     };
     event_loop.set_control_flow(ControlFlow::Wait);
-    let proxy = std::sync::Mutex::new(event_loop.create_proxy());
-    muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
-        if let Ok(p) = proxy.lock() {
-            let _ = p.send_event(UserEvent::Menu(event.id));
-        }
-    }));
+    #[cfg(target_os = "macos")]
+    {
+        let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+        muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
+            if let Ok(p) = proxy.lock() {
+                let _ = p.send_event(UserEvent::Menu(event.id));
+            }
+        }));
+    }
     startup_mark("event loop");
     let mut app = App::new(event_loop.create_proxy());
     startup_mark("App::new (config, themes)");
@@ -13294,11 +13719,33 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_floated_pane_lands_under_the_mouse_inside_the_area() {
+        let area = Rect {
+            x: 100,
+            y: 50,
+            w: 1000,
+            h: 500,
+        };
+        let r = float_rect(area, 600.0, 300.0, 40);
+        assert_eq!((r.w, r.h), (600, 300));
+        assert_eq!(r.x, 300, "centered on x");
+        assert_eq!(r.y, 250, "header under y (280) but kept inside");
+        let r = float_rect(area, 600.0, 100.0, 40);
+        assert_eq!(r.y, 80, "header under y");
+        // Near the corners it stays inside.
+        let r = float_rect(area, 0.0, 0.0, 40);
+        assert_eq!((r.x, r.y), (100, 50));
+        let r = float_rect(area, 5000.0, 5000.0, 40);
+        assert_eq!((r.x + r.w, r.y + r.h), (1100, 550));
+    }
+
     /// Without a locale (a Dock launch) the clipboard tools turned
     /// non-ASCII text into `?`. Each direction is checked against a tool
     /// run with a known UTF-8 locale. Uses the font pasteboard, not the
     /// user's clipboard.
     #[test]
+    #[cfg(target_os = "macos")]
     fn clipboard_tools_keep_non_ascii_text() {
         let text = "привет, мир — ✓ 日本";
         // `ours`: a Dock launch (no environment) plus our locale fix.
@@ -13306,7 +13753,7 @@ mod tests {
             let mut c = Command::new(format!("/usr/bin/{name}"));
             c.env_clear().args(["-pboard", "font"]);
             if ours {
-                utf8_locale(&mut c);
+                c.env("LC_ALL", "en_US.UTF-8");
             } else {
                 c.env("LANG", "en_US.UTF-8");
             }

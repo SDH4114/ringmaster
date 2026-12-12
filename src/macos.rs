@@ -23,6 +23,40 @@ pub fn ns_id(window: &Window) -> usize {
     ns_window(window).map_or(0, |w| Retained::as_ptr(&w) as usize)
 }
 
+/// AppKit's window number (what `window_number_at` answers).
+pub fn window_number(window: &Window) -> isize {
+    ns_window(window).map_or(0, |w| w.windowNumber())
+}
+
+/// The number of the frontmost window (of any app) at a screen point given
+/// like winit's positions: logical points, origin at the top left of the
+/// main screen. 0 = none.
+pub fn window_number_at(x: f64, y: f64) -> isize {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_core_foundation::{CGPoint as NSPoint, CGRect as NSRect};
+    // Cocoa's screen coordinates start at the main screen's bottom left.
+    // SAFETY: NSScreen's documented class method and properties.
+    let main_h = unsafe {
+        let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+        if screens.is_null() {
+            return 0;
+        }
+        let count: usize = msg_send![screens, count];
+        if count == 0 {
+            return 0;
+        }
+        let first: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
+        let frame: NSRect = msg_send![first, frame];
+        frame.size.height
+    };
+    let point = NSPoint::new(x, main_h - y);
+    // SAFETY: a class method taking a point and 0 (exclude nothing).
+    unsafe {
+        msg_send![class!(NSWindow), windowNumberAtPoint: point, belowWindowWithWindowNumber: 0isize]
+    }
+}
+
 /// Ringmaster draws its own tabs: AppKit must not group its windows into
 /// native tabs (or offer "Show Tab Bar").
 pub fn disallow_native_tabs(window: &Window) {
@@ -627,4 +661,27 @@ pub fn system_accent() -> Option<u32> {
         let ch = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
         Some(ch(r) << 16 | ch(g) << 8 | ch(b))
     }
+}
+
+/// `pbcopy` (paste = false) or `pbpaste` in UTF-8: they pick the encoding
+/// from the locale, and Ringmaster.app started from the Dock or Finder has
+/// none, so anything outside ASCII came out as `?`.
+pub fn clipboard_command(paste: bool) -> Option<std::process::Command> {
+    let mut c = std::process::Command::new(if paste {
+        "/usr/bin/pbpaste"
+    } else {
+        "/usr/bin/pbcopy"
+    });
+    c.env("LC_ALL", "en_US.UTF-8");
+    Some(c)
+}
+
+/// Opens files and links with their default app (`open`).
+pub fn open_command() -> std::process::Command {
+    std::process::Command::new("/usr/bin/open")
+}
+
+/// Plays a sound file without waiting for it.
+pub fn sound_command() -> Option<std::process::Command> {
+    Some(std::process::Command::new("/usr/bin/afplay"))
 }

@@ -5,10 +5,13 @@
 
 use std::collections::HashMap;
 
+#[cfg(not(target_os = "macos"))]
+use crate::muda;
+#[cfg(target_os = "macos")]
+use muda::ContextMenu;
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{
-    AboutMetadata, CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuId, MenuItem,
-    PredefinedMenuItem, Submenu,
+    AboutMetadata, CheckMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
 
 use crate::engine::action::{Action, CloseTabMode, SplitTarget, TabTarget};
@@ -43,6 +46,7 @@ pub enum Command {
 
 /// Menu bar plus handles to the items whose check marks change.
 pub struct MenuBar {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     menu: Menu,
     pub commands: HashMap<MenuId, Command>,
     secure_input: CheckMenuItem,
@@ -527,6 +531,7 @@ impl MenuBar {
 
     /// Makes this the app's menu bar. Call after the app has launched.
     pub fn install(&self) {
+        #[cfg(target_os = "macos")]
         self.menu.init_for_nsapp();
     }
 
@@ -929,6 +934,7 @@ pub fn agent_menu(
 
 /// Shows `menu` at the mouse pointer over `window`. Blocks until it closes;
 /// the chosen item arrives as a menu event.
+#[cfg(target_os = "macos")]
 pub fn show_context_menu(menu: &Menu, window: &winit::window::Window) {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = window.window_handle() else {
@@ -942,11 +948,88 @@ pub fn show_context_menu(menu: &Menu, window: &winit::window::Window) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+thread_local! {
+    static DRAWN: std::cell::RefCell<Option<Vec<muda::Row>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// No native menus on Linux: the rows wait for `take_drawn`, and the
+/// window draws them as a menu at the mouse.
+#[cfg(not(target_os = "macos"))]
+pub fn show_context_menu(menu: &Menu, _window: &winit::window::Window) {
+    DRAWN.with(|d| *d.borrow_mut() = Some(menu.rows()));
+}
+
+/// The menu `show_context_menu` left, as drawn menu entries: each row runs
+/// its item through `Action::MenuItem`.
+#[cfg(not(target_os = "macos"))]
+pub fn take_drawn() -> Option<Vec<crate::popup::Entry>> {
+    use crate::popup::Entry;
+    let rows = DRAWN.with(|d| d.borrow_mut().take())?;
+    Some(
+        rows.into_iter()
+            .map(|r| match r.id {
+                _ if r.separator && r.text.is_empty() => Entry::separator(),
+                None => Entry::heading(r.text),
+                Some(id) => {
+                    let mark = match r.checked {
+                        Some(true) => "\u{2713} ",
+                        Some(false) => "\u{2003}",
+                        None => "",
+                    };
+                    let mut e = Entry::item(format!("{mark}{}", r.text), Action::MenuItem(id.0));
+                    e.enabled = r.enabled;
+                    e.keys = r.accel.map(accel_text).unwrap_or_default();
+                    e
+                }
+            })
+            .collect(),
+    )
+}
+
+/// "Ctrl+Shift+C" for a shortcut.
+#[cfg(not(target_os = "macos"))]
+fn accel_text(a: Accelerator) -> String {
+    let mut s = String::new();
+    for (m, name) in [
+        (Modifiers::CONTROL, "Ctrl+"),
+        (Modifiers::ALT, "Alt+"),
+        (Modifiers::SHIFT, "Shift+"),
+        (Modifiers::META, "Super+"),
+    ] {
+        if a.mods.contains(m) {
+            s.push_str(name);
+        }
+    }
+    let key = format!("{:?}", a.key);
+    let key = key
+        .strip_prefix("Key")
+        .or_else(|| key.strip_prefix("Digit"))
+        .unwrap_or(&key);
+    s + match key {
+        "Equal" => "=",
+        "Minus" => "-",
+        "Comma" => ",",
+        "Period" => ".",
+        "Slash" => "/",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
+        "Backslash" => "\\",
+        "ArrowUp" => "\u{2191}",
+        "ArrowDown" => "\u{2193}",
+        "ArrowLeft" => "\u{2190}",
+        "ArrowRight" => "\u{2192}",
+        k => k,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
     use super::*;
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn shortcuts_come_from_keybinds() {
         let mut kb = Keybinds::with_defaults();
         let split = Action::NewSplit(Direction::Right);
@@ -971,6 +1054,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn sidebar_and_terminal_mode_shortcuts() {
         let kb = Keybinds::with_defaults();
         assert_eq!(
@@ -987,6 +1071,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn arrows_and_shifted_keys() {
         let kb = Keybinds::with_defaults();
         assert_eq!(

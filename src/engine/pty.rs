@@ -59,7 +59,9 @@ impl Pty {
         envp.push(std::ptr::null());
         let cwd = CString::new(spec.cwd.as_os_str().as_bytes())?;
 
+        // macOS takes `*mut winsize`, Linux `*const`: a raw pointer fits both.
         let mut ws = winsize(cols, rows, 0, 0);
+        let ws_ptr: *mut libc::winsize = &mut ws;
         let mut master: libc::c_int = -1;
         let mut slave: libc::c_int = -1;
         let rc = unsafe {
@@ -68,7 +70,7 @@ impl Pty {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                ws_ptr as _,
             )
         };
         if rc != 0 {
@@ -185,9 +187,7 @@ impl Pty {
         if fg <= 0 || fg == self.child {
             return None;
         }
-        let mut buf = [0u8; 256];
-        let n = unsafe { libc::proc_name(fg, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        let name = String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned();
+        let name = name_of(fg);
         Some(if name.is_empty() {
             "a program".into()
         } else {
@@ -242,7 +242,32 @@ impl Pty {
     }
 }
 
+/// Short name of process `pid` ("vim", "cargo"), "" if unknown.
+#[cfg(target_os = "macos")]
+fn name_of(pid: libc::pid_t) -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer and its length.
+    let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned()
+}
+
+/// Short name of process `pid` (`/proc/<pid>/comm`), "" if unknown.
+#[cfg(not(target_os = "macos"))]
+fn name_of(pid: libc::pid_t) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| s.trim_end().to_string())
+        .unwrap_or_default()
+}
+
+/// Current folder of process `pid` (the `/proc/<pid>/cwd` link).
+#[cfg(not(target_os = "macos"))]
+pub fn cwd_of(pid: libc::pid_t) -> Option<PathBuf> {
+    let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    path.is_dir().then_some(path)
+}
+
 /// Current folder of process `pid` (macOS proc_pidinfo).
+#[cfg(target_os = "macos")]
 pub fn cwd_of(pid: libc::pid_t) -> Option<PathBuf> {
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;

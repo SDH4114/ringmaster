@@ -2,11 +2,11 @@
 
 # Ringmaster
 
-**One app to rule them all.** A terminal for macOS for delegating work to many coding agents (Claude Code, Codex, …) and controlling them from one place: spaces per project, agent status at a glance, a CLI (`ring`) agents and scripts use to start and steer each other. Written in Rust, drawn on the GPU with Metal.
+**One app to rule them all.** A terminal for macOS and Linux for delegating work to many coding agents (Claude Code, Codex, …) and controlling them from one place: spaces per project, agent status at a glance, a CLI (`ring`) agents and scripts use to start and steer each other. Written in Rust, drawn on the GPU with Metal (macOS) or wgpu (Linux: Vulkan or OpenGL, on its own render thread).
 
 Formerly Silk: on first launch your Silk settings, spaces and Claude Code integration move over by themselves. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
 
-Status: 1.1.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
+Status: 1.4.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
 
 ![Ringmaster: spaces, three agents and their status, the gold theme](docs/screenshots/main.png)
 
@@ -23,7 +23,27 @@ The app is signed ad hoc, not notarized by Apple, so macOS blocks the first laun
 xattr -dr com.apple.quarantine /Applications/Ringmaster.app
 ```
 
+### Linux
+
+Releases have packages for x86_64 and aarch64 (ARM64), built on Ubuntu 22.04 (glibc 2.35 or newer):
+
+| Distribution | File | Install |
+|---|---|---|
+| Ubuntu 22.04+, Debian 12+, Mint, Pop!_OS | `ringmaster_<version>_amd64.deb` / `_arm64.deb` | `sudo apt install ./ringmaster_<version>_amd64.deb` |
+| Fedora 39+, RHEL/Rocky/Alma 9+ | `ringmaster-<version>-1.x86_64.rpm` / `.aarch64.rpm` | `sudo dnf install ./ringmaster-<version>-1.x86_64.rpm` |
+| Arch, Manjaro, EndeavourOS | `PKGBUILD` (from the release) | `makepkg -si` |
+| Any other | `ringmaster-<version>-linux-x86_64.tar.gz` | unpack, then `./install.sh` (`PREFIX=~/.local ./install.sh` without root) |
+
+It needs a GPU driver with Vulkan or OpenGL ES 3 (Mesa is fine). Optional tools it uses when present: `wl-clipboard` or `xclip` (clipboard), `notify-send` (notifications), `zenity` or `kdialog` (dialogs), `poppler-utils` (PDFs in `ring view`), ImageMagick (pictures other than PNG). Keys follow Ghostty on Linux: Ctrl+Shift+T new tab, Ctrl+Shift+N new window, Ctrl+Shift+O / Ctrl+Shift+E split right / down, Ctrl+Shift+C / V copy / paste, Ctrl+Shift+P command palette, Ctrl+Shift+G Go To, Alt+1…9 tabs.
+
+Not on Linux yet: Liquid Glass, SF Symbols (text marks instead), the menu bar (every command is in the palette), global hotkeys, installing updates from inside the app.
+
 ## Build from source
+
+Linux packages (Docker; both architectures, x86_64 emulated on Apple silicon) go to `dist/`:
+```sh
+scripts/linux-release.sh            # or: scripts/linux-release.sh aarch64
+```
 
 Requirements: macOS 11+ (Liquid Glass needs macOS 26), Rust (stable, edition 2024), Xcode Command Line Tools.
 
@@ -124,6 +144,7 @@ Commands: `ring +list-fonts`, `ring +list-themes`, `ring +show-config`, `ring +v
 ```sh
 cargo test
 ```
+On Linux (in the build image): `docker build -f packaging/linux/Dockerfile -t ring-build .` then `docker run --rm -v "$PWD":/src -e TERM=xterm-256color -e USER=root ring-build cargo test`.
 
 ## Fonts
 Bundled fonts are under the SIL Open Font License 1.1: JetBrains Mono (`assets/fonts/JetBrainsMono-OFL.txt`), Fira Code (`assets/fonts/FiraCode-OFL.txt`), IBM Plex Mono (`assets/fonts/IBMPlexMono-OFL.txt`) and Source Code Pro (`assets/fonts/SourceCodePro-OFL.txt`); Hack is under the MIT and Bitstream Vera licenses (`assets/fonts/Hack-LICENSE.txt`).

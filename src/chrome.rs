@@ -10,6 +10,7 @@ use crate::engine::scene::Mask;
 use crate::sidebar::{Click, Kind, Row, Tone};
 use crate::uifont;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Braille spinner for working agents.
 pub const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -660,7 +661,7 @@ impl<H: Clone> Painter<'_, '_, H> {
     }
 }
 
-type Corners = Rc<[Rc<Mask>; 4]>;
+type Corners = Rc<[Arc<Mask>; 4]>;
 
 thread_local! {
     static CORNERS: std::cell::RefCell<std::collections::HashMap<(usize, u8), Corners>> =
@@ -2929,16 +2930,17 @@ pub fn tab_bar<H: Clone>(
         p.icon_button(x + cw / 2, y, size, "plus", "+", c.dim, new);
         x += size + cw / 2;
     }
-    // Toolbar buttons at the right end (the + menu, Files, Changes): an
-    // SF Symbol and the label in a capsule when on, then the status.
+    // Toolbar buttons at the right end (the + menu, Files, Changes): SF
+    // Symbols in a rounded square, filled while the list is open, then the
+    // status.
     let mut right_edge = area.x + area.w - px * 6;
     let bh = area.h.saturating_sub(px * 10).max(ch);
     let by = area.y + area.h.saturating_sub(bh) / 2;
     for (label, on, h) in buttons.iter().rev() {
         let sym = match *label {
             "+" => Some("plus"),
-            "Files" => Some("folder"),
-            "Changes" => Some("arrow.triangle.branch"),
+            "Files" => Some(FILES_SYMBOL),
+            "Changes" => Some(CHANGES_SYMBOL),
             _ => None,
         };
         if *label == "+" {
@@ -2947,6 +2949,39 @@ pub fn tab_bar<H: Clone>(
             }
             right_edge -= bh + px * 2;
             p.icon_button(right_edge, by, bh, "plus", "+", c.dim, h.clone());
+            continue;
+        }
+        if let Some(sym) = sym {
+            if right_edge < x + 4 * cw + bh {
+                break;
+            }
+            right_edge -= bh + px * 2;
+            let b = Rect {
+                x: right_edge,
+                y: by,
+                w: bh,
+                h: bh,
+            };
+            let over = p.hovered(b);
+            let rad = p.radius();
+            if *on {
+                p.round(b, rad, c.selected);
+            } else if over {
+                p.round(b, rad, c.hover);
+            }
+            let tint = if *on || over { c.fg } else { c.dim };
+            let s = p.symbol_px().min(bh);
+            if !p.symbol(
+                sym,
+                b.x + (bh - s) / 2,
+                b.y + (bh - s) / 2,
+                s,
+                tint,
+                crate::symbols::Weight::Medium,
+            ) {
+                p.label(b.x, b.y, bh, &label[..1], tint, Style::Body, bh);
+            }
+            p.hit(b, h.clone());
             continue;
         }
         let s = p.symbol_px() * 9 / 10;
@@ -2987,10 +3022,17 @@ pub fn tab_bar<H: Clone>(
     }
 }
 
+/// SF Symbols of the Files and Changes lists (toolbar buttons, titles).
+pub const FILES_SYMBOL: &str = "sidebar.right";
+pub const CHANGES_SYMBOL: &str = "arrow.triangle.branch";
+
 /// A row of a side list (Changes, Files).
 pub struct ListRow<'a> {
     pub mark: &'a str,
     pub mark_color: u32,
+    /// An SF Symbol after the mark (folder, document), tinted `icon_color`.
+    pub icon: Option<&'static str>,
+    pub icon_color: u32,
     pub text: &'a str,
     pub depth: usize,
     pub bold: bool,
@@ -3004,6 +3046,7 @@ pub fn side_list<H: Clone>(
     area: Rect,
     title: &str,
     note: &str,
+    symbol: &'static str,
     rows: &[ListRow],
     scroll: usize,
     row_hit: &dyn Fn(usize) -> H,
@@ -3013,16 +3056,40 @@ pub fn side_list<H: Clone>(
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
     p.hit(area, none);
-    p.fill(area, c.chrome);
-    p.fill(Rect { w: px, ..area }, c.line);
+    // On glass: a floating rounded panel like the sidebar's, the list
+    // inside it.
+    let float = Painter::<H>::inset(area, px * 6);
+    let glass = p.glass_panel(float, p.radius() * 3);
+    if !glass {
+        p.fill(area, c.chrome);
+        p.fill(Rect { w: px, ..area }, c.line);
+    }
+    let area = if glass {
+        Painter::<H>::inset(float, px * 2)
+    } else {
+        area
+    };
     let head = ch + ch / 2;
-    p.text(
+    let s = p.symbol_px().min(ch);
+    let lead = if p.symbol(
+        symbol,
         area.x + cw,
+        area.y + ch / 4 + ch.saturating_sub(s) / 2,
+        s,
+        c.dim,
+        crate::symbols::Weight::Medium,
+    ) {
+        s + cw / 2
+    } else {
+        0
+    };
+    p.text(
+        area.x + cw + lead,
         area.y + ch / 4,
         title,
         c.dim,
         true,
-        (area.w / cw).saturating_sub(5),
+        (area.w.saturating_sub(lead) / cw).saturating_sub(5),
     );
     p.button(area.x + area.w - 3 * cw, area.y, head, "×", c.dim, close);
     let mut y = area.y + head;
@@ -3043,12 +3110,30 @@ pub fn side_list<H: Clone>(
             h: row_h,
         };
         if p.hovered(r) {
-            p.fill(r, c.hover);
+            if glass {
+                let rad = p.radius();
+                p.round(r, rad, c.hover);
+            } else {
+                p.fill(r, c.hover);
+            }
         }
         let x = area.x + cw + row.depth * 2 * cw;
         let mark_cells = row.mark.chars().count().max(1);
         p.text(x, y + ch / 8, row.mark, row.mark_color, true, mark_cells);
-        let tx = x + (mark_cells + 1) * cw;
+        let mut tx = x + (mark_cells + 1) * cw;
+        if let Some(icon) = row.icon {
+            let s = p.symbol_px().min(ch);
+            if p.symbol(
+                icon,
+                tx,
+                y + row_h.saturating_sub(s) / 2,
+                s,
+                row.icon_color,
+                crate::symbols::Weight::Regular,
+            ) {
+                tx += s + cw / 2;
+            }
+        }
         let room = (area.x + area.w).saturating_sub(tx + cw) / cw;
         p.text(tx, y + ch / 8, row.text, c.fg, row.bold, room);
         p.hit(r, row_hit(i));
@@ -3072,20 +3157,33 @@ pub fn pane_header<H: Clone>(
 ) {
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
-    let bg = match agent {
-        Some((_, Tone::Alert, _)) => mix(c.chrome, c.alert, 0.18),
-        _ if focused => c.selected,
-        _ => c.chrome,
-    };
-    p.fill(r, bg);
-    p.fill(
-        Rect {
-            y: (r.y + r.h).saturating_sub(px),
-            h: px,
-            ..r
-        },
-        c.line,
-    );
+    let alert = matches!(agent, Some((_, Tone::Alert, _)));
+    // Drawn above the glass (layer 1+): a glass capsule along the header
+    // like the tab row's, washed in the accent when focused.
+    let strip = Painter::<H>::inset(r, px * 2);
+    let on_glass = p.frame.layer() >= 1 && p.glass_panel(strip, strip.h / 2);
+    if on_glass {
+        if alert {
+            p.round_alpha(strip, strip.h / 2, c.alert, 60);
+        } else if focused {
+            p.round(strip, strip.h / 2, c.selected);
+        }
+    } else {
+        let bg = match agent {
+            Some((_, Tone::Alert, _)) => mix(c.chrome, c.alert, 0.18),
+            _ if focused => c.selected,
+            _ => c.chrome,
+        };
+        p.fill(r, bg);
+        p.fill(
+            Rect {
+                y: (r.y + r.h).saturating_sub(px),
+                h: px,
+                ..r
+            },
+            c.line,
+        );
+    }
     p.hit(r, focus);
     let ty = r.y + r.h.saturating_sub(ch) / 2;
     // Buttons first (right to left) so we know the room left for text.
@@ -5254,6 +5352,8 @@ pub mod tests {
             .map(|n| ListRow {
                 mark: "M",
                 mark_color: 0xffcc00,
+                icon: Some("doc"),
+                icon_color: 0xffffff,
                 text: n,
                 depth: 0,
                 bold: false,
@@ -5264,6 +5364,7 @@ pub mod tests {
             Rect { x: 0, y: 0, w, h },
             "CHANGES  30",
             "",
+            CHANGES_SYMBOL,
             &rows,
             5,
             &|i| T::Tab(i, false),

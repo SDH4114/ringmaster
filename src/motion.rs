@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::engine::scene::Drawn;
+
 /// How long the spring takes to settle (and the panel to stop moving).
 pub const SETTLE: Duration = Duration::from_millis(420);
 /// The fade is quicker than the move: the panel is readable at once.
@@ -25,6 +27,36 @@ pub fn spring(t: f64) -> f64 {
     let wd = w0 * (1.0 - DAMPING * DAMPING).sqrt();
     let decay = (-DAMPING * w0 * t).exp();
     1.0 - decay * ((wd * t).cos() + DAMPING * w0 / wd * (wd * t).sin())
+}
+
+/// How long a closed panel takes to fade out.
+pub const EXIT: Duration = Duration::from_millis(150);
+
+/// A panel closed `age` ago that came in from `from`: it fades out and
+/// slips back half the way it came (only fades with Reduce Motion). None
+/// once it's gone.
+pub fn exit_look(age: Duration, from: (isize, isize), reduce_motion: bool) -> Option<Look> {
+    if age >= EXIT {
+        return None;
+    }
+    let t = age.as_secs_f64() / EXIT.as_secs_f64();
+    // Ease in: it starts leaving slowly, then goes.
+    let left = 1.0 - t * t;
+    let fade = (255.0 * left).round() as u8;
+    let shift = if reduce_motion {
+        (0, 0)
+    } else {
+        let k = t * t * 0.5;
+        (
+            (from.0 as f64 * k).round() as isize,
+            (from.1 as f64 * k).round() as isize,
+        )
+    };
+    Some(Look {
+        fade,
+        shift,
+        moving: true,
+    })
 }
 
 /// How long the sidebar takes to fold away or open.
@@ -93,6 +125,10 @@ pub fn look(age: Duration, from: (isize, isize), reduce_motion: bool) -> Look {
 #[derive(Default)]
 pub struct Appear {
     opened: HashMap<String, (Instant, bool)>,
+    /// What each shown panel drew last, and where it came in from.
+    drawn: HashMap<String, (Drawn, (isize, isize))>,
+    /// Closed panels fading out: key, last drawing, direction, since.
+    leaving: Vec<(String, Drawn, (isize, isize), Instant)>,
 }
 
 impl Appear {
@@ -109,19 +145,118 @@ impl Appear {
         look(now.saturating_duration_since(entry.0), from, reduce_motion)
     }
 
+    /// Keeps what panel `key` (drawn this frame, coming in from `from`)
+    /// drew, for its exit.
+    pub fn keep(&mut self, key: &str, drawn: Drawn, from: (isize, isize)) {
+        if drawn.is_empty() {
+            return;
+        }
+        self.drawn.insert(key.to_string(), (drawn, from));
+    }
+
+    /// Panels shown last frame but not drawn this one start leaving; the
+    /// ones still fading, with their look now (draw them last).
+    pub fn leaving(&mut self, now: Instant, reduce_motion: bool) -> Vec<(&Drawn, Look)> {
+        let gone: Vec<String> = self
+            .opened
+            .iter()
+            .filter(|(_, (_, seen))| !seen)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in gone {
+            if let Some((d, from)) = self.drawn.remove(&key) {
+                self.leaving.push((key, d, from, now));
+            }
+        }
+        // A panel shown again doesn't also fade out.
+        let opened = &self.opened;
+        self.leaving.retain(|(key, _, from, at)| {
+            !opened.get(key).is_some_and(|(_, seen)| *seen)
+                && exit_look(now.saturating_duration_since(*at), *from, reduce_motion).is_some()
+        });
+        self.leaving
+            .iter()
+            .filter_map(|(_, d, from, at)| {
+                let l = exit_look(now.saturating_duration_since(*at), *from, reduce_motion)?;
+                Some((d, l))
+            })
+            .collect()
+    }
+
     /// Forgets panels not drawn since the last call; whether any drawn one
-    /// is still moving (draw again soon).
+    /// is still moving or a closed one still fading (draw again soon).
     pub fn end_frame(&mut self, now: Instant) -> bool {
         self.opened.retain(|_, (_, seen)| std::mem::take(seen));
-        self.opened
-            .values()
-            .any(|(at, _)| now.saturating_duration_since(*at) < SETTLE)
+        let opened = &self.opened;
+        self.drawn.retain(|k, _| opened.contains_key(k));
+        !self.leaving.is_empty()
+            || self
+                .opened
+                .values()
+                .any(|(at, _)| now.saturating_duration_since(*at) < SETTLE)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::scene::Prim;
+
+    fn one_rect() -> Drawn {
+        let mut d = Drawn::default();
+        d.layers[2].push(Prim::Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            color: 0,
+            alpha: 255,
+        });
+        d
+    }
+
+    #[test]
+    fn a_closed_panel_fades_out_then_is_gone() {
+        let mut a = Appear::default();
+        let t0 = Instant::now();
+        a.look("popup", t0, (0, -8), false);
+        a.keep("popup", one_rect(), (0, -8));
+        assert!(a.leaving(t0, false).is_empty(), "still shown");
+        a.end_frame(t0);
+        // Next frame: not drawn = closed.
+        let t1 = t0 + Duration::from_millis(16);
+        let l = a.leaving(t1, false);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].1.fade, 255, "starts as it was");
+        assert!(a.end_frame(t1), "draw again while it fades");
+        let mid = a.leaving(t1 + EXIT / 2, false);
+        assert!(mid[0].1.fade < 255 && mid[0].1.fade > 0);
+        assert!(mid[0].1.shift.1 < 0, "slips back up where it came from");
+        assert!(a.leaving(t1 + EXIT, false).is_empty());
+        assert!(!a.end_frame(t1 + EXIT));
+    }
+
+    #[test]
+    fn a_panel_opened_again_does_not_also_fade() {
+        let mut a = Appear::default();
+        let t0 = Instant::now();
+        a.look("palette", t0, (0, -12), false);
+        a.keep("palette", one_rect(), (0, -12));
+        a.end_frame(t0);
+        let t1 = t0 + Duration::from_millis(16);
+        assert_eq!(a.leaving(t1, false).len(), 1);
+        a.end_frame(t1);
+        let t2 = t1 + Duration::from_millis(16);
+        a.look("palette", t2, (0, -12), false);
+        assert!(a.leaving(t2, false).is_empty());
+    }
+
+    #[test]
+    fn reduce_motion_exits_only_fade() {
+        let l = exit_look(EXIT / 2, (0, 40), true).unwrap();
+        assert_eq!(l.shift, (0, 0));
+        assert!(l.fade < 255);
+    }
 
     #[test]
     fn fold_eases_out_both_ways() {

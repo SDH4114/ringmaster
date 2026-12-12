@@ -261,6 +261,10 @@ pub enum Action {
     Text(Vec<u8>),
     /// Consume the key and do nothing.
     Ignore,
+    /// A row of a right-click menu drawn by Ringmaster (Linux: no native
+    /// menus), by its menu item id. Never parsed from config.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    MenuItem(String),
     /// Remove an existing binding (only meaningful while parsing).
     Unbind,
     /// Window appearance (title bar, traffic lights, native menus and

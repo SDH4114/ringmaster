@@ -966,7 +966,7 @@ impl UserLayer {
         };
 
         let follow = config.theme_follow_system;
-        let dark = theme_follows_system(&config.theme, follow) && crate::macos::system_dark();
+        let dark = theme_follows_system(&config.theme, follow) && crate::os::system_dark();
         let theme = theme_with_overrides(dir, &config, &theme_for(&config.theme, dark, follow));
 
         let mut keybinds = Keybinds::with_defaults();
@@ -1152,7 +1152,10 @@ mod tests {
         fs::write(dir.join("keybinds"), "keybind = super+k=unbind").unwrap();
         let user = UserLayer::load_from(&dir);
         assert_eq!(user.config.font_size, 14.0);
-        assert_eq!(user.theme, Theme::ringmaster());
+        // The default theme (its light or dark half, as the system is).
+        let empty = temp_dir("broken-empty");
+        assert_eq!(user.theme, UserLayer::load_from(&empty).theme);
+        let _ = fs::remove_dir_all(&empty);
         let _ = fs::remove_dir_all(&dir);
     }
 

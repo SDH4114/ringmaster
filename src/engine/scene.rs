@@ -8,7 +8,7 @@
 //! Everything is already clipped and placed 1:1 in window pixels, so a
 //! backend only copies texels: no scaling, no clip rectangles.
 
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::layout::Rect;
@@ -28,9 +28,9 @@ pub struct Mask {
 }
 
 impl Mask {
-    pub fn new(w: usize, h: usize, data: Vec<u8>) -> Rc<Mask> {
+    pub fn new(w: usize, h: usize, data: Vec<u8>) -> Arc<Mask> {
         debug_assert_eq!(data.len(), w * h);
-        Rc::new(Mask {
+        Arc::new(Mask {
             id: next_id(),
             w,
             h,
@@ -48,9 +48,9 @@ pub struct Pic {
 }
 
 impl Pic {
-    pub fn new(w: usize, h: usize, data: Vec<u32>) -> Rc<Pic> {
+    pub fn new(w: usize, h: usize, data: Vec<u32>) -> Arc<Pic> {
         debug_assert_eq!(data.len(), w * h);
-        Rc::new(Pic {
+        Arc::new(Pic {
             id: next_id(),
             w,
             h,
@@ -78,7 +78,7 @@ pub enum Prim {
         y: u32,
         w: u32,
         h: u32,
-        mask: Rc<Mask>,
+        mask: Arc<Mask>,
         src: (u32, u32),
         color: u32,
         alpha: u8,
@@ -89,10 +89,30 @@ pub enum Prim {
         y: u32,
         w: u32,
         h: u32,
-        pic: Rc<Pic>,
+        pic: Arc<Pic>,
         src: (u32, u32),
         alpha: u8,
     },
+}
+
+/// A point in a scene's lists (see `Frame::mark`).
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    lens: [usize; 3],
+    glass: usize,
+}
+
+/// What one panel drew in a frame, per layer, with its glass.
+#[derive(Clone, Default)]
+pub struct Drawn {
+    pub layers: [Vec<Prim>; 3],
+    pub glass: Vec<Glass>,
+}
+
+impl Drawn {
+    pub fn is_empty(&self) -> bool {
+        self.layers.iter().all(Vec::is_empty) && self.glass.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -293,6 +313,137 @@ impl<'a> Frame<'a> {
         (self.width, self.height)
     }
 
+    /// Where each list of the scene stands now (None when drawing pixels):
+    /// `drawn_since` takes what is drawn after it.
+    pub fn mark(&self) -> Option<Mark> {
+        match &self.target {
+            Target::Scene(s) => Some(Mark {
+                lens: [s.prims.len(), s.over.len(), s.top.len()],
+                glass: s.glass.len(),
+            }),
+            Target::Pixels(_) => None,
+        }
+    }
+
+    /// Everything drawn since `m` (a panel), to show again as it leaves.
+    pub fn drawn_since(&self, m: Mark) -> Drawn {
+        let Target::Scene(s) = &self.target else {
+            return Drawn::default();
+        };
+        let tail = |v: &Vec<Prim>, from: usize| v.get(from..).unwrap_or_default().to_vec();
+        Drawn {
+            layers: [
+                tail(&s.prims, m.lens[0]),
+                tail(&s.over, m.lens[1]),
+                tail(&s.top, m.lens[2]),
+            ],
+            glass: s.glass.get(m.glass..).unwrap_or_default().to_vec(),
+        }
+    }
+
+    /// Draws `d` again in its layers, `fade` see-through (255 = as it
+    /// was) and moved by `shift`, cut to the frame. No hits: a leaving
+    /// panel takes no clicks.
+    pub fn replay(&mut self, d: &Drawn, fade: u8, shift: (isize, isize)) {
+        let (fw, fh) = self.size();
+        let Target::Scene(s) = &mut self.target else {
+            return;
+        };
+        let scale = |a: u8| (u32::from(a) * u32::from(fade) / 255) as u8;
+        // A box moved by `shift` and cut to the frame: (x, y, w, h, how
+        // much was cut at the left and top).
+        let place = |x: u32, y: u32, w: u32, h: u32| {
+            let (x0, y0) = (x as isize + shift.0, y as isize + shift.1);
+            let (cl, ct) = ((-x0).max(0), (-y0).max(0));
+            let (x1, y1) = (
+                (x0 + w as isize).min(fw as isize),
+                (y0 + h as isize).min(fh as isize),
+            );
+            let (x0, y0) = (x0.max(0), y0.max(0));
+            (x1 > x0 && y1 > y0).then_some((
+                x0 as u32,
+                y0 as u32,
+                (x1 - x0) as u32,
+                (y1 - y0) as u32,
+                cl as u32,
+                ct as u32,
+            ))
+        };
+        for (layer, prims) in d.layers.iter().enumerate() {
+            let list = match layer {
+                0 => &mut s.prims,
+                1 => &mut s.over,
+                _ => &mut s.top,
+            };
+            for prim in prims {
+                let moved = match prim {
+                    Prim::Rect {
+                        x,
+                        y,
+                        w,
+                        h,
+                        color,
+                        alpha,
+                    } => place(*x, *y, *w, *h).map(|(x, y, w, h, _, _)| Prim::Rect {
+                        x,
+                        y,
+                        w,
+                        h,
+                        color: *color,
+                        alpha: scale(*alpha),
+                    }),
+                    Prim::Mask {
+                        x,
+                        y,
+                        w,
+                        h,
+                        mask,
+                        src,
+                        color,
+                        alpha,
+                    } => place(*x, *y, *w, *h).map(|(x, y, w, h, cl, ct)| Prim::Mask {
+                        x,
+                        y,
+                        w,
+                        h,
+                        mask: mask.clone(),
+                        src: (src.0 + cl, src.1 + ct),
+                        color: *color,
+                        alpha: scale(*alpha),
+                    }),
+                    Prim::Pic {
+                        x,
+                        y,
+                        w,
+                        h,
+                        pic,
+                        src,
+                        alpha,
+                    } => place(*x, *y, *w, *h).map(|(x, y, w, h, cl, ct)| Prim::Pic {
+                        x,
+                        y,
+                        w,
+                        h,
+                        pic: pic.clone(),
+                        src: (src.0 + cl, src.1 + ct),
+                        alpha: scale(*alpha),
+                    }),
+                };
+                if let Some(p) = moved {
+                    list.push(p);
+                }
+            }
+        }
+        for g in &d.glass {
+            s.glass.push(Glass {
+                x: (g.x as isize + shift.0).max(0) as usize,
+                y: (g.y as isize + shift.1).max(0) as usize,
+                alpha: scale(g.alpha),
+                ..*g
+            });
+        }
+    }
+
     /// Fills a box with `color`, cut to `clip`.
     #[allow(clippy::too_many_arguments)]
     pub fn fill(&mut self, clip: Rect, x: usize, y: usize, w: usize, h: usize, color: u32) {
@@ -345,7 +496,7 @@ impl<'a> Frame<'a> {
     }
 
     /// A mask with its top-left at (x, y), tinted `color`, cut to `clip`.
-    pub fn mask(&mut self, clip: Rect, mask: &Rc<Mask>, x: isize, y: isize, color: u32) {
+    pub fn mask(&mut self, clip: Rect, mask: &Arc<Mask>, x: isize, y: isize, color: u32) {
         let fade = self.fade;
         if fade == 0 {
             return;
@@ -386,7 +537,7 @@ impl<'a> Frame<'a> {
     pub fn pic(
         &mut self,
         clip: Rect,
-        pic: &Rc<Pic>,
+        pic: &Arc<Pic>,
         src: (usize, usize, usize, usize),
         x: isize,
         y: isize,

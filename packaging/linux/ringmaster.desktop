@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Ringmaster
+GenericName=Terminal
+Comment=A terminal for running and watching many coding agents
+Exec=ring
+Icon=ringmaster
+Terminal=false
+Categories=System;TerminalEmulator;Development;
+Keywords=terminal;shell;agents;claude;codex;
+StartupWMClass=ringmaster
+StartupNotify=true

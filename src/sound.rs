@@ -1,10 +1,19 @@
 //! Agent sounds (like Herdr's): a short sound when an agent finishes or
 //! needs you while you look elsewhere. macOS system sounds by name
-//! ("Glass") or a file path; played with `afplay` in the background.
+//! ("Glass") or a file path; played with `afplay` (Linux: pw-play,
+//! paplay or aplay, freedesktop sound theme) in the background.
 
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
 const SYSTEM: &str = "/System/Library/Sounds";
+#[cfg(target_os = "macos")]
+const EXT: &str = "aiff";
+/// The freedesktop sound theme (sound-theme-freedesktop on every distro).
+#[cfg(not(target_os = "macos"))]
+const SYSTEM: &str = "/usr/share/sounds/freedesktop/stereo";
+#[cfg(not(target_os = "macos"))]
+const EXT: &str = "oga";
 
 /// The file for a sound setting: "" / "off" = none, a path (`~` allowed)
 /// as is, else a system sound name.
@@ -19,7 +28,17 @@ pub fn resolve(setting: &str) -> Option<PathBuf> {
     if s.contains('/') {
         return Some(PathBuf::from(s));
     }
-    Some(Path::new(SYSTEM).join(format!("{s}.aiff")))
+    let path = Path::new(SYSTEM).join(format!("{s}.{EXT}"));
+    // macOS names in a shared config ("Glass") on Linux: the theme's
+    // "complete" sound, or the name in lower case if the theme has it.
+    if cfg!(not(target_os = "macos")) && !path.is_file() {
+        let lower = Path::new(SYSTEM).join(format!("{}.{EXT}", s.to_lowercase()));
+        if lower.is_file() {
+            return Some(lower);
+        }
+        return Some(Path::new(SYSTEM).join(format!("complete.{EXT}")));
+    }
+    Some(path)
 }
 
 /// Plays a sound setting without waiting. Missing files are ignored.
@@ -27,7 +46,10 @@ pub fn play(setting: &str) {
     let Some(path) = resolve(setting).filter(|p| p.is_file()) else {
         return;
     };
-    let child = std::process::Command::new("/usr/bin/afplay")
+    let Some(mut cmd) = crate::os::sound_command() else {
+        return;
+    };
+    let child = cmd
         .arg(&path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -48,7 +70,7 @@ pub fn system_sounds() -> Vec<String> {
             d.flatten()
                 .filter_map(|e| {
                     let p = e.path();
-                    if p.extension()? != "aiff" {
+                    if p.extension()? != EXT {
                         return None;
                     }
                     Some(p.file_stem()?.to_string_lossy().into_owned())
@@ -62,10 +84,10 @@ pub fn system_sounds() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
+    #[cfg(target_os = "macos")]
     fn resolves_names_paths_and_off() {
+        use super::*;
         assert_eq!(resolve(""), None);
         assert_eq!(resolve("off"), None);
         assert_eq!(

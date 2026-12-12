@@ -170,10 +170,112 @@ keybind = alt+arrow_left=esc:b
 keybind = alt+arrow_right=esc:f
 "#;
 
+/// Linux defaults, after Ghostty's GTK ones: app keys are ctrl+shift
+/// (plain ctrl+letter belongs to the terminal), tabs alt+digit, splits
+/// ctrl+shift+o/e, scrolling shift+page keys like other Linux terminals.
+pub const LINUX_DEFAULTS: &str = r#"
+keybind = ctrl+shift+,=reload_config
+keybind = ctrl+,=settings
+keybind = ctrl+shift+c=copy_to_clipboard:mixed
+keybind = ctrl+shift+v=paste_from_clipboard
+keybind = shift+insert=paste_from_selection
+keybind = ctrl+==increase_font_size:1
+keybind = ctrl++=increase_font_size:1
+keybind = ctrl+-=decrease_font_size:1
+keybind = ctrl+0=reset_font_size
+keybind = ctrl+shift+j=write_screen_file:paste,plain
+keybind = ctrl+shift+alt+j=write_screen_file:open,plain
+keybind = shift+arrow_left=adjust_selection:left
+keybind = shift+arrow_right=adjust_selection:right
+keybind = shift+arrow_up=adjust_selection:up
+keybind = shift+arrow_down=adjust_selection:down
+keybind = ctrl+shift+tab=previous_tab
+keybind = ctrl+tab=next_tab
+keybind = ctrl+page_up=previous_tab
+keybind = ctrl+page_down=next_tab
+keybind = alt+1=goto_tab:1
+keybind = alt+2=goto_tab:2
+keybind = alt+3=goto_tab:3
+keybind = alt+4=goto_tab:4
+keybind = alt+5=goto_tab:5
+keybind = alt+6=goto_tab:6
+keybind = alt+7=goto_tab:7
+keybind = alt+8=goto_tab:8
+keybind = alt+9=last_tab
+keybind = ctrl+enter=toggle_fullscreen
+keybind = ctrl+shift+enter=toggle_split_zoom
+keybind = ctrl+shift+p=toggle_command_palette
+keybind = ctrl+shift+backslash=toggle_sidebar
+keybind = ctrl+alt+backslash=toggle_terminal_mode
+keybind = ctrl+shift+g=goto_picker
+keybind = ctrl+shift+alt+n=new_space
+keybind = ctrl+shift+/=keybind_help
+keybind = ctrl+alt+g=toggle_panel:changes
+keybind = ctrl+alt+e=toggle_panel:files
+keybind = ctrl+alt+]=next_space
+keybind = ctrl+alt+[=previous_space
+keybind = ctrl+shift+alt+]=next_agent
+keybind = ctrl+shift+alt+[=previous_agent
+keybind = ctrl+1=goto_space:1
+keybind = ctrl+2=goto_space:2
+keybind = ctrl+3=goto_space:3
+keybind = ctrl+4=goto_space:4
+keybind = ctrl+5=goto_space:5
+keybind = ctrl+6=goto_space:6
+keybind = ctrl+7=goto_space:7
+keybind = ctrl+8=goto_space:8
+keybind = ctrl+9=goto_space:9
+keybind = ctrl+shift+x=copy_mode
+keybind = ctrl+shift+q=quit
+keybind = ctrl+shift+k=clear_screen
+keybind = ctrl+shift+a=select_all
+keybind = ctrl+shift+z=undo
+keybind = ctrl+shift+y=redo
+keybind = shift+home=scroll_to_top
+keybind = shift+end=scroll_to_bottom
+keybind = shift+page_up=scroll_page_up
+keybind = shift+page_down=scroll_page_down
+keybind = ctrl+shift+page_up=jump_to_prompt:-1
+keybind = ctrl+shift+page_down=jump_to_prompt:1
+keybind = ctrl+shift+n=new_window
+keybind = ctrl+shift+w=close_surface
+keybind = ctrl+shift+alt+w=close_tab:this
+keybind = alt+f4=close_window
+keybind = ctrl+shift+t=new_tab
+keybind = ctrl+shift+o=new_split:right
+keybind = ctrl+shift+e=new_split:down
+keybind = ctrl+super+[=goto_split:previous
+keybind = ctrl+super+]=goto_split:next
+keybind = ctrl+alt+arrow_up=goto_split:up
+keybind = ctrl+alt+arrow_down=goto_split:down
+keybind = ctrl+alt+arrow_left=goto_split:left
+keybind = ctrl+alt+arrow_right=goto_split:right
+keybind = ctrl+super+shift+arrow_up=resize_split:up,10
+keybind = ctrl+super+shift+arrow_down=resize_split:down,10
+keybind = ctrl+super+shift+arrow_left=resize_split:left,10
+keybind = ctrl+super+shift+arrow_right=resize_split:right,10
+keybind = ctrl+super+shift+==equalize_splits
+keybind = ctrl+alt+shift+arrow_up=swap_split:up
+keybind = ctrl+alt+shift+arrow_down=swap_split:down
+keybind = ctrl+alt+shift+arrow_left=swap_split:left
+keybind = ctrl+alt+shift+arrow_right=swap_split:right
+keybind = ctrl+shift+f=start_search
+keybind = f3=navigate_search:next
+keybind = shift+f3=navigate_search:previous
+keybind = ctrl+shift+i=inspector:toggle
+"#;
+
+/// This platform's built-in keybinds.
+pub const DEFAULTS: &str = if cfg!(target_os = "macos") {
+    GHOSTTY_DEFAULTS
+} else {
+    LINUX_DEFAULTS
+};
+
 impl Keybinds {
     pub fn with_defaults() -> Keybinds {
         let mut kb = Keybinds::default();
-        for err in kb.apply(GHOSTTY_DEFAULTS) {
+        for err in kb.apply(DEFAULTS) {
             eprintln!("ring: built-in keybind: {err}");
         }
         kb
@@ -613,9 +715,32 @@ mod tests {
     fn defaults_parse_cleanly() {
         let mut kb = Keybinds::default();
         assert_eq!(kb.apply(GHOSTTY_DEFAULTS), Vec::<String>::new());
+        assert_eq!(kb.apply(LINUX_DEFAULTS), Vec::<String>::new());
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn linux_defaults_use_ctrl_shift() {
+        let kb = Keybinds::with_defaults();
+        let key = |a: &Action| kb.triggers_for(a).first().map(|t| t.to_string());
+        assert_eq!(
+            key(&Action::NewSplit(crate::engine::layout::Direction::Right)).as_deref(),
+            Some("ctrl+shift+o")
+        );
+        assert_eq!(key(&Action::NewTab).as_deref(), Some("ctrl+shift+t"));
+        assert_eq!(
+            key(&Action::PasteFromClipboard).as_deref(),
+            Some("ctrl+shift+v")
+        );
+        // Nothing on plain ctrl+letter: those belong to the shell.
+        for c in 'a'..='z' {
+            let t = parse_trigger(&format!("ctrl+{c}")).unwrap();
+            assert!(kb.lookup(&t).is_none(), "ctrl+{c} is bound");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn terminal_mode_and_sidebar_keys() {
         let kb = Keybinds::with_defaults();
         assert_eq!(
@@ -631,6 +756,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn tricky_triggers() {
         let kb = Keybinds::with_defaults();
         assert_eq!(
@@ -668,6 +794,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn reverse_lookup_and_listing() {
         let kb = Keybinds::with_defaults();
         let t = kb.triggers_for(&Action::NewSplit(crate::engine::layout::Direction::Down));

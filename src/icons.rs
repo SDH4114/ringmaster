@@ -306,13 +306,16 @@ pub fn draw(buf: &mut [u32], w: usize, x: usize, y: usize, size: usize, icon: &I
 
 /// `icon` drawn `size` px square as a premultiplied picture (mono marks
 /// in `tint`), for the GPU; made once per icon, size and tint.
-pub fn pic(icon: &Icon, size: usize, tint: u32) -> Option<std::rc::Rc<crate::engine::scene::Pic>> {
+pub fn pic(
+    icon: &Icon,
+    size: usize,
+    tint: u32,
+) -> Option<std::sync::Arc<crate::engine::scene::Pic>> {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::rc::Rc;
     type Key = (&'static str, usize, u32);
     thread_local! {
-        static CACHE: RefCell<HashMap<Key, Rc<crate::engine::scene::Pic>>> =
+        static CACHE: RefCell<HashMap<Key, std::sync::Arc<crate::engine::scene::Pic>>> =
             RefCell::new(HashMap::new());
     }
     let px = icon.pixels()?;

@@ -18,6 +18,11 @@ impl Rect {
             && px < (self.x + self.w) as f64
             && py < (self.y + self.h) as f64
     }
+
+    /// Whether the two share any pixel.
+    pub fn overlaps(&self, o: &Rect) -> bool {
+        self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
+    }
 }
 
 /// Which side the new pane goes to (Ghostty's `new_split:<dir>`).

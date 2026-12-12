@@ -23,10 +23,13 @@ pub struct Release {
 
 /// The release asset's name ends with this on this Mac.
 fn asset_suffix() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "-macos-arm64.zip"
-    } else {
-        "-macos-x86_64.zip"
+    match (cfg!(target_os = "macos"), cfg!(target_arch = "aarch64")) {
+        (true, true) => "-macos-arm64.zip",
+        (true, false) => "-macos-x86_64.zip",
+        // Linux: the tarball; packages (.deb/.rpm) update through the
+        // system's package manager.
+        (false, true) => "-linux-aarch64.tar.gz",
+        (false, false) => "-linux-x86_64.tar.gz",
     }
 }
 
@@ -45,7 +48,7 @@ pub fn parse_latest(json: &str) -> Result<Release, String> {
                 .is_some_and(|n| n.ends_with(asset_suffix()))
         })
         .find_map(|a| a["browser_download_url"].as_str())
-        .ok_or_else(|| format!("release {tag} has no download for this Mac"))?;
+        .ok_or_else(|| format!("release {tag} has no download for this system"))?;
     Ok(Release {
         version: tag.trim_start_matches('v').to_string(),
         zip: zip.to_string(),
@@ -206,6 +209,7 @@ pub fn relaunch_after(pid: u32, app: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ring-update-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -237,6 +241,7 @@ mod tests {
         assert!(!is_newer("1.0.9", "1.1.0"));
     }
 
+    #[cfg(target_os = "macos")]
     fn fake_app(dir: &Path, id: &str, version: &str) -> PathBuf {
         let app = dir.join("Ringmaster.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
@@ -256,6 +261,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_download_must_be_ringmaster_of_that_version() {
         let d = temp("check");
         let other = fake_app(&d.join("a"), "com.example.other", "1.2.0");
@@ -279,6 +285,7 @@ mod tests {
     /// The whole install against a real release, into a temp folder
     /// (needs the network: only with RING_UPDATE_LIVE=1).
     #[test]
+    #[cfg(target_os = "macos")]
     fn installs_a_real_release_when_asked() {
         if std::env::var("RING_UPDATE_LIVE").is_err() {
             return;
@@ -302,6 +309,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn swap_puts_the_new_app_in_place() {
         let d = temp("swap");
         let app = fake_app(&d.join("Applications"), BUNDLE_ID, "1.1.0");

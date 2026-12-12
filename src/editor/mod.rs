@@ -46,20 +46,18 @@ struct Pb;
 
 impl Clipboard for Pb {
     fn get(&mut self) -> String {
-        std::process::Command::new("/usr/bin/pbpaste")
-            .env("LC_ALL", "en_US.UTF-8")
-            .output()
+        crate::os::clipboard_command(true)
+            .and_then(|mut c| c.output().ok())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default()
     }
 
     fn set(&mut self, text: &str) {
-        use std::process::{Command, Stdio};
-        if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
-            .env("LC_ALL", "en_US.UTF-8")
-            .stdin(Stdio::piped())
-            .spawn()
-        {
+        use std::process::Stdio;
+        let Some(mut cmd) = crate::os::clipboard_command(false) else {
+            return;
+        };
+        if let Ok(mut child) = cmd.stdin(Stdio::piped()).spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
             }
