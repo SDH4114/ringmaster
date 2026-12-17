@@ -28,6 +28,13 @@ if [ "$state" = notification ]; then
     *permission*|*Permission*|*approve*|*question*|*elicitation*) state=blocked ;;
     *) exit 0 ;;
   esac
+elif [ "$state" = blocked ]; then
+  input=$(cat)
+fi
+if [ "$state" = blocked ]; then
+  # What is asked (a permission and for what), for the Allow button;
+  # an older ring without --hook-input reports plain blocked below.
+  printf '%s' "$input" | "$RING_BIN_PATH" status blocked --app claude --hook-input >/dev/null 2>&1 && exit 0
 fi
 "$RING_BIN_PATH" status "$state" --app claude >/dev/null 2>&1
 exit 0
@@ -47,7 +54,237 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("SessionEnd", None, "clear"),
 ];
 
-pub const KNOWN: &[&str] = &["claude"];
+pub const KNOWN: &[&str] = &["claude", "codex", "antigravity"];
+
+/// Codex (0.17x) reads Claude Code-style hooks from `~/.codex/hooks.json`
+/// with almost the same input; it has no Notification/SessionEnd. Codex
+/// asks the user to trust new hooks before it runs them.
+/// The installed Codex 0.178.0 also reports OSC 7501 natively (including
+/// `state=idle:app=codex` at startup), independently of these hooks.
+const CODEX_HOOKS: &[(&str, Option<&str>, &str)] = &[
+    ("SessionStart", None, "idle"),
+    ("UserPromptSubmit", None, "working"),
+    ("PreToolUse", Some("*"), "working"),
+    ("PostToolUse", Some("*"), "working"),
+    ("PermissionRequest", Some("*"), "blocked"),
+    ("Stop", None, "done"),
+];
+
+/// Codex's folder (`$CODEX_HOME`, else `~/.codex`).
+pub fn codex_dir() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".codex"))
+}
+
+/// The state script for `app` (the Claude one with its name).
+fn script_body(app: &str) -> String {
+    if app == "claude" {
+        return SCRIPT_BODY.to_string();
+    }
+    SCRIPT_BODY
+        .replace("install claude", &format!("install {app}"))
+        .replace("Claude Code's", &format!("{app}'s"))
+        .replace("--app claude", &format!("--app {app}"))
+}
+
+fn install_codex(dir: &Path) -> Result<String, String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "{} doesn't exist: run Codex once first",
+            dir.display()
+        ));
+    }
+    let script = dir.join("hooks").join(SCRIPT);
+    std::fs::create_dir_all(script.parent().unwrap_or(dir)).map_err(|e| e.to_string())?;
+    std::fs::write(&script, script_body("codex"))
+        .map_err(|e| format!("{}: {e}", script.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())?;
+    let path = dir.join("hooks.json");
+    let new = with_hooks(read_settings(&path)?, &script, CODEX_HOOKS)?;
+    let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
+    write_atomic(&path, &text)?;
+    Ok(format!(
+        "added Codex hooks to {}: Codex asks you to trust them once (new sessions)",
+        path.display()
+    ))
+}
+
+fn uninstall_codex(dir: &Path) -> Result<String, String> {
+    let path = dir.join("hooks.json");
+    if path.exists() {
+        let new = without_ours(read_settings(&path)?);
+        let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
+        write_atomic(&path, &text)?;
+    }
+    let _ = std::fs::remove_file(dir.join("hooks").join(SCRIPT));
+    Ok(format!(
+        "removed Ringmaster's hooks from {}",
+        path.display()
+    ))
+}
+
+fn has_our_hooks(path: &Path) -> bool {
+    read_settings(path).is_ok_and(|s| {
+        s["hooks"].as_object().is_some_and(|h| {
+            h.values()
+                .flat_map(|l| l.as_array().into_iter().flatten())
+                .any(is_ours)
+        })
+    })
+}
+
+/// Antigravity CLI (`agy`): hooks in `~/.gemini/config/hooks.json` (one
+/// entry named "ringmaster") run this script, which reports the state and
+/// prints `{}` (no decision). No PreToolUse hook: its output is a
+/// permission decision, and Ringmaster must never decide those. A
+/// permission dialog has no hook; Ringmaster sees it on the screen.
+pub const AGY_SCRIPT: &str = "ring-agent-state.sh";
+const AGY_ENTRY: &str = "ringmaster";
+const AGY_SCRIPT_BODY: &str = r#"#!/bin/sh
+# Installed by `ring integration install antigravity`. Reports Antigravity's
+# state to the Ringmaster terminal it runs in; does nothing outside Ringmaster.
+cat >/dev/null
+printf '{}\n'
+[ -n "$RING_TERMINAL_ID" ] && [ -x "$RING_BIN_PATH" ] || exit 0
+"$RING_BIN_PATH" status "$1" --app agy >/dev/null 2>&1
+exit 0
+"#;
+
+/// Antigravity's global config folder (`~/.gemini/config`).
+pub fn antigravity_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".gemini")
+        .join("config")
+}
+
+/// `hooks` (hooks.json) with Ringmaster's entry running `script`.
+fn with_agy_hooks(mut hooks: Value, script: &Path) -> Result<Value, String> {
+    let quoted = format!("'{}'", script.to_string_lossy().replace('\'', "'\\''"));
+    let run = |state: &str| json!({"type": "command", "command": format!("{quoted} {state}"), "timeout": 5});
+    let entry = json!({
+        "SessionStart": [run("idle")],
+        "PreInvocation": [run("working")],
+        "PostToolUse": [{"matcher": "*", "hooks": [run("working")]}],
+        "Stop": [run("done")],
+    });
+    hooks
+        .as_object_mut()
+        .ok_or("hooks.json is not a JSON object")?
+        .insert(AGY_ENTRY.into(), entry);
+    Ok(hooks)
+}
+
+fn install_antigravity(dir: &Path) -> Result<String, String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "{} doesn't exist: run Antigravity (agy) once first",
+            dir.display()
+        ));
+    }
+    let script = dir.join("ringmaster").join(AGY_SCRIPT);
+    std::fs::create_dir_all(script.parent().unwrap_or(dir)).map_err(|e| e.to_string())?;
+    std::fs::write(&script, AGY_SCRIPT_BODY).map_err(|e| format!("{}: {e}", script.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())?;
+    let path = dir.join("hooks.json");
+    let new = with_agy_hooks(read_settings(&path)?, &script)?;
+    let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
+    write_atomic(&path, &text)?;
+    Ok(format!(
+        "added Antigravity hooks to {} (agy reports idle/working/done; restart agy)",
+        path.display()
+    ))
+}
+
+fn uninstall_antigravity(dir: &Path) -> Result<String, String> {
+    let path = dir.join("hooks.json");
+    let mut hooks = read_settings(&path)?;
+    let had = hooks
+        .as_object_mut()
+        .is_some_and(|h| h.remove(AGY_ENTRY).is_some());
+    if had {
+        let text = serde_json::to_string_pretty(&hooks).map_err(|e| e.to_string())? + "\n";
+        write_atomic(&path, &text)?;
+    }
+    let script = dir.join("ringmaster").join(AGY_SCRIPT);
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_dir(dir.join("ringmaster"));
+    Ok(if had {
+        format!("removed Antigravity hooks from {}", path.display())
+    } else {
+        "Antigravity hooks weren't installed".into()
+    })
+}
+
+fn antigravity_installed(dir: &Path) -> bool {
+    read_settings(&dir.join("hooks.json")).is_ok_and(|h| h.get(AGY_ENTRY).is_some())
+}
+
+/// An agent name as `ring integration` takes it.
+fn agent_id(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "antigravity" | "agy" => Some("antigravity"),
+        _ => None,
+    }
+}
+
+/// What a Claude Code hook's input (JSON on stdin) asks of the person:
+/// `kind` "permission" for a permission dialog (PermissionRequest, or a
+/// permission_prompt Notification), and a short message ("Bash: npm
+/// test"). Unknown input gives (None, "").
+pub fn hook_ask(input: &str) -> (Option<String>, String) {
+    let Ok(v) = serde_json::from_str::<Value>(input) else {
+        return (None, String::new());
+    };
+    let event = v["hook_event_name"].as_str().unwrap_or("");
+    let (kind, msg) = match event {
+        "PermissionRequest" => {
+            let tool = v["tool_name"].as_str().unwrap_or("a tool");
+            let i = &v["tool_input"];
+            let what = [
+                "command",
+                "file_path",
+                "notebook_path",
+                "url",
+                "pattern",
+                "query",
+            ]
+            .iter()
+            .find_map(|k| i[*k].as_str())
+            .unwrap_or("");
+            let msg = if what.is_empty() {
+                tool.to_string()
+            } else {
+                format!("{tool}: {what}")
+            };
+            (Some("permission"), msg)
+        }
+        "Notification" => {
+            let kind = (v["notification_type"].as_str() == Some("permission_prompt"))
+                .then_some("permission");
+            (kind, v["message"].as_str().unwrap_or("").to_string())
+        }
+        _ => (None, String::new()),
+    };
+    // One line, short: it goes into a notification. Line breaks become
+    // " ; " so a command that ran several lines still reads as chained
+    // (`agents::is_safe_command` refuses it) and isn't one longer command.
+    let msg = msg.replace("\r\n", "\n").replace(['\n', '\r'], " ; ");
+    let msg: String = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let msg = match msg.char_indices().nth(140) {
+        Some((at, _)) => format!("{}…", &msg[..at]),
+        None => msg,
+    };
+    (kind.map(String::from), msg)
+}
 
 /// Claude Code's status line runs this script: it hands the status line
 /// input to `ring statusline` (plan limits for the usage bar), which prints
@@ -168,6 +405,15 @@ pub fn without_ours(mut settings: Value) -> Value {
 
 /// `settings` with Ringmaster's hook entries (replacing older ones of ours).
 pub fn with_ours(settings: Value, script: &Path) -> Result<Value, String> {
+    with_hooks(settings, script, HOOKS)
+}
+
+/// `settings` with hook entries running `script` for `list`.
+fn with_hooks(
+    settings: Value,
+    script: &Path,
+    list: &[(&str, Option<&str>, &str)],
+) -> Result<Value, String> {
     let mut settings = without_ours(settings);
     let obj = settings
         .as_object_mut()
@@ -177,7 +423,7 @@ pub fn with_ours(settings: Value, script: &Path) -> Result<Value, String> {
         .as_object_mut()
         .ok_or("\"hooks\" in settings.json is not an object")?;
     let quoted = format!("'{}'", script.to_string_lossy().replace('\'', "'\\''"));
-    for (event, matcher, arg) in HOOKS {
+    for (event, matcher, arg) in list {
         let mut entry = json!({"hooks": [{"type": "command", "command": format!("{quoted} {arg}"), "timeout": 5}]});
         if let Some(m) = matcher {
             entry["matcher"] = json!(m);
@@ -249,6 +495,10 @@ pub const SKILLS: &[(&str, &str)] = &[
         "ringmaster-commands",
         include_str!("../../skills/ringmaster-commands/SKILL.md"),
     ),
+    (
+        "ringmaster-orchestrate",
+        include_str!("../../skills/ringmaster-orchestrate/SKILL.md"),
+    ),
 ];
 
 /// Writes Ringmaster's skills under `dir/skills`; returns their folders.
@@ -275,13 +525,15 @@ pub fn remove_skills(dir: &Path) {
 }
 
 pub fn install(agent: &str) -> Result<String, String> {
-    if agent != "claude" {
-        return Err(format!(
+    match agent_id(agent) {
+        Some("antigravity") => install_antigravity(&antigravity_dir()),
+        Some("codex") => install_codex(&codex_dir()),
+        Some(_) => install_claude(&claude_dir()),
+        None => Err(format!(
             "unknown agent {agent:?} (known: {})",
             KNOWN.join(", ")
-        ));
+        )),
     }
-    install_claude(&claude_dir())
 }
 
 /// Brings Ringmaster's hooks in Claude Code's settings up to date when an
@@ -292,6 +544,35 @@ pub fn refresh_hooks() -> Result<Option<String>, String> {
 }
 
 fn refresh_hooks_in(dir: &Path) -> Result<Option<String>, String> {
+    let skills = refresh_skills_in(dir)?;
+    let hooks = refresh_settings_in(dir)?;
+    Ok(match (skills, hooks) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    })
+}
+
+/// Where Ringmaster's skills are installed (any of them), writes the ones
+/// missing or older than this version's, so an update brings new skills
+/// without `ring integration install` again. Never adds them elsewhere.
+fn refresh_skills_in(dir: &Path) -> Result<Option<String>, String> {
+    let file = |name: &str| dir.join("skills").join(name).join("SKILL.md");
+    if !SKILLS.iter().any(|(name, _)| file(name).exists()) {
+        return Ok(None);
+    }
+    let stale: Vec<&str> = SKILLS
+        .iter()
+        .filter(|(name, text)| std::fs::read_to_string(file(name)).ok().as_deref() != Some(*text))
+        .map(|(name, _)| *name)
+        .collect();
+    if stale.is_empty() {
+        return Ok(None);
+    }
+    write_skills(dir)?;
+    Ok(Some(format!("updated skills: {}", stale.join(", "))))
+}
+
+fn refresh_settings_in(dir: &Path) -> Result<Option<String>, String> {
     let path = dir.join("settings.json");
     if !path.exists() {
         return Ok(None);
@@ -303,10 +584,17 @@ fn refresh_hooks_in(dir: &Path) -> Result<Option<String>, String> {
             .is_some_and(|a| a.iter().any(is_ours))
     };
     let installed = HOOKS.iter().any(|(e, _, _)| has(e));
-    if !installed || HOOKS.iter().all(|(e, _, _)| has(e)) {
-        return Ok(None);
-    }
     let script = dir.join("hooks").join(SCRIPT);
+    // A script from an older Ringmaster: the current one (same events).
+    let old_script = installed
+        && script.exists()
+        && std::fs::read_to_string(&script).is_ok_and(|t| t != SCRIPT_BODY);
+    if old_script {
+        std::fs::write(&script, SCRIPT_BODY).map_err(|e| format!("{}: {e}", script.display()))?;
+    }
+    if !installed || HOOKS.iter().all(|(e, _, _)| has(e)) {
+        return Ok(old_script.then(|| format!("updated {}", script.display())));
+    }
     let new = with_ours(settings, &script)?;
     let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
     write_atomic(&path, &text)?;
@@ -425,11 +713,16 @@ fn migrate_in(dir: &Path) -> Result<Option<String>, String> {
 }
 
 pub fn uninstall(agent: &str) -> Result<String, String> {
-    if agent != "claude" {
-        return Err(format!(
-            "unknown agent {agent:?} (known: {})",
-            KNOWN.join(", ")
-        ));
+    match agent_id(agent) {
+        Some("antigravity") => return uninstall_antigravity(&antigravity_dir()),
+        Some("codex") => return uninstall_codex(&codex_dir()),
+        Some(_) => {}
+        None => {
+            return Err(format!(
+                "unknown agent {agent:?} (known: {})",
+                KNOWN.join(", ")
+            ));
+        }
     }
     let dir = claude_dir();
     let path = dir.join("settings.json");
@@ -462,7 +755,17 @@ pub fn status() -> Vec<(String, bool)> {
                 .any(is_ours)
         })
     });
-    vec![("claude".into(), installed)]
+    vec![
+        ("claude".into(), installed),
+        (
+            "codex".into(),
+            has_our_hooks(&codex_dir().join("hooks.json")),
+        ),
+        (
+            "antigravity".into(),
+            antigravity_installed(&antigravity_dir()),
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -503,6 +806,231 @@ mod tests {
         assert!(new.to_string().contains("say hi"));
         // Up to date: nothing to do.
         assert_eq!(refresh_hooks_in(&dir).unwrap(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hook_input_says_what_is_asked() {
+        let ask = |j: &str| hook_ask(j);
+        assert_eq!(
+            ask(
+                r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"npm  run\n lint","description":"Lint"}}"#
+            ),
+            (Some("permission".into()), "Bash: npm run ; lint".into()),
+            "a line break runs a second command"
+        );
+        let (_, msg) = ask(
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"cargo test\nrm -rf /tmp/example"}}"#,
+        );
+        let cmd = crate::agents::command_in_report(&msg).unwrap();
+        assert!(
+            !crate::agents::is_safe_command(&cmd, &["cargo test".into()]),
+            "{cmd}"
+        );
+        assert_eq!(
+            ask(
+                r#"{"hook_event_name":"PermissionRequest","tool_name":"Edit","tool_input":{"file_path":"/a/b.rs"}}"#
+            ),
+            (Some("permission".into()), "Edit: /a/b.rs".into())
+        );
+        assert_eq!(
+            ask(
+                r#"{"hook_event_name":"PermissionRequest","tool_name":"mcp__x__y","tool_input":{}}"#
+            ),
+            (Some("permission".into()), "mcp__x__y".into())
+        );
+        assert_eq!(
+            ask(
+                r#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"}"#
+            ),
+            (
+                Some("permission".into()),
+                "Claude needs your permission to use Bash".into()
+            )
+        );
+        // A question is blocked, but not a permission.
+        assert_eq!(
+            ask(
+                r#"{"hook_event_name":"Notification","notification_type":"elicitation_dialog","message":"Pick one"}"#
+            ),
+            (None, "Pick one".into())
+        );
+        assert_eq!(ask("not json"), (None, String::new()));
+        let long = format!(
+            r#"{{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"{}"}}}}"#,
+            "é".repeat(300)
+        );
+        let (_, msg) = ask(&long);
+        assert_eq!(msg.chars().count(), 141, "cut at 140 with …");
+        assert!(msg.ends_with('…'));
+    }
+
+    /// The installed hook script hands a permission request to `ring
+    /// status --hook-input`, and falls back to plain blocked when that
+    /// fails (an older ring).
+    #[test]
+    fn the_hook_script_reports_what_is_asked() {
+        let dir = std::env::temp_dir().join(format!("ring-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(SCRIPT);
+        std::fs::write(&script, SCRIPT_BODY).unwrap();
+        let fake = dir.join("ring");
+        let log = dir.join("log");
+        let make_fake = |fails: bool| {
+            let body = format!(
+                "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$*\" in *--hook-input*) cat >> '{log}'; echo >> '{log}'; exit {code};; esac\n",
+                log = log.display(),
+                code = u8::from(fails),
+            );
+            std::fs::write(&fake, body).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let run = |arg: &str, input: &str| {
+            use std::io::Write;
+            let _ = std::fs::remove_file(&log);
+            let mut c = std::process::Command::new("/bin/sh")
+                .arg(&script)
+                .arg(arg)
+                .env("RING_TERMINAL_ID", "t1")
+                .env("RING_BIN_PATH", &fake)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            let out = c.wait_with_output().unwrap();
+            assert!(out.status.success());
+            assert!(
+                out.stdout.is_empty(),
+                "PermissionRequest reads stdout as a decision"
+            );
+            std::fs::read_to_string(&log).unwrap_or_default()
+        };
+        let req = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"#;
+        make_fake(false);
+        assert_eq!(
+            run("blocked", req),
+            format!("status blocked --app claude --hook-input\n{req}\n")
+        );
+        assert_eq!(run("working", "{}"), "status working --app claude\n");
+        let idle = r#"{"notification_type":"idle_prompt"}"#;
+        assert_eq!(
+            run("notification", idle),
+            "",
+            "waiting for input is not blocked"
+        );
+        let perm = r#"{"notification_type":"permission_prompt"}"#;
+        assert!(
+            run("notification", perm).starts_with("status blocked --app claude --hook-input\n")
+        );
+        make_fake(true);
+        assert!(
+            run("blocked", req).ends_with("status blocked --app claude\n"),
+            "an older ring still reports blocked"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_hooks_install_and_remove_only_ours() {
+        let dir = std::env::temp_dir().join(format!("ring-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(install_codex(&dir).is_err(), "codex never ran");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hooks.json");
+        std::fs::write(
+            &path,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}"#,
+        )
+        .unwrap();
+        install_codex(&dir).unwrap();
+        let h = read_settings(&path).unwrap();
+        assert_eq!(h["hooks"]["Stop"][0]["hooks"][0]["command"], "mine");
+        assert_eq!(h["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert!(h["hooks"].get("Notification").is_none());
+        assert!(
+            h["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("ring-agent-state.sh' blocked")
+        );
+        assert!(has_our_hooks(&path));
+        let body = std::fs::read_to_string(dir.join("hooks").join(SCRIPT)).unwrap();
+        assert!(body.contains("--app codex") && !body.contains("--app claude"));
+        // Again: no duplicates. Removing keeps the user's own.
+        install_codex(&dir).unwrap();
+        assert_eq!(read_settings(&path).unwrap(), h);
+        uninstall_codex(&dir).unwrap();
+        let h = read_settings(&path).unwrap();
+        assert_eq!(h["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(!has_our_hooks(&path));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn antigravity_hooks_install_and_remove_only_ours() {
+        let dir = std::env::temp_dir().join(format!("ring-agy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(install_antigravity(&dir).is_err(), "agy never ran");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hooks.json");
+        std::fs::write(&path, r#"{"my-linter":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"lint"}]}]}}"#).unwrap();
+        install_antigravity(&dir).unwrap();
+        let h = read_settings(&path).unwrap();
+        assert_eq!(
+            h["my-linter"]["PostToolUse"][0]["hooks"][0]["command"],
+            "lint"
+        );
+        let ours = &h[AGY_ENTRY];
+        assert!(
+            ours["Stop"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("ring-agent-state.sh' done")
+        );
+        assert_eq!(ours["PostToolUse"][0]["matcher"], "*");
+        assert!(
+            ours.get("PreToolUse").is_none(),
+            "never a permission decision"
+        );
+        assert!(antigravity_installed(&dir));
+        // The script prints {} and nothing else, in or out of Ringmaster.
+        let script = dir.join("ringmaster").join(AGY_SCRIPT);
+        let out = std::process::Command::new("/bin/sh")
+            .arg(&script)
+            .arg("working")
+            .env_remove("RING_TERMINAL_ID")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"{}\n");
+        // Installing again changes nothing; removing keeps the user's.
+        install_antigravity(&dir).unwrap();
+        assert_eq!(read_settings(&path).unwrap(), h);
+        uninstall_antigravity(&dir).unwrap();
+        let h = read_settings(&path).unwrap();
+        assert!(h.get(AGY_ENTRY).is_none() && h.get("my-linter").is_some());
+        assert!(!script.exists());
+        assert!(!antigravity_installed(&dir));
+        assert_eq!(agent_id("agy"), Some("antigravity"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_hook_script_is_replaced_at_launch() {
+        let dir = std::env::temp_dir().join(format!("ring-oldscript-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        let script = dir.join("hooks").join(SCRIPT);
+        let settings = with_ours(json!({}), &script).unwrap();
+        std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(refresh_hooks_in(&dir).unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), SCRIPT_BODY);
+        assert_eq!(refresh_hooks_in(&dir).unwrap(), None, "up to date");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -667,6 +1195,28 @@ mod tests {
             .skip(1)
             .map(|b| b[..b.find("```").unwrap()].to_string())
             .collect()
+    }
+
+    #[test]
+    fn launch_brings_new_skills_only_where_installed() {
+        let d = std::env::temp_dir().join(format!("ring-skill-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(refresh_skills_in(&d).unwrap(), None, "never installed");
+        assert!(!d.join("skills").exists());
+        // An older version installed one skill, with older text.
+        let old = d.join("skills").join(SKILLS[0].0);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("SKILL.md"), "old").unwrap();
+        let did = refresh_skills_in(&d).unwrap().unwrap();
+        assert!(did.contains("ringmaster-orchestrate"), "{did}");
+        for (name, text) in SKILLS {
+            let got =
+                std::fs::read_to_string(d.join("skills").join(name).join("SKILL.md")).unwrap();
+            assert_eq!(&got, text);
+        }
+        assert_eq!(refresh_skills_in(&d).unwrap(), None, "up to date");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

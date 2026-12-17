@@ -8,11 +8,18 @@
 //! so the result matches the CPU renderer. Big pictures (kitty images) get
 //! their own texture.
 //!
-//! A wgpu backend for Linux and Windows would render the same `Scene`.
+//! Frames are encoded and shown on a render thread (`Renderer`): the main
+//! thread builds the scene and hands it over (the newest frame per window
+//! wins). While a window resizes, frames are drawn on the main thread
+//! instead, inside the window's Core Animation transaction, so content
+//! never lags the window's frame. `RING_RENDER_THREAD=0` draws every frame
+//! on the main thread.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
@@ -221,8 +228,12 @@ fn upload(texture: &Texture, x: usize, y: usize, w: usize, h: usize, bytes: &[u8
     unsafe { texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, w * bpp) };
 }
 
-/// The window's Metal layer.
-pub struct Surface {
+/// The window's Metal layers, shared with the render thread.
+pub struct Surface(Arc<Layers>);
+
+struct Layers {
+    /// Tells frames of different windows apart in the mailbox.
+    id: u64,
     root: Retained<CALayer>,
     layer: Retained<CAMetalLayer>,
     /// Above the bars' Liquid Glass: what sits on them.
@@ -232,12 +243,134 @@ pub struct Surface {
     /// `over` / `top` with nothing to draw: hidden, their drawables shrunk
     /// to 1x1 so the full-window surfaces are freed (most frames have no
     /// floating panel, and a window without bars has nothing over the glass).
-    idle: [std::cell::Cell<bool>; 2],
+    idle: [AtomicBool; 2],
     /// What each layer shows now (a hash of its instances, the atlas
     /// generation and the size): an unchanged layer is not drawn again, so
     /// an agent's output redraws only the terminal layer, not the bars.
-    shown: [std::cell::Cell<u64>; 3],
+    shown: [AtomicU64; 3],
 }
+
+// SAFETY: Core Animation layers may be changed from any thread (changes
+// outside the main thread go in explicit transactions, as `render` does),
+// and CAMetalLayer hands out drawables on any thread. Frames of one
+// window are drawn one at a time (the Gpu mutex).
+unsafe impl Send for Layers {}
+unsafe impl Sync for Layers {}
+
+/// The renderer the windows use: the GPU state behind a lock, and the
+/// render thread's mailbox.
+pub struct Renderer {
+    gpu: Arc<Mutex<Gpu>>,
+    /// Frames waiting for the render thread, the newest per window.
+    mailbox: Arc<(Mutex<HashMap<u64, Job>>, Condvar)>,
+    threaded: bool,
+}
+
+struct Job {
+    surface: Arc<Layers>,
+    scene: Scene,
+    backgrounds: Vec<u32>,
+    opacity: f32,
+}
+
+impl Renderer {
+    pub fn new() -> Result<Renderer, String> {
+        let gpu = Arc::new(Mutex::new(Gpu::new()?));
+        let mailbox: Arc<(Mutex<HashMap<u64, Job>>, Condvar)> = Arc::default();
+        let threaded = std::env::var("RING_RENDER_THREAD").map_or(true, |v| v != "0");
+        if threaded {
+            let (gpu, mailbox) = (gpu.clone(), mailbox.clone());
+            std::thread::Builder::new()
+                .name("ring-render".into())
+                .spawn(move || render_thread(&gpu, &mailbox))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Renderer {
+            gpu,
+            mailbox,
+            threaded,
+        })
+    }
+
+    pub fn surface(&self, window: &Window) -> Result<Surface, String> {
+        self.lock().surface(window)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Gpu> {
+        // A panic while drawing leaves the state usable: atlases are only
+        // caches.
+        self.gpu.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Shows `scene` in the window: handed to the render thread, or drawn
+    /// here when `sync` (a resize) or the thread is off.
+    pub fn render(
+        &self,
+        surface: &Surface,
+        scene: &Scene,
+        backgrounds: &[u32],
+        opacity: f32,
+        sync: bool,
+    ) {
+        let (lock, wake) = &*self.mailbox;
+        let mut jobs = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.threaded && !sync {
+            jobs.insert(
+                surface.0.id,
+                Job {
+                    surface: surface.0.clone(),
+                    scene: scene.clone(),
+                    backgrounds: backgrounds.to_vec(),
+                    opacity,
+                },
+            );
+            wake.notify_one();
+            return;
+        }
+        // An older frame of this window still waiting would show after
+        // this one: it's dropped. One being drawn finishes first (the lock).
+        jobs.remove(&surface.0.id);
+        drop(jobs);
+        self.lock()
+            .render(&surface.0, scene, backgrounds, opacity, sync);
+    }
+}
+
+fn render_thread(gpu: &Mutex<Gpu>, mailbox: &(Mutex<HashMap<u64, Job>>, Condvar)) {
+    let (lock, wake) = mailbox;
+    loop {
+        // The Gpu is taken before the job leaves the mailbox, so a frame is
+        // always either waiting or being drawn (never in between: the main
+        // thread's resize frames and the tests rely on that). The main
+        // thread never holds the Gpu while it waits for the mailbox.
+        let (job, mut gpu) = {
+            let mut jobs = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while jobs.is_empty() {
+                jobs = wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+            }
+            let gpu = gpu.lock().unwrap_or_else(|e| e.into_inner());
+            let id = *jobs.keys().next().expect("not empty");
+            (jobs.remove(&id).expect("listed"), gpu)
+        };
+        // A thread of our own has no autorelease pool: drawables and
+        // command buffers would pile up without one per frame.
+        objc2::rc::autoreleasepool(|_| {
+            gpu.render(
+                &job.surface,
+                &job.scene,
+                &job.backgrounds,
+                job.opacity,
+                false,
+            );
+        });
+        drop(gpu);
+    }
+}
+
+// SAFETY: Metal devices, queues, pipelines and textures may be used from
+// any thread; the Gpu is only reached through its mutex, so two threads
+// never encode with it (or touch its atlases) at once.
+unsafe impl Send for Gpu {}
 
 pub struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -314,6 +447,11 @@ impl Gpu {
             msg_send![view, layer]
         };
         let root = root.ok_or("the view has no layer")?;
+        Ok(self.surface_on(root))
+    }
+
+    /// The three Metal layers inside `root`.
+    fn surface_on(&self, root: Retained<CALayer>) -> Surface {
         let make = |z: f64| {
             let layer = CAMetalLayer::new();
             layer.setDevice(Some(&self.device));
@@ -341,14 +479,16 @@ impl Gpu {
         let layer = make(-1.0);
         let over = make(10.0);
         let top = make(30.0);
-        Ok(Surface {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Surface(Arc::new(Layers {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             root,
             layer,
             over,
             top,
             idle: Default::default(),
             shown: Default::default(),
-        })
+        }))
     }
 
     /// Instances and draw calls for the scene. False when an atlas filled
@@ -515,9 +655,9 @@ impl Gpu {
     /// the window's own changes (while resizing, so content never lags the
     /// frame). Otherwise the drawable is presented by the GPU queue and
     /// the main thread doesn't wait for it.
-    pub fn render(
+    fn render(
         &mut self,
-        surface: &Surface,
+        surface: &Layers,
         scene: &Scene,
         backgrounds: &[u32],
         opacity: f32,
@@ -545,24 +685,22 @@ impl Gpu {
         {
             if let Some(idle) = i.checked_sub(1).map(|j| &surface.idle[j]) {
                 if prims.is_empty() {
-                    if !idle.get() {
-                        idle.set(true);
+                    if !idle.swap(true, Ordering::Relaxed) {
                         layer.setHidden(true);
                         layer.setDrawableSize(CGSize::new(1.0, 1.0));
                     }
                     continue;
                 }
-                if idle.get() {
-                    idle.set(false);
+                if idle.swap(false, Ordering::Relaxed) {
                     layer.setHidden(false);
-                    surface.shown[i].set(0);
+                    surface.shown[i].store(0, Ordering::Relaxed);
                 }
             }
             self.build_layer(prims, backgrounds, opacity);
             layer.setFrame(surface.root.bounds());
             layer.setContentsScale(surface.root.contentsScale());
             let print = self.fingerprint(width, height);
-            if surface.shown[i].get() == print {
+            if surface.shown[i].load(Ordering::Relaxed) == print {
                 continue;
             }
             let old = layer.drawableSize();
@@ -574,11 +712,12 @@ impl Gpu {
             }
             // Remembered only once shown: a frame that got no drawable is
             // drawn again next time even if nothing changed.
-            if self.encode(layer, width, height, sync) {
-                surface.shown[i].set(print);
+            let shown = if self.encode(layer, width, height, sync) {
+                print
             } else {
-                surface.shown[i].set(0);
-            }
+                0
+            };
+            surface.shown[i].store(shown, Ordering::Relaxed);
         }
         CATransaction::commit();
     }
@@ -673,6 +812,66 @@ mod tests {
     use super::*;
     use crate::engine::layout::Rect;
     use crate::engine::scene::{Frame, Mask, Pic};
+
+    /// Waits until the render thread has nothing queued or drawing.
+    fn settle(r: &Renderer) {
+        for _ in 0..500 {
+            let empty = r.mailbox.0.lock().unwrap().is_empty();
+            if empty && r.gpu.try_lock().is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the render thread never finished");
+    }
+
+    #[test]
+    fn the_render_thread_shows_the_newest_frame() {
+        let Ok(r) = Renderer::new() else {
+            return; // No GPU here.
+        };
+        assert!(r.threaded || std::env::var("RING_RENDER_THREAD").is_ok());
+        let root = CALayer::new();
+        root.setBounds(objc2_core_foundation::CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(64.0, 32.0),
+        ));
+        let surface = r.lock().surface_on(root);
+        let scene = |color: u32| {
+            let mut s = Scene::default();
+            s.width = 64;
+            s.height = 32;
+            s.prims.push(Prim::Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 32,
+                color,
+                alpha: 255,
+            });
+            s
+        };
+        // Handed over, then drawn on the thread.
+        r.render(&surface, &scene(0xff0000), &[], 1.0, false);
+        settle(&r);
+        let first = surface.0.shown[0].load(Ordering::Relaxed);
+        assert_ne!(first, 0, "the thread drew the frame");
+        // Several frames queued: only the newest counts.
+        for c in [1, 2, 3] {
+            r.render(&surface, &scene(c), &[], 1.0, false);
+        }
+        settle(&r);
+        let newest = surface.0.shown[0].load(Ordering::Relaxed);
+        r.lock().build_layer(&scene(3).prims, &[], 1.0);
+        assert_eq!(newest, r.lock().fingerprint(64, 32));
+        // A resize frame drawn here drops an older queued one.
+        r.render(&surface, &scene(4), &[], 1.0, false);
+        r.render(&surface, &scene(5), &[], 1.0, true);
+        settle(&r);
+        r.lock().build_layer(&scene(5).prims, &[], 1.0);
+        let want = r.lock().fingerprint(64, 32);
+        assert_eq!(surface.0.shown[0].load(Ordering::Relaxed), want);
+    }
 
     #[test]
     fn instances_match_the_shader_layout() {

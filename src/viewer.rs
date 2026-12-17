@@ -1,13 +1,16 @@
 //! `ring view <file>`: pictures and PDFs in a pane. AppKit decodes the
 //! picture (PNG, JPEG, HEIC, GIF, WebP, TIFF, BMP...), CoreGraphics draws
 //! PDF pages (Linux: `linux/cg.rs`, with ImageMagick and poppler); the result goes to the terminal as a kitty graphics image
-//! (raw RGBA, zlib), drawn only as big as the pane shows it.
+//! (raw RGBA, zlib). The pages at the current scale are cut into tiles
+//! sent once each; scrolling only moves their placements, so it is
+//! smooth and pixel by pixel (Ringmaster sends the wheel in pixels:
+//! private mode 7503).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "macos"))]
 use crate::cg::{CFRetained, CGContext, CGImage, CGPoint, CGRect, CGSize, Source, bitmap};
@@ -352,9 +355,9 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// The kitty graphics commands that show `rgba` (w x h) at the cursor,
-/// replacing the earlier picture (id 1); the cursor doesn't move.
-fn kitty_image(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+/// The kitty graphics commands that send `rgba` (w x h) with the keys
+/// `keys` (action, id, placement), quietly (`q=2`).
+fn kitty_send(rgba: &[u8], w: usize, h: usize, keys: &str) -> Vec<u8> {
     let packed = miniz_oxide::deflate::compress_to_vec_zlib(rgba, 1);
     let data = base64(&packed);
     let mut out = Vec::with_capacity(data.len() + 64);
@@ -363,7 +366,7 @@ fn kitty_image(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
         let more = u8::from(i + 1 < chunks.len());
         if i == 0 {
             out.extend_from_slice(
-                format!("\x1b_Ga=T,f=32,o=z,s={w},v={h},i=1,q=2,C=1,m={more};").as_bytes(),
+                format!("\x1b_G{keys},f=32,o=z,s={w},v={h},q=2,m={more};").as_bytes(),
             );
         } else {
             out.extend_from_slice(format!("\x1b_Gm={more};").as_bytes());
@@ -550,6 +553,98 @@ struct View {
     thumb_follow: Option<usize>,
     /// Mouse drag in the pages: start cell and the middle then.
     drag: Option<(usize, usize, f64, f64)>,
+    /// What the terminal holds: tiles, the strip, the whole-pane picture.
+    tiles: Tiles,
+    /// Last zoom step: until it settles, frames are one whole picture.
+    zoomed_at: Option<Instant>,
+}
+
+/// Side of a tile in pixels. The pages drawn at the current scale are cut
+/// into squares that go to the terminal once each; a scroll only moves
+/// their placements (a few bytes a frame). Over 512, so in Ringmaster
+/// each tile is its own GPU texture and never fills the shared atlas.
+const TILE: usize = 1024;
+/// Tiles kept in the terminal besides those on screen (prefetched ones
+/// and ones just scrolled past).
+const SPARE_TILES: usize = 6;
+/// Kitty image ids: the whole pane (while zooming), the thumbnail strip,
+/// then tiles.
+const WHOLE_ID: u32 = 1;
+const STRIP_ID: u32 = 2;
+const FIRST_TILE_ID: u32 = 16;
+/// Zooming redraws everything each step; tiles come back once it rests.
+const ZOOM_SETTLE: Duration = Duration::from_millis(180);
+
+/// Images in the terminal, so they are sent once and deleted when stale.
+#[derive(Default)]
+struct Tiles {
+    /// Scale and night mode the tiles were drawn for (NaN = none yet).
+    scale: f64,
+    night: bool,
+    /// (tile column, tile row) -> image id, least recently shown first.
+    ids: Vec<((usize, usize), u32)>,
+    next: u32,
+    /// Tiles on screen in the last frame, and the ones just above and
+    /// below them, worth sending ahead.
+    shown: Vec<(usize, usize)>,
+    ahead: Vec<(usize, usize)>,
+    /// What the strip image shows (None = no strip image).
+    strip: Option<(u64, usize, usize, usize, bool)>,
+    /// The whole-pane picture is in the terminal.
+    whole: bool,
+}
+
+/// The parts of tiles that show in the pages' area: (tile, source
+/// rectangle inside the tile, where it lands in the area). `left`/`top`
+/// = the drawn pages' pixel at the area's top-left corner; `canvas` =
+/// the size of all pages drawn.
+type TilePart = ((usize, usize), (usize, usize, usize, usize), (usize, usize));
+
+fn tile_parts(left: i64, top: i64, area: (usize, usize), canvas: (usize, usize)) -> Vec<TilePart> {
+    let (aw, ah) = (area.0 as i64, area.1 as i64);
+    let (cw, ch) = (canvas.0 as i64, canvas.1 as i64);
+    let (x0, x1) = (left.max(0), (left + aw).min(cw));
+    let (y0, y1) = (top.max(0), (top + ah).min(ch));
+    if x1 <= x0 || y1 <= y0 {
+        return Vec::new();
+    }
+    let t = TILE as i64;
+    let mut out = Vec::new();
+    for ty in y0 / t..=(y1 - 1) / t {
+        for tx in x0 / t..=(x1 - 1) / t {
+            let (sx0, sy0) = ((tx * t).max(x0), (ty * t).max(y0));
+            let (sx1, sy1) = ((tx * t + t).min(x1), (ty * t + t).min(y1));
+            out.push((
+                (tx as usize, ty as usize),
+                (
+                    (sx0 - tx * t) as usize,
+                    (sy0 - ty * t) as usize,
+                    (sx1 - sx0) as usize,
+                    (sy1 - sy0) as usize,
+                ),
+                ((sx0 - left) as usize, (sy0 - top) as usize),
+            ));
+        }
+    }
+    out
+}
+
+/// Deletes an image and frees its data (uppercase `I`).
+fn kitty_delete(id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")
+}
+
+/// Shows part `src` of image `id` with its top-left corner at pixel
+/// (`x`, `y`) of the pane: a cell plus an offset inside it. Under text.
+fn kitty_place(id: u32, src: (usize, usize, usize, usize), x: usize, y: usize, g: &Geo) -> String {
+    let (sx, sy, sw, sh) = src;
+    format!(
+        "\x1b[{};{}H\x1b_Ga=p,i={id},p=1,x={sx},y={sy},w={sw},h={sh},X={},Y={},C=1,z=-1,q=2\x1b\\",
+        y / g.ch + 1,
+        x / g.cw + 1,
+        x % g.cw,
+        y % g.ch,
+    )
 }
 
 impl View {
@@ -572,6 +667,12 @@ impl View {
             thumb_y: 0.0,
             thumb_follow: None,
             drag: None,
+            tiles: Tiles {
+                scale: f64::NAN,
+                next: FIRST_TILE_ID,
+                ..Tiles::default()
+            },
+            zoomed_at: None,
         };
         v.reset();
         v
@@ -591,6 +692,9 @@ impl View {
         self.thumb_y = 0.0;
         self.thumb_follow = None;
         self.drag = None;
+        // Another source: every tile and the strip are stale.
+        self.tiles.scale = f64::NAN;
+        self.tiles.strip = None;
     }
 
     fn picture(&self) -> bool {
@@ -733,6 +837,7 @@ impl View {
         let (px, py) = (self.cx + ox / s, self.cy + oy / s);
         let ns = (s * f).clamp(MIN_SCALE, MAX_SCALE);
         self.fit = Fit::Scale(ns);
+        self.zoomed_at = Some(Instant::now());
         self.cx = px - ox / ns;
         self.cy = py - oy / ns;
         self.clamp(g);
@@ -759,20 +864,244 @@ impl View {
     fn frame(&mut self, g: &Geo) -> Vec<u8> {
         self.clamp(g);
         let s = self.scale(g);
-        let (w, h) = (g.side + g.aw as usize, g.ah as usize);
         let mut out = Vec::new();
+        // ED 2 also takes every placement off the screen (images stay).
         out.extend_from_slice(b"\x1b[?2026h\x1b[2J");
-        out.extend_from_slice(DELETE_IMAGES);
-        match self.image(g, s) {
-            Some(rgba) => {
-                out.extend_from_slice(b"\x1b[1;1H");
-                out.extend_from_slice(&kitty_image(&rgba, w, h));
-            }
-            None => self.note = Some("couldn't draw this page".into()),
+        if self.zoomed_at.is_some_and(|t| t.elapsed() < ZOOM_SETTLE) {
+            self.whole_frame(g, s, &mut out);
+        } else {
+            self.zoomed_at = None;
+            self.tiled_frame(g, s, &mut out);
         }
         out.extend_from_slice(self.status(g, s).as_bytes());
         out.extend_from_slice(b"\x1b[?2026l");
         out
+    }
+
+    /// While zooming: the pane as one picture drawn for this frame.
+    fn whole_frame(&mut self, g: &Geo, s: f64, out: &mut Vec<u8>) {
+        self.drop_tiles(out);
+        let (w, h) = (g.side + g.aw as usize, g.ah as usize);
+        match self.image(g, s) {
+            Some(rgba) => {
+                out.extend_from_slice(b"\x1b[1;1H");
+                out.extend_from_slice(&kitty_send(&rgba, w, h, "a=T,i=1,C=1,z=-1"));
+                self.tiles.whole = true;
+            }
+            None => self.note = Some("couldn't draw this page".into()),
+        }
+    }
+
+    /// Deletes every tile in the terminal.
+    fn drop_tiles(&mut self, out: &mut Vec<u8>) {
+        for (_, id) in self.tiles.ids.drain(..) {
+            out.extend_from_slice(kitty_delete(id).as_bytes());
+        }
+        self.tiles.shown.clear();
+        self.tiles.ahead.clear();
+        self.tiles.scale = f64::NAN;
+    }
+
+    /// The pages as tiles the terminal already has (new ones are sent),
+    /// and the strip.
+    fn tiled_frame(&mut self, g: &Geo, s: f64, out: &mut Vec<u8>) {
+        if self.tiles.whole {
+            out.extend_from_slice(kitty_delete(WHOLE_ID).as_bytes());
+            self.tiles.whole = false;
+        }
+        if self.tiles.scale != s || self.tiles.night != self.night {
+            self.drop_tiles(out);
+            self.tiles.scale = s;
+            self.tiles.night = self.night;
+        }
+        if self.cache_scale != s {
+            self.cache.clear();
+            self.cache_scale = s;
+        }
+        let canvas = self.canvas(s);
+        let left = (self.cx * s - g.aw / 2.0).round() as i64;
+        let top = (self.cy * s - g.ah / 2.0).round() as i64;
+        let parts = tile_parts(left, top, (g.aw as usize, g.ah as usize), canvas);
+        self.tiles.shown = parts.iter().map(|p| p.0).collect();
+        for (tile, src, (x, y)) in parts {
+            let Some(id) = self.tile(tile, out) else {
+                self.note = Some("couldn't draw this page".into());
+                continue;
+            };
+            out.extend_from_slice(kitty_place(id, src, g.side + x, y, g).as_bytes());
+        }
+        // Rows just above and below the screen, sent while idle.
+        self.tiles.ahead.clear();
+        if let (Some(first), Some(last)) = (self.tiles.shown.first(), self.tiles.shown.last()) {
+            let rows = canvas.1.div_ceil(TILE);
+            let (r0, r1) = (first.1, last.1);
+            for tx in first.0..=last.0 {
+                if r1 + 1 < rows {
+                    self.tiles.ahead.push((tx, r1 + 1));
+                }
+                if r0 > 0 {
+                    self.tiles.ahead.push((tx, r0 - 1));
+                }
+            }
+        }
+        self.forget_tiles(out);
+        self.strip_frame(g, out);
+    }
+
+    /// Size in pixels of all pages drawn at `s`.
+    fn canvas(&self, s: f64) -> (usize, usize) {
+        (
+            (self.pages.width * s).ceil() as usize,
+            (self.pages.height * s).ceil() as usize,
+        )
+    }
+
+    /// The image id of a tile, sending it first when the terminal
+    /// doesn't have it.
+    fn tile(&mut self, tile: (usize, usize), out: &mut Vec<u8>) -> Option<u32> {
+        if let Some(at) = self.tiles.ids.iter().position(|(t, _)| *t == tile) {
+            let hit = self.tiles.ids.remove(at);
+            self.tiles.ids.push(hit);
+            return Some(hit.1);
+        }
+        let rgba = self.draw_tile(tile, self.tiles.scale)?;
+        let id = self.tiles.next;
+        self.tiles.next = if id == u32::MAX {
+            FIRST_TILE_ID
+        } else {
+            id + 1
+        };
+        out.extend_from_slice(&kitty_send(&rgba, TILE, TILE, &format!("a=t,i={id}")));
+        self.tiles.ids.push((tile, id));
+        Some(id)
+    }
+
+    /// Deletes the least recently shown tiles past the spare count.
+    fn forget_tiles(&mut self, out: &mut Vec<u8>) {
+        let mut over = self
+            .tiles
+            .ids
+            .len()
+            .saturating_sub(self.tiles.shown.len() + SPARE_TILES);
+        let mut i = 0;
+        while over > 0 && i < self.tiles.ids.len() {
+            let (tile, id) = self.tiles.ids[i];
+            if self.tiles.shown.contains(&tile) {
+                i += 1;
+                continue;
+            }
+            self.tiles.ids.remove(i);
+            out.extend_from_slice(kitty_delete(id).as_bytes());
+            over -= 1;
+        }
+    }
+
+    /// Sends one tile next to the screen while nothing else happens, so
+    /// scrolling on finds it there. None = nothing left to send.
+    fn send_ahead(&mut self) -> Option<Vec<u8>> {
+        if self.tiles.scale.is_nan() || self.tiles.ids.len() >= self.tiles.shown.len() + SPARE_TILES
+        {
+            return None;
+        }
+        let tile = *self
+            .tiles
+            .ahead
+            .iter()
+            .find(|t| !self.tiles.ids.iter().any(|(have, _)| have == *t))?;
+        let mut out = Vec::new();
+        if self.tile(tile, &mut out).is_none() {
+            // Not drawable: don't try it again this frame.
+            self.tiles.ahead.retain(|t| *t != tile);
+        }
+        Some(out)
+    }
+
+    /// How long the event loop may sleep before there is work: a zoom
+    /// settling, a tile to send ahead.
+    fn wake_in(&self) -> Option<Duration> {
+        if let Some(t) = self.zoomed_at {
+            return Some(ZOOM_SETTLE.saturating_sub(t.elapsed()));
+        }
+        let more = self.tiles.ids.len() < self.tiles.shown.len() + SPARE_TILES
+            && self
+                .tiles
+                .ahead
+                .iter()
+                .any(|t| !self.tiles.ids.iter().any(|(have, _)| have == t));
+        more.then_some(Duration::ZERO)
+    }
+
+    /// One tile of the pages drawn at `s` (RGBA, TILE x TILE): pages with
+    /// their shadow, transparent around them.
+    fn draw_tile(&mut self, (tx, ty): (usize, usize), s: f64) -> Option<Vec<u8>> {
+        let ctx = bitmap(TILE, TILE)?;
+        let t = TILE as f64;
+        let (x0, y0) = ((tx * TILE) as f64, (ty * TILE) as f64);
+        // A shadow reaches a few pixels past its page.
+        let first = self.pages.at((y0 - 8.0).max(0.0) / s);
+        let last = self.pages.at((y0 + t) / s);
+        let keep = CACHE_PAGES.max(last - first + 2);
+        for i in first..=last {
+            let (pw, ph) = self.pages.sizes[i];
+            let (sw, sh) = (pw * s, ph * s);
+            // Whole pixels, the same in every tile, so tiles meet exactly.
+            let x = (self.pages.left(i) * s).round() - x0;
+            let y = (self.pages.tops[i] * s).round() - y0;
+            if x > t || y > t || x + sw < -8.0 || y + sh < -8.0 {
+                continue;
+            }
+            if !self.picture() {
+                shadow(&ctx, x, t - y - sh, sw, sh);
+            }
+            match self.cached(i + 1, s, keep) {
+                Some(img) => {
+                    let (iw, ih) = (
+                        CGImage::width(Some(&img)) as f64,
+                        CGImage::height(Some(&img)) as f64,
+                    );
+                    CGContext::draw_image(
+                        Some(&ctx),
+                        CGRect::new(CGPoint::new(x, t - y - ih), CGSize::new(iw, ih)),
+                        Some(&img),
+                    );
+                }
+                None => self.src.draw(&ctx, i + 1, CGPoint::new(x, t - y - sh), s),
+            }
+        }
+        pixels(&ctx, TILE, TILE, self.night)
+    }
+
+    /// The thumbnail strip as its own image, sent again only when it
+    /// shows something else.
+    fn strip_frame(&mut self, g: &Geo, out: &mut Vec<u8>) {
+        if g.side == 0 {
+            if self.tiles.strip.take().is_some() {
+                out.extend_from_slice(kitty_delete(STRIP_ID).as_bytes());
+            }
+            return;
+        }
+        self.follow_thumbs(g);
+        let look = (
+            self.thumb_y.to_bits(),
+            self.current(),
+            g.side,
+            g.ah as usize,
+            self.night,
+        );
+        if self.tiles.strip != Some(look) {
+            let Some(ctx) = bitmap(g.side, g.ah as usize) else {
+                return;
+            };
+            self.draw_thumbs(&ctx, g);
+            let Some(rgba) = pixels(&ctx, g.side, g.ah as usize, self.night) else {
+                return;
+            };
+            out.extend_from_slice(&kitty_send(&rgba, g.side, g.ah as usize, "a=t,i=2"));
+            self.tiles.strip = Some(look);
+        }
+        out.extend_from_slice(
+            kitty_place(STRIP_ID, (0, 0, g.side, g.ah as usize), 0, 0, g).as_bytes(),
+        );
     }
 
     /// The pane's picture: pages (with a shadow on PDFs), the strip.
@@ -862,14 +1191,10 @@ impl View {
         (pad, slots)
     }
 
-    fn draw_thumbs(&mut self, ctx: &CGContext, g: &Geo) {
+    /// Scrolls the strip to the current page when that changed, and
+    /// keeps it inside its length.
+    fn follow_thumbs(&mut self, g: &Geo) {
         let (pad, slots) = self.thumb_slots(g);
-        let side = g.side as f64;
-        let tw = side - 2.0 * pad;
-        if self.thumb_w != tw {
-            self.thumb_cache.clear();
-            self.thumb_w = tw;
-        }
         let cur = self.current();
         let total = slots.last().map_or(0.0, |&(t, _, h)| t + h + pad);
         if self.thumb_follow != Some(cur) {
@@ -882,6 +1207,18 @@ impl View {
             self.thumb_follow = Some(cur);
         }
         self.thumb_y = self.thumb_y.clamp(0.0, (total - g.ah).max(0.0));
+    }
+
+    fn draw_thumbs(&mut self, ctx: &CGContext, g: &Geo) {
+        let (pad, slots) = self.thumb_slots(g);
+        let side = g.side as f64;
+        let tw = side - 2.0 * pad;
+        if self.thumb_w != tw {
+            self.thumb_cache.clear();
+            self.thumb_w = tw;
+        }
+        let cur = self.current();
+        self.follow_thumbs(g);
         // A faint strip with an edge line, like Preview's sidebar.
         CGContext::set_rgb_fill_color(Some(ctx), 0.5, 0.5, 0.5, 0.12);
         CGContext::fill_rect(
@@ -1082,6 +1419,7 @@ impl View {
                 col,
                 row,
                 mods,
+                px,
                 ..
             } => {
                 let in_strip = g.side > 0 && col * g.cw < g.side;
@@ -1089,11 +1427,18 @@ impl View {
                     (col * g.cw + g.cw / 2) as f64 - g.side as f64,
                     (row * g.ch + g.ch / 2) as f64,
                 );
-                let wheel = g.ch as f64 * 2.0;
+                // A notch scrolls two rows; with mode 7503 the terminal
+                // says how many pixels (a trackpad: a few per event).
+                let wheel = if px > 0 { px as f64 } else { g.ch as f64 * 2.0 };
+                let zoom_by = if px > 0 {
+                    (px as f64 * 0.002).min(0.5).exp()
+                } else {
+                    1.1
+                };
                 let zooming = mods & (m::CTRL | m::SUPER) != 0;
                 match kind {
-                    MouseKind::WheelUp if zooming => self.zoom(1.1, Some(at), g),
-                    MouseKind::WheelDown if zooming => self.zoom(1.0 / 1.1, Some(at), g),
+                    MouseKind::WheelUp if zooming => self.zoom(zoom_by, Some(at), g),
+                    MouseKind::WheelDown if zooming => self.zoom(1.0 / zoom_by, Some(at), g),
                     MouseKind::WheelUp | MouseKind::WheelDown if in_strip => {
                         let d = if kind == MouseKind::WheelUp {
                             -wheel
@@ -1256,6 +1601,7 @@ pub fn run(args: &[String]) -> i32 {
     std::panic::set_hook(Box::new(move |info| {
         let mut out = std::io::stdout();
         let _ = out.write_all(DELETE_IMAGES);
+        let _ = out.write_all(PIXEL_WHEEL_OFF.as_bytes());
         let _ = out.write_all(LEAVE.as_bytes());
         let _ = out.flush();
         // SAFETY: restoring the attributes read at start.
@@ -1268,14 +1614,18 @@ pub fn run(args: &[String]) -> i32 {
     save_place(&v);
     let mut out = std::io::stdout();
     let _ = out.write_all(DELETE_IMAGES);
+    let _ = out.write_all(PIXEL_WHEEL_OFF.as_bytes());
     let _ = out.flush();
     drop(restore);
     code
 }
 
 /// Alt screen, kitty keys (⌘ keys come too), mouse buttons, drags and
-/// wheel; no cursor.
-const ENTER: &str = "\x1b[?1049h\x1b[>29u\x1b[?7502h\x1b[?1002h\x1b[?1006h\x1b[?25l\x1b[2J";
+/// wheel (in pixels where the terminal can: 7503); no cursor.
+const ENTER: &str =
+    "\x1b[?1049h\x1b[>29u\x1b[?7502h\x1b[?7503h\x1b[?1002h\x1b[?1006h\x1b[?25l\x1b[2J";
+/// The editor's LEAVE doesn't know 7503.
+const PIXEL_WHEEL_OFF: &str = "\x1b[?7503l";
 
 fn event_loop(v: &mut View) -> i32 {
     let mut out = std::io::stdout();
@@ -1297,11 +1647,31 @@ fn event_loop(v: &mut View) -> i32 {
             dirty = true;
             continue;
         }
-        let timeout = if decoder.pending() {
+        let mut timeout = if decoder.pending() {
             Duration::from_millis(25)
         } else {
             Duration::from_secs(5)
         };
+        if v.zoomed_at.is_some_and(|t| t.elapsed() >= ZOOM_SETTLE) {
+            // The zoom rested: draw it as tiles.
+            dirty = true;
+            continue;
+        }
+        if let Some(t) = v.wake_in() {
+            timeout = timeout.min(t);
+        }
+        if timeout.is_zero() && !wait_input(Some(Duration::ZERO)) {
+            // Idle: send a tile next to the screen ahead of scrolling.
+            match v.send_ahead() {
+                Some(bytes) => {
+                    if out.write_all(&bytes).and_then(|_| out.flush()).is_err() {
+                        return 1;
+                    }
+                    continue;
+                }
+                None => timeout = Duration::from_secs(5),
+            }
+        }
         let events = if wait_input(Some(timeout)) {
             match stdin.read(&mut buf) {
                 Ok(0) => return 0,
@@ -1433,6 +1803,177 @@ mod tests {
         assert_eq!(v.current(), 1);
         let s = v.scale(&g);
         assert!(820.0 * s <= g.ah + 1e-9);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tiles_cover_the_area_once() {
+        // Area 600 x 900 at (-50, 1000) of a 1500 x 5000 canvas: the
+        // pages start 50 px in; rows 0 and 1 of tiles show.
+        let parts = tile_parts(-50, 1000, (600, 900), (1500, 5000));
+        assert_eq!(
+            parts,
+            vec![
+                ((0, 0), (0, 1000, 550, 24), (50, 0)),
+                ((0, 1), (0, 0, 550, 876), (50, 24)),
+            ]
+        );
+        // Across a column edge, and nothing outside the canvas.
+        let parts = tile_parts(1000, 0, (100, 10), (1100, 5));
+        assert_eq!(
+            parts,
+            vec![
+                ((0, 0), (1000, 0, 24, 5), (0, 0)),
+                ((1, 0), (0, 0, 76, 5), (24, 0))
+            ]
+        );
+        assert!(tile_parts(0, 6000, (100, 100), (1100, 5000)).is_empty());
+    }
+
+    #[test]
+    fn scrolling_moves_tiles_instead_of_sending_pictures() {
+        let dir = temp("tiles");
+        let pdf = dir.join("t.pdf");
+        pdf_with(&pdf, &[(600, 800), (600, 800), (600, 800)]);
+        let mut v = View::new(pdf.clone(), Source::open(&pdf).unwrap());
+        let g = v.geo_for(62, 41, 10, 20);
+        let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        let first = text(v.frame(&g));
+        assert!(
+            first.contains("a=t,i=16") && first.contains("a=p,i=16"),
+            "{}",
+            &first[..200]
+        );
+        assert!(!first.contains("a=T"), "no whole-pane picture");
+        // A few pixels down: the same tiles, only placed again.
+        v.scroll(0.0, 7.0, &g);
+        let next = text(v.frame(&g));
+        assert!(!next.contains("a=t"), "nothing sent again");
+        assert!(next.contains("a=p,i=16") && next.len() < 2000, "{next}");
+        // Idle: the tile below is sent ahead, then nothing more.
+        assert!(v.wake_in().is_some());
+        let ahead = text(v.send_ahead().unwrap());
+        assert!(ahead.contains("a=t,i="), "{}", &ahead[..60]);
+        // Night mode draws the tiles again (the old ones are deleted).
+        v.night = true;
+        let night = text(v.frame(&g));
+        assert!(night.contains("a=d,d=I,i=16") && night.contains("a=t,i="));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What Ringmaster draws for the tiles equals what it draws for the
+    /// same view sent as one picture (the old way), pixel for pixel.
+    #[test]
+    fn the_terminal_draws_tiles_like_the_whole_picture() {
+        use crate::engine::grid::{CursorShape, Term};
+        use crate::engine::layout::Rect;
+        use crate::engine::parser::Parser;
+        use crate::engine::render::{DrawOptions, Renderer};
+        use crate::engine::scene::Frame;
+        let dir = temp("e2e");
+        let pdf = dir.join("e.pdf");
+        pdf_with(&pdf, &[(600, 800), (400, 300), (600, 800)]);
+        let r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).unwrap();
+        let (cw, ch) = (r.cell_w, r.cell_h);
+        let (cols, rows) = (1300 / cw, 1500 / ch);
+        let theme = crate::config::Theme::builtin("ringmaster").unwrap();
+        let opts = DrawOptions {
+            theme: &theme,
+            cursor_shape: CursorShape::Block,
+            focused: false,
+            opacity: 1.0,
+            bold_is_bright: false,
+            matches: &[],
+            current_match: None,
+            cursor_blink_off: true,
+            ligatures: false,
+            link: None,
+        };
+        let shot = |bytes: &[u8]| {
+            let mut term = Term::new(cols, rows, 100);
+            let mut parser = Parser::new();
+            parser.advance(&mut term, b"\x1b[?1049h\x1b[?25l");
+            parser.advance(&mut term, bytes);
+            let mut buf = vec![0u32; cols * cw * rows * ch];
+            let mut frame = Frame::pixels(&mut buf, cols * cw, rows * ch);
+            let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).unwrap();
+            r.draw(
+                &mut frame,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: cols * cw,
+                    h: rows * ch,
+                },
+                &term,
+                &opts,
+            );
+            // The status row differs in nothing that matters here; drop it.
+            buf.truncate(cols * cw * (rows - 1) * ch);
+            buf
+        };
+        for (thumbs, down) in [(false, 0.0), (false, 1333.0), (true, 777.0)] {
+            let mut v = View::new(pdf.clone(), Source::open(&pdf).unwrap());
+            v.thumbs = thumbs;
+            let g = v.geo_for(cols, rows, cw, ch);
+            v.clamp(&g);
+            v.scroll(0.0, down, &g);
+            let mut tiled = v.frame(&g);
+            // Tiles sent ahead are part of what the terminal holds.
+            while let Some(more) = v.send_ahead() {
+                tiled.extend(more);
+            }
+            tiled.extend(v.frame(&g));
+            let mut whole = Vec::new();
+            v.whole_frame(&g, v.scale(&g), &mut whole);
+            let (a, b) = (shot(&tiled), shot(&whole));
+            let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            assert_eq!(differ, 0, "thumbs {thumbs}, {down} px down");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_zoom_draws_one_picture_until_it_rests() {
+        let dir = temp("zoomframe");
+        let pdf = dir.join("z.pdf");
+        pdf_with(&pdf, &[(600, 800), (600, 800)]);
+        let mut v = View::new(pdf.clone(), Source::open(&pdf).unwrap());
+        let g = v.geo_for(62, 41, 10, 20);
+        let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        let _ = v.frame(&g);
+        v.zoom(1.5, None, &g);
+        let zooming = text(v.frame(&g));
+        assert!(zooming.contains("a=T,i=1,") && zooming.contains("a=d,d=I,i=16"));
+        v.zoomed_at = Some(Instant::now() - ZOOM_SETTLE);
+        let rested = text(v.frame(&g));
+        assert!(rested.contains("a=d,d=I,i=1,") && rested.contains("a=p,i="));
+        assert!(v.zoomed_at.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_by_its_pixels() {
+        let dir = temp("wheel");
+        let pdf = dir.join("w.pdf");
+        pdf_with(&pdf, &[(600, 800), (600, 800)]);
+        let mut v = View::new(pdf.clone(), Source::open(&pdf).unwrap());
+        let g = v.geo_for(62, 41, 10, 20);
+        v.clamp(&g);
+        let (s, cy) = (v.scale(&g), v.cy);
+        let wheel = |px| Event::Mouse {
+            kind: MouseKind::WheelDown,
+            button: 1,
+            col: 30,
+            row: 10,
+            mods: 0,
+            px,
+        };
+        v.handle(wheel(3), &g);
+        assert!((v.cy - (cy + 3.0 / s)).abs() < 1e-9);
+        // A notch (no distance) is two rows.
+        v.handle(wheel(0), &g);
+        assert!((v.cy - (cy + 43.0 / s)).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(dir);
     }
 

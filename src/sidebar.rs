@@ -250,6 +250,9 @@ pub struct AgentInfo<W, P> {
     pub key: String,
     /// Its place among the pinned agents.
     pub pinned: Option<usize>,
+    /// The agent that started it (`ring agent start`): its `key`. Listed
+    /// under that agent, one step in.
+    pub parent: Option<String>,
 }
 
 /// A configured SSH machine.
@@ -419,7 +422,31 @@ pub fn build<W: Clone, P: Clone + PartialEq>(
                 std::cmp::Reverse(urgency(&a.state)),
             )
         });
-        for a in order {
+        // Helpers go right under the agent that started them (a tree);
+        // one whose parent isn't listed stands on its own.
+        let keys: Vec<&str> = order.iter().map(|a| a.key.as_str()).collect();
+        let is_top = |a: &AgentInfo<W, P>| a.parent.as_deref().is_none_or(|p| !keys.contains(&p));
+        let mut tree: Vec<(&AgentInfo<W, P>, usize)> = Vec::new();
+        let mut stack: Vec<(&AgentInfo<W, P>, usize)> = order
+            .iter()
+            .rev()
+            .filter(|a| is_top(a))
+            .map(|a| (*a, 0))
+            .collect();
+        while let Some((a, depth)) = stack.pop() {
+            if tree.iter().any(|(t, _)| t.key == a.key) {
+                continue; // A loop of parents: listed once.
+            }
+            tree.push((a, depth));
+            for child in order
+                .iter()
+                .rev()
+                .filter(|c| c.parent.as_deref() == Some(a.key.as_str()))
+            {
+                stack.push((child, depth + 1));
+            }
+        }
+        for (a, depth) in tree {
             let (mark, tone) = mark_for(&a.state);
             let app = if a.app.is_empty() { "agent" } else { &a.app };
             let state = match a.progress {
@@ -440,6 +467,7 @@ pub fn build<W: Clone, P: Clone + PartialEq>(
             row.click = Some(a.at.clone());
             row.drag = Some(Drag::Agent(a.key.clone()));
             row.pinned = a.pinned.is_some();
+            row.indent = depth.min(3);
             rows.push(row);
         }
     }
@@ -700,6 +728,7 @@ mod tests {
                 fields: vec![("$task".into(), "fix login".into())],
                 key: "t1".into(),
                 pinned: None,
+                parent: None,
             },
             AgentInfo {
                 state: "blocked".into(),
@@ -710,6 +739,7 @@ mod tests {
                 fields: Vec::new(),
                 key: "t2".into(),
                 pinned: None,
+                parent: None,
             },
         ];
         let bg = vec![BackgroundInfo {
@@ -833,6 +863,7 @@ mod tests {
             fields: Vec::new(),
             key: key.into(),
             pinned,
+            parent: None,
         };
         let agents = vec![
             agent("a", "blocked", None),
@@ -850,5 +881,45 @@ mod tests {
         let d = rows.iter().find(|r| r.text == "d").unwrap();
         assert!(d.pinned);
         assert_eq!(d.drag, Some(Drag::Agent("d".into())));
+    }
+
+    #[test]
+    fn helpers_are_listed_under_their_agent() {
+        let agent = |key: &str, state: &str, parent: Option<&str>| AgentInfo::<u8, u8> {
+            state: state.into(),
+            app: key.into(),
+            place: String::new(),
+            progress: None,
+            at: Click::NewAgent,
+            fields: Vec::new(),
+            key: key.into(),
+            pinned: None,
+            parent: parent.map(String::from),
+        };
+        let agents = vec![
+            agent("h1", "working", Some("boss")),
+            agent("other", "", None),
+            agent("h2", "blocked", Some("boss")),
+            agent("boss", "", None),
+            agent("orphan", "", Some("gone")),
+            agent("sub", "", Some("h1")),
+        ];
+        let rows = build(&[], &agents, &[], &[], &Layouts::default());
+        let tree: Vec<(&str, usize)> = rows
+            .iter()
+            .filter(|r| r.kind == Kind::Agent)
+            .map(|r| (r.text.as_str(), r.indent))
+            .collect();
+        assert_eq!(
+            tree,
+            [
+                ("other", 0),
+                ("boss", 0),
+                ("h2", 1),
+                ("h1", 1),
+                ("sub", 2),
+                ("orphan", 0),
+            ]
+        );
     }
 }

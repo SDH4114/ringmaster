@@ -12,6 +12,8 @@
 //!   its own login). Older Codex versions wrote the same `rate_limits`
 //!   into session logs under `$CODEX_HOME/sessions`: the fallback.
 //!   `primary` = 5 h, `secondary` = week.
+//! - OpenCode has no plan limits (it runs on the user's own keys): its
+//!   `opencode stats --days 0 --json` gives today's cost and tokens.
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +21,78 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Agents the bar knows how to read: (id, name).
-pub const AGENTS: &[(&str, &str)] = &[("claude", "Claude"), ("codex", "Codex")];
+pub const AGENTS: &[(&str, &str)] = &[
+    ("claude", "Claude"),
+    ("codex", "Codex"),
+    ("opencode", "OpenCode"),
+];
+
+/// What an agent without plan limits spent today.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spent {
+    /// US dollars, as the agent counts them.
+    pub cost: f64,
+    /// Input + output + reasoning tokens (cache reads not counted).
+    pub tokens: u64,
+}
+
+impl Spent {
+    /// `$0.42 · 1.2M tok` (cost left out when it's zero: own or free models).
+    pub fn text(self) -> String {
+        let t = self.tokens as f64;
+        let tokens = if t >= 1e6 {
+            format!("{:.1}M tok", t / 1e6)
+        } else if t >= 1e3 {
+            format!("{:.0}k tok", t / 1e3)
+        } else {
+            format!("{} tok", self.tokens)
+        };
+        if self.cost > 0.0 {
+            format!("today ${:.2} · {tokens}", self.cost)
+        } else {
+            format!("today {tokens}")
+        }
+    }
+}
+
+/// `opencode stats --json` -> what it spent.
+pub fn from_opencode_stats(v: &Value, updated: i64) -> Option<Usage> {
+    let t = v.get("tokens")?;
+    let n = |k: &str| t.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let spent = Spent {
+        cost: v.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+        tokens: n("input") + n("output") + n("reasoning"),
+    };
+    Some(Usage {
+        today: Some(spent),
+        updated,
+        ..Usage::default()
+    })
+}
+
+/// Asks OpenCode for today's stats (through a login shell for PATH).
+pub fn ask_opencode(shell: &str, timeout: std::time::Duration) -> Option<Usage> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(shell)
+        .args(["-lc", "exec opencode stats --days 0 --json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut out, &mut text);
+        let _ = tx.send(text);
+    });
+    let text = rx.recv_timeout(timeout).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    let v: Value = serde_json::from_str(text?.trim()).ok()?;
+    from_opencode_stats(&v, now())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limit {
@@ -48,6 +121,9 @@ pub struct Usage {
     pub week: Option<Limit>,
     /// Epoch seconds the agent reported it.
     pub updated: i64,
+    /// Agents without plan limits: what they spent today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<Spent>,
 }
 
 /// `$RING_USAGE_DIR`, else `~/Library/Caches/ringmaster/usage`.
@@ -84,6 +160,7 @@ pub fn from_claude_statusline(input: &Value, now: i64) -> Option<Usage> {
             .get("seven_day")
             .and_then(|v| limit_from(v, "used_percentage")),
         updated: now,
+        today: None,
     };
     (u.five_hour.is_some() || u.week.is_some()).then_some(u)
 }
@@ -286,6 +363,7 @@ pub fn spawn_poller<F>(
         let mut codex: Option<(Instant, Option<Usage>)> = None;
         let mut claude_read: Option<Instant> = None;
         let mut claude: Option<Usage> = None;
+        let mut opencode: Option<(Instant, Option<Usage>)> = None;
         let mut seen: Vec<String> = Vec::new();
         loop {
             let ids = wanted.lock().map(|w| w.clone()).unwrap_or_default();
@@ -307,12 +385,22 @@ pub fn spawn_poller<F>(
                     .or_else(|| read_codex(&codex_home()));
                 codex = Some((Instant::now(), u));
             }
+            // Local numbers: every minute.
+            if ids.iter().any(|i| i == "opencode")
+                && opencode
+                    .as_ref()
+                    .is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(60))
+            {
+                let u = ask_opencode(&shell, Duration::from_secs(20));
+                opencode = Some((Instant::now(), u));
+            }
             let now_list: Vec<(String, Usage)> = ids
                 .iter()
                 .filter_map(|id| {
                     let u = match id.as_str() {
                         "claude" => claude.clone(),
                         "codex" => codex.as_ref().and_then(|(_, u)| u.clone()),
+                        "opencode" => opencode.as_ref().and_then(|(_, u)| u.clone()),
                         _ => None,
                     }?;
                     Some((id.clone(), u))
@@ -476,6 +564,40 @@ mod tests {
     }
 
     #[test]
+    fn opencode_stats_are_today_spent() {
+        let v: Value = serde_json::from_str(
+            r#"{"sessions":2,"tokens":{"input":1200000,"output":30000,"reasoning":5000,"cache":{"read":900000,"write":0}},"cost":0.4249}"#,
+        )
+        .unwrap();
+        let u = from_opencode_stats(&v, 7).unwrap();
+        assert_eq!(u.five_hour, None);
+        let s = u.today.unwrap();
+        assert_eq!(s.tokens, 1_235_000);
+        assert_eq!(s.text(), "today $0.42 · 1.2M tok");
+        assert_eq!(
+            Spent {
+                cost: 0.0,
+                tokens: 900
+            }
+            .text(),
+            "today 900 tok"
+        );
+        assert_eq!(
+            Spent {
+                cost: 0.0,
+                tokens: 45_000
+            }
+            .text(),
+            "today 45k tok"
+        );
+        assert!(from_opencode_stats(&serde_json::json!({}), 0).is_none());
+        // An older cache file without `today` still reads.
+        let old: Usage =
+            serde_json::from_str(r#"{"five_hour":null,"week":null,"updated":1}"#).unwrap();
+        assert_eq!(old.today, None);
+    }
+
+    #[test]
     fn claude_cache_round_trip() {
         let d = std::env::temp_dir().join(format!("ring-usage-{}", std::process::id()));
         let u = Usage {
@@ -485,6 +607,7 @@ mod tests {
             }),
             week: None,
             updated: 3,
+            today: None,
         };
         save_claude(&d, &u).unwrap();
         assert_eq!(read_claude(&d), Some(u));

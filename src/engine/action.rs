@@ -186,6 +186,8 @@ pub enum Action {
     StopTerminal(String),
     /// Show a core terminal over the tab (peek): `peek_terminal:t5`.
     PeekTerminal(String),
+    /// A core terminal as a tab in the current space (`ring agent start`).
+    OpenTerminal(String),
     /// Stop every background terminal (asks first).
     StopBackground,
     /// A new tab that starts a program in its shell: `start_agent:claude`.
@@ -563,6 +565,13 @@ impl Action {
                     .to_string(),
             ),
             "peek_terminal" => Action::PeekTerminal(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a terminal id"))?
+                    .to_string(),
+            ),
+            "open_terminal" => Action::OpenTerminal(
                 param
                     .map(str::trim)
                     .filter(|p| !p.is_empty())

@@ -115,7 +115,7 @@ impl Drawn {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Scene {
     pub width: usize,
     pub height: usize,
@@ -306,6 +306,25 @@ impl<'a> Frame<'a> {
                 true
             }
             Target::Pixels(_) => false,
+        }
+    }
+
+    /// Cached terminal drawings contain absolute pixels; only reuse them
+    /// outside a panel's fade/translation and in the same scene layer.
+    pub fn cache_layer(&self) -> Option<u8> {
+        match &self.target {
+            Target::Scene(s) if self.fade == 255 && self.shift == (0, 0) => Some(s.layer),
+            _ => None,
+        }
+    }
+
+    /// Appends an unchanged drawing with matching size, layer and motion.
+    pub fn append(&mut self, d: &Drawn) {
+        if let Target::Scene(s) = &mut self.target {
+            s.prims.extend_from_slice(&d.layers[0]);
+            s.over.extend_from_slice(&d.layers[1]);
+            s.top.extend_from_slice(&d.layers[2]);
+            s.glass.extend_from_slice(&d.glass);
         }
     }
 

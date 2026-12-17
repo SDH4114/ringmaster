@@ -1,6 +1,8 @@
-//! The New Space window (the sidebar's SPACES "+"): a name, a folder, an
-//! agent and how many panes, optionally saved as a preset; or an empty
-//! space like before. Pure: the window draws it and feeds it keys.
+//! The New Space window (the sidebar's SPACES "+"): a name, a folder (or
+//! a recent one), a new git worktree of it, an agent, how many panes and
+//! tabs, optionally saved as a preset; or an empty space like before.
+//! Pure but for the recent folders file: the window draws it and feeds it
+//! keys.
 
 use std::path::{Path, PathBuf};
 
@@ -20,8 +22,11 @@ pub const LAYOUTS: &[(&str, usize, &str)] = &[
 pub enum Field {
     Name,
     Folder,
+    Recent,
+    Worktree,
     Agent,
     Layout,
+    Tabs,
     Every,
     Save,
     Empty,
@@ -33,8 +38,11 @@ pub enum Field {
 const ORDER: &[Field] = &[
     Field::Name,
     Field::Folder,
+    Field::Recent,
+    Field::Worktree,
     Field::Agent,
     Field::Layout,
+    Field::Tabs,
     Field::Every,
     Field::Save,
     Field::Empty,
@@ -54,6 +62,46 @@ pub struct SpaceForm {
     pub every: bool,
     pub save: bool,
     pub focus: Field,
+    /// Folders spaces were made in lately (`~/x`, newest first).
+    pub recent: Vec<String>,
+    /// The recent folder ‹ › shows (None: the typed one isn't recent).
+    pub recent_at: Option<usize>,
+    /// Make a git worktree of the folder (branch = the name) and open
+    /// the space there.
+    pub worktree: bool,
+    /// How many tabs, each with the panes above.
+    pub tabs: usize,
+}
+
+/// Most tabs the window makes at once.
+pub const MAX_TABS: usize = 6;
+/// Recent folders kept.
+const RECENT: usize = 12;
+
+/// Recent folders from `path` (one per line, newest first).
+pub fn load_recent(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|t| {
+            t.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .take(RECENT)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Puts `folder` first in the recent folders file.
+pub fn remember(path: &Path, folder: &str) -> std::io::Result<()> {
+    let mut list = load_recent(path);
+    list.retain(|f| f != folder);
+    list.insert(0, folder.to_string());
+    list.truncate(RECENT);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, list.join("\n") + "\n")
 }
 
 fn field(text: &str) -> Palette {
@@ -86,13 +134,25 @@ impl SpaceForm {
             every: false,
             save: false,
             focus: Field::Folder,
+            recent: Vec::new(),
+            recent_at: None,
+            worktree: false,
+            tabs: 1,
         }
+    }
+
+    /// With these recent folders (the current one picked if it's there).
+    pub fn with_recent(mut self, recent: Vec<String>) -> SpaceForm {
+        self.recent_at = recent.iter().position(|r| *r == self.folder.query);
+        self.recent = recent;
+        self
     }
 
     /// Rows shown now ("Agent in" only with an agent and several panes).
     pub fn shows(&self, f: Field) -> bool {
         match f {
             Field::Every => self.agent > 0 && LAYOUTS[self.layout].1 > 1,
+            Field::Recent => !self.recent.is_empty(),
             _ => true,
         }
     }
@@ -121,6 +181,21 @@ impl SpaceForm {
             Field::Layout => self.layout = wrap(self.layout, LAYOUTS.len()),
             Field::Every => self.every = !self.every,
             Field::Save => self.save = !self.save,
+            Field::Worktree => self.worktree = !self.worktree,
+            Field::Tabs => {
+                self.tabs = (self.tabs as i32 + delta).clamp(1, MAX_TABS as i32) as usize
+            }
+            Field::Recent if !self.recent.is_empty() => {
+                let n = self.recent.len();
+                let i = match self.recent_at {
+                    Some(i) => wrap(i, n),
+                    None if delta < 0 => n - 1,
+                    None => 0,
+                };
+                self.recent_at = Some(i);
+                self.folder.query = self.recent[i].clone();
+                self.folder.cursor = self.folder.query.len();
+            }
             _ => {}
         }
     }
@@ -138,6 +213,8 @@ impl SpaceForm {
             Some(format!("No folder {}", self.folder.query.trim()))
         } else if self.save && self.name().is_empty() {
             Some("A preset needs a name".into())
+        } else if self.worktree && self.name.query.trim().is_empty() {
+            Some("Name the worktree's branch (Name)".into())
         } else {
             None
         }
@@ -171,15 +248,16 @@ impl SpaceForm {
                 }
             })
             .collect();
+        let tab = Tab {
+            title: None,
+            split: split.to_string(),
+            panes,
+        };
         Ok(Preset {
             name: self.name(),
             dir: self.folder.query.trim().to_string(),
             open_on_launch: false,
-            tabs: vec![Tab {
-                title: None,
-                split: split.to_string(),
-                panes,
-            }],
+            tabs: vec![tab; self.tabs],
             file: PathBuf::new(),
         })
     }
@@ -218,6 +296,37 @@ mod tests {
     }
 
     #[test]
+    fn tabs_recent_folders_and_worktrees() {
+        let mut f = form().with_recent(vec!["/tmp".into(), "/".into()]);
+        assert_eq!(f.recent_at, Some(0), "the typed folder is recent");
+        f.step(Field::Recent, 1);
+        assert_eq!(f.folder.query, "/");
+        f.step(Field::Recent, 1);
+        assert_eq!(f.folder.query, "/tmp", "wraps");
+        f.step(Field::Tabs, 1);
+        f.step(Field::Tabs, 1);
+        assert_eq!(f.to_preset().unwrap().tabs.len(), 3);
+        f.step(Field::Tabs, -10);
+        assert_eq!(f.tabs, 1);
+        f.step(Field::Tabs, 100);
+        assert_eq!(f.tabs, MAX_TABS);
+        f.step(Field::Worktree, 1);
+        assert!(f.problem().unwrap().contains("branch"));
+        f.name.query = "feat/x".into();
+        assert!(f.problem().is_none());
+        assert!(!form().shows(Field::Recent), "no recent folders, no row");
+
+        let file = std::env::temp_dir().join(format!("ring-recent-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        assert!(load_recent(&file).is_empty());
+        remember(&file, "~/a").unwrap();
+        remember(&file, "~/b").unwrap();
+        remember(&file, "~/a").unwrap();
+        assert_eq!(load_recent(&file), ["~/a", "~/b"]);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
     fn says_what_is_missing() {
         let mut f = form();
         f.folder.query = "/no/such/folder/x".into();
@@ -236,8 +345,10 @@ mod tests {
         let mut f = form();
         assert_eq!(f.focus, Field::Folder);
         f.move_focus(1);
+        assert_eq!(f.focus, Field::Worktree, "Recent is hidden without folders");
+        f.move_focus(1);
         assert_eq!(f.focus, Field::Agent);
-        f.move_focus(2);
+        f.move_focus(3);
         assert_eq!(f.focus, Field::Save, "Agent in is hidden without an agent");
         f.focus = Field::Create;
         f.move_focus(1);

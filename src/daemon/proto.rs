@@ -57,11 +57,18 @@ pub enum Op {
     Keys {
         t: Target,
         keys: Vec<String>,
+        /// The agent doing it (`$RING_TERMINAL_ID`): only its own helpers,
+        /// its parent, or agents the user linked it with.
+        #[serde(default)]
+        from: Option<String>,
     },
     /// Raw bytes typed by a viewer (base64).
     Input {
         t: Target,
         data: String,
+        /// The agent attaching (`$RING_TERMINAL_ID`); the window sends none.
+        #[serde(default)]
+        from: Option<String>,
     },
     Resize {
         t: Target,
@@ -87,13 +94,25 @@ pub enum Op {
     /// Stop the current turn (Ctrl+C to the foreground job).
     Interrupt {
         t: Target,
+        /// The agent doing it (`$RING_TERMINAL_ID`): only its own helpers,
+        /// its parent, or agents the user linked it with.
+        #[serde(default)]
+        from: Option<String>,
     },
     Kill {
         t: Target,
+        /// The agent doing it (`$RING_TERMINAL_ID`): only its own helpers,
+        /// its parent, or agents the user linked it with.
+        #[serde(default)]
+        from: Option<String>,
     },
     /// Forget a finished terminal (kills it first if it still runs).
     Rm {
         t: Target,
+        /// The agent doing it (`$RING_TERMINAL_ID`): only its own helpers,
+        /// its parent, or agents the user linked it with.
+        #[serde(default)]
+        from: Option<String>,
     },
     /// Wait until a terminal stops working or exits, prints `output`, or
     /// (with `children`) until the caller's children are done.
@@ -114,6 +133,21 @@ pub enum Op {
         key: String,
         #[serde(default)]
         value: Option<String>,
+    },
+    /// The permission dialog an agent shows, if any (`ring asks`).
+    Asks {
+        t: Target,
+    },
+    /// Answers a permission dialog: Allow (Enter, only with the selection
+    /// on the approving choice) or Deny (Esc, then `reason` as a message).
+    /// `from` = the agent answering (`$RING_TERMINAL_ID`); none = a person.
+    Answer {
+        t: Target,
+        allow: bool,
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
     },
     /// Sets a terminal's status like OSC 7501 would (for agent hooks).
     Status {
@@ -141,6 +175,27 @@ pub enum Op {
     WindowState {
         q: u64,
         state: serde_json::Value,
+    },
+    /// Lets two agents message and steer each other (`on`), or stops it.
+    /// Only a person: refused when `from` is an agent.
+    Link {
+        a: Target,
+        b: Target,
+        on: bool,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// The user's answer to an agent's held message to an agent it isn't
+    /// linked with (`peer_ask` event): deliver it, and with `always` link
+    /// the two. Only a person.
+    PeerAnswer {
+        /// The `peer_ask` event's id (not `id`: that's the request's own).
+        ask: u64,
+        allow: bool,
+        #[serde(default)]
+        always: bool,
+        #[serde(default)]
+        from: Option<String>,
     },
     /// Shut the core down (ends every terminal).
     Stop,
@@ -257,6 +312,9 @@ pub struct Info {
     /// `{sent, reason}` for a template launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_message: Option<serde_json::Value>,
+    /// Agents the user let it message and steer (`ring link`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

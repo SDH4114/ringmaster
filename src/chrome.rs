@@ -834,10 +834,25 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 }
             }
             Kind::Agent => {
+                // A helper's card sits in under the agent that started it,
+                // a guide line on its left.
+                let shift = (row.indent * cw * 2).min(r.w / 3);
+                if shift > 0 {
+                    p.fill(
+                        Rect {
+                            x: r.x + shift - cw,
+                            y,
+                            w: px,
+                            h,
+                        },
+                        c.line,
+                    );
+                }
                 let card = Rect {
+                    x: r.x + shift,
                     y: y + ch / 8,
+                    w: r.w.saturating_sub(shift),
                     h: h - ch / 4,
-                    ..r
                 };
                 let state_color = c.tone(row.tone);
                 let tint = match row.tone {
@@ -1528,6 +1543,8 @@ pub struct UsageItem<'a> {
     pub icon: Option<&'static crate::icons::Icon>,
     pub five_hour: Option<crate::usage::Limit>,
     pub week: Option<crate::usage::Limit>,
+    /// What an agent without limits spent ("today $0.42 · 1.2M tok").
+    pub spent: Option<String>,
     /// Shown instead of numbers (no data yet, and why).
     pub note: &'a str,
 }
@@ -1563,7 +1580,13 @@ fn item_cells(item: &UsageItem, bars: bool, resets: bool, meter: usize, now: i64
     } else {
         item.name.chars().count() + 1
     };
-    name + if item.five_hour.is_none() && item.week.is_none() {
+    name + if let Some(s) = item
+        .spent
+        .as_ref()
+        .filter(|_| item.five_hour.is_none() && item.week.is_none())
+    {
+        s.chars().count() + 3
+    } else if item.five_hour.is_none() && item.week.is_none() {
         item.note.chars().count() + 3
     } else {
         window(&item.five_hour) + window(&item.week)
@@ -1638,8 +1661,12 @@ pub fn usage_bar<H: Clone>(
             }
         }
         if item.five_hour.is_none() && item.week.is_none() {
-            let n = item.note.chars().count();
-            p.text(x, ty, item.note, c.dim, false, n);
+            let (text, color) = match &item.spent {
+                Some(s) => (s.as_str(), c.fg),
+                None => (item.note, c.dim),
+            };
+            let n = text.chars().count();
+            p.text(x, ty, text, color, false, n);
             x += (n + 3) * cw;
             continue;
         }
@@ -2104,8 +2131,11 @@ pub fn space_form<H: Clone>(
     let rows: Vec<Field> = [
         Field::Name,
         Field::Folder,
+        Field::Recent,
+        Field::Worktree,
         Field::Agent,
         Field::Layout,
+        Field::Tabs,
         Field::Every,
         Field::Save,
     ]
@@ -2204,6 +2234,9 @@ pub fn space_form<H: Clone>(
             Field::Folder => "Folder",
             Field::Agent => "Agent",
             Field::Layout => "Panes",
+            Field::Tabs => "Tabs",
+            Field::Recent => "Recent",
+            Field::Worktree => "New worktree",
             Field::Every => "Agent runs in",
             Field::Save => "Save as preset",
             _ => "",
@@ -2296,6 +2329,47 @@ pub fn space_form<H: Clone>(
                     "the first pane"
                 };
                 choice(p, y, *row, v, None, focused);
+            }
+            Field::Recent => {
+                // Typed or chosen elsewhere: no recent folder is shown.
+                let v = match f.recent_at {
+                    Some(i) if f.recent[i] == f.folder.query => f.recent[i].as_str(),
+                    _ => "Choose a recent folder",
+                };
+                // Long paths keep their end (the folder's own name).
+                let room = cwide.saturating_sub(5 * cw) / cw.max(1);
+                let n = v.chars().count();
+                let shown = if n > room && room > 1 {
+                    let tail: String = v.chars().skip(n - (room - 1)).collect();
+                    format!("…{tail}")
+                } else {
+                    v.to_string()
+                };
+                choice(p, y, *row, &shown, None, focused);
+            }
+            Field::Tabs => {
+                let v = if f.tabs == 1 {
+                    "1 tab".to_string()
+                } else {
+                    format!("{} tabs", f.tabs)
+                };
+                choice(p, y, *row, &v, None, focused);
+            }
+            Field::Worktree => {
+                let sw = Rect {
+                    x: cx,
+                    y: y + (row_h - ch) / 2,
+                    w: ch * 2 - ch / 4,
+                    h: ch,
+                };
+                p.switch(sw, f.worktree);
+                p.hit(sw, hit(FormHit::Step(Field::Worktree, 1)));
+                let note = if f.worktree {
+                    "a checkout of the folder's repo; Name = its branch"
+                } else {
+                    ""
+                };
+                p.text(sw.x + sw.w + cw, ty, note, c.dim, false, cwide / cw);
             }
             Field::Save => {
                 let sw = Rect {
@@ -3258,18 +3332,29 @@ pub struct Toast<'a> {
     pub tone: Tone,
     /// The agent's logo, before the title.
     pub icon: Option<&'static crate::icons::Icon>,
+    /// Allow and Deny buttons (the agent asks for a permission).
+    pub allow: bool,
+}
+
+/// What part of a toast was clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastPart {
+    Open,
+    Close,
+    Allow,
+    Deny,
 }
 
 /// Toasts stacked at the top right of `area`, newest first, like macOS
 /// notifications: a rounded banner, the agent's logo (or a state symbol
-/// in a colored circle), a bold title and a line of text; × on hover.
-/// `toast_hit(i, close)`.
+/// in a colored circle), a bold title and a line of text; × on hover;
+/// an Allow button at the right when asked. `toast_hit(i, part)`.
 pub fn toasts<H: Clone>(
     p: &mut Painter<H>,
     area: Rect,
     items: &[Toast],
     looks: &[crate::motion::Look],
-    toast_hit: &dyn Fn(usize, bool) -> H,
+    toast_hit: &dyn Fn(usize, ToastPart) -> H,
 ) {
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
@@ -3291,7 +3376,7 @@ pub fn toasts<H: Clone>(
         let color = c.tone(t.tone);
         let bg = mix(c.chrome, c.fg, 0.05);
         p.panel_radius(r, bg, px * 18);
-        p.hit(r, toast_hit(i, false));
+        p.hit(r, toast_hit(i, ToastPart::Open));
         let icon_s = ch * 2;
         let ix = r.x + px * 14;
         let iy = r.y + (h - icon_s) / 2;
@@ -3322,7 +3407,50 @@ pub fn toasts<H: Clone>(
             }
         }
         let tx = ix + icon_s + px * 12;
-        let room = (r.x + r.w).saturating_sub(tx + px * 14);
+        let mut right = (r.x + r.w).saturating_sub(px * 14);
+        if t.allow {
+            // Capsules like a notification's buttons: Allow in the accent
+            // color, Deny plain, left of it.
+            let bh = ch + ch / 2;
+            let y = r.y + (h - bh) / 2;
+            for (label, part, accent) in [
+                ("Allow", ToastPart::Allow, true),
+                ("Deny", ToastPart::Deny, false),
+            ] {
+                let lw = p.label_w(label, Style::Emphasis);
+                let bw = lw + px * 24;
+                let b = Rect {
+                    x: right.saturating_sub(bw),
+                    y,
+                    w: bw,
+                    h: bh,
+                };
+                let (fill, text) = if accent {
+                    (c.tint, c.on_tint)
+                } else {
+                    (mix(bg, c.fg, 0.12), c.fg)
+                };
+                let fill = if p.hovered(b) {
+                    mix(fill, c.fg, 0.15)
+                } else {
+                    fill
+                };
+                p.round(b, bh / 2, fill);
+                p.label(
+                    b.x + (bw - lw) / 2,
+                    b.y,
+                    bh,
+                    label,
+                    text,
+                    Style::Emphasis,
+                    bw,
+                );
+                p.hit(b, toast_hit(i, part));
+                right = b.x.saturating_sub(px * 8);
+            }
+            right = right.saturating_sub(px * 2);
+        }
+        let room = right.saturating_sub(tx);
         let line = ch + ch / 4;
         let top = r.y + (h - 2 * line) / 2;
         // A state dot before the title (an agent's logo shows no state).
@@ -3371,7 +3499,7 @@ pub fn toasts<H: Clone>(
                 c.fg,
                 crate::symbols::Weight::Semibold,
             );
-            p.hit(close, toast_hit(i, true));
+            p.hit(close, toast_hit(i, ToastPart::Close));
         }
         p.frame.set_motion(255, (0, 0));
         y += h + px * 10;
@@ -3942,9 +4070,51 @@ pub fn settings<H: Clone>(
     let fy = (r.y + r.h).saturating_sub(foot_h);
     let bh = ch + ch / 3;
     let by = fy + (foot_h - bh) / 2;
+    // Buttons never reach past the content's left edge into the sidebar:
+    // tighter padding first, then the widest of the others give way (cut
+    // with …) so short ones stay whole; the last (the default) keeps its
+    // width.
+    let gap = px * 8;
+    let gaps = gap * footer.len().saturating_sub(1);
+    let room = right.saturating_sub(cx).saturating_sub(gaps);
+    let label_ws: Vec<usize> = footer
+        .iter()
+        .map(|(l, _)| p.label_w(l, Style::Body))
+        .collect();
+    let pad = if label_ws.iter().map(|w| w + px * 28).sum::<usize>() <= room {
+        px * 28
+    } else {
+        px * 16
+    };
+    let mut widths: Vec<usize> = label_ws.iter().map(|w| w + pad).collect();
+    if widths.iter().sum::<usize>() > room
+        && let Some((last, rest)) = widths.split_last_mut()
+        && !rest.is_empty()
+    {
+        let budget = room.saturating_sub(*last);
+        // The largest cap with sum(min(w, cap)) <= budget.
+        let mut sorted: Vec<usize> = rest.to_vec();
+        sorted.sort_unstable();
+        let mut cap = 0;
+        let mut left = budget;
+        for (i, w) in sorted.iter().enumerate() {
+            let n = sorted.len() - i;
+            if w * n <= left {
+                left -= w;
+                cap = *w;
+            } else {
+                cap = left / n;
+                break;
+            }
+        }
+        for w in rest.iter_mut() {
+            *w = (*w).min(cap);
+        }
+        *last = (*last).min(room);
+    }
     let mut x = right;
     for (n, (label, h)) in footer.iter().rev().enumerate() {
-        let bw = p.label_w(label, Style::Body) + px * 28;
+        let bw = widths[footer.len() - 1 - n];
         x = x.saturating_sub(bw);
         let b = Rect {
             x,
@@ -3962,9 +4132,17 @@ pub fn settings<H: Clone>(
         };
         p.round(b, bh / 2, fill);
         let tc = if primary { c.on_tint } else { c.fg };
-        p.label(b.x + px * 14, b.y, bh, label, tc, Style::Body, bw);
+        p.label(
+            b.x + pad / 2,
+            b.y,
+            bh,
+            label,
+            tc,
+            Style::Body,
+            bw.saturating_sub(pad),
+        );
         p.hit(b, h.clone());
-        x = x.saturating_sub(px * 8);
+        x = x.saturating_sub(gap);
     }
     // Key hints only when they fit whole (a cut hint helps nobody).
     let hints = if cards.is_empty() {
@@ -4407,6 +4585,7 @@ pub mod tests {
                 fields: Vec::new(),
                 key: "t1".into(),
                 pinned: Some(0),
+                parent: None,
             },
             AgentInfo {
                 state: "working".into(),
@@ -4417,6 +4596,8 @@ pub mod tests {
                 fields: Vec::new(),
                 key: "t2".into(),
                 pinned: None,
+                // A helper of t1: drawn in under it.
+                parent: Some("t1".into()),
             },
             AgentInfo {
                 state: "done".into(),
@@ -4427,6 +4608,7 @@ pub mod tests {
                 fields: Vec::new(),
                 key: "t3".into(),
                 pinned: None,
+                parent: None,
             },
         ];
         let bg = vec![BackgroundInfo {
@@ -4574,6 +4756,7 @@ pub mod tests {
                     used: 95.0,
                     resets_at: Some(400_000),
                 }),
+                spent: None,
                 note: "",
             },
             UsageItem {
@@ -4581,7 +4764,16 @@ pub mod tests {
                 icon: crate::icons::find("codex"),
                 five_hour: None,
                 week: None,
+                spent: None,
                 note: "no data yet",
+            },
+            UsageItem {
+                name: "OpenCode",
+                icon: crate::icons::find("opencode"),
+                five_hour: None,
+                week: None,
+                spent: Some("today $0.42 · 1.2M tok".into()),
+                note: "",
             },
         ];
         // Wide: everything; narrow: reset times and meters drop, both stay.
@@ -4754,7 +4946,9 @@ pub mod tests {
     #[test]
     fn space_form_draws_fields_and_buttons() {
         use crate::spaceform::{Field, SpaceForm};
-        let mut f = SpaceForm::new("/tmp", vec![("Claude Code".into(), "claude".into())]);
+        let mut f = SpaceForm::new("/tmp", vec![("Claude Code".into(), "claude".into())])
+            .with_recent(vec!["/tmp".into(), "~/giti/spidey".into()]);
+        f.step(Field::Tabs, 1);
         f.step(Field::Agent, 1);
         f.step(Field::Layout, 1);
         let mut hits = Vec::new();
@@ -5065,14 +5259,25 @@ pub mod tests {
                 body: "api · zsh",
                 tone: Tone::Alert,
                 icon: crate::icons::find("claude"),
+                allow: true,
             }],
             &[],
-            &|i, c| T::Tab(i, c),
+            &|i, part| match part {
+                ToastPart::Allow => T::Foot("allow"),
+                ToastPart::Deny => T::Foot("deny"),
+                part => T::Tab(i, part == ToastPart::Close),
+            },
         );
         let hits = std::mem::take(&mut p.hits);
         let kinds: Vec<&T> = hits.iter().map(|h| &h.1).collect();
         assert!(kinds.contains(&&T::Foot("close")));
         assert!(kinds.contains(&&T::Tab(0, false)) && kinds.contains(&&T::Tab(0, true)));
+        // The Allow button is on top of the toast (a later hit), inside it.
+        let toast = hits.iter().find(|h| h.1 == T::Tab(0, false)).unwrap().0;
+        let allow = hits.iter().position(|h| h.1 == T::Foot("allow")).unwrap();
+        let b = hits[allow].0;
+        assert!(allow > hits.iter().position(|h| h.1 == T::Tab(0, false)).unwrap());
+        assert!(b.x > toast.x && b.x + b.w <= toast.x + toast.w);
         // The header's close button is at the right end (a small margin).
         let close = hits.iter().find(|h| h.1 == T::Foot("close")).unwrap().0;
         assert!(close.x + close.w <= w && close.x + close.w + p.px() * 8 >= w);
@@ -5207,6 +5412,69 @@ pub mod tests {
         assert!(kinds.contains(&T::Tab(1, true)), "second section");
         assert!(kinds.contains(&T::New), "Close button");
         snapshot("settings", &buf, w, h);
+    }
+
+    #[test]
+    fn settings_footer_buttons_stay_off_the_sidebar() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        // Narrow: the four buttons don't fit at their full width.
+        let (w, h) = (r.ui_w * 64, r.ui_h * 30);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let mut p = Painter {
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        let footer = [
+            ("Reset to Defaults…", T::Foot("reset")),
+            ("Keyboard Shortcuts", T::Foot("keys")),
+            ("Open Config File", T::Foot("config")),
+            ("Done", T::Foot("done")),
+        ];
+        settings(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &["General", "Appearance"],
+            0,
+            &[],
+            &[],
+            None,
+            0,
+            &|s| match s {
+                SetHit::Section(i) => T::Tab(i, true),
+                _ => T::None,
+            },
+            &footer,
+            T::None,
+            T::None,
+        );
+        let side_right = p
+            .hits
+            .iter()
+            .filter(|(_, t)| matches!(t, T::Tab(_, true)))
+            .map(|(r, _)| r.x + r.w)
+            .max()
+            .expect("sections");
+        let buttons: Vec<&(Rect, T)> = p
+            .hits
+            .iter()
+            .filter(|(_, t)| matches!(t, T::Foot(_)))
+            .collect();
+        assert_eq!(buttons.len(), 4);
+        for (b, t) in buttons {
+            assert!(
+                b.x >= side_right,
+                "{t:?} at {} reaches the sidebar ({side_right})",
+                b.x
+            );
+        }
+        snapshot("settings_narrow", &buf, w, h);
     }
 
     #[test]

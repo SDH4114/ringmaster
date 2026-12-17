@@ -489,38 +489,140 @@ pub fn choose_folder(
 /// without a bundle the framework throws, so unbundled runs skip it.
 /// Returns whether it was handed to the system.
 pub fn notify(title: &str, body: &str) -> bool {
-    use objc2_foundation::{NSBundle, NSError, NSString};
+    post(&Notice {
+        title,
+        body,
+        ..Notice::default()
+    })
+}
+
+/// A notification like other apps': Ringmaster's icon and name, a title
+/// (the agent), a subtitle (the project), what it asks, the agent's logo
+/// as a picture, Allow / Deny buttons when it asks for a permission.
+#[derive(Default)]
+pub struct Notice<'a> {
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub body: &'a str,
+    /// What it is about (a pane): clicking reports `OPEN` with it to
+    /// `on_notification`, `withdraw` takes its notifications away.
+    pub target: Option<&'a str>,
+    /// Allow and Deny buttons.
+    pub choices: bool,
+    /// Allow, Always and Deny instead (an agent's message to another agent).
+    pub always: bool,
+    /// A PNG shown beside the text.
+    pub picture: Option<Vec<u8>>,
+}
+
+/// The notification's buttons (expand it, or hover it in Notification
+/// Center); `on_notification` gets these action names.
+pub const ALLOW: &str = "allow";
+pub const DENY: &str = "deny";
+/// Allow, and from now on without asking.
+pub const ALWAYS: &str = "always";
+/// Clicking the notification itself.
+pub const OPEN: &str = "open";
+/// Notifications with Allow / Deny.
+const CHOICES_CATEGORY: &str = "ring-choices";
+/// Notifications with Allow / Always / Deny.
+const PEER_CATEGORY: &str = "ring-peer";
+
+/// Whether the user lets Ringmaster notify: 0 not known yet, 1 yes, 2 no.
+static ALLOWED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Asks for permission to notify (the system asks the user only once)
+/// and remembers the answer.
+fn ask_to_notify() {
+    use objc2_foundation::NSError;
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+    let done = block2::RcBlock::new(|ok: objc2::runtime::Bool, err: *mut NSError| {
+        ALLOWED.store(
+            if ok.as_bool() { 1 } else { 2 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if !ok.as_bool() {
+            // SAFETY: the framework passes a valid NSError or null.
+            let why = unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string());
+            eprintln!(
+                "ring: notifications not allowed ({}); System Settings > Notifications > Ringmaster",
+                why.unwrap_or_else(|| "turned off".into())
+            );
+        }
+    });
+    UNUserNotificationCenter::currentNotificationCenter()
+        .requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+            &done,
+        );
+}
+
+/// Notification ids by target, for `withdraw`.
+static SENT: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Posts `n`. False when it can't be shown (no app bundle, or the user
+/// turned Ringmaster's notifications off): the caller shows its own.
+pub fn post(n: &Notice) -> bool {
+    use objc2_foundation::{NSArray, NSBundle, NSError, NSString, NSURL};
     use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
+        UNMutableNotificationContent, UNNotificationAttachment, UNNotificationRequest,
         UNUserNotificationCenter,
     };
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    static ASKED: AtomicBool = AtomicBool::new(false);
+    use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     if NSBundle::mainBundle().bundleIdentifier().is_none() {
         return false;
     }
-    let center = UNUserNotificationCenter::currentNotificationCenter();
-    if !ASKED.swap(true, Ordering::Relaxed) {
-        let done = block2::RcBlock::new(|ok: objc2::runtime::Bool, err: *mut NSError| {
-            if !ok.as_bool() {
-                // SAFETY: the framework passes a valid NSError or null.
-                let why = unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string());
-                eprintln!(
-                    "ring: notifications not allowed ({}); System Settings > Notifications > Ringmaster",
-                    why.unwrap_or_else(|| "turned off".into())
-                );
-            }
-        });
-        center.requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-            &done,
-        );
+    // Asked each time: the answer comes back at once once the user
+    // decided, and a change in System Settings is seen next time.
+    let allowed = ALLOWED.load(Ordering::Relaxed);
+    ask_to_notify();
+    if allowed == 2 {
+        return false;
     }
     let content = UNMutableNotificationContent::new();
-    content.setTitle(&NSString::from_str(title));
-    content.setBody(&NSString::from_str(body));
-    let id = format!("ring-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    content.setTitle(&NSString::from_str(n.title));
+    if !n.subtitle.is_empty() {
+        content.setSubtitle(&NSString::from_str(n.subtitle));
+    }
+    content.setBody(&NSString::from_str(n.body));
+    let k = NEXT.fetch_add(1, Ordering::Relaxed);
+    // The target rides in the identifier: `ring-<n>~<target>`.
+    let id = match n.target {
+        Some(t) => {
+            // One thread per pane in Notification Center.
+            content.setThreadIdentifier(&NSString::from_str(&format!("ring-{t}")));
+            format!("ring-{k}~{t}")
+        }
+        None => format!("ring-{k}"),
+    };
+    if n.always {
+        content.setCategoryIdentifier(&NSString::from_str(PEER_CATEGORY));
+    } else if n.choices {
+        content.setCategoryIdentifier(&NSString::from_str(CHOICES_CATEGORY));
+    }
+    if let Some(png) = &n.picture {
+        // The system moves the file into its own store: one per notice.
+        let dir = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("ringmaster")
+            .join("notices");
+        let file = dir.join(format!("{id}.png").replace('~', "-"));
+        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file, png).is_ok() {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
+            // SAFETY: a file URL of a PNG we just wrote; no options.
+            match unsafe {
+                UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
+                    &NSString::from_str("logo"),
+                    &url,
+                    None,
+                )
+            } {
+                Ok(a) => content.setAttachments(&NSArray::from_retained_slice(&[a])),
+                Err(e) => eprintln!("ring: notification picture: {}", e.localizedDescription()),
+            }
+        }
+    }
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
         &NSString::from_str(&id),
         &content,
@@ -532,8 +634,195 @@ pub fn notify(title: &str, body: &str) -> bool {
             eprintln!("ring: notification: {}", e.localizedDescription());
         }
     });
-    center.addNotificationRequest_withCompletionHandler(&request, Some(&added));
+    UNUserNotificationCenter::currentNotificationCenter()
+        .addNotificationRequest_withCompletionHandler(&request, Some(&added));
+    if let Some(t) = n.target {
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        sent.push((t.to_string(), id));
+        let over = sent.len().saturating_sub(200);
+        sent.drain(..over);
+    }
     true
+}
+
+/// Takes `target`'s notifications out of Notification Center (what they
+/// asked was answered in the terminal).
+pub fn withdraw(target: &str) {
+    use objc2_foundation::{NSArray, NSString};
+    use objc2_user_notifications::UNUserNotificationCenter;
+    let ids: Vec<String> = {
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = sent
+            .iter()
+            .filter(|(t, _)| t == target)
+            .map(|(_, i)| i.clone())
+            .collect();
+        sent.retain(|(t, _)| t != target);
+        ids
+    };
+    if ids.is_empty() {
+        return;
+    }
+    let ids: Vec<_> = ids.iter().map(|i| NSString::from_str(i)).collect();
+    UNUserNotificationCenter::currentNotificationCenter()
+        .removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&ids));
+}
+
+/// The target a notification identifier carries (`ring-<n>~<target>`).
+pub fn notice_target(id: &str) -> Option<&str> {
+    id.strip_prefix("ring-")?.split_once('~').map(|(_, t)| t)
+}
+
+/// Gets (action, target) when a notification or one of its buttons is
+/// clicked (set once).
+type NoticeFn = Box<dyn Fn(&str, &str) + Send + Sync>;
+static ON_NOTICE: std::sync::OnceLock<NoticeFn> = std::sync::OnceLock::new();
+
+/// Calls `f(action, target)` when a notification made by `post` is
+/// clicked (`OPEN`) or its Allow / Deny button pressed. Registers the
+/// buttons, asks for permission to notify (at launch, so the first
+/// notification isn't lost waiting for it) and makes winit's app delegate
+/// the notification center's delegate: the methods are added to its
+/// class, like `on_reopen`. Notifications then show while Ringmaster is
+/// in front too. Only from Ringmaster.app.
+pub fn on_notification(f: impl Fn(&str, &str) + Send + Sync + 'static) {
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2::{msg_send, sel};
+    use objc2_foundation::{NSArray, NSBundle, NSSet, NSString};
+    use objc2_user_notifications::{
+        UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory,
+        UNNotificationCategoryOptions, UNNotificationDefaultActionIdentifier,
+        UNNotificationPresentationOptions, UNNotificationResponse, UNUserNotificationCenter,
+    };
+    if NSBundle::mainBundle().bundleIdentifier().is_none() || ON_NOTICE.set(Box::new(f)).is_err() {
+        return;
+    }
+    unsafe extern "C-unwind" fn received(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _center: *mut AnyObject,
+        response: *mut UNNotificationResponse,
+        done: *mut block2::Block<dyn Fn()>,
+    ) {
+        // SAFETY: the framework passes a valid response.
+        if let Some(response) = unsafe { response.as_ref() } {
+            let action = response.actionIdentifier().to_string();
+            let id = response.notification().request().identifier().to_string();
+            // SAFETY: an immutable extern static of the framework.
+            let default = unsafe { UNNotificationDefaultActionIdentifier }.to_string();
+            let action = if action == default {
+                OPEN
+            } else {
+                action.as_str()
+            };
+            if let (Some(t), Some(f)) = (notice_target(&id), ON_NOTICE.get())
+                && [OPEN, ALLOW, ALWAYS, DENY].contains(&action)
+            {
+                f(action, t);
+            }
+        }
+        // SAFETY: the completion handler the framework gave; called once.
+        if let Some(done) = unsafe { done.as_ref() } {
+            done.call(());
+        }
+    }
+    /// Shown while Ringmaster is in front too, like a banner of any app.
+    unsafe extern "C-unwind" fn will_present(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _center: *mut AnyObject,
+        _notification: *mut AnyObject,
+        done: *mut block2::Block<dyn Fn(UNNotificationPresentationOptions)>,
+    ) {
+        // SAFETY: the completion handler the framework gave; called once.
+        if let Some(done) = unsafe { done.as_ref() } {
+            done.call((
+                UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,
+            ));
+        }
+    }
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    ask_to_notify();
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let button = |id: &str, title: &str, options: UNNotificationActionOptions| {
+        UNNotificationAction::actionWithIdentifier_title_options(
+            &NSString::from_str(id),
+            &NSString::from_str(title),
+            options,
+        )
+    };
+    let actions = [
+        button(ALLOW, "Allow", UNNotificationActionOptions::empty()),
+        button(DENY, "Deny", UNNotificationActionOptions::Destructive),
+    ];
+    let category = |id: &str, actions: &[objc2::rc::Retained<UNNotificationAction>]| {
+        UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+            &NSString::from_str(id),
+            &NSArray::from_retained_slice(actions),
+            &NSArray::new(),
+            UNNotificationCategoryOptions::empty(),
+        )
+    };
+    let peer = [
+        button(ALLOW, "Allow", UNNotificationActionOptions::empty()),
+        button(
+            ALWAYS,
+            "Always for These Two",
+            UNNotificationActionOptions::empty(),
+        ),
+        button(DENY, "Deny", UNNotificationActionOptions::Destructive),
+    ];
+    center.setNotificationCategories(&NSSet::from_retained_slice(&[
+        category(CHOICES_CATEGORY, &actions),
+        category(PEER_CATEGORY, &peer),
+    ]));
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let Some(delegate) = app.delegate() else {
+        return;
+    };
+    let object: &AnyObject = delegate.as_ref();
+    let class: *const AnyClass = object.class();
+    // SAFETY: the functions match their selectors' signatures and type
+    // encodings (void; self, _cmd, center, response or notification,
+    // block); class_addMethod leaves an existing method alone. The center
+    // keeps a weak delegate: the app delegate lives as long as the app.
+    unsafe {
+        let imp: Imp = std::mem::transmute(
+            received
+                as unsafe extern "C-unwind" fn(
+                    *mut AnyObject,
+                    Sel,
+                    *mut AnyObject,
+                    *mut UNNotificationResponse,
+                    *mut block2::Block<dyn Fn()>,
+                ),
+        );
+        objc2::ffi::class_addMethod(
+            class as *mut AnyClass,
+            sel!(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:),
+            imp,
+            c"v@:@@@?".as_ptr(),
+        );
+        let imp: Imp = std::mem::transmute(
+            will_present
+                as unsafe extern "C-unwind" fn(
+                    *mut AnyObject,
+                    Sel,
+                    *mut AnyObject,
+                    *mut AnyObject,
+                    *mut block2::Block<dyn Fn(UNNotificationPresentationOptions)>,
+                ),
+        );
+        objc2::ffi::class_addMethod(
+            class as *mut AnyClass,
+            sel!(userNotificationCenter:willPresentNotification:withCompletionHandler:),
+            imp,
+            c"v@:@@@?".as_ptr(),
+        );
+        let _: () = msg_send![&*center, setDelegate: object];
+    }
 }
 
 /// What to do when the Dock icon is clicked (set once).
@@ -684,4 +973,16 @@ pub fn open_command() -> std::process::Command {
 /// Plays a sound file without waiting for it.
 pub fn sound_command() -> Option<std::process::Command> {
     Some(std::process::Command::new("/usr/bin/afplay"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_ids_carry_their_target() {
+        assert_eq!(notice_target("ring-3~17"), Some("17"));
+        assert_eq!(notice_target("ring-3"), None);
+        assert_eq!(notice_target("other~1"), None);
+    }
 }

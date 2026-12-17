@@ -113,6 +113,32 @@ pub fn expand(dir: &str) -> PathBuf {
     }
 }
 
+/// Where `add` puts `branch`'s checkout.
+pub fn path_for(dir: &Path, branch: &str, root: &Path) -> Option<PathBuf> {
+    Some(root.join(repo_name(dir).ok()?).join(slug(branch.trim())))
+}
+
+/// The branch checked out in `dir` (None when HEAD is detached).
+pub fn current_branch(dir: &Path) -> Result<Option<String>, String> {
+    let b = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let b = b.trim();
+    Ok((b != "HEAD").then(|| b.to_string()))
+}
+
+/// Whether the repo has a local branch `branch`.
+pub fn branch_exists(dir: &Path, branch: &str) -> bool {
+    git(
+        dir,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .is_ok()
+}
+
 /// Makes a checkout of `branch` (made from HEAD if it doesn't exist yet)
 /// under `root/<repo>/<slug>`. Returns its folder.
 pub fn add(dir: &Path, branch: &str, root: &Path) -> Result<PathBuf, String> {
@@ -158,6 +184,46 @@ pub fn remove(dir: &Path, path: &Path, force: bool) -> Result<(), String> {
     }
     args.push(&p);
     git(dir, &args).map(|_| ())
+}
+
+/// The repo's main checkout, from any of its checkouts.
+pub fn main_checkout(dir: &Path) -> Result<PathBuf, String> {
+    list(dir)?
+        .into_iter()
+        .find(|w| w.main)
+        .map(|w| w.path)
+        .ok_or_else(|| "no main checkout".into())
+}
+
+/// Whether a checkout has no uncommitted changes (untracked files count).
+pub fn is_clean(dir: &Path) -> Result<bool, String> {
+    git(dir, &["status", "--porcelain"]).map(|s| s.trim().is_empty())
+}
+
+/// Merges `branch` into what checkout `dir` has checked out (a merge
+/// commit when needed). A conflict aborts the merge and says so: the
+/// checkout is left as it was.
+pub fn merge(dir: &Path, branch: &str) -> Result<String, String> {
+    // Someone's own merge in progress is never touched (an abort below
+    // would throw it away).
+    if git(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+        return Err(format!(
+            "{} is in the middle of a merge: finish it first",
+            dir.display()
+        ));
+    }
+    match git(dir, &["merge", "--no-edit", branch]) {
+        Ok(out) => Ok(out),
+        Err(e) => {
+            let _ = git(dir, &["merge", "--abort"]);
+            Err(format!("merge of {branch} failed (nothing changed): {e}"))
+        }
+    }
+}
+
+/// Deletes a branch (`force`: even when it isn't merged).
+pub fn delete_branch(dir: &Path, branch: &str, force: bool) -> Result<(), String> {
+    git(dir, &["branch", if force { "-D" } else { "-d" }, branch]).map(|_| ())
 }
 
 #[cfg(test)]
@@ -206,8 +272,15 @@ mod tests {
         run(&["add", "."]);
         run(&["commit", "-qm", "first"]);
         let root = base.join("worktrees");
+        assert!(!branch_exists(&repo, "feat/x"));
+        assert_eq!(
+            path_for(&repo, "feat/x", &root),
+            Some(root.join("proj").join("feat-x"))
+        );
         let wt = add(&repo, "feat/x", &root).unwrap();
         assert_eq!(wt, root.join("proj").join("feat-x"));
+        assert!(branch_exists(&repo, "feat/x"));
+        assert_eq!(current_branch(&wt).unwrap().as_deref(), Some("feat/x"));
         assert!(wt.join("a.txt").is_file());
         assert_eq!(
             repo_name(&wt).unwrap(),
@@ -227,6 +300,38 @@ mod tests {
         // The branch stays: adding it again checks it out.
         let again = add(&repo, "feat/x", &root).unwrap();
         assert!(again.is_dir());
+        // A helper's work comes back: commit in the checkout, merge into
+        // the main one, then the checkout and branch go.
+        assert_eq!(
+            main_checkout(&again).unwrap().canonicalize().unwrap(),
+            repo.canonicalize().unwrap()
+        );
+        std::fs::write(again.join("b.txt"), "b").unwrap();
+        assert!(!is_clean(&again).unwrap());
+        let in_wt = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&again)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        in_wt(&["add", "."]);
+        in_wt(&["commit", "-qm", "helper"]);
+        assert!(is_clean(&again).unwrap());
+        // Fast-forward: no merge commit, so no identity needed here.
+        merge(&repo, "feat/x").unwrap();
+        assert!(repo.join("b.txt").is_file());
+        remove(&repo, &again, false).unwrap();
+        delete_branch(&repo, "feat/x", false).unwrap();
+        assert!(merge(&repo, "feat/x").is_err(), "gone");
         let _ = std::fs::remove_dir_all(base);
     }
 

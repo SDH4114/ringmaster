@@ -193,6 +193,9 @@ pub struct Term {
     /// The program takes ⌘ keys (private mode 7502, Ringmaster's own:
     /// `ring edit`); see `keybind::kept_from_programs`.
     pub program_keys: bool,
+    /// Wheel reports carry the distance in pixels (private mode 7503,
+    /// Ringmaster's own: `ring view` scrolls smoothly with it).
+    pub pixel_wheel: bool,
     pub cursor_visible: bool,
     /// Shape requested by the app (DECSCUSR); None = use the config.
     pub cursor_shape: Option<CursorShape>,
@@ -261,6 +264,7 @@ impl Term {
             app_cursor: false,
             bracketed_paste: false,
             program_keys: false,
+            pixel_wheel: false,
             cursor_visible: true,
             cursor_shape: None,
             cursor_blink: None,
@@ -504,6 +508,9 @@ impl Term {
         );
         if self.program_keys {
             modes.push_str("\x1b[?7502h");
+        }
+        if self.pixel_wheel {
+            modes.push_str("\x1b[?7503h");
         }
         let mouse = match self.mouse_mode {
             MouseMode::Off => None,
@@ -1481,6 +1488,7 @@ impl Term {
             1049 => self.set_alt_screen(on, true, true),
             2004 => self.bracketed_paste = on,
             7502 => self.program_keys = on,
+            7503 => self.pixel_wheel = on,
             9 | 1000 | 1002 | 1003 => {
                 self.mouse_mode = match (on, mode) {
                     (false, _) => MouseMode::Off,
@@ -2226,6 +2234,7 @@ impl Perform for Term {
                     // A program that asked for ⌘ keys and was killed never
                     // gave them back; the shell's prompt does.
                     self.program_keys = false;
+                    self.pixel_wheel = false;
                 }
                 if rest.starts_with('A') && !self.alt_active {
                     self.at_input = true;
@@ -2690,10 +2699,12 @@ mod tests {
     fn a_prompt_takes_cmd_keys_back_from_a_killed_program() {
         let mut t = Term::new(10, 3, 100);
         let mut p = crate::engine::parser::Parser::new();
-        p.advance(&mut t, b"\x1b[?1049h\x1b[?7502h");
+        p.advance(&mut t, b"\x1b[?1049h\x1b[?7502h\x1b[?7503h");
         assert!(t.program_keys);
+        assert!(t.pixel_wheel);
         p.advance(&mut t, b"\x1b]133;A\x07");
         assert!(!t.program_keys);
+        assert!(!t.pixel_wheel);
     }
 
     #[test]

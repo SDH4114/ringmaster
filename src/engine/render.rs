@@ -15,8 +15,8 @@ use super::grapheme;
 use super::graphics;
 use super::grid::{Cell, Color, CursorShape, Point, Row, Term, flags};
 use super::layout::Rect;
+use super::scene::{Drawn, Mask, Pic};
 pub use super::scene::{Frame, blend};
-use super::scene::{Mask, Pic};
 use super::search::{self, Span};
 use crate::config::Theme;
 
@@ -212,8 +212,62 @@ pub struct Renderer {
     emoji_cache: HashMap<(char, usize), Option<Arc<Pic>>>,
     /// Emoji sequences drawn by (text, width).
     cluster_cache: HashMap<(String, usize), Option<Arc<Pic>>>,
-    /// Kitty images cut and scaled for a placement.
-    image_cache: HashMap<ImageKey, Arc<Pic>>,
+    /// Kitty images cut and scaled for a placement, with the tick they
+    /// were last drawn at (`image_tick`, one per `draw_images` call).
+    image_cache: HashMap<ImageKey, (Arc<Pic>, u64)>,
+    image_tick: u64,
+    /// A few visible text panes, not scrollback or pixels. Chrome/spinner
+    /// redraws compare cells then append these primitives without shaping
+    /// or visiting each glyph again. Images take the normal drawing path.
+    terminal_cache: Vec<TerminalDrawing>,
+}
+
+struct TerminalDrawing {
+    area: Rect,
+    size: (usize, usize),
+    layer: u8,
+    style: TerminalStyle,
+    cells: Vec<Vec<Cell>>,
+    drawing: Drawn,
+}
+
+#[derive(PartialEq)]
+struct TerminalStyle {
+    theme: Theme,
+    cols: usize,
+    top: usize,
+    cursor: Option<(usize, usize)>,
+    shape: CursorShape,
+    focused: bool,
+    opacity: f32,
+    bold_is_bright: bool,
+    selection: Option<(Point, Point, bool)>,
+    matches: Vec<Span>,
+    current_match: Option<Span>,
+    link: Option<Span>,
+    cursor_blink_off: bool,
+    ligatures: bool,
+}
+
+impl TerminalStyle {
+    fn of(term: &Term, opts: &DrawOptions) -> Self {
+        Self {
+            theme: opts.theme.clone(),
+            cols: term.cols(),
+            top: term.view_to_line(0),
+            cursor: term.cursor_on_screen(),
+            shape: term.cursor_shape.unwrap_or(opts.cursor_shape),
+            focused: opts.focused,
+            opacity: opts.opacity,
+            bold_is_bright: opts.bold_is_bright,
+            selection: term.selection.map(|s| (s.anchor, s.head, s.block)),
+            matches: opts.matches.to_vec(),
+            current_match: opts.current_match,
+            link: opts.link,
+            cursor_blink_off: opts.cursor_blink_off,
+            ligatures: opts.ligatures,
+        }
+    }
 }
 
 /// (image, serial, frame, source rect, width, height).
@@ -327,6 +381,8 @@ impl Renderer {
             emoji: None,
             emoji_cache: HashMap::new(),
             image_cache: HashMap::new(),
+            image_tick: 0,
+            terminal_cache: Vec::new(),
             cluster_cache: HashMap::new(),
         };
         r.update_metrics();
@@ -356,6 +412,7 @@ impl Renderer {
         // Extra height is split above and below the text.
         let extra = self.cell_h as f32 - natural_h;
         self.baseline = (ascent + gap / 2.0 + extra / 2.0).ceil().max(1.0) as usize;
+        self.terminal_cache.clear();
         self.cache.clear();
         self.id_cache.clear();
         self.emoji_cache.clear();
@@ -489,6 +546,65 @@ impl Renderer {
 
     /// Draws `term` into `area` of the frame.
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, term: &Term, opts: &DrawOptions) {
+        let layer = frame
+            .cache_layer()
+            .filter(|_| term.graphics.images.is_empty() && term.graphics.placements.is_empty());
+        let Some(layer) = layer else {
+            self.draw_terminal(frame, area, term, opts);
+            return;
+        };
+        let style = TerminalStyle::of(term, opts);
+        let size = (frame.width, frame.height);
+        if let Some(cached) = self.terminal_cache.iter().find(|c| {
+            c.area == area
+                && c.size == size
+                && c.layer == layer
+                && c.style == style
+                && c.cells.len() == term.rows()
+                && c.cells
+                    .iter()
+                    .enumerate()
+                    .all(|(y, cells)| *cells == term.view_row(y).cells)
+        }) {
+            frame.append(&cached.drawing);
+            return;
+        }
+        let mark = frame.mark().expect("scene frame");
+        self.draw_terminal(frame, area, term, opts);
+        let drawing = frame.drawn_since(mark);
+        self.terminal_cache.retain(|c| c.area != area);
+        // Bound the retained primitives as well as the number of panes.
+        // A huge terminal still draws normally instead of growing a cache.
+        let bytes = drawing
+            .layers
+            .iter()
+            .map(|v| v.capacity() * std::mem::size_of::<super::scene::Prim>())
+            .sum::<usize>()
+            + (0..term.rows())
+                .map(|y| term.view_row(y).cells.len() * std::mem::size_of::<Cell>())
+                .sum::<usize>()
+            + term.rows() * std::mem::size_of::<Vec<Cell>>()
+            + style.matches.capacity() * std::mem::size_of::<Span>();
+        // At most 4 MiB of vector payload across four cached panes;
+        // masks are shared with the existing glyph cache, never copied.
+        if bytes <= 1024 * 1024 {
+            if self.terminal_cache.len() >= 4 {
+                self.terminal_cache.remove(0);
+            }
+            self.terminal_cache.push(TerminalDrawing {
+                area,
+                size,
+                layer,
+                style,
+                cells: (0..term.rows())
+                    .map(|y| term.view_row(y).cells.clone())
+                    .collect(),
+                drawing,
+            });
+        }
+    }
+
+    fn draw_terminal(&mut self, frame: &mut Frame, area: Rect, term: &Term, opts: &DrawOptions) {
         let theme = opts.theme;
         let (width, height) = (frame.width, frame.height);
         // Nothing may spill into a neighboring pane.
@@ -862,12 +978,29 @@ impl Renderer {
             if top + h as isize <= clip.y as isize || top >= (clip.y + clip.h) as isize {
                 continue;
             }
-            let key = (p.image, img.serial, img.current, src, w, h);
-            let scaled = self
-                .image_cache
-                .entry(key)
-                .or_insert_with(|| {
-                    let pixels = img.pixels();
+            // Drawn at its own size: the whole image is one picture and the
+            // source rectangle is cut while drawing, so a placement that
+            // moves or shows another part of it (`ring view` scrolling)
+            // reuses it instead of copying pixels each frame.
+            let unscaled = (w, h) == (src.2, src.3);
+            let key = if unscaled {
+                (
+                    p.image,
+                    img.serial,
+                    img.current,
+                    (0, 0, img.w, img.h),
+                    img.w,
+                    img.h,
+                )
+            } else {
+                (p.image, img.serial, img.current, src, w, h)
+            };
+            let tick = self.image_tick;
+            let entry = self.image_cache.entry(key).or_insert_with(|| {
+                let pixels = img.pixels();
+                let pic = if unscaled {
+                    Pic::new(img.w, img.h, pixels.to_vec())
+                } else {
                     let cut: Vec<u32> = if src == (0, 0, img.w, img.h) {
                         pixels.to_vec()
                     } else {
@@ -877,12 +1010,34 @@ impl Renderer {
                             .collect()
                     };
                     Pic::new(w, h, scale_image(&cut, src.2, src.3, w, h))
-                })
-                .clone();
-            frame.pic(clip, &scaled, (0, 0, w, h), left, top);
+                };
+                (pic, tick)
+            });
+            entry.1 = tick;
+            let pic = entry.0.clone();
+            let part = if unscaled {
+                (src.0, src.1, w, h)
+            } else {
+                (0, 0, w, h)
+            };
+            frame.pic(clip, &pic, part, left, top);
         }
-        // Scaled copies of images that are gone, resized or animated on.
-        if self.image_cache.len() > 128 {
+        self.forget_images(g);
+    }
+
+    /// Drops scaled copies of images that are gone or changed, and ones
+    /// no pane drew for a while (another pane's images are kept by use).
+    fn forget_images(&mut self, g: &graphics::Graphics) {
+        self.image_tick += 1;
+        if self.image_cache.len() <= 16 {
+            return;
+        }
+        let tick = self.image_tick;
+        self.image_cache.retain(|k, (_, used)| {
+            let alive = g.images.get(&k.0).is_some_and(|i| i.serial == k.1);
+            alive && tick - *used < 2000 || tick - *used < 200
+        });
+        if self.image_cache.len() > 256 {
             self.image_cache.clear();
         }
     }
@@ -914,26 +1069,25 @@ impl Renderer {
         };
         let (gw, gh) = (cols * cw, rows * ch);
         let key = (image, img.serial, img.current, (0, 0, cols, rows), gw, gh);
-        let canvas = self
-            .image_cache
-            .entry(key)
-            .or_insert_with(|| {
-                // Fit inside the grid, centered.
-                let (w, h) = if img.w * gh > img.h * gw {
-                    (gw, (img.h * gw / img.w.max(1)).max(1))
-                } else {
-                    ((img.w * gh / img.h.max(1)).max(1), gh)
-                };
-                let scaled = scale_image(img.pixels(), img.w, img.h, w, h);
-                let (ox, oy) = ((gw - w) / 2, (gh - h) / 2);
-                let mut out = vec![0u32; gw * gh];
-                for y in 0..h {
-                    out[(oy + y) * gw + ox..(oy + y) * gw + ox + w]
-                        .copy_from_slice(&scaled[y * w..(y + 1) * w]);
-                }
-                Pic::new(gw, gh, out)
-            })
-            .clone();
+        let tick = self.image_tick;
+        let canvas = self.image_cache.entry(key).or_insert_with(|| {
+            // Fit inside the grid, centered.
+            let (w, h) = if img.w * gh > img.h * gw {
+                (gw, (img.h * gw / img.w.max(1)).max(1))
+            } else {
+                ((img.w * gh / img.h.max(1)).max(1), gh)
+            };
+            let scaled = scale_image(img.pixels(), img.w, img.h, w, h);
+            let (ox, oy) = ((gw - w) / 2, (gh - h) / 2);
+            let mut out = vec![0u32; gw * gh];
+            for y in 0..h {
+                out[(oy + y) * gw + ox..(oy + y) * gw + ox + w]
+                    .copy_from_slice(&scaled[y * w..(y + 1) * w]);
+            }
+            (Pic::new(gw, gh, out), tick)
+        });
+        canvas.1 = tick;
+        let canvas = canvas.0.clone();
         frame.pic(
             clip,
             &canvas,
@@ -1325,6 +1479,337 @@ pub fn outline(frame: &mut Frame, clip: Rect, r: Rect, t: usize, color: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_terminal_reuses_drawing_and_invalidates_on_visual_changes() {
+        use super::super::{parser::Parser, scene::Scene};
+        let mut renderer = Renderer::new("JetBrains Mono", 14.0, 0.0, 1.0).unwrap();
+        let mut term = Term::new(40, 10, 100);
+        let mut parser = Parser::new();
+        parser.advance(&mut term, b"hello cache");
+        let mut theme = Theme::builtin("ringmaster").unwrap();
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 200,
+        };
+        let mut scene = Scene::default();
+        let draw = |r: &mut Renderer, term: &Term, theme: &Theme, scene: &mut Scene| {
+            scene.reset(400, 200);
+            r.draw(
+                &mut Frame::scene(scene),
+                area,
+                term,
+                &DrawOptions {
+                    theme,
+                    cursor_shape: CursorShape::Block,
+                    focused: true,
+                    opacity: 1.0,
+                    bold_is_bright: false,
+                    matches: &[],
+                    current_match: None,
+                    link: None,
+                    cursor_blink_off: false,
+                    ligatures: true,
+                },
+            );
+        };
+        draw(&mut renderer, &term, &theme, &mut scene);
+        let first = renderer.terminal_cache[0].drawing.layers[0].as_ptr();
+        draw(&mut renderer, &term, &theme, &mut scene);
+        assert_eq!(first, renderer.terminal_cache[0].drawing.layers[0].as_ptr());
+        parser.advance(&mut term, b"!");
+        draw(&mut renderer, &term, &theme, &mut scene);
+        assert_eq!(renderer.terminal_cache[0].cells[0], term.view_row(0).cells);
+        theme.foreground ^= 0xffffff;
+        draw(&mut renderer, &term, &theme, &mut scene);
+        assert_eq!(renderer.terminal_cache[0].style.theme, theme);
+        renderer.set_font_size(18.0);
+        assert!(renderer.terminal_cache.is_empty());
+    }
+
+    fn scene_signature(scene: &super::super::scene::Scene) -> Vec<Vec<u64>> {
+        use super::super::scene::Prim;
+        [&scene.prims, &scene.over, &scene.top]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(layer, prims)| {
+                prims.iter().map(move |p| {
+                    let mut fields = vec![layer as u64];
+                    match p {
+                        Prim::Rect {
+                            x,
+                            y,
+                            w,
+                            h,
+                            color,
+                            alpha,
+                        } => fields.extend([
+                            0,
+                            *x as u64,
+                            *y as u64,
+                            *w as u64,
+                            *h as u64,
+                            *color as u64,
+                            *alpha as u64,
+                        ]),
+                        Prim::Mask {
+                            x,
+                            y,
+                            w,
+                            h,
+                            mask,
+                            src,
+                            color,
+                            alpha,
+                        } => fields.extend([
+                            1,
+                            *x as u64,
+                            *y as u64,
+                            *w as u64,
+                            *h as u64,
+                            mask.id,
+                            src.0 as u64,
+                            src.1 as u64,
+                            *color as u64,
+                            *alpha as u64,
+                        ]),
+                        Prim::Pic {
+                            x,
+                            y,
+                            w,
+                            h,
+                            pic,
+                            src,
+                            alpha,
+                        } => fields.extend([
+                            2,
+                            *x as u64,
+                            *y as u64,
+                            *w as u64,
+                            *h as u64,
+                            pic.id,
+                            src.0 as u64,
+                            src.1 as u64,
+                            *alpha as u64,
+                        ]),
+                    }
+                    fields
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cached_drawing_matches_uncached_through_selection_search_scroll_and_cursor_changes() {
+        use super::super::{grid::Selection, parser::Parser, scene::Scene};
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 2.0, 1.0).unwrap();
+        let mut t = Term::new(40, 10, 100);
+        let mut parser = Parser::new();
+        parser.advance(
+            &mut t,
+            "hello -> cache\r\n\x1b[31mcolored é text\x1b[0m".as_bytes(),
+        );
+        let mut theme = Theme::builtin("ringmaster").unwrap();
+        let area = Rect {
+            x: 3,
+            y: 5,
+            w: 390,
+            h: 190,
+        };
+        let span = Span {
+            start: Point { line: 0, col: 1 },
+            end: Point { line: 0, col: 4 },
+        };
+        for case in 0..16 {
+            match case {
+                1 => t.selection = Some(Selection::new(span.start, span.end)),
+                2 => t.selection.as_mut().unwrap().block = true,
+                3 => parser.advance(&mut t, b"\x1b[2J\x1b[Hreplaced screen"),
+                4 => parser.advance(&mut t, b"\x1b[?1049halt screen"),
+                5 => parser.advance(&mut t, b"\x1b[?1049l"),
+                6 => parser.advance(&mut t, b"\x1b[?25l"),
+                7 => parser.advance(&mut t, b"\x1b[?25h\x1b[5 q"),
+                8 => {
+                    for _ in 0..15 {
+                        parser.advance(&mut t, b"scroll\r\n");
+                    }
+                    t.scroll_view(3);
+                }
+                9 => theme = Theme::builtin("ringmaster-light").unwrap(),
+                10 => r.set_scale(1.5),
+                11 => t.resize(32, 8),
+                _ => {}
+            }
+            let opts = DrawOptions {
+                theme: &theme,
+                cursor_shape: CursorShape::Block,
+                focused: case != 12,
+                opacity: if case == 13 { 0.5 } else { 1.0 },
+                bold_is_bright: case % 2 == 0,
+                matches: if case == 14 {
+                    std::slice::from_ref(&span)
+                } else {
+                    &[]
+                },
+                current_match: (case == 14).then_some(span),
+                link: (case == 15).then_some(span),
+                cursor_blink_off: case % 2 != 0,
+                ligatures: case % 3 != 0,
+            };
+            let mut want = Scene::default();
+            want.reset(400, 200);
+            r.draw_terminal(&mut Frame::scene(&mut want), area, &t, &opts);
+            let signature = scene_signature(&want);
+            for _ in 0..2 {
+                let mut got = Scene::default();
+                got.reset(400, 200);
+                r.draw(&mut Frame::scene(&mut got), area, &t, &opts);
+                assert_eq!(scene_signature(&got), signature, "case {case}");
+            }
+        }
+        // Motion and layer belong to the destination frame. Never reuse
+        // primitives recorded under another transformation or layer.
+        for (layer, fade, shift) in [(1, 255, (0, 0)), (2, 128, (4, -3))] {
+            let opts = DrawOptions {
+                theme: &theme,
+                cursor_shape: CursorShape::Bar,
+                focused: true,
+                opacity: 1.0,
+                bold_is_bright: false,
+                matches: &[],
+                current_match: None,
+                link: None,
+                cursor_blink_off: false,
+                ligatures: true,
+            };
+            let mut got = Scene::default();
+            got.reset(400, 200);
+            let mut frame = Frame::scene(&mut got);
+            frame.set_layer(layer);
+            frame.set_motion(fade, shift);
+            r.draw(&mut frame, area, &t, &opts);
+            let mut want = Scene::default();
+            want.reset(400, 200);
+            let mut frame = Frame::scene(&mut want);
+            frame.set_layer(layer);
+            frame.set_motion(fade, shift);
+            r.draw_terminal(&mut frame, area, &t, &opts);
+            assert_eq!(scene_signature(&got), scene_signature(&want));
+        }
+    }
+
+    #[test]
+    fn terminal_cache_is_bounded_and_images_bypass_it() {
+        use super::super::{parser::Parser, scene::Scene};
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 1.0).unwrap();
+        let mut t = Term::new(40, 10, 100);
+        let mut parser = Parser::new();
+        parser.advance(&mut t, b"text");
+        let theme = Theme::builtin("ringmaster").unwrap();
+        let opts = DrawOptions {
+            theme: &theme,
+            cursor_shape: CursorShape::Block,
+            focused: false,
+            opacity: 1.0,
+            bold_is_bright: false,
+            matches: &[],
+            current_match: None,
+            link: None,
+            cursor_blink_off: false,
+            ligatures: false,
+        };
+        let mut scene = Scene::default();
+        for x in 0..10 {
+            scene.reset(500, 200);
+            r.draw(
+                &mut Frame::scene(&mut scene),
+                Rect {
+                    x,
+                    y: 0,
+                    w: 400,
+                    h: 200,
+                },
+                &t,
+                &opts,
+            );
+            assert!(r.terminal_cache.len() <= 4);
+        }
+        parser.advance(&mut t, b"\x1b_Ga=T,f=32,s=1,v=1;/////w==\x1b\\");
+        assert!(!t.graphics.images.is_empty());
+        let area = Rect {
+            x: 9,
+            y: 0,
+            w: 400,
+            h: 200,
+        };
+        let mut want = Scene::default();
+        want.reset(500, 200);
+        r.draw_terminal(&mut Frame::scene(&mut want), area, &t, &opts);
+        scene.reset(500, 200);
+        r.draw(&mut Frame::scene(&mut scene), area, &t, &opts);
+        assert_eq!(scene_signature(&scene), scene_signature(&want));
+        assert_eq!(r.terminal_cache.len(), 4);
+        // A large blank screen must not retain a massive cell snapshot.
+        t = Term::new(1000, 100, 100);
+        scene.reset(500, 200);
+        r.draw(&mut Frame::scene(&mut scene), area, &t, &opts);
+        assert!(r.terminal_cache.iter().all(|c| c.area != area));
+    }
+
+    #[test]
+    fn repeated_terminal_redraw_cost() {
+        use super::super::{parser::Parser, scene::Scene};
+        use std::{hint::black_box, time::Instant};
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).unwrap();
+        let mut t = Term::new(160, 50, 100);
+        let mut parser = Parser::new();
+        for _ in 0..49 {
+            parser.advance(
+                &mut t,
+                format!("{}\r\n", "agent output -> ".repeat(10)).as_bytes(),
+            );
+        }
+        let theme = Theme::builtin("ringmaster").unwrap();
+        let opts = DrawOptions {
+            theme: &theme,
+            cursor_shape: CursorShape::Block,
+            focused: true,
+            opacity: 1.0,
+            bold_is_bright: false,
+            matches: &[],
+            current_match: None,
+            link: None,
+            cursor_blink_off: false,
+            ligatures: true,
+        };
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 3200,
+            h: 1800,
+        };
+        let mut scene = Scene::default();
+        scene.reset(3200, 1800);
+        r.draw(&mut Frame::scene(&mut scene), area, &t, &opts);
+        let started = Instant::now();
+        for _ in 0..200 {
+            scene.reset(3200, 1800);
+            r.draw_terminal(&mut Frame::scene(&mut scene), area, &t, &opts);
+            black_box(&scene);
+        }
+        let uncached = started.elapsed();
+        let started = Instant::now();
+        for _ in 0..200 {
+            scene.reset(3200, 1800);
+            r.draw(&mut Frame::scene(&mut scene), area, &t, &opts);
+            black_box(&scene);
+        }
+        let cached = started.elapsed();
+        eprintln!("200 text-pane redraws, 160x50: uncached {uncached:?}, cached {cached:?}");
+        assert_eq!(r.terminal_cache.len(), 1);
+    }
 
     /// The interface keeps its size when the font family changes (it
     /// jumped with every family), and still follows the font size.

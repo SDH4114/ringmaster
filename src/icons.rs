@@ -235,6 +235,52 @@ impl Icon {
     }
 }
 
+/// A notification's picture of `icon`: the logo on a light rounded tile,
+/// 128 px (mono marks in near-black), as PNG.
+pub fn notice_png(icon: &Icon) -> Option<Vec<u8>> {
+    const SIZE: usize = 128;
+    const LOGO: usize = 88;
+    let px = icon.pixels()?;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let r = 28.0_f64;
+    let tile = |x: usize, y: usize| -> f64 {
+        // Coverage of a rounded square (antialiased by distance).
+        let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+        let cx = fx.clamp(r, SIZE as f64 - r);
+        let cy = fy.clamp(r, SIZE as f64 - r);
+        let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+        (r + 0.5 - d).clamp(0.0, 1.0)
+    };
+    let off = (SIZE - LOGO) / 2;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let a = tile(x, y);
+            let mut c = [246.0, 245.0, 242.0];
+            if (off..off + LOGO).contains(&x) && (off..off + LOGO).contains(&y) {
+                let [lr, lg, lb, la] = sample(px, x - off, y - off, LOGO);
+                let top = if icon.mono {
+                    [28.0, 28.0, 30.0]
+                } else {
+                    [lr as f64, lg as f64, lb as f64]
+                };
+                let k = la as f64 / 255.0;
+                for i in 0..3 {
+                    c[i] = c[i] * (1.0 - k) + top[i] * k;
+                }
+            }
+            let o = (y * SIZE + x) * 4;
+            rgba[o..o + 3].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8]);
+            rgba[o + 3] = (a * 255.0) as u8;
+        }
+    }
+    let mut out = Vec::new();
+    let mut e = png::Encoder::new(&mut out, SIZE as u32, SIZE as u32);
+    e.set_color(png::ColorType::Rgba);
+    e.set_depth(png::BitDepth::Eight);
+    e.write_header().ok()?.write_image_data(&rgba).ok()?;
+    Some(out)
+}
+
 fn decode(bytes: &[u8]) -> Option<Pixels> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -354,6 +400,22 @@ pub fn pic(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn notification_pictures_are_tiles_with_the_logo() {
+        let png = notice_png(find("claude").unwrap()).unwrap();
+        let px = decode(&png).unwrap();
+        assert_eq!(px.size, 128);
+        assert_eq!(px.rgba[0][3], 0, "rounded corner");
+        assert_eq!(px.rgba[64 * 128 + 4], [246, 245, 242, 255], "the tile");
+        assert_ne!(px.rgba[64 * 128 + 64], [246, 245, 242, 255], "the logo");
+        // A mono mark is drawn dark on the light tile.
+        assert!(notice_png(find("opencode").unwrap()).is_some());
+        if let Some(dir) = std::env::var_os("RING_SNAPSHOT_DIR") {
+            std::fs::write(std::path::Path::new(&dir).join("notice-claude.png"), &png).unwrap();
+        }
+    }
+
     use super::*;
 
     #[test]

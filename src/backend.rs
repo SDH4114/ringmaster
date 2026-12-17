@@ -40,6 +40,7 @@ impl Backend {
             Backend::Core(c) => c.client.cast(Op::Input {
                 t: c.id.clone(),
                 data: proto::b64(bytes),
+                from: None,
             }),
         }
     }
@@ -113,7 +114,10 @@ impl Drop for CoreTerm {
         }
         if !self.keep.get() {
             // Closing a pane ends its terminal (like closing a shell).
-            self.client.cast(Op::Rm { t: self.id.clone() });
+            self.client.cast(Op::Rm {
+                t: self.id.clone(),
+                from: None,
+            });
         }
     }
 }

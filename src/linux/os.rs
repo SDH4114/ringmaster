@@ -162,21 +162,139 @@ pub fn choose_folder(
 /// A desktop notification through notify-send (libnotify). Returns
 /// whether it was handed over.
 pub fn notify(title: &str, body: &str) -> bool {
-    if !on_path("notify-send") {
-        return false;
-    }
-    Command::new("notify-send")
-        .args(["--app-name=Ringmaster", "--icon=utilities-terminal"])
-        .arg(title)
-        .arg(body)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    post(&Notice {
+        title,
+        body,
+        ..Notice::default()
+    })
 }
 
 /// No Dock icon to click.
 pub fn on_reopen(_f: impl Fn() + Send + Sync + 'static) {}
+
+/// A notification (the same fields as on macOS): the agent's logo as its
+/// icon, the project above what it asks, Allow / Deny buttons.
+#[derive(Default)]
+pub struct Notice<'a> {
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub body: &'a str,
+    pub target: Option<&'a str>,
+    pub choices: bool,
+    pub always: bool,
+    pub picture: Option<Vec<u8>>,
+}
+
+pub const ALLOW: &str = "allow";
+pub const DENY: &str = "deny";
+pub const ALWAYS: &str = "always";
+pub const OPEN: &str = "open";
+
+type NoticeFn = Box<dyn Fn(&str, &str) + Send + Sync>;
+static ON_NOTICE: std::sync::OnceLock<NoticeFn> = std::sync::OnceLock::new();
+
+/// Calls `f(action, target)` when a notification is clicked or one of
+/// its buttons pressed (notify-send `--action`, `--wait`).
+pub fn on_notification(f: impl Fn(&str, &str) + Send + Sync + 'static) {
+    let _ = ON_NOTICE.set(Box::new(f));
+}
+
+/// notify-send's arguments for `n` (an icon file when it has a picture).
+fn notice_args(n: &Notice, icon: Option<&std::path::Path>) -> Vec<String> {
+    let mut a = vec![
+        "--app-name=Ringmaster".to_string(),
+        format!(
+            "--icon={}",
+            icon.map_or("utilities-terminal".into(), |p| p
+                .to_string_lossy()
+                .into_owned())
+        ),
+    ];
+    if n.target.is_some() {
+        a.push("--action=default=Open".into());
+        if n.choices || n.always {
+            a.push("--action=allow=Allow".into());
+            if n.always {
+                a.push("--action=always=Always for These Two".into());
+            }
+            a.push("--action=deny=Deny".into());
+        }
+        a.push("--wait".into());
+    }
+    a.push(n.title.to_string());
+    a.push(if n.subtitle.is_empty() {
+        n.body.to_string()
+    } else {
+        format!("{}\n{}", n.subtitle, n.body)
+    });
+    a
+}
+
+/// Posts `n`. A notification about something waits (on a thread) for
+/// the button pressed; an older notify-send without `--action` shows it
+/// without buttons.
+pub fn post(n: &Notice) -> bool {
+    if !on_path("notify-send") {
+        return false;
+    }
+    let icon = n.picture.as_ref().and_then(|png| {
+        let dir = std::env::temp_dir().join("ringmaster-notices");
+        let file = dir.join(format!("{}.png", n.target.unwrap_or("app")));
+        (std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file, png).is_ok())
+            .then_some(file)
+    });
+    let args = notice_args(n, icon.as_deref());
+    let Some(target) = n.target.map(String::from) else {
+        return Command::new("notify-send")
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+    };
+    let plain = notice_args(
+        &Notice {
+            title: n.title,
+            subtitle: n.subtitle,
+            body: n.body,
+            ..Notice::default()
+        },
+        icon.as_deref(),
+    );
+    std::thread::spawn(move || {
+        let out = Command::new("notify-send")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let picked = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let action = match picked.as_str() {
+                    "default" => OPEN,
+                    "allow" => ALLOW,
+                    "deny" => DENY,
+                    _ => return,
+                };
+                if let Some(f) = ON_NOTICE.get() {
+                    f(action, &target);
+                }
+            }
+            // No --action / --wait (libnotify before 0.7.9): no buttons.
+            _ => {
+                let _ = Command::new("notify-send")
+                    .args(&plain)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    });
+    true
+}
+
+/// Notifications can't be taken back through notify-send.
+pub fn withdraw(_target: &str) {}
 
 /// A GNOME setting (`gsettings get`), read at most every 2 s per key: the
 /// theme check asks often.
@@ -291,6 +409,40 @@ pub fn sound_command() -> Option<Command> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notices_with_buttons_wait_for_the_choice() {
+        let n = Notice {
+            title: "Codex",
+            subtitle: "api",
+            body: "Would you like to run the following command?",
+            target: Some("7"),
+            choices: true,
+            always: false,
+            picture: None,
+        };
+        let a = notice_args(&n, None);
+        assert!(a.contains(&"--action=allow=Allow".to_string()));
+        assert!(a.contains(&"--action=deny=Deny".to_string()));
+        assert!(a.contains(&"--wait".to_string()));
+        assert_eq!(
+            a.last().unwrap(),
+            "api\nWould you like to run the following command?"
+        );
+        let plain = notice_args(
+            &Notice {
+                title: "x",
+                body: "y",
+                ..Notice::default()
+            },
+            None,
+        );
+        assert!(
+            !plain
+                .iter()
+                .any(|s| s.starts_with("--action") || s == "--wait")
+        );
+    }
+
     use super::*;
 
     #[test]

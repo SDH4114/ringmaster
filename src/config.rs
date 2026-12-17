@@ -168,6 +168,13 @@ machines = []
 # the window (Ringmaster in front) or a system notification (Ringmaster behind), and
 # a sound: a macOS sound name (Glass, Ping, Tink...), a file path, or "".
 agent_toasts = true
+# Agents directing helper agents (`ring agent start`, `ring approve`): may
+# an agent answer its helpers' permission dialogs? "safe" = only commands
+# on agent_safe_commands (and refusals), "all" = anything, "off" = only you.
+agent_approvals = "safe"
+agent_safe_commands = ["git status", "git diff", "git log", "git show", "ls", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "cargo test", "cargo check", "cargo build", "cargo clippy", "cargo fmt --check", "npm test", "npm run test", "npm run lint", "npm run build", "pnpm test", "yarn test", "pytest", "python -m pytest", "go test", "go build", "go vet", "make test", "ruff check", "mypy"]
+# Most helpers one agent runs at once.
+agent_helpers_max = 4
 sound_done = "Glass"
 sound_blocked = "Ping"
 # Usage bar at the bottom of the window: the 5-hour and weekly plan
@@ -177,13 +184,15 @@ sound_blocked = "Ping"
 usage_bar = true
 usage_claude = true
 usage_codex = true
+# OpenCode has no plan limits: today's cost and tokens (opencode stats).
+usage_opencode = false
 usage_style = "bars"
 usage_resets = true
 # Which limits each agent shows, and which agent comes first ("claude
 # codex" or "codex claude"). Click the usage bar for these too.
 usage_five_hour = true
 usage_week = true
-usage_order = "claude codex"
+usage_order = "claude codex opencode"
 # Reopen windows, tabs and splits (in the same folders) after quitting
 # with Cmd+Q: "always", "never", or "default" = follow macOS "Close
 # windows when quitting an application" (Desktop & Dock settings).
@@ -307,9 +316,13 @@ pub struct Config {
     pub panel_width: u16,
     pub machines: Vec<String>,
     pub agent_toasts: bool,
+    pub agent_approvals: String,
+    pub agent_safe_commands: Vec<String>,
+    pub agent_helpers_max: usize,
     pub usage_bar: bool,
     pub usage_claude: bool,
     pub usage_codex: bool,
+    pub usage_opencode: bool,
     pub usage_style: String,
     /// Show when each window starts over.
     pub usage_resets: bool,
@@ -388,14 +401,53 @@ impl Default for Config {
             panel_width: 34,
             machines: Vec::new(),
             agent_toasts: true,
+            agent_approvals: "safe".into(),
+            agent_safe_commands: [
+                "git status",
+                "git diff",
+                "git log",
+                "git show",
+                "ls",
+                "pwd",
+                "cat",
+                "head",
+                "tail",
+                "wc",
+                "rg",
+                "grep",
+                "cargo test",
+                "cargo check",
+                "cargo build",
+                "cargo clippy",
+                "cargo fmt --check",
+                "npm test",
+                "npm run test",
+                "npm run lint",
+                "npm run build",
+                "pnpm test",
+                "yarn test",
+                "pytest",
+                "python -m pytest",
+                "go test",
+                "go build",
+                "go vet",
+                "make test",
+                "ruff check",
+                "mypy",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            agent_helpers_max: 4,
             usage_bar: true,
             usage_claude: true,
             usage_codex: true,
+            usage_opencode: false,
             usage_style: "bars".into(),
             usage_resets: true,
             usage_five_hour: true,
             usage_week: true,
-            usage_order: "claude codex".into(),
+            usage_order: "claude codex opencode".into(),
             sound_done: "Glass".into(),
             sound_blocked: "Ping".into(),
             window_save_state: "always".into(),

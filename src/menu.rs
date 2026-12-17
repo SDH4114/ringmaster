@@ -35,6 +35,8 @@ pub enum Command {
     Setting(String, String),
     /// Pin an agent (its key) at the top of the sidebar, or unpin it.
     Pin(String, bool),
+    /// Let two agents (core terminal ids) message and steer each other, or stop it.
+    Link(String, String, bool),
     /// Put a block at an edge, or floating (None).
     Dock(crate::dock::Block, Option<crate::dock::Edge>),
     /// Back to where a block starts out.
@@ -780,6 +782,7 @@ pub fn block_menu(
 pub struct UsageState {
     pub claude: bool,
     pub codex: bool,
+    pub opencode: bool,
     pub codex_first: bool,
     pub five_hour: bool,
     pub week: bool,
@@ -804,14 +807,19 @@ pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId
         st.claude,
     );
     let codex = b.check("Codex", set("usage_codex", flip(st.codex)), st.codex);
+    let opencode = b.check(
+        "OpenCode (Today's Cost)",
+        set("usage_opencode", flip(st.opencode)),
+        st.opencode,
+    );
     let first = b.check(
         "Codex First",
         set(
             "usage_order",
             if st.codex_first {
-                "\"claude codex\"".into()
+                "\"claude codex opencode\"".into()
             } else {
-                "\"codex claude\"".into()
+                "\"codex claude opencode\"".into()
             },
         ),
         st.codex_first,
@@ -845,7 +853,7 @@ pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId
     let settings = b.action("Settings…", Action::Settings);
     let (s1, s2, s3, s4) = (sep(), sep(), sep(), sep());
     let mut items: Vec<&dyn IsMenuItem> = vec![
-        &claude, &codex, &first, &s1, &five, &week, &resets, &meters, &s2,
+        &claude, &codex, &opencode, &first, &s1, &five, &week, &resets, &meters, &s2,
     ];
     items.extend(docks.iter().map(|i| i as &dyn IsMenuItem));
     items.extend([&s3 as &dyn IsMenuItem, &hide, &s4, &settings]);
@@ -914,10 +922,13 @@ pub fn pane_menu(
 }
 
 /// Right-click menu of an agent in the sidebar.
+/// `others`: the other agents it could be linked with (key, label,
+/// linked now); a Link With submenu toggles them.
 pub fn agent_menu(
     keybinds: &Keybinds,
     key: &str,
     pinned: bool,
+    others: &[(String, String, bool)],
 ) -> (Menu, HashMap<MenuId, Command>) {
     let mut b = Builder {
         keybinds,
@@ -928,7 +939,24 @@ pub fn agent_menu(
         if pinned { "Unpin" } else { "Pin to Top" },
         Command::Pin(key.to_string(), !pinned),
     );
-    let menu = Menu::with_items(&[&pin]).expect("menu items are valid");
+    let items: Vec<CheckMenuItem> = others
+        .iter()
+        .map(|(other, label, linked)| {
+            b.check(
+                label,
+                Command::Link(key.to_string(), other.clone(), !linked),
+                *linked,
+            )
+        })
+        .collect();
+    let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i as &dyn IsMenuItem).collect();
+    let link = submenu("Link With", &refs);
+    let menu = if others.is_empty() {
+        Menu::with_items(&[&pin])
+    } else {
+        Menu::with_items(&[&pin, &link])
+    }
+    .expect("menu items are valid");
     (menu, b.commands)
 }
 

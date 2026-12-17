@@ -802,6 +802,19 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_floating_pane_lands_beside_a_tile() {
+        let mut l = Layout::new(1);
+        l.split(1, 2, Direction::Right);
+        l.split(2, 3, Direction::Down);
+        assert!(l.float(3));
+        // Dropped on the left side of 1: a tile again, left of it.
+        assert!(l.move_pane(3, 1, Direction::Left));
+        assert!(!l.is_floating(3));
+        assert_eq!(l.tiled(), vec![3, 1, 2]);
+        assert!(l.floating.is_empty());
+    }
+
+    #[test]
     fn last_tile_gives_way_to_a_floating_pane() {
         let mut l = Layout::new(1);
         l.split(1, 2, Direction::Right);

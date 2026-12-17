@@ -610,9 +610,49 @@ pub fn encode_mouse(
     Some(vec![0x1b, b'[', b'M', 32 + cb, x, y])
 }
 
+/// Wheel reports in pixels (private mode 7503, Ringmaster's own): an SGR
+/// wheel report with the distance as a fourth field,
+/// `ESC [ < 64+dir ; col ; row ; px M`, one per axis that moved.
+/// `dx`/`dy` are whole pixels, positive = right / down (content moves up).
+pub fn encode_pixel_wheel(dx: i64, dy: i64, col: usize, row: usize, mods_held: u8) -> Vec<u8> {
+    let mut extra = 0;
+    if mods_held & mods::SHIFT != 0 {
+        extra += 4;
+    }
+    if mods_held & mods::ALT != 0 {
+        extra += 8;
+    }
+    if mods_held & mods::CTRL != 0 {
+        extra += 16;
+    }
+    let mut out = String::new();
+    for (d, back, forth) in [(dy, 64, 65), (dx, 66, 67)] {
+        if d != 0 {
+            let cb = if d < 0 { back } else { forth } + extra;
+            out.push_str(&format!(
+                "\x1b[<{cb};{};{};{}M",
+                col + 1,
+                row + 1,
+                d.unsigned_abs()
+            ));
+        }
+    }
+    out.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_wheel_reports_carry_the_distance() {
+        assert_eq!(encode_pixel_wheel(0, 0, 0, 0, 0), b"");
+        assert_eq!(encode_pixel_wheel(0, 7, 2, 3, 0), b"\x1b[<65;3;4;7M");
+        assert_eq!(
+            encode_pixel_wheel(-5, -1, 0, 0, mods::CTRL),
+            b"\x1b[<80;1;1;1M\x1b[<82;1;1;5M"
+        );
+    }
 
     fn enc(
         key: Key,

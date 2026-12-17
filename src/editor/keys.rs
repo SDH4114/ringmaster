@@ -56,6 +56,8 @@ pub enum Event {
         col: usize,
         row: usize,
         mods: u8,
+        /// A wheel's distance in pixels (mode 7503); 0 = one notch.
+        px: u32,
     },
     Paste(String),
 }
@@ -341,9 +343,11 @@ fn csi(b: &[u8]) -> Parsed {
 
 fn mouse(body: &str, fin: u8, n: usize) -> Parsed {
     let v: Vec<usize> = body.split(';').filter_map(|s| s.parse().ok()).collect();
-    if v.len() != 3 {
+    // A fourth field is a wheel's distance in pixels (mode 7503).
+    if !(v.len() == 3 || v.len() == 4 && v[0] & 64 != 0) {
         return Parsed::Skip(n);
     }
+    let px = v.get(3).map_or(0, |&p| p.min(u32::MAX as usize) as u32);
     let (b, col, row) = (v[0], v[1].saturating_sub(1), v[2].saturating_sub(1));
     let mut mods = 0;
     if b & 4 != 0 {
@@ -378,6 +382,7 @@ fn mouse(body: &str, fin: u8, n: usize) -> Parsed {
             col,
             row,
             mods,
+            px,
         },
     )
 }
@@ -458,9 +463,18 @@ mod tests {
                 button: 0,
                 col: 4,
                 row: 2,
-                mods: 0
+                mods: 0,
+                px: 0
             }
         );
+        assert!(matches!(
+            one(b"\x1b[<64;1;1;37M"),
+            Event::Mouse {
+                kind: MouseKind::WheelUp,
+                px: 37,
+                ..
+            }
+        ));
         assert!(matches!(
             one(b"\x1b[<32;1;1M"),
             Event::Mouse {

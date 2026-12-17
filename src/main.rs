@@ -127,9 +127,46 @@ fn multi_click() -> Duration {
         .map_or(MULTI_CLICK, Duration::from_secs_f64)
 }
 
+/// Folders spaces were made in from the New Space window, newest first.
+fn recent_folders_path() -> std::path::PathBuf {
+    session::state_dir().join("recent-folders.txt")
+}
+
+/// How long after new output an agent's screen is looked at for a
+/// permission dialog (output comes in pieces; one look per burst).
+const DIALOG_CHECK: Duration = Duration::from_millis(200);
+
+/// Advance only an active animation. Other events must neither defer its
+/// next frame nor leave a past deadline spinning the event loop.
+fn animation_due(now: Instant, active: bool, next: &mut Option<Instant>, period: Duration) -> bool {
+    if !active {
+        *next = None;
+        false
+    } else if next.is_none_or(|t| now >= t) {
+        *next = Some(now + period);
+        true
+    } else {
+        false
+    }
+}
+
+fn dialog_check_needed(term: &Term, reported: bool) -> bool {
+    !term.at_input
+        || reported
+        || term
+            .requests
+            .iter()
+            .any(|r| matches!(r, Request::Status(_)))
+}
+
 enum UserEvent {
     /// The Dock icon was clicked.
     Reopen,
+    /// A notification about a pane was clicked (`os::OPEN`) or its Allow
+    /// button pressed (`os::ALLOW`).
+    Notice(String, PaneId),
+    /// A button of an agent-to-agent message notification: (action, ask id).
+    PeerNotice(String, u64),
     /// Stop these core terminals (the user agreed).
     StopTerminals(Vec<String>),
     /// `ring do <action>`: run it in the window showing terminal `t` (if
@@ -191,6 +228,9 @@ struct Pane {
     status: Option<engine::status::Report>,
     /// A `done` the user has looked at (no badge any more).
     status_seen: bool,
+    /// `status` is a permission dialog seen on the screen (the agent
+    /// doesn't report it); holds what the agent reported before.
+    asked_on_screen: Option<Option<engine::status::Report>>,
     /// The command running in its shell (OSC 133;C): when it started and
     /// its title.
     command: Option<(Instant, String)>,
@@ -346,6 +386,13 @@ impl Pane {
         }
     }
 
+    /// The agent waits for a permission (blocked, kind "permission").
+    fn asks_permission(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.state == "blocked" && s.kind.as_deref() == Some("permission"))
+    }
+
     /// Agent state worth showing: (urgency, symbol, words). Higher
     /// urgency wins when a tab has several agents.
     fn badge(&self) -> Option<(u8, &'static str, String)> {
@@ -489,6 +536,8 @@ struct Win {
     appear: motion::Appear,
     /// When to draw the next frame of a panel coming in.
     appear_next: Option<Instant>,
+    /// The last frame actually drew an animated agent mark.
+    spins: bool,
     /// When the last frame was drawn, and a frame waiting for terminal
     /// output (`OUTPUT_GATHER` / `OUTPUT_FRAME`).
     drawn_at: Option<Instant>,
@@ -560,6 +609,10 @@ struct Toast {
     target: Option<(WindowId, PaneId)>,
     /// Or what clicking it does.
     action: Option<Action>,
+    /// An Allow button: the agent in `target` asks for a permission.
+    allow: bool,
+    /// Or an agent's message to another agent waits (core ask id).
+    peer: Option<u64>,
     until: Instant,
 }
 
@@ -577,7 +630,7 @@ enum Ui {
     /// Focus a pane (its header).
     Focus(PaneId),
     /// A toast (`true` = its close button).
-    Toast(u64, bool),
+    Toast(u64, chrome::ToastPart),
     /// Peek: keep it as a tab / stop looking at it.
     PeekKeep,
     /// The "+" menu at the top right.
@@ -1352,6 +1405,18 @@ impl Win {
         }
     }
 
+    /// The top-level space made in folder `dir` (a repo's own space).
+    fn space_of_dir(&self, dir: &std::path::Path) -> Option<workspace::SpaceId> {
+        let same = |d: &std::path::Path| {
+            d == dir || d.canonicalize().ok().as_deref() == dir.canonicalize().ok().as_deref()
+        };
+        self.book
+            .spaces
+            .iter()
+            .find(|s| s.parent.is_none() && s.dir.as_deref().is_some_and(same))
+            .map(|s| s.id)
+    }
+
     /// Name of space `sid`: the user's, else the folder of its shown tab's
     /// focused pane.
     fn space_label(&self, sid: workspace::SpaceId) -> String {
@@ -1499,7 +1564,7 @@ struct App {
     window_theme: Option<winit::window::Theme>,
     /// Metal, shared by all windows; None = draw on the CPU.
     #[cfg(target_os = "macos")]
-    gpu: Option<metal::Gpu>,
+    gpu: Option<metal::Renderer>,
     /// wgpu and its render thread, made with the first window (it needs
     /// the event loop's display); Err = it couldn't start.
     wgpu: Option<Result<wgpu_gpu::Gpu, String>>,
@@ -1556,6 +1621,10 @@ struct App {
     last_click: Option<Click>,
     /// Sub-line remainder of trackpad scrolling, in pixels.
     scroll_pixels: f64,
+    /// Panes with new output, looked at for a permission dialog then.
+    dialog_due: HashMap<PaneId, Instant>,
+    /// Sub-pixel remainder of wheel reports in pixels (mode 7503), x and y.
+    wheel_px: (f64, f64),
     resize_deadline: Option<Instant>,
     /// Blinking cursor is in its hidden phase; next toggle time.
     blink_off: bool,
@@ -1671,7 +1740,7 @@ impl App {
             gpu: if std::env::var("RING_RENDERER").is_ok_and(|r| r == "cpu" || r == "wgpu") {
                 None
             } else {
-                metal::Gpu::new()
+                metal::Renderer::new()
                     .inspect_err(|e| eprintln!("ring: {e}; drawing on the CPU"))
                     .ok()
             },
@@ -1704,6 +1773,8 @@ impl App {
             sel_scroll_at: None,
             last_click: None,
             scroll_pixels: 0.0,
+            dialog_due: HashMap::new(),
+            wheel_px: (0.0, 0.0),
             resize_deadline: None,
             blink_off: false,
             blink_at: Instant::now(),
@@ -1845,6 +1916,7 @@ impl App {
             search: None,
             status: None,
             status_seen: false,
+            asked_on_screen: None,
             command: None,
             copy: None,
             label: None,
@@ -2052,6 +2124,7 @@ impl App {
                 .ok()
                 .flatten(),
             status_seen: false,
+            asked_on_screen: None,
             command: None,
             copy: None,
             label: v["info"]["name"]
@@ -2220,6 +2293,7 @@ impl App {
             glass: glass::Panels::default(),
             appear: motion::Appear::default(),
             appear_next: None,
+            spins: false,
             drawn_at: None,
             output_next: None,
             occluded: false,
@@ -3923,7 +3997,7 @@ impl App {
             (
                 c.usage_style != "text",
                 c.usage_claude,
-                c.usage_codex,
+                (c.usage_codex, c.usage_opencode),
                 c.usage_resets,
                 c.usage_five_hour,
                 c.usage_week,
@@ -3960,6 +4034,7 @@ impl App {
             String,
             sidebar::Tone,
             Option<&'static icons::Icon>,
+            bool,
         );
         let toast_list: Vec<ToastView> = self
             .toasts
@@ -3968,7 +4043,7 @@ impl App {
                 let icon = t
                     .target
                     .and_then(|_| icons::find(t.title.split(' ').next().unwrap_or("")));
-                (t.id, t.title.clone(), t.body.clone(), t.tone, icon)
+                (t.id, t.title.clone(), t.body.clone(), t.tone, icon, t.allow)
             })
             .collect();
         let Some(w) = win!(self) else { return };
@@ -4089,6 +4164,14 @@ impl App {
         } else {
             Vec::new()
         };
+        let spins = std::cell::Cell::new(
+            heads
+                .iter()
+                .any(|h| h.4.as_ref().is_some_and(|a| a.1 == sidebar::Tone::Working))
+                || bar_tabs.iter().any(|t| {
+                    t.2.is_some_and(|m| sidebar::mark_tone(m) == sidebar::Tone::Working)
+                }),
+        );
         // Panes whose agent needs you get a colored frame.
         let frames = w.frames();
         let alerts: Vec<(PaneId, Rect)> = frames
@@ -4415,10 +4498,17 @@ impl App {
                 let names: Vec<(&str, &str)> = usage_cfg
                     .6
                     .iter()
-                    .map(|id| (*id, if *id == "claude" { "Claude" } else { "Codex" }))
+                    .map(|id| {
+                        let name = usage::AGENTS
+                            .iter()
+                            .find(|(i, _)| i == id)
+                            .map_or(*id, |(_, n)| *n);
+                        (*id, name)
+                    })
                     .filter(|(id, _)| match *id {
                         "claude" => usage_cfg.1,
-                        _ => usage_cfg.2,
+                        "codex" => usage_cfg.2.0,
+                        _ => usage_cfg.2.1,
                     })
                     .collect();
                 let items: Vec<chrome::UsageItem> = names
@@ -4430,10 +4520,11 @@ impl App {
                             icon: icons::find(id),
                             five_hour: u.and_then(|u| u.five_hour).filter(|_| usage_cfg.4),
                             week: u.and_then(|u| u.week).filter(|_| usage_cfg.5),
-                            note: if *id == "claude" {
-                                "click to connect Claude Code"
-                            } else {
-                                "no data yet"
+                            spent: u.and_then(|u| u.today).map(usage::Spent::text),
+                            note: match *id {
+                                "claude" => "click to connect Claude Code",
+                                "opencode" => "no OpenCode stats yet",
+                                _ => "no data yet",
                             },
                         }
                     })
@@ -4468,7 +4559,13 @@ impl App {
                     Ui::Grip(dock::Block::Sidebar),
                 )
                 .into_iter()
-                .filter_map(|(i, r)| Some((r, side_rows.get(i)?.drag.clone()?)))
+                .filter_map(|(i, r)| {
+                    let row = side_rows.get(i)?;
+                    if row.kind == sidebar::Kind::Agent && row.tone == sidebar::Tone::Working {
+                        spins.set(true);
+                    }
+                    Some((r, row.drag.clone()?))
+                })
                 .collect::<Vec<_>>()
             };
             let draw_panel =
@@ -4805,11 +4902,12 @@ impl App {
             if w.has_focus && !toast_list.is_empty() {
                 let views: Vec<chrome::Toast> = toast_list
                     .iter()
-                    .map(|(_, title, body, tone, icon)| chrome::Toast {
+                    .map(|(_, title, body, tone, icon, allow)| chrome::Toast {
                         title,
                         body,
                         tone: *tone,
                         icon: *icon,
+                        allow: *allow,
                     })
                     .collect();
                 let ids: Vec<u64> = toast_list.iter().map(|t| t.0).collect();
@@ -4821,8 +4919,8 @@ impl App {
                             .look(&format!("toast{id}"), now, (pt(48.0), 0), calm)
                     })
                     .collect();
-                chrome::toasts(&mut p, pane_area, &views, &looks, &|i, close| {
-                    Ui::Toast(ids[i], close)
+                chrome::toasts(&mut p, pane_area, &views, &looks, &|i, part| {
+                    Ui::Toast(ids[i], part)
                 });
             }
             if let Some(form) = &w.space_form {
@@ -5126,7 +5224,7 @@ impl App {
         match &w.presenter {
             #[cfg(target_os = "macos")]
             Presenter::Gpu(surface) => {
-                if let Some(g) = &mut self.gpu {
+                if let Some(g) = &self.gpu {
                     let sync = w
                         .resized_at
                         .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
@@ -5165,6 +5263,7 @@ impl App {
                 w.glass.set_backdrop(view, blur);
             }
         }
+        w.spins = spins.get();
         w.scene = scene;
         // A panel still coming in: draw again in a display frame (120 Hz;
         // asking right away would draw faster than the screen shows).
@@ -5202,7 +5301,13 @@ impl App {
         // Blinks off in Settings wins over a program (or the shell's
         // prompt cursor) asking for a blinking one.
         let blink = self.user.config.cursor_blink && p.term.cursor_blink.unwrap_or(true);
-        (w.has_focus && blink && p.term.cursor_on_screen().is_some()).then_some(id)
+        (w.has_focus
+            && !w.occluded
+            && !w.retired
+            && w.closed_until.is_none()
+            && blink
+            && p.term.cursor_on_screen().is_some())
+        .then_some(id)
     }
 
     /// Shows the cursor and starts a new blink period (after typing or
@@ -5252,6 +5357,14 @@ impl App {
             return;
         };
         p.parser.advance(&mut p.term, bytes);
+        // OSC 133 says this is a shell prompt, not an agent dialog.
+        // Don't inspect the foreground process on each output chunk; the
+        // delayed check does that once per burst when a program is running.
+        if dialog_check_needed(&p.term, p.status.is_some() || p.asked_on_screen.is_some()) {
+            self.dialog_due
+                .entry(id)
+                .or_insert_with(|| Instant::now() + DIALOG_CHECK);
+        }
         if !p.term.responses.is_empty() {
             let replies = std::mem::take(&mut p.term.responses);
             if p.pty.answers_queries() {
@@ -5330,7 +5443,6 @@ impl App {
         if !report.id.is_empty() {
             return;
         }
-        let notify_on = self.user.config.desktop_notifications;
         let Some(w) = win!(self) else { return };
         let looking = w.has_focus && w.focused == id;
         let Some(p) = w.panes.get_mut(&id) else {
@@ -5338,6 +5450,8 @@ impl App {
         };
         let before = p.status.as_ref().map(|s| s.state.clone());
         let after = report.state.clone();
+        // The agent's own report replaces one made from its screen.
+        p.asked_on_screen = None;
         p.status = (after != "clear").then_some(report);
         p.status_seen = looking;
         let became = |s: &str| after == s && before.as_deref() != Some(s);
@@ -5345,8 +5459,9 @@ impl App {
         // are looking at it.
         let news = !looking && (became("blocked") || became("done") || became("error"));
         let app = p.status.as_ref().map(|s| s.app.clone()).unwrap_or_default();
-        let words = p.badge().map(|b| b.2).unwrap_or_else(|| after.clone());
         let msg = p.status.as_ref().map(|s| s.msg.clone()).unwrap_or_default();
+        // A permission dialog: the toast and the notification get Allow.
+        let asks = after == "blocked" && p.asks_permission();
         let fallback = p.term.title.clone();
         let wid = w.window.id();
         let place = w
@@ -5356,6 +5471,10 @@ impl App {
             .unwrap_or_default();
         w.update_title();
         w.window.request_redraw();
+        // Answered (in the terminal or by a button): its notification goes.
+        if before.as_deref() == Some("blocked") && after != "blocked" {
+            os::withdraw(&id.to_string());
+        }
         if !news {
             return;
         }
@@ -5365,10 +5484,51 @@ impl App {
         } else {
             &cfg.sound_blocked
         });
-        // Ringmaster in front: a toast in the window; else the system's
-        // notification and a bounce in the Dock.
+        // A notification like any app's: the agent, the project, what it
+        // asks, its logo; Allow / Deny for a permission. Shown with
+        // Ringmaster in front too. The window's toast only when the system
+        // won't show it (no app bundle, notifications turned off).
         let in_front = self.wins.values().any(|w| w.has_focus);
-        if in_front && cfg.agent_toasts {
+        let picture = self
+            .wins
+            .values()
+            .find_map(|w| w.panes.get(&id))
+            .and_then(|p| pane_icon(p, &self.core_infos))
+            .and_then(icons::notice_png);
+        let name = agents::display_name(if app.is_empty() { "agent" } else { &app });
+        let body = match (after.as_str(), msg.is_empty()) {
+            ("done", true) => "Finished".to_string(),
+            ("done", false) => format!("Finished: {msg}"),
+            ("error", true) => "Failed".to_string(),
+            ("error", false) => format!("Failed: {msg}"),
+            (_, false) => msg.clone(),
+            _ if asks => "Asks for your permission".to_string(),
+            _ if fallback.is_empty() => "Waiting for you".to_string(),
+            _ => fallback.clone(),
+        };
+        let target = id.to_string();
+        let posted = cfg.desktop_notifications
+            && os::post(&os::Notice {
+                title: &name,
+                subtitle: &place,
+                body: &body,
+                target: Some(&target),
+                choices: asks,
+                always: false,
+                picture,
+            });
+        if !in_front && let Some(w) = self.wins.get(&wid) {
+            w.window
+                .request_user_attention(Some(UserAttentionType::Informational));
+        }
+        if posted {
+            return;
+        }
+        if !in_front {
+            eprintln!("ring: notification (needs Ringmaster.app): {name}: {body}");
+            return;
+        }
+        if cfg.agent_toasts {
             let app = if app.is_empty() {
                 "agent".to_string()
             } else {
@@ -5385,13 +5545,8 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(" · ");
             self.push_toast(title, body, &after, Some((wid, id)));
-        } else {
-            if notify_on {
-                notify(&words, if msg.is_empty() { &fallback } else { &msg });
-            }
-            if let Some(w) = self.wins.get(&wid) {
-                w.window
-                    .request_user_attention(Some(UserAttentionType::Informational));
+            if let Some(t) = self.toasts.first_mut() {
+                t.allow = asks;
             }
         }
     }
@@ -5418,6 +5573,8 @@ impl App {
                 tone,
                 target,
                 action: None,
+                allow: false,
+                peer: None,
                 until: Instant::now() + Duration::from_secs(secs),
             },
         );
@@ -5426,11 +5583,249 @@ impl App {
         self.redraw_all();
     }
 
-    fn toast_click(&mut self, event_loop: &ActiveEventLoop, id: u64, close: bool) {
+    /// An agent wants to message an agent it isn't linked with: the user
+    /// decides (notification with Allow / Always / Deny; else a toast).
+    fn on_peer_ask(&mut self, ev: &serde_json::Value) {
+        let id = ev["id"].as_u64().unwrap_or(0);
+        let from = ev["from_name"].as_str().unwrap_or("An agent");
+        let to = ev["to_name"].as_str().unwrap_or("another agent");
+        let text: String = ev["text"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect();
+        let title = format!("{from} → {to}");
+        let subtitle = "wants to send a message";
+        let target = format!("peer:{id}");
+        let posted = os::post(&os::Notice {
+            title: &title,
+            subtitle,
+            body: &text,
+            target: Some(&target),
+            choices: true,
+            always: true,
+            picture: None,
+        });
+        if posted {
+            return;
+        }
+        self.push_toast(title, text, "blocked", None);
+        if let Some(t) = self.toasts.first_mut() {
+            t.allow = true;
+            t.peer = Some(id);
+        }
+    }
+
+    /// The user's answer to an agent-to-agent message (`os::ALLOW`,
+    /// `os::ALWAYS`, `os::DENY`; a click on the notification only shows
+    /// the app).
+    fn answer_peer(&mut self, id: u64, action: &str) {
+        if ![os::ALLOW, os::ALWAYS, os::DENY].contains(&action) {
+            return;
+        }
+        let result = self.core_client().and_then(|c| {
+            c.call(daemon::proto::Op::PeerAnswer {
+                ask: id,
+                allow: action != os::DENY,
+                always: action == os::ALWAYS,
+                from: None,
+            })
+            .map_err(|e| e.message)
+        });
+        if let Err(e) = result {
+            self.error_toast("Couldn't pass the message on", &e);
+        }
+    }
+
+    /// Other core agents `key` (a core id) could be linked with, for its
+    /// menu: (id, label, linked now).
+    fn link_choices(&self, key: &str) -> Vec<(String, String, bool)> {
+        let Some(me) = self.core_infos.iter().find(|i| i.id == key) else {
+            return Vec::new();
+        };
+        self.core_infos
+            .iter()
+            .filter(|i| i.id != key && i.state == "live")
+            .filter(|i| {
+                i.status.as_ref().is_some_and(|s| !s.app.is_empty())
+                    || i.command
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|c| agents::is_agent(c.rsplit('/').next().unwrap_or(c)))
+            })
+            .map(|i| {
+                let label = match &i.name {
+                    Some(n) => format!("{n} ({})", i.id),
+                    None => {
+                        let app = i.status.as_ref().map(|s| s.app.clone()).unwrap_or_default();
+                        format!(
+                            "{} ({})",
+                            agents::display_name(if app.is_empty() { "agent" } else { &app }),
+                            i.id
+                        )
+                    }
+                };
+                (i.id.clone(), label, me.links.contains(&i.id))
+            })
+            .collect()
+    }
+
+    /// Links two agents (or unlinks them) as the user.
+    fn link_agents(&mut self, a: &str, b: &str, on: bool) {
+        let result = self.core_client().and_then(|c| {
+            c.call(daemon::proto::Op::Link {
+                a: a.to_string(),
+                b: b.to_string(),
+                on,
+                from: None,
+            })
+            .map_err(|e| e.message)
+        });
+        match result {
+            Ok(_) => {
+                self.refresh_core_infos();
+                let what = if on { "Linked" } else { "Unlinked" };
+                self.push_toast(format!("{what} {a} and {b}"), String::new(), "idle", None);
+            }
+            Err(e) => self.error_toast("Couldn't link the agents", &e),
+        }
+    }
+
+    /// A notification's click or Allow button (the app may be in the
+    /// background: Allow answers without bringing it forward).
+    fn on_notice(&mut self, action: &str, pane: PaneId) {
+        if action == os::ALLOW || action == os::DENY {
+            self.answer_agent(pane, action == os::ALLOW);
+            return;
+        }
+        self.show_pane(pane);
+    }
+
+    /// Brings the window with `pane` forward and shows the pane.
+    fn show_pane(&mut self, pane: PaneId) {
+        if !self.activate_pane_window(pane) {
+            return;
+        }
+        if let Some(w) = win!(self) {
+            w.reveal(pane);
+            w.window.focus_window();
+            w.window.request_redraw();
+        }
+    }
+
+    /// Looks at an agent pane's screen for a permission dialog (any
+    /// agent: `agents::find_dialog`). One that appears makes the pane
+    /// "blocked, permission" (with a notification) unless the agent said
+    /// so itself; when it goes, the agent's own state comes back.
+    fn check_dialog(&mut self, id: PaneId) {
+        let Some(p) = self.wins.values().find_map(|w| w.panes.get(&id)) else {
+            return;
+        };
+        let app = p
+            .status
+            .as_ref()
+            .map(|s| s.app.clone())
+            .filter(|a| !a.is_empty());
+        let program = pane_program(p, &self.core_infos);
+        let agent = app.is_some()
+            || program
+                .as_deref()
+                .is_some_and(|n| agents::is_agent(n) || agents::is_agent_host(n));
+        let dialog = agent
+            .then(|| agents::find_dialog(&p.term.screen_text()))
+            .flatten();
+        let told = p.status.as_ref().is_some_and(|s| s.state == "blocked");
+        match (dialog, p.asked_on_screen.is_some()) {
+            // The agent reported it already (Claude Code's hook).
+            (Some(_), _) if told => {}
+            (Some(d), _) => {
+                let before = p.status.clone();
+                let app = app.or(program).unwrap_or_default();
+                let report = engine::status::Report {
+                    state: "blocked".into(),
+                    kind: Some("permission".into()),
+                    app,
+                    msg: d.question,
+                    ..Default::default()
+                };
+                if self.activate_pane_window(id) {
+                    self.on_status(id, report);
+                    if let Some(p) = self.wins.values_mut().find_map(|w| w.panes.get_mut(&id)) {
+                        p.asked_on_screen = Some(before);
+                    }
+                }
+            }
+            (None, true) => {
+                let before = self
+                    .wins
+                    .values_mut()
+                    .find_map(|w| w.panes.get_mut(&id))
+                    .and_then(|p| p.asked_on_screen.take())
+                    .flatten();
+                let report = before.unwrap_or_else(|| engine::status::Report {
+                    state: "clear".into(),
+                    ..Default::default()
+                });
+                if self.activate_pane_window(id) {
+                    self.on_status(id, report);
+                }
+            }
+            (None, false) => {}
+        }
+    }
+
+    /// Answers an agent's permission dialog: Allow presses Enter, but only
+    /// while the dialog is on its screen with the selection on the
+    /// approving choice (so a stale button never types into anything
+    /// else); Deny presses Esc while a dialog shows. Otherwise the pane is
+    /// shown with a note.
+    fn answer_agent(&mut self, pane: PaneId, allow: bool) {
+        let dialog = self
+            .wins
+            .values()
+            .find_map(|w| w.panes.get(&pane))
+            .and_then(|p| agents::find_dialog(&p.term.screen_text()));
+        let keys: &[u8] = match &dialog {
+            Some(d) if allow && d.ready => b"\r",
+            Some(_) if !allow => b"\x1b",
+            _ => &[],
+        };
+        if keys.is_empty() {
+            self.show_pane(pane);
+            let (title, body) = match dialog {
+                Some(_) => ("Choose in the terminal", "The selection isn't on Allow"),
+                None => (
+                    "Nothing to answer",
+                    "The agent isn't asking for a permission now",
+                ),
+            };
+            let wid = self.active;
+            self.push_toast(title.into(), body.into(), "idle", wid.map(|w| (w, pane)));
+            return;
+        }
+        if let Some(p) = self.wins.values_mut().find_map(|w| w.panes.get_mut(&pane)) {
+            p.pty.write(keys);
+        }
+        self.dialog_due.insert(pane, Instant::now() + DIALOG_CHECK);
+    }
+
+    fn toast_click(&mut self, event_loop: &ActiveEventLoop, id: u64, part: chrome::ToastPart) {
         let Some(i) = self.toasts.iter().position(|t| t.id == id) else {
             return;
         };
         let toast = self.toasts.remove(i);
+        if matches!(part, chrome::ToastPart::Allow | chrome::ToastPart::Deny) {
+            if let Some(id) = toast.peer {
+                let allow = part == chrome::ToastPart::Allow;
+                self.answer_peer(id, if allow { os::ALLOW } else { os::DENY });
+            } else if let Some((_, pane)) = toast.target {
+                self.answer_agent(pane, part == chrome::ToastPart::Allow);
+            }
+            self.redraw_all();
+            return;
+        }
+        let close = part == chrome::ToastPart::Close;
         if !close && let Some(action) = &toast.action {
             self.perform(event_loop, action);
         }
@@ -5473,25 +5868,50 @@ impl App {
         (self.started.elapsed().as_millis() / 100) as usize
     }
 
-    /// An agent is working somewhere Ringmaster shows (its spinner moves).
-    fn anything_spins(&self) -> bool {
-        let pane_working = self.open_windows().any(|(_, w)| {
-            w.panes
-                .values()
-                .any(|p| p.status.as_ref().is_some_and(|s| s.state == "working"))
-        });
-        let sidebar = self.wins.values().any(|w| w.sidebar_cols > 0);
-        pane_working
-            || (sidebar
-                && self
-                    .core_infos
-                    .iter()
-                    .any(|i| i.status.as_ref().is_some_and(|s| s.state == "working")))
-    }
-
     /// Lifecycle news from the core: refresh the sidebar's list soon
     /// (events can come in bursts).
     fn on_core_event(&mut self, ev: &serde_json::Value) {
+        if ev["ev"] == "peer_ask" {
+            self.on_peer_ask(ev);
+        }
+        // An agent answered its helper's permission dialog: say so.
+        if ev["ev"] == "answered"
+            && let Some(from) = ev["from"].as_str()
+        {
+            let name = |t: &str| {
+                self.core_infos
+                    .iter()
+                    .find(|i| i.id == t)
+                    .and_then(|i| i.name.clone())
+                    .map_or(t.to_string(), |n| format!("{n} ({t})"))
+            };
+            let helper = name(ev["t"].as_str().unwrap_or("?"));
+            let what = ev["command"]
+                .as_str()
+                .or(ev["question"].as_str())
+                .unwrap_or("a permission")
+                .to_string();
+            let verb = if ev["allow"] == true {
+                "allowed"
+            } else {
+                "denied"
+            };
+            let pane = ev["t"]
+                .as_str()
+                .and_then(|t| self.core_routes.lock().ok()?.get(t).copied());
+            let target = pane.and_then(|p| {
+                self.wins
+                    .iter()
+                    .find(|(_, w)| w.panes.contains_key(&p))
+                    .map(|(wid, _)| (*wid, p))
+            });
+            self.push_toast(
+                format!("{} {verb} for {helper}", name(from)),
+                what,
+                "idle",
+                target,
+            );
+        }
         if ev["ev"] == "status"
             && let Some(t) = ev["t"].as_str()
             && let Some(pane) = self.core_routes.lock().ok().and_then(|r| r.get(t).copied())
@@ -5773,6 +6193,11 @@ impl App {
                         .core_id()
                         .map_or_else(|| format!("p{pid}"), str::to_string),
                     pinned: None,
+                    parent: p
+                        .pty
+                        .core_id()
+                        .and_then(|t| self.core_infos.iter().find(|i| i.id == t))
+                        .and_then(|i| i.parent.clone()),
                 });
             }
         }
@@ -5811,6 +6236,7 @@ impl App {
                     .collect(),
                     key: i.id.clone(),
                     pinned: None,
+                    parent: i.parent.clone(),
                 }),
                 _ => background.push(BackgroundInfo {
                     place: place.clone(),
@@ -7266,6 +7692,7 @@ impl App {
                 | Action::RemoveMachine(_)
                 | Action::StopTerminal(_)
                 | Action::PeekTerminal(_)
+                | Action::OpenTerminal(_)
                 | Action::StopBackground
                 | Action::StartAgent(_)
                 | Action::EditFile(_)
@@ -7400,6 +7827,28 @@ impl App {
                 self.stop_terminals(std::slice::from_ref(t));
                 return true;
             }
+            Action::OpenTerminal(t) => {
+                self.refresh_core_infos();
+                // In the space the action runs in (`ring do --t <agent>`),
+                // without taking the user away from the tab they look at.
+                let shown = win_ref!(self).map(|w| w.book.current);
+                let cwd = self
+                    .core_infos
+                    .iter()
+                    .find(|i| i.id == *t)
+                    .map(|i| PathBuf::from(&i.cwd))
+                    .unwrap_or_else(|| self.user.config.start_dir());
+                match self.new_tab(cwd, Some(t.clone()), false) {
+                    Ok(_) => {
+                        if let (Some(tab), Some(w)) = (shown, win!(self)) {
+                            w.show_tab(tab);
+                        }
+                    }
+                    Err(e) => self.error_toast("Couldn't show the helper", &e),
+                }
+                self.on_core_event(&serde_json::Value::Null);
+                return true;
+            }
             Action::PeekTerminal(t) => {
                 if let Err(e) = self.peek_terminal(t) {
                     self.error_toast("Couldn't show the terminal", &e);
@@ -7493,29 +7942,58 @@ impl App {
                         return false;
                     };
                     let (wid, proxy, action) = (w.window.id(), self.proxy.clone(), action.clone());
-                    let dir = daemon::integration::claude_dir();
-                    os::confirm_sheet(
-                        &w.window,
-                        "Connect Claude Code to Ringmaster?",
-                        &format!(
-                            "Adds Ringmaster's hooks (agent status) and status line (plan limits) to {}. Your own status line keeps working; the file is backed up once.",
-                            dir.join("settings.json").display()
+                    let (title, text) = match agent.as_str() {
+                        "codex" => (
+                            "Connect Codex to Ringmaster?".to_string(),
+                            format!(
+                                "Adds Ringmaster's hooks (agent status) to {}. Codex asks you to trust them once in its next session; your own hooks stay.",
+                                daemon::integration::codex_dir()
+                                    .join("hooks.json")
+                                    .display()
+                            ),
                         ),
-                        "Connect",
-                        move || {
-                            let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
-                        },
-                    );
+                        "antigravity" | "agy" => (
+                            "Connect Antigravity to Ringmaster?".to_string(),
+                            format!(
+                                "Adds a \"ringmaster\" entry (agent status) to {}; your own hooks stay.",
+                                daemon::integration::antigravity_dir()
+                                    .join("hooks.json")
+                                    .display()
+                            ),
+                        ),
+                        _ => (
+                            "Connect Claude Code to Ringmaster?".to_string(),
+                            format!(
+                                "Adds Ringmaster's hooks (agent status) and status line (plan limits) to {}. Your own status line keeps working; the file is backed up once.",
+                                daemon::integration::claude_dir()
+                                    .join("settings.json")
+                                    .display()
+                            ),
+                        ),
+                    };
+                    os::confirm_sheet(&w.window, &title, &text, "Connect", move || {
+                        let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action.clone()));
+                    });
                     return true;
                 }
+                let name = agents::display_name(match agent.as_str() {
+                    "antigravity" => "agy",
+                    a => a,
+                });
                 match daemon::integration::install(agent) {
-                    Ok(_) => self.push_toast(
+                    Ok(_) if agent == "claude" => self.push_toast(
                         "Claude Code is connected".into(),
                         "Its limits show after its next answer".into(),
                         "done",
                         None,
                     ),
-                    Err(e) => self.error_toast("Couldn't connect Claude Code", &e),
+                    Ok(_) => self.push_toast(
+                        format!("{name} is connected"),
+                        "New sessions report their state".into(),
+                        "done",
+                        None,
+                    ),
+                    Err(e) => self.error_toast(&format!("Couldn't connect {name}"), &e),
                 }
                 return true;
             }
@@ -8420,6 +8898,7 @@ impl App {
             | Action::RemoveMachine(_)
             | Action::StopTerminal(_)
             | Action::PeekTerminal(_)
+            | Action::OpenTerminal(_)
             | Action::StopBackground
             | Action::StartAgent(_)
             | Action::EditFile(_)
@@ -9079,7 +9558,8 @@ impl App {
         let folder = self
             .space_folder()
             .unwrap_or_else(|| self.user.config.start_dir());
-        let form = spaceform::SpaceForm::new(&spaceform::tilde(&folder, &home), agents);
+        let form = spaceform::SpaceForm::new(&spaceform::tilde(&folder, &home), agents)
+            .with_recent(spaceform::load_recent(&recent_folders_path()));
         if win_ref!(self).is_none() {
             return;
         }
@@ -9144,8 +9624,29 @@ impl App {
                         return;
                     }
                 };
-                let save = f.save;
+                let (save, make_worktree) = (f.save, f.worktree);
+                let folder = f.folder_path();
+                let typed = f.folder.query.trim().to_string();
                 w.space_form = None;
+                let _ = spaceform::remember(&recent_folders_path(), &typed);
+                let mut preset = preset;
+                let mut parent = None;
+                if make_worktree {
+                    let root = worktree::expand(&self.user.config.worktree_dir);
+                    match worktree::add(&folder, &preset.name, &root) {
+                        Ok(path) => {
+                            // Grouped under the repo's space, if open here.
+                            let top = worktree::toplevel(&folder).unwrap_or(folder.clone());
+                            parent = win_ref!(self).and_then(|w| w.space_of_dir(&top));
+                            preset.dir = path.to_string_lossy().into_owned();
+                        }
+                        Err(e) => {
+                            self.error_toast("New worktree failed", &e);
+                            self.redraw_all();
+                            return;
+                        }
+                    }
+                }
                 let saved = if save {
                     match presets::save(&preset) {
                         Ok(_) => {
@@ -9160,7 +9661,14 @@ impl App {
                 } else {
                     None
                 };
-                self.open_space_from(&preset, saved.as_deref());
+                if self.open_space_from(&preset, saved.as_deref())
+                    && let Some(w) = win!(self)
+                {
+                    let sid = w.book.current_space();
+                    if let Some(s) = w.book.space_mut(sid) {
+                        s.parent = parent.filter(|p| *p != sid);
+                    }
+                }
             }
         }
         self.redraw_all();
@@ -9426,7 +9934,8 @@ impl App {
                 }) =>
             {
                 let pinned = self.ui.pinned.contains(&key);
-                let (menu, commands) = menu::agent_menu(&self.user.keybinds, &key, pinned);
+                let others = self.link_choices(&key);
+                let (menu, commands) = menu::agent_menu(&self.user.keybinds, &key, pinned, &others);
                 self.context_commands = commands;
                 if let Some(w) = win_ref!(self) {
                     let window = w.window.clone();
@@ -9539,6 +10048,7 @@ impl App {
                 self.redraw_all();
             }
             menu::Command::Pin(key, on) => self.pin_agent(&key, on),
+            menu::Command::Link(a, b, on) => self.link_agents(&a, &b, on),
             menu::Command::Dock(b, edge) => {
                 let place = match edge {
                     Some(e) => dock::Place::Edge(e),
@@ -9589,6 +10099,7 @@ impl App {
         let st = menu::UsageState {
             claude: c.usage_claude,
             codex: c.usage_codex,
+            opencode: c.usage_opencode,
             codex_first: usage_order(&c.usage_order).first() == Some(&"codex"),
             five_hour: c.usage_five_hour,
             week: c.usage_week,
@@ -9761,7 +10272,10 @@ impl App {
             }
         };
         for t in ids {
-            if let Err(e) = client.call(daemon::proto::Op::Rm { t: t.clone() }) {
+            if let Err(e) = client.call(daemon::proto::Op::Rm {
+                t: t.clone(),
+                from: None,
+            }) {
                 self.error_toast(&format!("Couldn't stop {t}"), &e.message);
             }
         }
@@ -10041,6 +10555,9 @@ impl App {
             if cfg.usage_codex {
                 ids.push("codex".to_string());
             }
+            if cfg.usage_opencode {
+                ids.push("opencode".to_string());
+            }
         }
         if let Ok(mut w) = self.usage_wanted.lock() {
             *w = ids;
@@ -10227,6 +10744,43 @@ impl App {
             return true;
         };
         if let Some(p) = win!(self).and_then(|w| w.panes.get_mut(&id)) {
+            p.pty.write(&bytes);
+        }
+        true
+    }
+
+    /// Sends the wheel in pixels to a program that asked for it (mode
+    /// 7503 with mouse reporting on), so it can scroll smoothly. `line` is
+    /// the pixels of one wheel notch line.
+    fn pixel_wheel(&mut self, id: PaneId, delta: MouseScrollDelta, line: f64, speed: f64) -> bool {
+        if !self.user.config.mouse_reporting || self.modifiers.shift_key() {
+            return false;
+        }
+        let wanted = win_ref!(self)
+            .and_then(|w| w.panes.get(&id))
+            .is_some_and(|p| p.term.pixel_wheel && p.term.mouse_mode != MouseMode::Off);
+        if !wanted {
+            return false;
+        }
+        // winit: positive = content moves down (wheel up); reports use the
+        // scroll direction, positive = down.
+        let (dx, dy) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (-x as f64 * 3.0 * line, -y as f64 * 3.0 * line),
+            MouseScrollDelta::PixelDelta(p) => (-p.x * speed, -p.y * speed),
+        };
+        self.wheel_px.0 += dx;
+        self.wheel_px.1 += dy;
+        let (wx, wy) = (self.wheel_px.0.trunc(), self.wheel_px.1.trunc());
+        self.wheel_px.0 -= wx;
+        self.wheel_px.1 -= wy;
+        let Some((col, row)) = self.cell_in(id) else {
+            return true;
+        };
+        let mods = input::mods_bits(self.modifiers);
+        let bytes = input::encode_pixel_wheel(wx as i64, wy as i64, col, row, mods);
+        if !bytes.is_empty()
+            && let Some(p) = win!(self).and_then(|w| w.panes.get_mut(&id))
+        {
             p.pty.write(&bytes);
         }
         true
@@ -11106,7 +11660,7 @@ impl App {
                     w.window.request_redraw();
                 }
             }
-            Ui::Toast(id, close) => self.toast_click(event_loop, id, close),
+            Ui::Toast(id, part) => self.toast_click(event_loop, id, part),
             Ui::PeekKeep => self.keep_peek(),
             Ui::PaletteRow(i) => {
                 if let Some(pal) = win!(self).and_then(|w| w.palette.as_mut()) {
@@ -11515,7 +12069,19 @@ impl App {
                     line: false,
                 });
             }
-            Grab::Pane(id) if w.layout.is_floating(id) && !w.zoomed => {
+            // A floating pane moves with the mouse; with ⌥ (or over the
+            // tab row, a space, outside the window) it lands like a tile:
+            // ⌥ over a tile's side puts it back in the grid there.
+            Grab::Pane(id)
+                if w.layout.is_floating(id)
+                    && !w.zoomed
+                    && inside
+                    && !alt
+                    && space_hit.is_none()
+                    && !w.tab_bar_rect().is_some_and(|r| r.contains(x, y)) =>
+            {
+                w.ghost = None;
+                w.drop = None;
                 w.layout.move_float(id, dx, dy, area);
             }
             Grab::Pane(id) => {
@@ -11556,7 +12122,10 @@ impl App {
                         line: false,
                     })
                 } else {
-                    drop_target(w, Some(id), x, y, false).and_then(|(target, dir)| {
+                    // A floating pane only goes beside a tile (a swap would
+                    // float the tile instead).
+                    let edges = w.layout.is_floating(id);
+                    drop_target(w, Some(id), x, y, edges).and_then(|(target, dir)| {
                         let r = w.frames().into_iter().find(|(p, _)| *p == target)?.1;
                         Some(DropHint {
                             target: Target::Pane(target, dir),
@@ -12382,6 +12951,9 @@ impl App {
         };
         let cell_h = w.renderer.cell_h as f64;
         let speed = self.user.config.mouse_scroll_multiplier.clamp(0.01, 100.0);
+        if self.pixel_wheel(id, delta, cell_h * speed, speed) {
+            return;
+        }
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, y) => {
                 self.scroll_pixels += y as f64 * 3.0 * speed * cell_h;
@@ -12815,10 +13387,14 @@ fn pane_program(p: &Pane, infos: &[daemon::proto::Info]) -> Option<String> {
 /// out is added at the end).
 fn usage_order(order: &str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
-    for word in order.split([' ', ',']).chain(["claude", "codex"]) {
+    for word in order
+        .split([' ', ','])
+        .chain(["claude", "codex", "opencode"])
+    {
         let id = match word.trim() {
             "claude" => "claude",
             "codex" => "codex",
+            "opencode" => "opencode",
             _ => continue,
         };
         if !out.contains(&id) {
@@ -13015,6 +13591,15 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = p.send_event(UserEvent::Reopen);
             }
         });
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        os::on_notification(move |action, target| {
+            let Ok(p) = proxy.lock() else { return };
+            if let Some(id) = target.strip_prefix("peer:").and_then(|n| n.parse().ok()) {
+                let _ = p.send_event(UserEvent::PeerNotice(action.to_string(), id));
+            } else if let Ok(pane) = target.parse() {
+                let _ = p.send_event(UserEvent::Notice(action.to_string(), pane));
+            }
+        });
         startup_mark("resumed: threads started");
         self.update_idle_core();
         startup_mark("core version check");
@@ -13073,6 +13658,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PtyOutput(id, bytes) => self.on_pty_output(id, &bytes),
             UserEvent::PtyExited(id) => self.close_pane(event_loop, id, false),
             UserEvent::Reopen => self.on_reopen(event_loop),
+            UserEvent::Notice(action, pane) => self.on_notice(&action, pane),
+            UserEvent::PeerNotice(action, id) => self.answer_peer(id, &action),
             UserEvent::StopTerminals(ids) => self.stop_terminals(&ids),
             UserEvent::Do(action, t) => self.do_action(event_loop, &action, t.as_deref()),
             UserEvent::WindowQuery(q) => {
@@ -13436,6 +14023,17 @@ impl ApplicationHandler<UserEvent> for App {
             self.redraw_all();
         }
         let toast_wake = self.toasts.iter().map(|t| t.until).min();
+        let due: Vec<PaneId> = self
+            .dialog_due
+            .iter()
+            .filter(|(_, t)| **t <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            self.dialog_due.remove(&id);
+            self.check_dialog(id);
+        }
+        let dialog_wake = self.dialog_due.values().min().copied();
         let typed_wake = self.flush_typed(now);
         // Open panels follow the files: re-read every 2 seconds.
         let has_panel = |w: &Win| w.files.is_some() || w.changes.is_some();
@@ -13468,23 +14066,25 @@ impl ApplicationHandler<UserEvent> for App {
             self.dock_badge = need;
             os::set_dock_badge((need > 0).then(|| need.to_string()).as_deref());
         }
-        // Spinners of working agents move 10 times a second.
-        let spin = self.anything_spins();
-        let spin_at = spin.then(|| {
-            let next = now + Duration::from_millis(100);
-            if self.spin_drawn.is_none_or(|t| now >= t) {
-                self.spin_drawn = Some(next);
-                for w in self.open_windows().map(|(_, w)| w) {
-                    w.window.request_redraw();
-                }
+        // Animate only windows whose last frame contains a spinner.
+        let visible = |w: &Win| {
+            !w.occluded
+                && !w.retired
+                && w.closed_until.is_none()
+                && w.window.is_visible() != Some(false)
+        };
+        let spin = self.wins.values().any(|w| visible(w) && w.spins);
+        if animation_due(now, spin, &mut self.spin_drawn, Duration::from_millis(100)) {
+            for w in self.wins.values().filter(|w| visible(w) && w.spins) {
+                w.window.request_redraw();
             }
-            self.spin_drawn.unwrap_or(next)
-        });
+        }
+        let spin_at = self.spin_drawn;
         // Kitty animations play in the panes shown (hidden tabs wait).
         let anim_wake = {
             let ms = self.started.elapsed().as_millis() as u64;
             let mut next: Option<u64> = None;
-            for w in self.wins.values_mut() {
+            for w in self.wins.values_mut().filter(|w| visible(w)) {
                 let shown: Vec<PaneId> = w.rects().into_iter().map(|(id, _)| id).collect();
                 let mut redraw = false;
                 for id in shown {
@@ -13568,6 +14168,9 @@ impl ApplicationHandler<UserEvent> for App {
                 Some(t) => appear_wake = Some(appear_wake.map_or(t, |a| a.min(t))),
                 None => {}
             }
+            if w.occluded || w.retired || w.closed_until.is_some() {
+                w.appear_next = None;
+            }
             match w.appear_next {
                 Some(t) if t <= now => {
                     w.appear_next = None;
@@ -13598,6 +14201,7 @@ impl ApplicationHandler<UserEvent> for App {
             expiry,
             self.core_refresh_at.filter(|_| sidebar_shown),
             toast_wake,
+            dialog_wake,
             spin_at,
             clock_wake,
             panel_wake,
@@ -13720,6 +14324,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_prompt_output_needs_no_dialog_timer_but_agent_reports_and_commands_do() {
+        let mut term = Term::new(80, 24, 100);
+        let mut parser = Parser::new();
+        assert!(
+            dialog_check_needed(&term, false),
+            "no shell integration: keep detecting agents"
+        );
+        parser.advance(&mut term, b"\x1b]133;A\x07prompt output");
+        assert!(!dialog_check_needed(&term, false));
+        assert!(
+            dialog_check_needed(&term, true),
+            "an existing screen dialog must be restored"
+        );
+        parser.advance(&mut term, b"\x1b]7501;state=working:app=codex\x07");
+        assert!(
+            dialog_check_needed(&term, false),
+            "a report in this chunk takes precedence"
+        );
+        term.requests.clear();
+        parser.advance(&mut term, b"\x1b]133;C\x07program output");
+        assert!(dialog_check_needed(&term, false));
+    }
+
+    #[test]
+    fn inactive_animation_has_no_wake_and_reactivation_does_not_catch_up() {
+        let now = Instant::now();
+        let period = Duration::from_millis(100);
+        let mut next = Some(now - period);
+        assert!(!animation_due(now, false, &mut next, period));
+        assert_eq!(next, None);
+        assert!(animation_due(now, true, &mut next, period));
+        assert_eq!(next, Some(now + period));
+        for ms in 1..100 {
+            assert!(!animation_due(
+                now + Duration::from_millis(ms),
+                true,
+                &mut next,
+                period
+            ));
+            assert_eq!(
+                next,
+                Some(now + period),
+                "events must not postpone animation"
+            );
+        }
+        assert!(animation_due(now + period * 50, true, &mut next, period));
+        assert_eq!(next, Some(now + period * 51));
+    }
+
+    #[test]
     fn a_floated_pane_lands_under_the_mouse_inside_the_area() {
         let area = Rect {
             x: 100,
@@ -13794,10 +14448,18 @@ mod tests {
 
     #[test]
     fn usage_order_lists_each_agent_once() {
-        assert_eq!(usage_order("codex claude"), ["codex", "claude"]);
-        assert_eq!(usage_order("claude"), ["claude", "codex"]);
-        assert_eq!(usage_order("codex, codex, x"), ["codex", "claude"]);
-        assert_eq!(usage_order(""), ["claude", "codex"]);
+        // Agents a config doesn't name (older ones) go at the end.
+        assert_eq!(usage_order("codex claude"), ["codex", "claude", "opencode"]);
+        assert_eq!(usage_order("claude"), ["claude", "codex", "opencode"]);
+        assert_eq!(
+            usage_order("codex, codex, x"),
+            ["codex", "claude", "opencode"]
+        );
+        assert_eq!(usage_order(""), ["claude", "codex", "opencode"]);
+        assert_eq!(
+            usage_order("opencode claude codex"),
+            ["opencode", "claude", "codex"]
+        );
     }
 
     #[test]

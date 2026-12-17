@@ -2,7 +2,7 @@
 //! screen) so they outlive windows. `ring core` runs it; clients start it
 //! on demand (see `daemon::connect`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -62,7 +62,24 @@ struct Terminal {
     last_output: Option<Instant>,
     /// Whether a template's first message got through.
     first_message: Option<Value>,
+    /// A helper's (`ring agent start`) permission dialog seen on its screen
+    /// that its agent didn't report: the status it had before.
+    asked_on_screen: Option<Option<Report>>,
+    /// Busy until then whatever its status says: its first message is on
+    /// the way, then a moment for the agent to say it works on it (an
+    /// agent reports idle at start, before it has the task).
+    task_until: Option<Instant>,
+    /// The first message was typed (reports from now on are about it).
+    task_sent: bool,
+    /// Agents the user let it message and steer, and be steered by
+    /// (`Op::Link`; both sides hold the other).
+    links: BTreeSet<u32>,
 }
+
+/// How long after typing the first message a terminal still counts as busy.
+const TASK_GRACE: Duration = Duration::from_secs(10);
+/// Without hooks, a delivered task is done once its output settles.
+const TASK_QUIET: Duration = Duration::from_secs(5);
 
 impl Terminal {
     fn tid(&self) -> String {
@@ -73,11 +90,21 @@ impl Terminal {
         self.exit.is_none()
     }
 
-    /// Still busy, for waits: working, or a plain program still running.
+    /// Still busy, for waits: working, a task printing, or a plain program running.
     fn busy(&self) -> bool {
+        if self.live() && self.task_until.is_some_and(|u| Instant::now() < u) {
+            return true;
+        }
         match &self.status {
             Some(s) => self.live() && s.state == "working",
-            None => self.live(),
+            None => {
+                self.live()
+                    && !(self.task_sent
+                        // A status report clears this: keep the old behavior
+                        // if a reporting agent later clears its status.
+                        && self.task_until.is_some()
+                        && self.last_output.is_some_and(|at| at.elapsed() >= TASK_QUIET))
+            }
         }
     }
 
@@ -111,9 +138,38 @@ impl Terminal {
             window: self.window,
             viewers: self.viewers.len(),
             first_message: self.first_message.clone(),
+            links: self.links.iter().map(|l| format!("t{l}")).collect(),
         }
     }
+
+    /// Runs a coding agent: it reports a status with its app, or an agent
+    /// program is in front or was started. A terminal that doesn't is a
+    /// person's (their shell running `ring`).
+    fn runs_agent(&self) -> bool {
+        if self.status.as_ref().is_some_and(|s| !s.app.is_empty()) {
+            return true;
+        }
+        let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+        let front = self.live().then(|| self.pty.running_program()).flatten();
+        front
+            .map(|p| base(&p))
+            .into_iter()
+            .chain(self.command.split_whitespace().next().map(base))
+            .any(|n| crate::agents::is_agent(&n))
+    }
 }
+
+/// An agent's message to an agent it may not reach, waiting for the user.
+struct PeerAsk {
+    id: u64,
+    from: u32,
+    to: u32,
+    text: String,
+    no_enter: bool,
+}
+
+/// Most held messages kept (the oldest go first).
+const PEER_ASKS_MAX: usize = 20;
 
 struct Core {
     terms: BTreeMap<u32, Terminal>,
@@ -130,6 +186,9 @@ struct Core {
     socket: PathBuf,
     /// Lifecycle events for plugin hooks (run on their own thread).
     hooks: Option<Sender<Value>>,
+    /// Messages between agents waiting for the user's OK.
+    peer_asks: Vec<PeerAsk>,
+    next_peer: u64,
 }
 
 struct Shared {
@@ -169,6 +228,52 @@ impl Core {
         named(true)
             .or_else(|| named(false))
             .ok_or_else(|| err("not_found", format!("no terminal `{target}`")))
+    }
+
+    /// The calling terminal (`from`), when it names one.
+    fn caller(&self, from: Option<&str>) -> Option<u32> {
+        from.and_then(|f| self.resolve(f).ok())
+    }
+
+    /// Whether `by` may type into or steer `target`. A person (no caller,
+    /// or a terminal running no agent) may anything. An agent: itself, its
+    /// helpers (and theirs), the agents above it, and agents the user
+    /// linked it with; any other only with the user's OK.
+    fn may_reach(&self, by: Option<u32>, target: u32) -> bool {
+        let Some(b) = by.and_then(|by| self.terms.get(&by)) else {
+            return true;
+        };
+        if !b.runs_agent() || b.id == target || b.links.contains(&target) {
+            return true;
+        }
+        // Whether `up` is above `from` in the parent chain.
+        let above = |mut from: u32, up: u32| {
+            for _ in 0..64 {
+                match self.terms.get(&from).and_then(|t| t.parent) {
+                    Some(p) if p == up => return true,
+                    Some(p) => from = p,
+                    None => return false,
+                }
+            }
+            false
+        };
+        above(target, b.id) || above(b.id, target)
+    }
+
+    /// `may_reach`, as the error an agent gets when it may not.
+    fn reach(&self, by: Option<u32>, target: u32) -> Result<(), ErrorBody> {
+        if self.may_reach(by, target) {
+            return Ok(());
+        }
+        let by = by.map_or(String::new(), |b| format!("t{b}"));
+        Err(err(
+            "not_linked",
+            format!(
+                "t{target} isn't your helper and the user hasn't linked you with it: \
+                 ask the user to link you (right-click the agent in the sidebar > Link With, \
+                 or `ring link {by} t{target}` in their terminal)"
+            ),
+        ))
     }
 
     fn term(&mut self, target: &str) -> Result<&mut Terminal, ErrorBody> {
@@ -237,6 +342,8 @@ pub fn run() -> Result<(), String> {
             user: UserLayer::load(),
             socket,
             hooks: Some(start_plugins()),
+            peer_asks: Vec::new(),
+            next_peer: 1,
         }),
         changed: Condvar::new(),
     });
@@ -405,8 +512,15 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             no_enter,
             force,
             from,
-        } => send(&mut core, &t, &text, no_enter, force, from.as_deref()),
-        Op::Keys { t, keys } => core.term(&t).and_then(|t| {
+        } => send(&mut core, &t, &text, no_enter, force, from.as_deref(), true),
+        Op::Asks { t } => core.term(&t).map(|t| asks(t)),
+        Op::Answer {
+            t,
+            allow,
+            from,
+            reason,
+        } => answer(shared, &mut core, &t, allow, from.as_deref(), reason),
+        Op::Keys { t, keys, from } => reach_term(&mut core, &t, from.as_deref()).and_then(|t| {
             if !t.live() {
                 return Err(err("finished", format!("{} has exited", t.tid())));
             }
@@ -414,7 +528,7 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             t.pty.write(&bytes);
             Ok(json!(true))
         }),
-        Op::Input { t, data } => core.term(&t).map(|t| {
+        Op::Input { t, data, from } => reach_term(&mut core, &t, from.as_deref()).map(|t| {
             if let Some(bytes) = crate::engine::grid::base64_decode(&data) {
                 t.pty.write(&bytes);
             }
@@ -475,23 +589,46 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             t.viewers.remove(&conn);
             json!(true)
         }),
-        Op::Interrupt { t } => core.term(&t).map(|t| {
+        Op::Interrupt { t, from } => reach_term(&mut core, &t, from.as_deref()).map(|t| {
             // Agents stop a turn on Escape; plain programs on Ctrl+C.
             let key: &[u8] = if t.status.is_some() { b"\x1b" } else { b"\x03" };
             t.pty.write(key);
             json!(true)
         }),
-        Op::Kill { t } => core.term(&t).map(|t| {
-            kill(t);
-            json!(true)
-        }),
-        Op::Rm { t } => core.resolve(&t).map(|id| {
+        Op::Kill { t, from } => {
+            let by = core.caller(from.as_deref());
+            reach_term(&mut core, &t, from.as_deref()).map(|t| {
+                // Its parent ending it knows: no "exited" note back.
+                if by.is_some() && t.parent == by {
+                    t.notify = false;
+                }
+                kill(t);
+                json!(true)
+            })
+        }
+        Op::Rm { t, from } => core.resolve(&t).and_then(|id| {
+            let by = core.caller(from.as_deref());
+            core.reach(by, id)?;
             if let Some(mut t) = core.terms.remove(&id) {
+                if by.is_some() && t.parent == by {
+                    t.notify = false;
+                }
                 kill(&mut t);
+                for other in core.terms.values_mut() {
+                    other.links.remove(&id);
+                }
+                core.peer_asks.retain(|a| a.from != id && a.to != id);
                 core.event(id, json!({"ev": "removed", "t": format!("t{id}")}));
             }
-            json!(true)
+            Ok(json!(true))
         }),
+        Op::Link { a, b, on, from } => link(&mut core, &a, &b, on, from.as_deref()),
+        Op::PeerAnswer {
+            ask,
+            allow,
+            always,
+            from,
+        } => peer_answer(&mut core, ask, allow, always, from.as_deref()),
         Op::Wait {
             t,
             output,
@@ -642,6 +779,118 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(3);
 /// A result that was already sent from inside `handle`.
 const LATER: Value = Value::String(String::new());
 
+/// What a terminal's permission dialog asks, as `ring asks` prints it.
+fn asks(t: &Terminal) -> Value {
+    let dialog = crate::agents::find_dialog(&t.term.screen_text());
+    let reported = t
+        .status
+        .as_ref()
+        .filter(|s| s.state == "blocked")
+        .map(|s| s.msg.clone());
+    let command = dialog.as_ref().and_then(|d| {
+        d.command.clone().or_else(|| {
+            reported
+                .as_deref()
+                .and_then(crate::agents::command_in_report)
+        })
+    });
+    json!({
+        "t": t.tid(),
+        "agent": t.status.as_ref().map(|s| s.app.clone()).filter(|a| !a.is_empty()),
+        "dialog": dialog.is_some(),
+        "question": dialog.as_ref().map(|d| d.question.clone()),
+        "ready": dialog.as_ref().is_some_and(|d| d.ready),
+        "command": command,
+        "reported": reported,
+    })
+}
+
+/// `ring approve` / `ring deny`: the policy in `agents::may_answer`
+/// (`agent_approvals`, children only), then the keys. Everyone watching
+/// gets an `answered` event (the window shows who answered what).
+fn answer(
+    shared: &Arc<Shared>,
+    core: &mut Core,
+    target: &str,
+    allow: bool,
+    from: Option<&str>,
+    reason: Option<String>,
+) -> Result<Value, ErrorBody> {
+    let by = match from {
+        Some(f) => Some(core.resolve(f)?),
+        None => None,
+    };
+    // A person's own shell in Ringmaster has a terminal id too: only an
+    // agent is held to the rules.
+    let by_agent = by
+        .and_then(|b| core.terms.get(&b))
+        .is_some_and(Terminal::runs_agent);
+    let linked = by.is_some_and(|b| {
+        core.resolve(target)
+            .is_ok_and(|t| core.terms.get(&b).is_some_and(|b| b.links.contains(&t)))
+    });
+    let mode = core.user.config.agent_approvals.clone();
+    let allowed_list = core.user.config.agent_safe_commands.clone();
+    let t = core.term(target)?;
+    if !t.live() {
+        return Err(err("finished", format!("{} has exited", t.tid())));
+    }
+    let what = asks(t);
+    if !what["dialog"].as_bool().unwrap_or(false) {
+        return Err(err(
+            "no_dialog",
+            format!("{} isn't asking for a permission now", t.tid()),
+        ));
+    }
+    let command = what["command"].as_str().map(String::from);
+    let safe = command
+        .as_deref()
+        .is_some_and(|c| crate::agents::is_safe_command(c, &allowed_list));
+    // Its own helper, or an agent the user linked it with.
+    let its_child = linked || by.is_some_and(|b| t.parent == Some(b));
+    crate::agents::may_answer(&mode, by_agent, its_child, allow, safe)
+        .map_err(|m| err("refused", m))?;
+    if allow && !what["ready"].as_bool().unwrap_or(false) {
+        return Err(err(
+            "not_ready",
+            "the selection isn't on the approving choice; answer in the terminal",
+        ));
+    }
+    t.pty.write(if allow { b"\r" } else { b"\x1b" });
+    let id = t.id;
+    let ev = json!({
+        "ev": "answered",
+        "t": t.tid(),
+        "from": by.map(|b| format!("t{b}")),
+        "allow": allow,
+        "command": command,
+        "question": what["question"],
+        "agent": what["agent"],
+    });
+    core.event(id, ev);
+    // A refusal with a reason: the agent hears why once it's back at
+    // its prompt.
+    if !allow && let Some(reason) = reason.filter(|r| !r.trim().is_empty()) {
+        let shared = shared.clone();
+        let target = format!("t{id}");
+        let from = by.map(|b| format!("t{b}"));
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let mut core = shared.lock();
+            let _ = send(
+                &mut core,
+                &target,
+                &reason,
+                false,
+                true,
+                from.as_deref(),
+                false,
+            );
+        });
+    }
+    Ok(json!({"answered": if allow { "allow" } else { "deny" }, "command": command}))
+}
+
 fn send(
     core: &mut Core,
     target: &str,
@@ -649,8 +898,14 @@ fn send(
     no_enter: bool,
     force: bool,
     from: Option<&str>,
+    check: bool,
 ) -> Result<Value, ErrorBody> {
-    let sender = from.and_then(|f| core.resolve(f).ok()).and_then(|id| {
+    let by = core.caller(from);
+    let to = core.resolve(target)?;
+    if check && !core.may_reach(by, to) {
+        return hold(core, by.unwrap_or(0), to, text, no_enter);
+    }
+    let sender = by.and_then(|id| {
         core.terms.get(&id).map(|s| {
             format!(
                 "{}{}",
@@ -679,6 +934,154 @@ fn send(
     let submit: &[u8] = if no_enter { b"" } else { b"\r" };
     type_text(t, &body, submit.to_vec(), 60);
     Ok(json!(true))
+}
+
+/// An agent's message to an agent it may not reach: kept, and the user
+/// asked (`peer_ask` event; a window shows Allow / Always / Deny).
+fn hold(
+    core: &mut Core,
+    from: u32,
+    to: u32,
+    text: &str,
+    no_enter: bool,
+) -> Result<Value, ErrorBody> {
+    if core.apps.is_empty() {
+        // No window to ask the user in.
+        return core.reach(Some(from), to).map(|_| Value::Null);
+    }
+    let name = |id: u32| {
+        core.terms
+            .get(&id)
+            .map_or(format!("t{id}"), |t| match &t.name {
+                Some(n) => format!("{n} (t{id})"),
+                None => format!("t{id}"),
+            })
+    };
+    let id = core.next_peer;
+    core.next_peer += 1;
+    let ev = json!({
+        "ev": "peer_ask", "id": id,
+        "from": format!("t{from}"), "from_name": name(from),
+        "to": format!("t{to}"), "to_name": name(to),
+        "text": text,
+    });
+    if core.peer_asks.len() >= PEER_ASKS_MAX {
+        core.peer_asks.remove(0);
+    }
+    core.peer_asks.push(PeerAsk {
+        id,
+        from,
+        to,
+        text: text.to_string(),
+        no_enter,
+    });
+    core.event(to, ev);
+    Ok(json!({
+        "held": id,
+        "message": format!(
+            "t{to} isn't your helper and the user hasn't linked you: they were asked; \
+             it's sent if they allow (you'll get a <ring from=\"ringmaster\"> note either way)"
+        ),
+    }))
+}
+
+/// Links or unlinks two terminals: a person only.
+fn link(
+    core: &mut Core,
+    a: &str,
+    b: &str,
+    on: bool,
+    from: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    by_person(core, from)?;
+    let (a, b) = (core.resolve(a)?, core.resolve(b)?);
+    if a == b {
+        return Err(err("bad_request", "link two different terminals"));
+    }
+    for (x, y) in [(a, b), (b, a)] {
+        if let Some(t) = core.terms.get_mut(&x) {
+            if on {
+                t.links.insert(y);
+            } else {
+                t.links.remove(&y);
+            }
+        }
+    }
+    let ev = json!({"ev": "links", "a": format!("t{a}"), "b": format!("t{b}"), "on": on});
+    core.event(a, ev.clone());
+    core.event(b, ev);
+    Ok(json!(true))
+}
+
+/// The user's answer to a held message.
+fn peer_answer(
+    core: &mut Core,
+    id: u64,
+    allow: bool,
+    always: bool,
+    from: Option<&str>,
+) -> Result<Value, ErrorBody> {
+    by_person(core, from)?;
+    let Some(at) = core.peer_asks.iter().position(|a| a.id == id) else {
+        return Err(err("not_found", "that message isn't waiting any more"));
+    };
+    let ask = core.peer_asks.remove(at);
+    let (sender, to) = (format!("t{}", ask.from), format!("t{}", ask.to));
+    let note = |what: &str| format!("<ring from=\"ringmaster\">{what}</ring>");
+    if !allow {
+        let _ = send(
+            core,
+            &sender,
+            &note(&format!("the user didn't let your message to {to} through")),
+            false,
+            true,
+            None,
+            false,
+        );
+        return Ok(json!(false));
+    }
+    if always {
+        link(core, &sender, &to, true, None)?;
+    }
+    send(
+        core,
+        &to,
+        &ask.text,
+        ask.no_enter,
+        false,
+        Some(&sender),
+        false,
+    )?;
+    let said = if always {
+        format!("the user linked you with {to}: your message went through")
+    } else {
+        format!("the user let your message to {to} through")
+    };
+    let _ = send(core, &sender, &note(&said), false, true, None, false);
+    Ok(json!(true))
+}
+
+/// Refuses an agent: only a person links agents or answers for the user.
+fn by_person(core: &Core, from: Option<&str>) -> Result<(), ErrorBody> {
+    match core.caller(from).and_then(|b| core.terms.get(&b)) {
+        Some(t) if t.runs_agent() => Err(err(
+            "refused",
+            "only the user can do this (from their own terminal or the window)",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The terminal `target`, when the caller may reach it.
+fn reach_term<'a>(
+    core: &'a mut Core,
+    target: &str,
+    from: Option<&str>,
+) -> Result<&'a mut Terminal, ErrorBody> {
+    let by = core.caller(from);
+    let id = core.resolve(target)?;
+    core.reach(by, id)?;
+    core.term(target)
 }
 
 /// Pastes `text` (bracketed if the program asked for it), then after
@@ -728,10 +1131,13 @@ fn deliver_first(shared: &Shared, id: u32, run: &Run) -> Value {
                 run.submit.iter().flat_map(|k| key_bytes(k)).collect()
             };
             type_text(t, &task, submit, run.paste_gap_ms.unwrap_or(120));
+            t.task_until = Some(Instant::now() + TASK_GRACE);
+            t.task_sent = true;
             return json!({"sent": true});
         }
         let now = Instant::now();
         if now >= deadline {
+            t.task_until = None;
             let why = if run.ready_quiet {
                 "it kept printing"
             } else {
@@ -939,6 +1345,14 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         generation: 0,
         last_output: None,
         first_message: None,
+        links: BTreeSet::new(),
+        asked_on_screen: None,
+        // deliver_first gives up after 60 s.
+        task_until: run
+            .task
+            .as_ref()
+            .map(|_| Instant::now() + Duration::from_secs(65)),
+        task_sent: false,
     };
     let info = terminal.info();
     let wait_exit = terminal.pty.waiter();
@@ -1042,7 +1456,15 @@ fn note_parent(core: &mut Core, id: u32, was: Option<&str>) {
         (_, false) => format!("reported an error: {}", s.msg),
     };
     let from = t.tid();
-    let _ = send(core, &format!("t{parent}"), &what, false, true, Some(&from));
+    let _ = send(
+        core,
+        &format!("t{parent}"),
+        &what,
+        false,
+        true,
+        Some(&from),
+        false,
+    );
 }
 
 fn output(shared: &Shared, id: u32, bytes: &[u8]) {
@@ -1079,6 +1501,8 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
                 );
             }
             Request::Status(report) => {
+                // Its own report wins over one made from its screen.
+                t.asked_on_screen = None;
                 changed |= apply_status(t, report);
             }
             // Back at the shell prompt: an agent that ended without
@@ -1092,6 +1516,11 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
             // which parse the same bytes.
             _ => {}
         }
+    }
+    // Helpers' permission dialogs, even of agents without status hooks:
+    // the agent that started them hears about it (`note_parent`).
+    if t.labels.contains_key("worktree") {
+        changed |= dialog_status(t);
     }
     if changed {
         t.generation += 1;
@@ -1134,8 +1563,51 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
     }
 }
 
+/// Makes a dialog on a helper's screen its status (blocked, permission)
+/// and puts the earlier status back once it's gone. True if it changed.
+fn dialog_status(t: &mut Terminal) -> bool {
+    let dialog = crate::agents::find_dialog(&t.term.screen_text());
+    let told = t.status.as_ref().is_some_and(|s| s.state == "blocked");
+    match (dialog, t.asked_on_screen.is_some()) {
+        (Some(_), _) if told => false,
+        (Some(d), _) => {
+            let app = t
+                .status
+                .as_ref()
+                .map(|s| s.app.clone())
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| {
+                    let first = t.command.split_whitespace().next().unwrap_or("");
+                    first.rsplit('/').next().unwrap_or(first).to_string()
+                });
+            let msg = match d.command {
+                Some(c) => format!("Bash: {c}"),
+                None => d.question,
+            };
+            t.asked_on_screen = Some(t.status.take());
+            t.status = Some(Report {
+                state: "blocked".into(),
+                kind: Some("permission".into()),
+                app,
+                msg,
+                ..Default::default()
+            });
+            true
+        }
+        (None, true) => {
+            t.status = t.asked_on_screen.take().flatten();
+            true
+        }
+        (None, false) => false,
+    }
+}
+
 /// Applies a 7501 report. True if anything changed.
 fn apply_status(t: &mut Terminal, report: Report) -> bool {
+    // Its first word after getting the task: no need to wait any longer.
+    if t.task_sent {
+        t.task_until = None;
+    }
     if report.id.is_empty() {
         if report.state == "clear" {
             let had = t.status.is_some() || !t.records.is_empty();
@@ -1236,6 +1708,7 @@ fn exited(shared: &Shared, id: u32, code: i32) {
             false,
             true,
             Some(&tid),
+            false,
         );
     }
     drop(core);
@@ -1289,7 +1762,11 @@ fn wait(
             if any {
                 if let Some(k) = kids.iter().find(|k| {
                     let (g, was_busy) = start_gen.get(&k.id).copied().unwrap_or((0, true));
-                    k.generation != g && was_busy && !k.busy()
+                    // Quiet tasks become idle without a status/exit event.
+                    (k.generation != g
+                        || (k.status.is_none() && k.task_sent && k.task_until.is_some()))
+                        && was_busy
+                        && !k.busy()
                 }) {
                     break json!({"reason": "child", "info": k.info()});
                 }
@@ -1307,9 +1784,10 @@ fn wait(
                 .map(Terminal::info);
             break json!({"reason": "timeout", "info": info});
         }
+        // At least once a second: task grace and quiet periods end without an event.
         core = shared
             .changed
-            .wait_timeout(core, deadline - now)
+            .wait_timeout(core, (deadline - now).min(Duration::from_secs(1)))
             .map(|(g, _)| g)
             .unwrap_or_else(|e| e.into_inner().0);
     };
@@ -1438,6 +1916,43 @@ mod live {
             "{text}"
         );
 
+        // A helper that says idle before it has its task: waiting for the
+        // children doesn't end on that, but when it's done with the task.
+        run(&["/bin/sh", "-c", "sleep 30"], "boss");
+        c.call(Op::Run(Run {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '\\033]7501;state=idle:app=fake\\033\\\\'; echo hi; read x; printf '\\033]7501;state=working\\033\\\\'; sleep 0.5; printf '\\033]7501;state=done\\033\\\\'; sleep 30".into(),
+            ],
+            cwd: Some("/tmp".into()),
+            name: Some("helper".into()),
+            parent: Some("boss".into()),
+            task: Some("go".into()),
+            ready_quiet: true,
+            answer_now: true,
+            cols: Some(60),
+            rows: Some(10),
+            ..Run::default()
+        }))
+        .unwrap();
+        let started = std::time::Instant::now();
+        let v = c
+            .call(Op::Wait {
+                t: None,
+                output: None,
+                children: Some("any".into()),
+                from: Some("boss".into()),
+                timeout: Some(20.0),
+            })
+            .unwrap();
+        assert_eq!(v["reason"], "child", "{v}");
+        assert_eq!(v["info"]["status"]["state"], "done", "{v}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "no full grace wait"
+        );
+
         // Attach gives a snapshot; kill ends it; rm forgets it.
         let a = c
             .call(Op::Attach {
@@ -1448,7 +1963,11 @@ mod live {
             })
             .unwrap();
         assert!(a["snapshot"].as_str().is_some_and(|s| !s.is_empty()));
-        c.call(Op::Kill { t: "agent".into() }).unwrap();
+        c.call(Op::Kill {
+            t: "agent".into(),
+            from: None,
+        })
+        .unwrap();
         let mut finished = false;
         for _ in 0..100 {
             let info = c.call(Op::Get { t: "agent".into() }).unwrap();
@@ -1459,11 +1978,58 @@ mod live {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(finished, "kill ends it");
-        c.call(Op::Rm { t: "agent".into() }).unwrap();
+        c.call(Op::Rm {
+            t: "agent".into(),
+            from: None,
+        })
+        .unwrap();
         let ls: Value = c.call(Op::Ls { all: true }).unwrap();
         assert!(!ls.to_string().contains("\"agent\""), "{ls}");
         let err = c.call(Op::Get { t: "nope".into() }).unwrap_err();
         assert_eq!(err.kind, "not_found");
+        // Two top agents: no messages between them without the user.
+        let agent = "printf '\\033]7501;state=idle:app=fake\\033\\\\'; sleep 30";
+        run(&["/bin/sh", "-c", agent], "a1");
+        run(&["/bin/sh", "-c", agent], "a2");
+        for _ in 0..100 {
+            let ready = ["a1", "a2"]
+                .iter()
+                .all(|t| c.call(Op::Get { t: t.to_string() }).unwrap()["status"]["app"] == "fake");
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let say = |to: &str, from: Option<&str>, text: &str| {
+            c.call(Op::Send {
+                t: to.into(),
+                text: text.into(),
+                no_enter: false,
+                force: false,
+                from: from.map(String::from),
+            })
+        };
+        let keys = |to: &str, from: Option<&str>| {
+            c.call(Op::Keys {
+                t: to.into(),
+                keys: vec!["x".into()],
+                from: from.map(String::from),
+            })
+        };
+        let e = say("a2", Some("a1"), "hi").unwrap_err();
+        assert_eq!(e.kind, "not_linked", "no window to ask the user in");
+        assert_eq!(keys("a2", Some("a1")).unwrap_err().kind, "not_linked");
+        assert!(keys("a2", None).is_ok(), "a person may");
+        let input = |to: &str, from: Option<&str>| {
+            c.call(Op::Input {
+                t: to.into(),
+                data: crate::daemon::proto::b64(b"x"),
+                from: from.map(String::from),
+            })
+        };
+        assert_eq!(input("a2", Some("a1")).unwrap_err().kind, "not_linked");
+        assert!(input("a2", None).is_ok(), "the window sends no caller");
+        assert!(input("a1", Some("a1")).is_ok(), "itself");
         // `ring do`: needs a window app; the app gets the action.
         let err = c
             .call(Op::Do {
@@ -1528,6 +2094,198 @@ mod live {
         responder.join().unwrap();
         assert_eq!(state["windows"][0]["spaces"], serde_json::json!([]));
         drop(app);
+
+        // With a window: held, and the user asked.
+        let say = |to: &str, from: Option<&str>, text: &str| {
+            c.call(Op::Send {
+                t: to.into(),
+                text: text.into(),
+                no_enter: false,
+                force: false,
+                from: from.map(String::from),
+            })
+        };
+        let keys = |to: &str, from: Option<&str>| {
+            c.call(Op::Keys {
+                t: to.into(),
+                keys: vec!["x".into()],
+                from: from.map(String::from),
+            })
+        };
+
+        let window = Client::open(
+            std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+            |_| {},
+        )
+        .unwrap();
+        window.call(Op::WindowApp).unwrap();
+        let held = say("a2", Some("a1"), "take the api part").unwrap();
+        let id = held["held"].as_u64().expect("held");
+        let link_by_agent = c.call(Op::Link {
+            a: "a1".into(),
+            b: "a2".into(),
+            on: true,
+            from: Some("a1".into()),
+        });
+        assert_eq!(
+            link_by_agent.unwrap_err().kind,
+            "refused",
+            "only the user links"
+        );
+        c.call(Op::PeerAnswer {
+            ask: id,
+            allow: true,
+            always: true,
+            from: None,
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let screen = c
+            .call(Op::Read {
+                t: "a2".into(),
+                lines: None,
+            })
+            .unwrap();
+        assert!(
+            screen["text"]
+                .as_str()
+                .unwrap()
+                .contains("take the api part"),
+            "{screen}"
+        );
+        let a1 = c.call(Op::Get { t: "a1".into() }).unwrap();
+        let a2 = c.call(Op::Get { t: "a2".into() }).unwrap();
+        assert_eq!(a1["links"], serde_json::json!([a2["id"]]), "{a1}");
+        assert!(keys("a2", Some("a1")).is_ok(), "linked");
+        assert!(input("a2", Some("a1")).is_ok(), "linked");
+        assert!(say("a2", Some("a1"), "more").unwrap() == serde_json::json!(true));
+        c.call(Op::Link {
+            a: "a1".into(),
+            b: "a2".into(),
+            on: false,
+            from: None,
+        })
+        .unwrap();
+        assert_eq!(keys("a2", Some("a1")).unwrap_err().kind, "not_linked");
+        assert_eq!(input("a2", Some("a1")).unwrap_err().kind, "not_linked");
+        assert_eq!(
+            c.call(Op::Interrupt {
+                t: "a2".into(),
+                from: Some("a1".into())
+            })
+            .unwrap_err()
+            .kind,
+            "not_linked"
+        );
+        drop(window);
+
+        // A helper without hooks stays alive after its turn. Both child
+        // waits must notice quiet output, even without a status event.
+        run(&["/bin/sh", "-c", "sleep 120"], "quiet-boss");
+        run(&["/bin/sh", "-c", "sleep 120"], "background-boss");
+        run(&["/bin/sh", "-c", "sleep 120"], "working-boss");
+        for (name, parent, script, task) in [
+            (
+                "background",
+                "background-boss",
+                "echo ready; sleep 120",
+                None,
+            ),
+            (
+                "working-helper",
+                "working-boss",
+                "echo ready; read x; printf '\\033]7501;state=working:app=fake\\033\\\\'; sleep 120",
+                Some("go"),
+            ),
+            (
+                "quiet-helper",
+                "quiet-boss",
+                "echo ready; read x; echo accepted; sleep 6; echo final-output; sleep 120",
+                Some("go"),
+            ),
+        ] {
+            let v = c
+                .call(Op::Run(Run {
+                    argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                    cwd: Some("/tmp".into()),
+                    name: Some(name.into()),
+                    parent: Some(parent.into()),
+                    task: task.map(String::from),
+                    ready_quiet: true,
+                    ..Run::default()
+                }))
+                .unwrap();
+            if task.is_some() {
+                assert_eq!(v["first_message"]["sent"], true, "{v}");
+            }
+        }
+        let started = std::time::Instant::now();
+        let waits: Vec<_> = ["any", "all"]
+            .into_iter()
+            .map(|mode| {
+                let client = Client::open(
+                    std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+                    |_| {},
+                )
+                .unwrap();
+                std::thread::spawn(move || {
+                    client
+                        .call(Op::Wait {
+                            t: None,
+                            output: None,
+                            children: Some(mode.into()),
+                            from: Some("quiet-boss".into()),
+                            timeout: Some(20.0),
+                        })
+                        .unwrap()
+                })
+            })
+            .collect();
+        for (handle, reason) in waits.into_iter().zip(["child", "done"]) {
+            let v = handle.join().unwrap();
+            assert_eq!(v["reason"], reason, "{v}");
+            let info = if reason == "child" {
+                &v["info"]
+            } else {
+                &v["children"][0]
+            };
+            assert_eq!(info["name"], "quiet-helper", "{v}");
+            assert_eq!(info["state"], "live", "{v}");
+            assert!(info["status"].is_null(), "{v}");
+        }
+        assert!(
+            started.elapsed() >= Duration::from_secs(11),
+            "later output restarts the five-second quiet period"
+        );
+        for parent in ["background-boss", "working-boss"] {
+            for mode in ["any", "all"] {
+                let v = c
+                    .call(Op::Wait {
+                        t: None,
+                        output: None,
+                        children: Some(mode.into()),
+                        from: Some(parent.into()),
+                        timeout: Some(0.1),
+                    })
+                    .unwrap();
+                assert_eq!(v["reason"], "timeout", "{parent}: {v}");
+            }
+        }
+        // End the long-lived test processes before forgetting the socket.
+        for name in [
+            "quiet-helper",
+            "background",
+            "working-helper",
+            "quiet-boss",
+            "background-boss",
+            "working-boss",
+        ] {
+            c.call(Op::Rm {
+                t: name.into(),
+                from: None,
+            })
+            .unwrap();
+        }
         // (No Op::Stop: it ends the process, i.e. the test runner.)
         let _ = std::fs::remove_file(&sock);
     }

@@ -2,6 +2,20 @@
 # (src/notice.rs). Newest first. `symbol` is an SF Symbol name.
 
 [[release]]
+version = "1.5.0"
+items = [
+  { symbol = "scroll", title = "PDFs scroll smoothly", text = "`ring view` now moves pixel by pixel with the trackpad and the wheel instead of jumping: each page goes to the terminal once, and scrolling only moves it. Zooming stays at the mouse." },
+  { symbol = "checkmark.shield", title = "Allow or Deny from the notification", text = "When an agent asks for a permission (Claude Code, Codex, OpenCode, Antigravity, Gemini and any agent whose dialog offers Yes / Allow and No / Deny), the notification has Allow and Deny: expand it and answer, and the agent goes on. Allow only answers while the dialog is on the agent's screen with Yes selected." },
+  { symbol = "bell.badge", title = "Notifications like any app's", text = "The agent's name, the project, what it asks and the agent's logo, shown with Ringmaster in front too. A notification goes away once you answer in the terminal. On Linux they come through notify-send with the same buttons." },
+  { symbol = "sparkle", title = "Antigravity", text = "Google's Antigravity CLI (agy) is in the + menu with its logo; `ring integration install antigravity` makes it report working and done to Ringmaster." },
+  { symbol = "person.3", title = "Agents that direct agents", text = "An agent starts helpers with `ring agent start codex --task ...`: each works in its own git worktree, shows as a tab in your space and under its agent in the sidebar. The agent approves its helpers' commands (Settings > Agents: safe commands only, all, or off), steers them, and merges or drops their work with `ring agent finish`. Up to 4 helpers by default. Agents you started yourself message or steer each other only when you allow it (a notification asks, or link them: right-click an agent > Link With)." },
+  { symbol = "rectangle.stack.badge.plus", title = "New Space, more of it", text = "Several tabs at once, recent folders (‹ ›), and New worktree: a git worktree of the folder with the name as its branch, grouped under the repo's space." },
+  { symbol = "rectangle.on.rectangle", title = "Floating panes back in the grid", text = "Drag a floating pane's header with ⌥ held onto a side of a pane, or onto the tab row or a space." },
+  { symbol = "gauge.with.dots.needle.67percent", title = "Codex and OpenCode", text = "`ring integration install codex` (or Connect Codex in the palette) makes Codex report its state. OpenCode can show today's cost and tokens in the usage bar (Settings > Usage)." },
+  { symbol = "leaf", title = "Less work while idle", text = "Agent spinners animate only windows that show them. Unchanged terminal text is reused while the interface redraws, and covered windows stop their animation timers." },
+]
+
+[[release]]
 version = "1.4.0"
 items = [
   { symbol = "pc", title = "Ringmaster on Linux", text = "Ubuntu, Debian, Fedora and Arch, on x86_64 and ARM64: .deb, .rpm, an Arch PKGBUILD and a tarball. Keys follow Ghostty on Linux (Ctrl+Shift+T new tab, Ctrl+Shift+O split, Ctrl+Shift+C/V copy and paste), right-click menus are drawn by Ringmaster, and the theme follows the desktop's light or dark setting." },

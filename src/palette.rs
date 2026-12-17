@@ -293,6 +293,15 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("New Tab", NewTab),
         ("Open File in Editor…", EditFile(String::new())),
         ("Reset Settings to Defaults…", ResetSettings),
+        (
+            "Connect Claude Code (agent status)",
+            ConnectAgent("claude".into()),
+        ),
+        ("Connect Codex (agent status)", ConnectAgent("codex".into())),
+        (
+            "Connect Antigravity (agent status)",
+            ConnectAgent("antigravity".into()),
+        ),
         ("Split Right", NewSplit(Direction::Right)),
         ("Split Down", NewSplit(Direction::Down)),
         ("Split Left", NewSplit(Direction::Left)),

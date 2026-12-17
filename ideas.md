@@ -9,8 +9,10 @@ AGENTS.md (Status); this file is what is still open.
   `ssh -t`: its shells end when the connection or the window goes.
   herdr-core keeps remote terminals alive in a core on that machine
   (`hc machine`). Biggest missing piece.
-- Dragging a floating pane back into the tiles (today: Toggle Floating
-  Pane or its header button).
+- Helpers (`ring agent`): verified end to end with a scripted fake agent
+  on a real core (safe/all/off, refusals, deny reason, merge/drop/keep,
+  limit); not yet with real Claude Code/Codex helpers nor the window tab
+  (`open_terminal`) and sidebar tree live.
 - Mods in JavaScript: not taken on purpose (plugins are plain commands).
 
 ## Interface
@@ -29,6 +31,18 @@ AGENTS.md (Status); this file is what is still open.
   dropping a pane to float (need real mouse drags), the close animation
   and glass on the Files/Changes lists (the test window was covered, so
   it didn't draw). Glass pane headers were seen live.
+- Not verified live (1.5.0): PDF scrolling with a real trackpad and
+  mouse wheel in Ringmaster.app (pixel wheel ?7503, tiles: verified by
+  tests with the real Term and renderer); the notification's Allow
+  button and the toast's Allow against a real Claude Code dialog (needs
+  Ringmaster.app, notifications allowed, a live permission prompt).
+- Permission dialogs are found on the screen of panes in windows only:
+  background core terminals (no window) get no Allow/Deny yet (the core
+  has their screens: the check could move there).
+- Not verified live (1.5.0): Allow/Deny on real dialogs of Codex,
+  OpenCode, Antigravity, Gemini; the Antigravity hooks inside a real agy
+  session; Linux notification buttons (`notify-send --action`), not even
+  in Docker (only compiled for Linux).
 - Toasts don't fade out on close yet (their own list, not one panel).
 - PDF viewer: search inside the PDF and selecting text (needs PDFKit),
   two pages side by side.
@@ -43,15 +57,19 @@ AGENTS.md (Status); this file is what is still open.
   Codex and others; `ring skills` already prints them for anyone).
 
 ## Core and agents
-- Usage bar for more agents: only Claude Code (status line) and Codex
-  (`account/rateLimits/read`) report plan limits Ringmaster can read today.
-  Gemini CLI, OpenCode, Cursor... need a verified source first.
-- The New Space window: more than one tab, recent folders, worktree
-  as the folder.
+- Usage bar for Gemini CLI and Cursor: not installed on Haos's Mac, so
+  no verified source of their numbers yet. OpenCode shows today's cost
+  and tokens (it has no plan limits).
+- Integrations (status hooks) for Gemini CLI, Qwen, Copilot, Cursor: same
+  reason; their permission dialogs are still caught on the screen.
 
 ## Terminal features
-- A wgpu backend for Linux and Windows: render the same `scene::Scene` as `metal.rs` (the rest of Ringmaster is macOS-only today: AppKit, CoreText, muda, PTY details).
-- Render on a separate thread (Ghostty does): today `draw()` builds the scene and Metal waits until the frame is scheduled on the main thread.
+- Windows: the wgpu renderer (Linux, 1.4.0) would carry over; the rest
+  (PTY = ConPTY, dialogs, notifications) is not started.
+- Not verified live (1.5.0): the macOS render thread in a real window
+  (tested on real Metal layers only), Codex hooks inside Codex (it asks
+  to trust them), the New Space worktree switch, dropping a floating pane
+  into the grid with ⌥.
 - An ssh wrapper like Ghostty's `ssh-env`/`ssh-terminfo`: not needed while
   TERM is `xterm-256color` (every remote has it); needed if Ringmaster ever
   gets its own terminfo entry.

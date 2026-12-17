@@ -84,6 +84,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Reorder spaces, agents and SSH machines in the sidebar by dragging. Agents are sorted by what needs you first; pin one (drag it to the top, or right-click > Pin to Top) to keep it there
 - Click the usage bar to choose the agents (Claude Code, Codex) and which comes first, the limits (5-hour, weekly, reset times), meters, and where the bar sits
 - `ring window` prints the open windows, spaces, tabs and panes as JSON (for scripts and agents)
+- An agent can direct helper agents: `ring agent start codex --task "..."` starts one in its own git worktree (a tab in the same space, listed under the agent in the sidebar), `ring asks` / `ring approve` / `ring deny` answer its permission dialogs (Settings > Agents: agents approve `safe` commands only, `all`, or `off`), `ring agent finish <t> --merge|--keep|--drop` ends it. At most 4 helpers per agent by default (`agent_helpers_max`). `ring skills ringmaster-orchestrate` is the guide agents get. Agents you started yourself message and steer each other only when you allow it: a message waits for Allow / Always for These Two / Deny in a notification, or link two agents ahead of time (right-click an agent > Link With, `ring link t2 t5`)
 - Windows come back on the display they were on, zoomed or full screen as you left them
 - Splits: Cmd+D right, Cmd+Shift+D down, Cmd+[ / Cmd+] and Cmd+Alt+arrows to move, Cmd+Ctrl+arrows to resize, Cmd+Ctrl+= equalize, Cmd+Shift+Enter zoom, Cmd+W close
 - Text reflows when a pane gets narrower or wider (scrollback included)
@@ -155,6 +156,7 @@ The bar at the bottom shows the 5-hour and weekly plan limits of Claude Code and
 
 - Claude Code reports them to its status line: click "connect Claude Code" in the bar, or run `ring integration install claude` once (your own status line command, if any, keeps working).
 - Codex: Ringmaster asks `codex app-server` every 5 minutes, using Codex's own login.
+- OpenCode has no plan limits: turn it on in the bar's menu to see today's cost and tokens (from `opencode stats`).
 
 ## Icons
 

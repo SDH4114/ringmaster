@@ -70,8 +70,8 @@ Icons + Lucide), sidebar row layouts (`sidebar_space_row`,
 window place (display, zoomed, full screen).
 
 Still open: a core on the remote machine (herdr-app keeps spaces and
-live terminals in the remote core; Ringmaster runs plain ssh), theme
-auto-switch with the system appearance.
+live terminals in the remote core; Ringmaster runs plain ssh). Theme
+auto-switch with the system appearance: done (`theme_follow_system`).
 
 ## Not taken
 - Screen-text guessing of agent status (Herdr 1 manifests): herdr-core
