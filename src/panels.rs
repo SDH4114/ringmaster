@@ -20,18 +20,32 @@ pub struct Row {
     pub depth: usize,
     pub path: PathBuf,
     pub dir: bool,
+    /// One-based line for text search hits only.
+    pub line: Option<usize>,
 }
 
 /// Parses `git status --porcelain=v1 -z` into (code, path) pairs; a rename
 /// keeps the new path.
+#[cfg(test)]
 pub fn parse_status(z: &str) -> Vec<(String, String)> {
+    parse_status_bytes(z.as_bytes())
+        .into_iter()
+        .map(|(mark, path)| (mark, String::from_utf8_lossy(path).into_owned()))
+        .collect()
+}
+
+/// `parse_status` on Git's raw output: paths stay bytes, so a name that is
+/// not UTF-8 still names the real file.
+fn parse_status_bytes(z: &[u8]) -> Vec<(String, &[u8])> {
     let mut out = Vec::new();
-    let mut parts = z.split('\0').filter(|s| !s.is_empty());
+    let mut parts = z.split(|b| *b == 0).filter(|s| !s.is_empty());
     while let Some(entry) = parts.next() {
         if entry.len() < 4 {
             continue;
         }
         let (xy, path) = entry.split_at(3);
+        let xy = String::from_utf8_lossy(xy);
+        let staged = !xy.starts_with(' ');
         let xy = xy.trim();
         let code = match xy {
             "??" => "??".to_string(),
@@ -45,7 +59,15 @@ pub fn parse_status(z: &str) -> Vec<(String, String)> {
             // -z puts the old path in the next field.
             parts.next();
         }
-        out.push((code, path.to_string()));
+        let mark = if staged
+            && xy != "??"
+            && !matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
+        {
+            format!("{}{}", code, if xy.len() == 1 { "✓" } else { "±" })
+        } else {
+            code
+        };
+        out.push((mark, path));
     }
     out
 }
@@ -68,15 +90,16 @@ pub fn changes(dir: &Path) -> Result<(PathBuf, Vec<Row>), String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let rows = parse_status(&text)
+    use std::os::unix::ffi::OsStrExt;
+    let rows = parse_status_bytes(&out.stdout)
         .into_iter()
         .map(|(code, path)| Row {
             mark: code,
-            text: path.clone(),
+            text: String::from_utf8_lossy(path).into_owned(),
             depth: 0,
-            path: top.join(&path),
+            path: top.join(std::ffi::OsStr::from_bytes(path)),
             dir: false,
+            line: None,
         })
         .collect();
     Ok((top, rows))
@@ -105,10 +128,7 @@ fn walk(dir: &Path, depth: usize, open: &HashSet<PathBuf>, limit: usize, rows: &
             Some((dir, name, e.path()))
         })
         .collect();
-    entries.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-    });
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| natural_name_cmp(&a.1, &b.1)));
     for (is_dir, name, path) in entries {
         if rows.len() >= limit {
             return;
@@ -126,6 +146,7 @@ fn walk(dir: &Path, depth: usize, open: &HashSet<PathBuf>, limit: usize, rows: &
             depth,
             path: path.clone(),
             dir: is_dir,
+            line: None,
         });
         if expanded {
             walk(&path, depth + 1, open, limit, rows);
@@ -133,10 +154,48 @@ fn walk(dir: &Path, depth: usize, open: &HashSet<PathBuf>, limit: usize, rows: &
     }
 }
 
+fn natural_name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.as_str(), b.as_str());
+    while !x.is_empty() && !y.is_empty() {
+        if x.as_bytes()[0].is_ascii_digit() && y.as_bytes()[0].is_ascii_digit() {
+            let nx = x.bytes().take_while(u8::is_ascii_digit).count();
+            let ny = y.bytes().take_while(u8::is_ascii_digit).count();
+            let (dx, dy) = (
+                x[..nx].trim_start_matches('0'),
+                y[..ny].trim_start_matches('0'),
+            );
+            let order = dx
+                .len()
+                .cmp(&dy.len())
+                .then_with(|| dx.cmp(dy))
+                .then(nx.cmp(&ny));
+            if order != Ordering::Equal {
+                return order;
+            }
+            x = &x[nx..];
+            y = &y[ny..];
+        } else {
+            let (cx, cy) = (x.chars().next().unwrap(), y.chars().next().unwrap());
+            let order = cx.cmp(&cy);
+            if order != Ordering::Equal {
+                return order;
+            }
+            x = &x[cx.len_utf8()..];
+            y = &y[cy.len_utf8()..];
+        }
+    }
+    x.len().cmp(&y.len()).then_with(|| a.cmp(&b))
+}
+
 /// The shell command that shows a row: a change as its diff (a new file
 /// as itself), a file in `less`.
 pub fn preview_command(kind: Kind, row: &Row) -> String {
     let q = shell_quote(&row.path.to_string_lossy());
+    if let Some(line) = row.line {
+        return format!("less -R +{line} -- {q}");
+    }
     match (kind, row.mark.as_str()) {
         (Kind::Changes, "??") | (Kind::Files, _) => format!("less -R -- {q}"),
         (Kind::Changes, _) => format!("git -c color.ui=always diff HEAD -- {q} | less -R"),
@@ -165,6 +224,27 @@ pub fn drop_text(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn names_sort_naturally_without_integer_overflow() {
+        let mut names = [
+            "file100",
+            "file9",
+            "file99",
+            "file0009",
+            "file999999999999999999999999999999999",
+        ];
+        names.sort_by(|a, b| natural_name_cmp(a, b));
+        assert_eq!(
+            names,
+            [
+                "file9",
+                "file0009",
+                "file99",
+                "file100",
+                "file999999999999999999999999999999999"
+            ]
+        );
+    }
 
     #[test]
     fn dropped_paths_are_escaped() {
@@ -177,6 +257,29 @@ mod tests {
     }
 
     #[test]
+    fn staged_and_partial_changes_are_distinct() {
+        assert_eq!(
+            parse_status("M  a\0MM b\0 M c\0UU d\0")
+                .into_iter()
+                .map(|p| p.0)
+                .collect::<Vec<_>>(),
+            ["M✓", "M±", "M", "U"]
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_path_keeps_its_bytes_and_the_rest_still_list() {
+        let z = b" M bad\xff.txt\0?? ok.txt\0";
+        assert_eq!(
+            parse_status_bytes(z),
+            vec![
+                ("M".to_string(), &b"bad\xff.txt"[..]),
+                ("??".to_string(), &b"ok.txt"[..]),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_status_with_renames() {
         let z = " M src/a.rs\0A  new.rs\0R  b.rs\0old b.rs\0?? x y.txt\0D  gone.rs\0";
         let s = parse_status(z);
@@ -184,10 +287,10 @@ mod tests {
             s,
             vec![
                 ("M".into(), "src/a.rs".into()),
-                ("A".into(), "new.rs".into()),
-                ("R".into(), "b.rs".into()),
+                ("A✓".into(), "new.rs".into()),
+                ("R✓".into(), "b.rs".into()),
                 ("??".into(), "x y.txt".into()),
-                ("D".into(), "gone.rs".into()),
+                ("D✓".into(), "gone.rs".into()),
             ]
         );
     }
@@ -222,6 +325,7 @@ mod tests {
             depth: 0,
             path: PathBuf::from("/r/it's.rs"),
             dir: false,
+            line: None,
         };
         assert_eq!(
             preview_command(Kind::Changes, &row),
@@ -231,5 +335,349 @@ mod tests {
             preview_command(Kind::Files, &row),
             "less -R -- '/r/it'\\''s.rs'"
         );
+    }
+}
+
+/// Search independently of the expanded tree. Dropping the request cancels the walk.
+pub fn search_tree(
+    root: &Path,
+    query: &str,
+    hidden: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<Row>, String> {
+    search(root, query, hidden, false, cancelled)
+}
+
+pub fn search_text(
+    root: &Path,
+    query: &str,
+    hidden: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<Row>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    search(root, query, hidden, true, cancelled)
+}
+
+const MAX_RESULTS: usize = 3000;
+const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_source(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // An entry could become a link or fifo between enumeration and open.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_TEXT_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() <= MAX_TEXT_BYTES as usize && !text.contains('\0')).then_some(text)
+}
+
+fn search(
+    root: &Path,
+    query: &str,
+    hidden: bool,
+    contents: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<Row>, String> {
+    let query = query.to_lowercase();
+    let tokens: Vec<_> = query.split_whitespace().collect();
+    let mut dirs = vec![root.to_owned()];
+    let mut rows = Vec::new();
+    'walk: while let Some(dir) = dirs.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir == root => return Err(e.to_string()),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if cancelled() {
+                return Ok(Vec::new());
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == ".git" || name == ".DS_Store" || (!hidden && name.starts_with('.')) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if contents
+                    && matches!(
+                        name.as_ref(),
+                        "node_modules"
+                            | "target"
+                            | "dist"
+                            | "build"
+                            | "__pycache__"
+                            | ".venv"
+                            | ".next"
+                            | ".cache"
+                    )
+                {
+                    continue;
+                }
+                dirs.push(path.clone());
+            }
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+            if contents {
+                if !kind.is_file() {
+                    continue;
+                }
+                let Some(text) = read_source(&path) else {
+                    continue;
+                };
+                for (index, line) in text.lines().enumerate() {
+                    if cancelled() {
+                        return Ok(Vec::new());
+                    }
+                    let folded = line.to_lowercase();
+                    let Some(pos) = folded.find(&query) else {
+                        continue;
+                    };
+                    let start = folded[..pos].chars().count().saturating_sub(40);
+                    let excerpt: String = line.chars().skip(start).take(160).collect();
+                    let excerpt = excerpt.trim();
+                    let number = index + 1;
+                    rows.push((
+                        0,
+                        Row {
+                            mark: " ".into(),
+                            text: format!("{relative}:{number}  {excerpt}"),
+                            depth: 0,
+                            path: path.clone(),
+                            dir: false,
+                            line: Some(number),
+                        },
+                    ));
+                    if rows.len() == MAX_RESULTS {
+                        break 'walk;
+                    }
+                }
+                continue;
+            }
+            let folded = relative.to_lowercase();
+            if !tokens.iter().all(|token| folded.contains(token)) {
+                continue;
+            }
+            let filename = name.to_lowercase();
+            let rank = tokens
+                .iter()
+                .filter(|token| !filename.contains(**token))
+                .count();
+            rows.push((
+                rank,
+                Row {
+                    mark: if kind.is_dir() { "▸" } else { " " }.into(),
+                    text: relative.into_owned(),
+                    depth: 0,
+                    path,
+                    dir: kind.is_dir(),
+                    line: None,
+                },
+            ));
+            if rows.len() == MAX_RESULTS {
+                break 'walk;
+            }
+        }
+    }
+    rows.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| natural_name_cmp(&a.text, &b.text)));
+    let rows = rows.into_iter().map(|(_, row)| row).collect();
+    Ok(rows)
+}
+
+/// Literal paths matter for names like [id].ts and *.rs. Reset only the index.
+pub fn change_index(root: &Path, path: &Path, stage: bool) -> Result<(), String> {
+    let relative = path.strip_prefix(root).map_err(|_| "Outside this folder")?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        || path.is_dir()
+    {
+        return Err("Select one file".into());
+    }
+    let out = std::process::Command::new("git")
+        .current_dir(root)
+        .arg("--literal-pathspecs")
+        .arg(if stage { "add" } else { "reset" })
+        .arg("--")
+        .arg(relative)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().into())
+    }
+}
+
+#[cfg(test)]
+mod file_operations_tests {
+    use super::*;
+    #[test]
+    fn search_closed_folders_without_following_links() {
+        let root = std::env::temp_dir().join(format!("ring-find-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src/ui")).unwrap();
+        std::fs::write(root.join("src/ui/App.rs"), "").unwrap();
+        std::fs::write(root.join(".app"), "").unwrap();
+        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+        let rows = search_tree(&root, "app", false, || false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "src/ui/App.rs");
+        assert_eq!(search_tree(&root, "app", true, || false).unwrap().len(), 2);
+        assert!(search_tree(&root, "app", true, || true).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn filename_hits_outrank_directory_hits_and_tokens_can_be_reordered() {
+        let root = std::env::temp_dir().join(format!("ring-tokens-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("app/main.rs"), "").unwrap();
+        std::fs::write(root.join("zapp.rs"), "").unwrap();
+        let rows = search_tree(&root, ".RS  App", false, || false).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["zapp.rs", "app/main.rs"]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn literal_text_matches_have_line_numbers_and_skip_non_sources() {
+        let root = std::env::temp_dir().join(format!("ring-text-{}", std::process::id()));
+        for dir in ["src", "target", "node_modules", ".git", ".hidden"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("file"), "abc\r\n  A.C!\r\n").unwrap();
+        }
+        std::fs::write(root.join("binary"), "a.c\n\0").unwrap();
+        std::fs::write(root.join("large"), "a.c").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("large"))
+            .unwrap()
+            .set_len(3 * 1024 * 1024)
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("src/file"), root.join("link")).unwrap();
+        let rows = search_text(&root, "a.c", false, || false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line, Some(2));
+        assert!(rows[0].text.starts_with("src/file:2"));
+        assert!(rows[0].text.ends_with("A.C!"));
+        assert_eq!(search_text(&root, "  a.c", false, || false).unwrap(), rows);
+        assert!(preview_command(Kind::Files, &rows[0]).starts_with("less -R +2 -- "));
+        assert_eq!(search_text(&root, "a.c", true, || false).unwrap().len(), 2);
+        assert!(search_text(&root, "", true, || false).unwrap().is_empty());
+        std::fs::write(root.join("many"), "a.c\n".repeat(3001)).unwrap();
+        assert_eq!(
+            search_text(&root, "a.c", false, || false).unwrap().len(),
+            3000
+        );
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            search_text(&root, "a.c", false, || {
+                calls.set(calls.get() + 1);
+                calls.get() > 20
+            })
+            .unwrap()
+            .is_empty()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn index_changes_are_literal_and_keep_working_files() {
+        let root = std::env::temp_dir().join(format!("ring-index-{}", std::process::id()));
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out);
+            String::from_utf8(out.stdout).unwrap()
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        git(&["init", "-q"]);
+        let path = root.join("*.rs");
+        std::fs::write(&path, "one").unwrap();
+        std::fs::write(root.join("other.rs"), "two").unwrap();
+        change_index(&root, &path, true).unwrap();
+        assert_eq!(git(&["ls-files"]), "*.rs\n");
+        change_index(&root, &path, false).unwrap();
+        assert_eq!(git(&["ls-files"]), "");
+        change_index(&root, &path, true).unwrap();
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        std::fs::write(&path, "changed").unwrap();
+        change_index(&root, &path, true).unwrap();
+        assert_eq!(git(&["diff", "--cached", "--name-only"]), "*.rs\n");
+        change_index(&root, &path, false).unwrap();
+        assert_eq!(git(&["diff", "--cached", "--name-only"]), "");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed");
+        assert!(change_index(&root, &root.join(".."), true).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+pub fn mark_files(files: &mut [Row], changes: &[Row]) {
+    let by_path: std::collections::HashMap<_, _> = changes
+        .iter()
+        .map(|r| (r.path.as_path(), r.mark.as_str()))
+        .collect();
+    for file in files.iter_mut().filter(|r| !r.dir) {
+        let mark = by_path.get(file.path.as_path()).copied().unwrap_or(" ");
+        if file.mark != mark {
+            mark.clone_into(&mut file.mark);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+    #[test]
+    fn marks_match_paths_and_clear_after_commit() {
+        let row = |path: &str, mark: &str, dir| Row {
+            path: path.into(),
+            mark: mark.into(),
+            dir,
+            text: String::new(),
+            line: None,
+            depth: 0,
+        };
+        let mut files = [
+            row("/a/b", "▾", true),
+            row("/a/b/src.rs", " ", false),
+            row("/a/src.rs", " ", false),
+        ];
+        mark_files(&mut files, &[row("/a/b/src.rs", "M✓", false)]);
+        assert_eq!(files[0].mark, "▾");
+        assert_eq!(files[1].mark, "M✓");
+        assert_eq!(files[2].mark, " ");
+        mark_files(&mut files, &[]);
+        assert_eq!(files[1].mark, " ");
     }
 }

@@ -422,6 +422,8 @@ pub fn set_blur(window: &Window, radius: u32) {
     }
 }
 
+pub use confirm_sheet as confirm_required;
+
 /// A warning sheet on `window` with a default button `ok` and Cancel.
 /// `on_ok` runs (on the main thread) if `ok` was chosen.
 pub fn confirm_sheet(
@@ -447,6 +449,34 @@ pub fn confirm_sheet(
         if response == NSAlertFirstButtonReturn {
             on_ok();
         }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&ns, Some(&handler));
+}
+
+/// `confirm_sheet` that also reports Cancel: `on_answer(true)` for `ok`.
+pub fn confirm_answer(
+    window: &Window,
+    message: &str,
+    info: &str,
+    ok: &str,
+    on_answer: impl Fn(bool) + 'static,
+) {
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSModalResponse};
+    use objc2_foundation::NSString;
+    let Some(ns) = ns_window(window) else {
+        return on_answer(false);
+    };
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return on_answer(false);
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(info));
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.addButtonWithTitle(&NSString::from_str(ok));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    let handler = block2::RcBlock::new(move |response: NSModalResponse| {
+        on_answer(response == NSAlertFirstButtonReturn);
     });
     alert.beginSheetModalForWindow_completionHandler(&ns, Some(&handler));
 }
@@ -975,6 +1005,26 @@ pub fn sound_command() -> Option<std::process::Command> {
     Some(std::process::Command::new("/usr/bin/afplay"))
 }
 
+/// Moves `path` (a link itself, never its target) to the Trash the way
+/// Finder does.
+pub fn trash(path: &std::path::Path) -> Result<(), String> {
+    trash_to(path).map(drop)
+}
+
+/// `trash`, returning where the item went.
+fn trash_to(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let path = path.to_str().ok_or("Expected a UTF-8 path")?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    let mut out = None;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut out))
+        .map_err(|e| e.localizedDescription().to_string())?;
+    out.and_then(|u| u.path())
+        .map(|p| std::path::PathBuf::from(p.to_string()))
+        .ok_or_else(|| "The Trash did not report the new location".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,5 +1034,22 @@ mod tests {
         assert_eq!(notice_target("ring-3~17"), Some("17"));
         assert_eq!(notice_target("ring-3"), None);
         assert_eq!(notice_target("other~1"), None);
+    }
+
+    #[test]
+    fn trash_moves_a_link_not_its_target() {
+        let dir = std::env::temp_dir().join(format!("ring-trash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target ü.txt");
+        let link = dir.join("link ü");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let trashed = trash_to(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(std::fs::symlink_metadata(&trashed).unwrap().is_symlink());
+        std::fs::remove_file(&trashed).unwrap();
+        assert!(trash(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

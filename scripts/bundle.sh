@@ -49,4 +49,7 @@ PLIST
 codesign --force --sign - "$APP"
 
 echo "Built $APP"
-echo "Install: cp -R $APP /Applications/"
+# Never cp over an installed copy: overwriting the signed binary in place
+# keeps the kernel's cached signature for that file, and the next launch
+# dies in dyld with "Code Signature Invalid" (Invalid Page).
+echo "Install: rm -rf /Applications/Ringmaster.app && ditto $APP /Applications/Ringmaster.app"

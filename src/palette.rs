@@ -8,6 +8,7 @@ use crate::engine::layout::Direction;
 
 /// Open palette state of a window.
 pub struct Palette {
+    pub caption: Option<&'static str>,
     pub query: String,
     /// Byte index of the text cursor in `query` (on a char boundary).
     pub cursor: usize,
@@ -51,6 +52,7 @@ pub enum Edit {
 
 /// A Go To destination: a pane (agent or shell) or a background terminal.
 pub struct Place {
+    pub tab: Option<crate::workspace::TabId>,
     pub title: String,
     /// Where it is and its status, shown on the right.
     pub detail: String,
@@ -69,6 +71,9 @@ pub struct Ask {
 /// What the typed text is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Answer {
+    WorkspaceNote(crate::workspace::SpaceId),
+    Commit(crate::workspace::SpaceId),
+    Files(crate::chrome::FilesAction),
     /// A pane's title (`window = true`: the tab's).
     Title {
         pane: crate::engine::layout::PaneId,
@@ -76,8 +81,6 @@ pub enum Answer {
     },
     /// The name of the current space.
     SpaceName,
-    /// A branch to make a worktree space of.
-    Worktree,
     /// The name to save the current space as a preset under.
     PresetName,
 }
@@ -85,6 +88,7 @@ pub enum Answer {
 impl Palette {
     pub fn new() -> Palette {
         Palette {
+            caption: None,
             query: String::new(),
             cursor: 0,
             killed: String::new(),
@@ -287,6 +291,7 @@ pub fn with_plugins() -> Vec<(String, Action)> {
 
 /// All palette entries: title and the Action it runs.
 pub fn entries() -> Vec<(&'static str, Action)> {
+    use crate::gitreview::Review;
     use Action::*;
     vec![
         ("New Window", NewWindow),
@@ -320,14 +325,59 @@ pub fn entries() -> Vec<(&'static str, Action)> {
         ("Move Tab Left", MoveTab(-1)),
         ("Move Tab Right", MoveTab(1)),
         ("Move Tab to New Window", MoveTabToNewWindow),
+        ("Move Tab to Space…", MoveToSpace(None)),
+        ("Copy Last Command Output", CopyLastOutput),
+        ("Fork Agent into New Worktree", ForkAgent(None)),
+        ("Hand Off to Another Agent…", HandOff(None, None)),
+        ("Move Space to Window…", MoveSpacePicker),
+        ("Move Space to New Window", MoveSpaceToWindow(None)),
+        ("Move Tab to New Space", MoveToNewSpace(None)),
         ("Show All Tabs", ToggleTabOverview),
         ("New Space", NewSpace),
         ("Keyboard Shortcuts", KeybindHelp),
         ("Settings", Settings),
         ("New Worktree…", NewWorktree),
+        ("Retry Workspace Setup", RetryWorkspaceSetup),
+        ("Archive Space…", ArchiveSpace),
+        ("Archived Spaces…", ArchivedSpaces),
         ("Open Worktree…", OpenWorktree),
         ("Delete Worktree Checkout…", DeleteWorktree),
         ("Close Space", CloseSpace),
+        ("Jump to Workspace…", JumpSpace),
+        ("Find Nested Repositories…", FindRepositories),
+        ("Workspace Note…", WorkspaceNote),
+        ("Workspace Status…", WorkspaceStatus),
+        ("Mute or Unmute This Space's Notifications", ToggleSpaceMute),
+        ("Agent Activity", AgentFeed(crate::activity::View::History)),
+        (
+            "Unread Agent Activity",
+            AgentFeed(crate::activity::View::Unread),
+        ),
+        (
+            "Agents Needing You",
+            AgentFeed(crate::activity::View::Attention),
+        ),
+        ("Working Agents", AgentFeed(crate::activity::View::Working)),
+        ("Find Files in Project…", ProjectSearch(false)),
+        ("Search Text in Project…", ProjectSearch(true)),
+        ("Git: Commit Staged Changes…", GitCommit),
+        ("Git: Draft Commit Message With Agent…", DraftCommit),
+        ("Git: Resolve Conflicts With Agent…", ResolveConflicts(None)),
+        ("Git: Fetch Origin…", GitSync(crate::gitreview::Sync::Fetch)),
+        (
+            "Git: Pull Fast-Forward Only…",
+            GitSync(crate::gitreview::Sync::Pull),
+        ),
+        (
+            "Git: Push Current Branch…",
+            GitSync(crate::gitreview::Sync::Push),
+        ),
+        ("Git: Commit History", GitReview(Review::History)),
+        ("Git: Branches", GitReview(Review::Branches)),
+        ("Git: Stashes", GitReview(Review::Stashes)),
+        ("Git: Staged Diff", GitReview(Review::Staged)),
+        ("Git: Unstaged Diff", GitReview(Review::Unstaged)),
+        ("Git: Working Tree Summary", GitReview(Review::Summary)),
         ("Show Changes", TogglePanel("changes".into())),
         ("Show Files", TogglePanel("files".into())),
         ("Add SSH Machine…", AddMachine),

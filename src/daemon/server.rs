@@ -182,6 +182,8 @@ struct Core {
     next_waiter: u64,
     /// `ring window` callers waiting for a window app: query -> (conn, request id).
     window_queries: HashMap<u64, (ConnId, u64)>,
+    /// `ring agent start` callers waiting for a person to trust project setup.
+    trust_queries: HashMap<u64, (ConnId, u64)>,
     user: UserLayer,
     socket: PathBuf,
     /// Lifecycle events for plugin hooks (run on their own thread).
@@ -339,6 +341,7 @@ pub fn run() -> Result<(), String> {
             apps: HashSet::new(),
             next_waiter: 1,
             window_queries: HashMap::new(),
+            trust_queries: HashMap::new(),
             user: UserLayer::load(),
             socket,
             hooks: Some(start_plugins()),
@@ -430,6 +433,16 @@ fn serve(shared: Arc<Shared>, conn: ConnId, stream: UnixStream) {
     core.conns.remove(&conn);
     core.subscribers.remove(&conn);
     core.apps.remove(&conn);
+    // Its own trust questions go; with no window left, nobody can answer
+    // the others: refuse them now instead of after the timeout.
+    core.trust_queries.retain(|_, (caller, _)| *caller != conn);
+    if core.apps.is_empty() {
+        let waiting: Vec<(ConnId, u64)> = core.trust_queries.drain().map(|(_, w)| w).collect();
+        for (caller, id) in waiting {
+            let e = err("not_found", "the Ringmaster window closed before answering");
+            core.send_to(caller, json!({"id": id, "err": e}).to_string());
+        }
+    }
     for t in core.terms.values_mut() {
         t.viewers.remove(&conn);
     }
@@ -765,6 +778,46 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             }
             Ok(json!(true))
         }
+        Op::TrustProject { dir, summary } => {
+            if core.apps.is_empty() {
+                return Reply::Now(Err(err(
+                    "not_found",
+                    "approving project setup needs an open Ringmaster window",
+                )));
+            }
+            let q = core.next_waiter;
+            core.next_waiter += 1;
+            core.trust_queries.insert(q, (conn, req_id));
+            let line = json!({"ev": "trust", "q": q, "dir": dir, "summary": summary}).to_string();
+            for app in core.apps.iter().copied() {
+                core.send_to(app, line.clone());
+            }
+            drop(core);
+            let shared = shared.clone();
+            thread::spawn(move || {
+                thread::sleep(TRUST_TIMEOUT);
+                let mut core = shared.lock();
+                if let Some((conn, id)) = core.trust_queries.remove(&q) {
+                    let e = err("timeout", "nobody approved the project setup in time");
+                    core.send_to(conn, json!({"id": id, "err": e}).to_string());
+                }
+            });
+            return Reply::Later;
+        }
+        Op::TrustAnswer { q, allow } => {
+            // Only a window app answers: the person's sheet is there.
+            if !core.apps.contains(&conn) {
+                Err(err("not_allowed", "only a Ringmaster window answers this"))
+            } else {
+                if let Some((caller, id)) = core.trust_queries.remove(&q) {
+                    core.send_to(
+                        caller,
+                        json!({"id": id, "ok": {"allow": allow}}).to_string(),
+                    );
+                }
+                Ok(json!(true))
+            }
+        }
         Op::Stop => return Reply::Stop,
     };
     match result {
@@ -775,6 +828,8 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
 
 /// How long `ring window` waits for the window app.
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long `ring agent start` waits for a person to trust project setup.
+const TRUST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A result that was already sent from inside `handle`.
 const LATER: Value = Value::String(String::new());
@@ -2038,6 +2093,13 @@ mod live {
             })
             .unwrap_err();
         assert_eq!(err.kind, "not_found");
+        let err = c
+            .call(Op::TrustProject {
+                dir: "/project".into(),
+                summary: String::new(),
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, "not_found", "project trust needs a window app");
         let (tx, rx) = std::sync::mpsc::channel();
         let app = Client::open(
             std::os::unix::net::UnixStream::connect(&sock).unwrap(),
@@ -2093,6 +2155,49 @@ mod live {
         let state = c.call(Op::Window).unwrap();
         responder.join().unwrap();
         assert_eq!(state["windows"][0]["spaces"], serde_json::json!([]));
+        drop(app);
+
+        // Project trust: needs a window app; only a window app answers, and
+        // its answer reaches the waiting caller.
+        let trust = |c: &Client| {
+            c.call(Op::TrustProject {
+                dir: "/project".into(),
+                summary: "Setup: make".into(),
+            })
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = std::sync::Arc::new(
+            Client::open(
+                std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+                move |ev| {
+                    if let Some(ev) = ev
+                        && ev["ev"] == "trust"
+                    {
+                        let _ = tx.send(ev);
+                    }
+                },
+            )
+            .unwrap(),
+        );
+        app.call(Op::WindowApp).unwrap();
+        let answer = app.clone();
+        let other = Client::open(
+            std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+            |_| {},
+        )
+        .unwrap();
+        let responder = std::thread::spawn(move || {
+            let ev = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("trust query");
+            assert_eq!(ev["summary"], "Setup: make");
+            let q = ev["q"].as_u64().unwrap();
+            let refused = other.call(Op::TrustAnswer { q, allow: true });
+            assert_eq!(refused.unwrap_err().kind, "not_allowed");
+            answer.call(Op::TrustAnswer { q, allow: false }).unwrap();
+        });
+        assert_eq!(trust(&c).unwrap()["allow"], false);
+        responder.join().unwrap();
         drop(app);
 
         // With a window: held, and the user asked.

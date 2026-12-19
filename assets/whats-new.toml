@@ -2,6 +2,25 @@
 # (src/notice.rs). Newest first. `symbol` is an SF Symbol name.
 
 [[release]]
+version = "1.6.0"
+items = [
+  { symbol = "chart.bar", title = "Usage bar your way", text = "Tick the agents you want in the usage bar, then drag them into any order. Antigravity's weekly quota can be shown too." },
+  { symbol = "keyboard", title = "More shortcuts and buttons", text = "⌘⌥ shortcuts for agent activity, muting, moving tabs, forking and handing off agents, archived spaces and more. Pane headers have a … menu; Changes has Commit, Draft, Pull and Push buttons." },
+  { symbol = "bell", title = "Agent activity", text = "Click Agents for recent questions, errors and completions. Use Agents Needing You to jump to a blocked agent." },
+  { symbol = "note.text", title = "Workspace notes and status", text = "Right-click a workspace to set a note or status or to discover nested repositories. Search notes in Jump to Workspace." },
+  { symbol = "magnifyingglass", title = "Search paths and contents", text = "Find files by name or search their text and jump to the matching line. Jump to Workspace searches across windows. The editor accepts file:line:column in Quick Open." },
+  { symbol = "folder", title = "File actions", text = "Duplicate, copy, move or trash files and folders. Drop files onto a folder to copy them there. Right-click Markdown files for a preview." },
+  { symbol = "checkmark", title = "Choose files for a commit", text = "Open the Changes menu to review diffs, history, branches and stashes, commit staged changes, fetch, pull or push. Right-click a file for its history or blame." },
+  { symbol = "sparkles", title = "Hand Git chores to an agent", text = "Changes → … can draft a commit subject from the staged diff, or open an agent tab that finishes a paused merge, rebase or cherry-pick. The sidebar shows how far each branch is ahead of or behind its upstream. In the editor, ⌘K ⌘C copies code with its file and lines." },
+  { symbol = "arrow.left.arrow.right", title = "Move anything anywhere", text = "Right-click a tab, pane or space to move it to another space or window; running programs keep going and an idle shell follows the new folder. Fork an agent into a new worktree, or hand its work to another agent, with the end of its terminal as context." },
+  { symbol = "bell.slash", title = "Quiet a space", text = "Right-click a space → Mute Notifications silences its agents' alerts while the activity list keeps everything. Settings → Agents chooses whether finishing and needing you alert at all." },
+  { symbol = "arrow.triangle.branch", title = "Worktrees made easy", text = "Spaces + → New Worktree opens a form with a workspace name, branch and Start from ref. Creation and trusted project setup run in the background; failed setup keeps the checkout and can be retried from the palette." },
+  { symbol = "folder", title = "Browse with Files", text = "Files has its own location per space: back, forward, up, project root and a clickable path. Filter names, show hidden files, create files or folders, rename and copy paths. Enter opens a directory; Escape returns to the terminal." },
+  { symbol = "rectangle.split.2x2", title = "Precise space presets", text = "Presets keep nested splits, their sizes, floating panes, SSH host, and known launch commands with arguments, folders and environment. A terminal's cd no longer changes the project's saved root." },
+  { symbol = "archivebox", title = "Archive finished tasks", text = "Right-click a space → Archive Space stops its terminals and saves its settings while keeping all files and its worktree. Restore it from the Archived button at the top of Spaces. Helper merges now name their destination and return to the checkout that started them." },
+]
+
+[[release]]
 version = "1.5.0"
 items = [
   { symbol = "scroll", title = "PDFs scroll smoothly", text = "`ring view` now moves pixel by pixel with the trackpad and the wheel instead of jumping: each page goes to the terminal once, and scrolling only moves it. Zooming stays at the mouse." },

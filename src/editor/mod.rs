@@ -38,7 +38,10 @@ Keys (⌘ needs Ringmaster or a kitty-protocol terminal):
   F1 (⌘⇧A) all commands   ⌘⇧O go to symbol   Ctrl+- / Ctrl+⇧- back / forward
   Ctrl+M matching bracket  Ctrl+⇧→ / Ctrl+⇧← expand / shrink selection
   Ctrl+J join lines   Ctrl+T transpose   F9 sort lines
-  ⌘K then ⌘U upper case, ⌘L lower case, ⌘D skip occurrence, ⌘X trim spaces
+  ⌘K then ⌘U upper case, ⌘L lower case, ⌘D skip occurrence, ⌘X trim spaces,
+           ⌘C copy with file and lines (for an agent)
+  ⌘P searches path parts in any order (parser src), with optional :line:column.
+  Type :line in ⌘P to jump within the current file.
   Saving trims trailing spaces (not in Markdown) and ends the file with a newline.
 ";
 
@@ -72,24 +75,23 @@ fn split_place(arg: &str) -> (PathBuf, Option<(usize, usize)>) {
     if Path::new(arg).exists() {
         return (PathBuf::from(arg), None);
     }
-    let mut parts = arg.rsplitn(3, ':');
-    let a = parts.next();
-    let b = parts.next();
-    let c = parts.next();
-    match (c, b, a) {
-        (Some(p), Some(l), Some(col))
-            if l.parse::<usize>().is_ok() && col.parse::<usize>().is_ok() =>
-        {
-            (
-                PathBuf::from(p),
-                Some((l.parse().unwrap_or(1), col.parse().unwrap_or(1))),
-            )
-        }
-        (None, Some(p), Some(l)) if l.parse::<usize>().is_ok() => {
-            (PathBuf::from(p), Some((l.parse().unwrap_or(1), 1)))
-        }
-        _ => (PathBuf::from(arg), None),
+    let (path, place) = place_suffix(arg);
+    (path.into(), place)
+}
+
+fn place_suffix(arg: &str) -> (&str, Option<(usize, usize)>) {
+    let Some((prefix, last)) = arg.rsplit_once(':') else {
+        return (arg, None);
+    };
+    let Ok(n) = last.parse::<usize>() else {
+        return (arg, None);
+    };
+    if let Some((path, line)) = prefix.rsplit_once(':')
+        && let Ok(line) = line.parse::<usize>()
+    {
+        return (path, Some((line, n)));
     }
+    (prefix, Some((n, 1)))
 }
 
 pub(crate) static RESIZED: AtomicBool = AtomicBool::new(false);

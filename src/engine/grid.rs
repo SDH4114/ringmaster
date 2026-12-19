@@ -55,6 +55,8 @@ pub struct Row {
     pub wrapped: bool,
     /// A shell prompt starts on this row (OSC 133;A from shell integration).
     pub prompt: bool,
+    /// A command's output starts on this row (OSC 133;C).
+    pub output: bool,
 }
 
 impl Row {
@@ -63,6 +65,7 @@ impl Row {
             cells: vec![blank; cols],
             wrapped: false,
             prompt: false,
+            output: false,
         }
     }
 }
@@ -216,6 +219,10 @@ pub struct Term {
     /// The shell is at its prompt, reading a command (OSC 133;A until
     /// 133;C): a click there may move its cursor.
     pub at_input: bool,
+    /// The row of the latest prompt mark was erased (Ctrl-L redraws the
+    /// prompt without a new mark): the marks left are stale until the
+    /// next OSC 133;A.
+    prompt_lost: bool,
     /// Where typing starts (OSC 133;B, the prompt's end): absolute line,
     /// column. None without that mark.
     input_start: Option<Point>,
@@ -278,6 +285,7 @@ impl Term {
             display_offset: 0,
             selection: None,
             at_input: false,
+            prompt_lost: false,
             input_start: None,
             title: String::new(),
             title_changed: false,
@@ -365,6 +373,26 @@ impl Term {
             ));
         }
         out
+    }
+
+    /// The shell waits at its prompt with nothing typed: the cursor sits
+    /// where typing starts (OSC 133;B) and nothing follows it on the line.
+    /// False without that mark (can't tell).
+    pub fn input_empty(&self) -> bool {
+        let Some(start) = self
+            .input_start
+            .filter(|_| self.at_input && !self.alt_active)
+        else {
+            return false;
+        };
+        let here = Point {
+            line: self.scrollback_len() + self.cursor.y,
+            col: self.cursor.x,
+        };
+        here == start
+            && self.screen[self.cursor.y].cells[self.cursor.x.min(self.cols)..]
+                .iter()
+                .all(|c| c.c == ' ' || c.c == '\0')
     }
 
     /// Where the cursor is on the screen (column, row), shown or not.
@@ -582,6 +610,28 @@ impl Term {
             .collect()
     }
 
+    /// The output of the last command that finished (OSC 133;C up to the
+    /// next prompt), trailing blank lines dropped; None without shell
+    /// integration marks or when nothing finished yet.
+    pub fn last_output(&self) -> Option<String> {
+        if self.prompt_lost {
+            return None;
+        }
+        let total = self.total_lines();
+        let prompts = self.prompt_lines();
+        // The prompt the shell is showing now ends the last output.
+        let end = *prompts.last()?;
+        let start = (0..end).rev().find(|&l| self.line(l).output)?;
+        // An output mark older than the prompt before it belongs to a
+        // command whose output was cut off (cleared): don't reach back.
+        if prompts.iter().any(|&p| p > start && p < end) {
+            return None;
+        }
+        let text = self.text_range(start, end.min(total));
+        let text = text.trim_end_matches(['\n', ' ']).to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Moves the view `n` prompts down (n > 0) or up (n < 0) from the
     /// current top row. Returns false if there is no such prompt.
     pub fn jump_to_prompt(&mut self, n: i32) -> bool {
@@ -636,6 +686,16 @@ impl Term {
         out.truncate(trimmed);
         out.push('\n');
         out
+    }
+
+    /// The last `lines` lines of text (scrollback and screen; just the
+    /// screen while a full-screen program shows the other one).
+    pub fn recent_text(&self, lines: usize) -> String {
+        if self.alt_active {
+            return self.screen_text();
+        }
+        let total = self.total_lines();
+        self.text_range(total.saturating_sub(lines), total)
     }
 
     /// The visible screen as text.
@@ -1424,7 +1484,11 @@ impl Term {
     fn erase_rows(&mut self, from: usize, to: usize) {
         for y in from..to.min(self.rows) {
             self.erase_cells(y, 0, self.cols);
+            if self.screen[y].prompt {
+                self.prompt_lost = true;
+            }
             self.screen[y].prompt = false;
+            self.screen[y].output = false;
         }
     }
 
@@ -1592,7 +1656,7 @@ fn reflow_marks(
     let mut cursor_offset = None;
     // (mark index, offset into the logical line).
     let mut in_line: Vec<(usize, usize)> = Vec::new();
-    let mut prompt = false;
+    let (mut prompt, mut output) = (false, false);
     let count = rows.len();
     for (i, row) in rows.into_iter().enumerate() {
         if i == cursor.0 {
@@ -1605,6 +1669,7 @@ fn reflow_marks(
         }
         if line.is_empty() {
             prompt = row.prompt;
+            output = row.output;
         }
         let ends = !row.wrapped || i + 1 == count;
         line.extend(row.cells);
@@ -1627,6 +1692,7 @@ fn reflow_marks(
             }
             if let Some(r) = out.get_mut(first) {
                 r.prompt = prompt;
+                r.output = output;
             }
         }
     }
@@ -1666,6 +1732,7 @@ fn wrap_line(
                 cells: std::mem::replace(&mut cells, Vec::with_capacity(cols)),
                 wrapped: true,
                 prompt: false,
+                output: false,
             });
         }
         if cursor == Some(i) {
@@ -1687,6 +1754,7 @@ fn wrap_line(
         cells,
         wrapped: false,
         prompt: false,
+        output: false,
     });
     if found.is_none()
         && let Some(offset) = cursor
@@ -2222,6 +2290,9 @@ impl Perform for Term {
                 if rest.starts_with('C') {
                     self.at_input = false;
                     self.input_start = None;
+                    if !self.alt_active {
+                        self.screen[self.cursor.y].output = true;
+                    }
                     self.requests.push(Request::CommandStart);
                 }
                 if rest.starts_with('B') && self.at_input && !self.alt_active {
@@ -2238,6 +2309,7 @@ impl Perform for Term {
                 }
                 if rest.starts_with('A') && !self.alt_active {
                     self.at_input = true;
+                    self.prompt_lost = false;
                     self.input_start = None;
                     self.screen[self.cursor.y].prompt = true;
                     // The shell is back in front: whatever ran is over.
@@ -2940,6 +3012,79 @@ mod tests {
         assert_eq!(b.mouse_mode, MouseMode::Normal);
         Parser::new().advance(&mut b, b"\x1b[?1049l");
         assert!(b.screen_text().starts_with("main"));
+    }
+
+    #[test]
+    fn input_is_empty_only_at_a_fresh_prompt() {
+        let mut t = term_with(20, 3, b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(t.input_empty());
+        Parser::new().advance(&mut t, b"ls");
+        assert!(!t.input_empty());
+        let plain = term_with(20, 3, b"$ ");
+        assert!(!plain.input_empty(), "no marks: can't tell");
+    }
+
+    #[test]
+    fn input_is_never_empty_on_the_alternate_screen() {
+        let t = term_with(20, 3, b"\x1b[?1049h\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(!t.input_empty());
+    }
+
+    #[test]
+    fn recent_text_limits_only_the_primary_screen() {
+        let mut t = term_with(20, 3, b"one\r\ntwo\r\nthree\r\nfour");
+        assert_eq!(t.recent_text(2), "three\nfour\n");
+        Parser::new().advance(&mut t, b"\x1b[?1049h\x1b[Htop\r\nmiddle\r\nbottom");
+        assert_eq!(t.recent_text(2), "top\nmiddle\nbottom\n");
+    }
+
+    #[test]
+    fn last_output_survives_reflow() {
+        let mut t = term_with(
+            20,
+            8,
+            b"\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07first.txt\r\nsecond.txt\r\n\x1b]133;A\x07$ ",
+        );
+        t.resize(6, 8);
+        assert_eq!(t.last_output().as_deref(), Some("first.txt\nsecond.txt"));
+    }
+
+    #[test]
+    fn last_output_is_none_after_the_screen_is_cleared_at_a_prompt() {
+        // Two commands scroll the first prompts into the scrollback, then
+        // Ctrl-L (ED 2) clears the screen and the shell redraws its prompt
+        // without a new mark: the marks left are stale.
+        let mut t = term_with(
+            20,
+            2,
+            b"\x1b]133;A\x07$ a\r\n\x1b]133;C\x07old\r\n\x1b]133;A\x07$ b\r\n\x1b]133;C\x07new\r\n\x1b]133;A\x07$ ",
+        );
+        assert_eq!(t.last_output().as_deref(), Some("new"));
+        Parser::new().advance(&mut t, b"\x1b[H\x1b[2J$ ");
+        assert_eq!(t.last_output(), None);
+        // The next command and prompt bring it back.
+        Parser::new().advance(&mut t, b"c\r\n\x1b]133;C\x07fresh\r\n\x1b]133;A\x07$ ");
+        assert_eq!(t.last_output().as_deref(), Some("fresh"));
+    }
+
+    #[test]
+    fn last_output_is_between_the_command_start_and_the_prompt() {
+        let t = term_with(
+            20,
+            8,
+            b"\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07a.rs\r\nb.rs\r\n\r\n\x1b]133;A\x07$ ",
+        );
+        assert_eq!(t.last_output().as_deref(), Some("a.rs\nb.rs"));
+        // At a prompt with no command run yet: nothing.
+        let fresh = term_with(20, 4, b"\x1b]133;A\x07$ ");
+        assert_eq!(fresh.last_output(), None);
+        // A command with no output: nothing either (not the line before).
+        let quiet = term_with(
+            20,
+            8,
+            b"\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07x\r\n\x1b]133;A\x07$ true\r\n\x1b]133;C\x07\x1b]133;A\x07$ ",
+        );
+        assert_eq!(quiet.last_output(), None);
     }
 
     #[test]

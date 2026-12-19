@@ -176,6 +176,18 @@ pub enum Op {
         q: u64,
         state: serde_json::Value,
     },
+    /// `ring agent start` in a project with workspace setup: the window app
+    /// asks the person whether to trust it (`trust` event); the answer is
+    /// `{"allow": bool}`.
+    TrustProject {
+        dir: String,
+        summary: String,
+    },
+    /// A window app's answer to a `trust` query (`q` from the event).
+    TrustAnswer {
+        q: u64,
+        allow: bool,
+    },
     /// Lets two agents message and steer each other (`on`), or stops it.
     /// Only a person: refused when `from` is an agent.
     Link {

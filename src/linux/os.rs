@@ -89,9 +89,49 @@ pub fn confirm_sheet(
     ok: &str,
     on_ok: impl Fn() + 'static,
 ) {
-    let answer = match tool(&["zenity", "kdialog"]) {
+    if confirmation(tool(&["zenity", "kdialog"]), message, info, ok).unwrap_or_else(|| {
+        eprintln!("ring: {message} (no zenity or kdialog to ask: going ahead)");
+        true
+    }) {
+        on_ok();
+    }
+}
+
+/// Approving a project script or Git operation always requires a real answer.
+pub fn confirm_required(
+    _window: &Window,
+    message: &str,
+    info: &str,
+    ok: &str,
+    on_ok: impl Fn() + 'static,
+) {
+    match confirmation(tool(&["zenity", "kdialog"]), message, info, ok) {
+        Some(true) => on_ok(),
+        Some(false) => {}
+        None => eprintln!("ring: cancelled, install zenity or kdialog to confirm"),
+    }
+}
+
+/// `confirm_required` that also reports Cancel (and no dialog tool = no).
+pub fn confirm_answer(
+    _window: &Window,
+    message: &str,
+    info: &str,
+    ok: &str,
+    on_answer: impl Fn(bool) + 'static,
+) {
+    on_answer(confirmation(tool(&["zenity", "kdialog"]), message, info, ok).unwrap_or(false));
+}
+
+fn confirmation(dialog: Option<&str>, message: &str, info: &str, ok: &str) -> Option<bool> {
+    let answer = match dialog {
         Some("zenity") => Command::new("zenity")
-            .args(["--question", "--title=Ringmaster", "--no-wrap"])
+            .args([
+                "--question",
+                "--title=Ringmaster",
+                "--no-wrap",
+                "--no-markup",
+            ])
             .arg(format!("--text={message}\n\n{info}"))
             .arg(format!("--ok-label={ok}"))
             .arg("--cancel-label=Cancel")
@@ -105,14 +145,14 @@ pub fn confirm_sheet(
             .stderr(Stdio::null())
             .status()
             .map(|s| s.success()),
-        None => {
-            eprintln!("ring: {message} {info} (no zenity or kdialog to ask: going ahead)");
-            Ok(true)
-        }
+        None => return None,
     };
-    if answer.unwrap_or(false) {
-        on_ok();
-    }
+    Some(answer.unwrap_or(false))
+}
+
+#[test]
+fn missing_dialog_is_not_consent() {
+    assert_eq!(confirmation(None, "Trust?", "setup", "Allow"), None);
 }
 
 /// The desktop's folder picker (zenity or kdialog), starting in `start`.
@@ -400,6 +440,30 @@ pub fn clipboard_command(paste: bool) -> Option<Command> {
 /// Opens files and links with their default app (`xdg-open`).
 pub fn open_command() -> Command {
     Command::new("xdg-open")
+}
+
+/// Moves `path` to the desktop Trash with `gio trash` (GLib, present on GNOME,
+/// KDE and most desktops).
+pub fn trash(path: &std::path::Path) -> Result<(), String> {
+    if tool(&["gio"]).is_none() {
+        return Err("Moving to the Trash needs gio (GLib)".into());
+    }
+    let out = Command::new("gio")
+        .arg("trash")
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "gio trash failed".into()
+        } else {
+            err
+        });
+    }
+    Ok(())
 }
 
 /// Plays a sound file without waiting: PipeWire, PulseAudio or ALSA.

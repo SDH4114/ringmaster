@@ -29,6 +29,10 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
                          new_split:right, start_agent:claude, goto_space:2
   ring edit [file[:line]...]  a code editor in this terminal (ring edit --help)
   ring view <file> [page]     pictures and PDFs in this terminal (ring view --help)
+  ring markdown PATH     preview Markdown in the terminal
+  ring checkpoint [--dir DIR] [--note TEXT] [--status STATUS] [--json]
+                         read or update the worktree note and status
+  ring inbox [--working] list blocked or failed agents, or those working
   ring window            open windows, spaces, tabs and panes as JSON
   ring skills [name]     how an agent makes Ringmaster themes, plugins, commands
   ring usage             5-hour and weekly plan limits of Claude Code and Codex
@@ -93,6 +97,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "templates",
         "run",
         "ls",
+        "inbox",
         "get",
         "read",
         "send",
@@ -414,6 +419,29 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
         }
         "core" => core_cmd(rest),
         "run" => run_cmd(rest),
+        "inbox" => {
+            let a = Args::parse(rest, &[]);
+            let mut v = client()?.call(Op::Ls { all: false })?;
+            let view = if a.has("working") {
+                crate::activity::View::Working
+            } else {
+                crate::activity::View::Attention
+            };
+            if let Some(rows) = v.as_array_mut() {
+                rows.retain(|i| {
+                    i["status"]["state"]
+                        .as_str()
+                        .is_some_and(|s| view.matches(crate::sidebar::urgency(s)))
+                });
+            }
+            if json_out(&a) {
+                println!("{}", pretty(&v));
+            } else {
+                let list: Vec<Info> = serde_json::from_value(v).unwrap_or_default();
+                print_table(&list);
+            }
+            Ok(0)
+        }
         "ls" => {
             let a = Args::parse(rest, &[]);
             let v = client()?.call(Op::Ls { all: a.has("all") })?;
@@ -804,7 +832,8 @@ fn agent_cmd(rest: &[String]) -> Res {
                 .map(String::from)
                 .or_else(|| Some(a.pos[2..].join(" ")).filter(|t| !t.is_empty()))
                 .ok_or_else(|| bad("a helper needs a task: --task \"...\""))?;
-            let cfg = crate::config::UserLayer::load().config;
+            let user = crate::config::UserLayer::load();
+            let cfg = &user.config;
             let running = helpers(&c, false)?;
             if running.len() >= cfg.agent_helpers_max {
                 return Err(proto::ErrorBody {
@@ -817,6 +846,26 @@ fn agent_cmd(rest: &[String]) -> Res {
                 });
             }
             let here = std::env::current_dir().map_err(|e| bad(e.to_string()))?;
+            let source = crate::worktree::toplevel(&here).map_err(bad)?;
+            let setup = crate::projectsetup::load(&source).map_err(bad)?;
+            // The caller is an agent, so a flag it passes can't be the
+            // person's consent: the person approves in the window. Older
+            // callers may still pass --trust-project; it changes nothing.
+            if let Some(config) = setup.as_ref().filter(|s| !s.is_empty()) {
+                eprintln!(
+                    "ring agent: {} has workspace setup; waiting for approval in the Ringmaster window…",
+                    source.display()
+                );
+                let answer = c.call(Op::TrustProject {
+                    dir: source.display().to_string(),
+                    summary: config.trust_summary(),
+                })?;
+                if answer["allow"] != true {
+                    return Err(bad(
+                        "The project setup in ringmaster.toml was not approved.",
+                    ));
+                }
+            }
             // A broken template stops here, before anything is made.
             let template = match super::templates::load(what) {
                 Some(Ok(t)) => Some(t),
@@ -843,6 +892,23 @@ fn agent_cmd(rest: &[String]) -> Res {
                 .unwrap_or_else(|| format!("ring/{name}"));
             let new_branch = !crate::worktree::branch_exists(&here, &branch);
             let dir = crate::worktree::add(&here, &branch, &root).map_err(bad)?;
+            if let Some(cfg) = &setup
+                && let Err(e) = crate::projectsetup::prepare(&source, &dir, cfg)
+                    .map(|skipped| {
+                        if !skipped.is_empty() {
+                            eprintln!(
+                                "ring agent: not shared yet (missing in the source checkout): {}",
+                                skipped.join(", ")
+                            );
+                        }
+                    })
+                    .and_then(|()| crate::projectsetup::run_setup(&source, &dir, &name, cfg, None))
+            {
+                return Err(bad(format!(
+                    "Workspace preparation failed; checkout kept at {}: {e}",
+                    dir.display()
+                )));
+            }
             let (argv, first) = match &template {
                 Some(t) => (
                     vec![t.command.clone()],
@@ -850,7 +916,15 @@ fn agent_cmd(rest: &[String]) -> Res {
                 ),
                 None => (vec![what.clone()], task.clone()),
             };
+            let spec = setup.as_ref().map(|config| {
+                let mut spec = super::server::default_spec(&user, &argv, dir.clone());
+                spec.env.retain(|(key, _)| !config.env.contains_key(key));
+                spec.env
+                    .extend(config.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                spec
+            });
             let run = Run {
+                spec,
                 argv,
                 task: Some(first),
                 ready_quiet: template.as_ref().is_none_or(|t| t.ready_quiet),
@@ -883,6 +957,7 @@ fn agent_cmd(rest: &[String]) -> Res {
             for (k, v) in [
                 ("worktree", dir.to_string_lossy().into_owned()),
                 ("branch", branch.clone()),
+                ("origin", source.to_string_lossy().into_owned()),
             ] {
                 c.call(Op::Label {
                     t: info.id.clone(),
@@ -949,7 +1024,38 @@ fn agent_cmd(rest: &[String]) -> Res {
                 )));
             };
             let wt = std::path::PathBuf::from(wt);
-            let main = crate::worktree::main_checkout(&wt).map_err(bad)?;
+            if how == "keep" {
+                c.call(Op::Kill {
+                    t: info.id.clone(),
+                    from: Some(me.clone()),
+                })?;
+                c.call(Op::Rm {
+                    t: info.id.clone(),
+                    from: Some(me.clone()),
+                })?;
+                println!("{}: kept {branch} in {}", info.id, wt.display());
+                return Ok(0);
+            }
+            let main = match info.labels.get("origin") {
+                Some(path) => std::path::PathBuf::from(path),
+                None => crate::worktree::main_checkout(&wt).map_err(bad)?,
+            };
+            let target = crate::worktree::toplevel(&main).map_err(bad)?;
+            if !crate::worktree::list(&wt)
+                .map_err(bad)?
+                .iter()
+                .any(|w| w.path == target)
+            {
+                return Err(bad(
+                    "The original checkout no longer belongs to this repository",
+                ));
+            }
+            if how == "merge" && !crate::worktree::is_clean(&target).map_err(bad)? {
+                return Err(bad(format!(
+                    "Merge destination has uncommitted changes: {}",
+                    target.display()
+                )));
+            }
             if how == "merge" && !crate::worktree::is_clean(&wt).map_err(bad)? {
                 return Err(bad(format!(
                     "{} has uncommitted changes in {}: have it commit (or --keep)",
@@ -973,6 +1079,14 @@ fn agent_cmd(rest: &[String]) -> Res {
             // Merge while the helper still runs: on a conflict nothing
             // changed and it can still be asked to rebase.
             if how == "merge" {
+                eprintln!(
+                    "Merge {branch} ({}) into {} ({})",
+                    wt.display(),
+                    crate::worktree::current_branch(&main)
+                        .map_err(bad)?
+                        .unwrap_or_else(|| "detached HEAD".into()),
+                    main.display()
+                );
                 crate::worktree::merge(&main, branch).map_err(|e| {
                     bad(format!(
                         "{e}; {} still runs: ask it to rebase on {} (ring send), then finish again",

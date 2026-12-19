@@ -1,11 +1,15 @@
 //! Ringmaster: a terminal for macOS. This file is the glue between the window
 //! (winit), the core (`engine`) and the user layer (`config`).
 
+mod activity;
 mod agents;
+mod agenttask;
+mod archive;
 mod backend;
 #[cfg(not(target_os = "macos"))]
 #[path = "linux/cg.rs"]
 mod cg;
+mod checkpoint;
 mod chrome;
 mod config;
 mod daemon;
@@ -15,10 +19,13 @@ mod engine;
 #[cfg(not(target_os = "macos"))]
 #[path = "linux/fc.rs"]
 mod fc;
+mod filebrowser;
+mod gitreview;
 #[cfg(target_os = "macos")]
 mod glass;
 mod icons;
 mod machines;
+mod markdown;
 mod menu;
 #[cfg(target_os = "macos")]
 mod metal;
@@ -38,6 +45,7 @@ mod popup;
 mod present;
 mod presets;
 mod projects;
+mod projectsetup;
 mod quickcmd;
 mod rename;
 mod session;
@@ -75,6 +83,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
+include!("files_ui.rs");
+include!("workspace_ui.rs");
 
 use backend::Backend;
 use std::time::{Duration, Instant};
@@ -160,6 +170,19 @@ fn dialog_check_needed(term: &Term, reported: bool) -> bool {
 }
 
 enum UserEvent {
+    Repositories(WindowId, workspace::SpaceId, Result<Vec<PathBuf>, String>),
+    LocalOperation(WindowId, &'static str, Result<String, String>),
+    GitSync(WindowId, gitreview::SyncPlan),
+    CommitStaged(WindowId, PathBuf, String),
+    IndexChanged(WindowId, Result<(), String>),
+    FileResults(
+        WindowId,
+        std::sync::Weak<()>,
+        Result<Vec<panels::Row>, String>,
+    ),
+    PrepareWorkspace(WindowId, Box<WorkspaceCreation>),
+    WorkspaceCreated(WindowId, Box<WorkspaceCreation>, Result<PathBuf, String>),
+    ArchiveSpace(WindowId, workspace::SpaceId, Box<presets::Preset>, bool),
     /// The Dock icon was clicked.
     Reopen,
     /// A notification about a pane was clicked (`os::OPEN`) or its Allow
@@ -174,6 +197,11 @@ enum UserEvent {
     Do(String, Option<String>),
     /// `ring window`: the core asks for the windows' state (query id).
     WindowQuery(u64),
+    /// `ring agent start` asks the person to trust a project's setup:
+    /// (query id, project folder, what ringmaster.toml asks for).
+    TrustQuery(u64, String, String),
+    /// A commit subject an agent drafted for a space (or why not).
+    CommitDraft(WindowId, workspace::SpaceId, Result<String, String>),
     PtyOutput(PaneId, Vec<u8>),
     PtyExited(PaneId),
     /// A core terminal changed size (in order with its output).
@@ -213,8 +241,41 @@ enum UserEvent {
     TemplateStarted(Result<String, String>, Option<WindowId>, PathBuf, bool),
 }
 
+/// An agent session continued in a new worktree once it is ready.
+#[derive(Clone)]
+struct ForkTask {
+    agent: String,
+    from: PathBuf,
+    /// Where `from` sits in its checkout: the agent starts at the same
+    /// place in the new one.
+    sub: PathBuf,
+    base: String,
+    transcript: String,
+}
+
+#[derive(Clone)]
+struct WorkspaceCreation {
+    preset: presets::Preset,
+    source: PathBuf,
+    branch: Option<String>,
+    start: Option<String>,
+    save: bool,
+    parent: Option<workspace::SpaceId>,
+    config: Option<projectsetup::Config>,
+    created: Option<PathBuf>,
+    prepared: bool,
+    /// Setup ran successfully: a retry (after the space couldn't open)
+    /// doesn't run it again.
+    setup_done: bool,
+    /// Shared folders left out because the source didn't have them yet.
+    skipped: Vec<String>,
+    /// Fork Agent: the agent to start there with the old session's context.
+    fork: Option<ForkTask>,
+}
+
 /// One shell: terminal state + parser + process.
 struct Pane {
+    launch: presets::Launch,
     term: Term,
     parser: Parser,
     pty: Backend,
@@ -444,6 +505,7 @@ impl Presenter {
 }
 
 struct Win {
+    file_proxy: EventLoopProxy<UserEvent>,
     window: Rc<Window>,
     presenter: Presenter,
     /// The frame as a scene, when the GPU draws it.
@@ -563,6 +625,11 @@ struct Win {
 /// An open Files or Changes list.
 #[derive(Default)]
 struct PanelView {
+    search: Option<std::sync::Arc<()>>,
+    browsers: HashMap<workspace::SpaceId, filebrowser::Browser>,
+    selected: usize,
+    keyboard: bool,
+    pending: Option<(workspace::SpaceId, PathBuf, Option<PathBuf>)>,
     rows: Vec<panels::Row>,
     /// Its folder (repo top for Changes), or why it shows nothing.
     root: Option<PathBuf>,
@@ -619,6 +686,8 @@ struct Toast {
 /// What a click on something Ringmaster drew does.
 #[derive(Clone, Debug, PartialEq)]
 enum Ui {
+    Files(chrome::FilesAction),
+    GitMenu,
     /// Part of the interface that does nothing (but isn't a pane).
     None,
     Side(sidebar::Click<Spot, PaneId>),
@@ -627,8 +696,12 @@ enum Ui {
     Act(Action),
     /// Focus a pane, then run an action on it (pane header buttons).
     PaneAct(PaneId, Action),
+    /// A pane header's "…": its actions as a drawn menu.
+    PaneMenu(PaneId),
     /// Focus a pane (its header).
     Focus(PaneId),
+    /// An agent in the usage bar: drags along it, a click opens its menu.
+    UsageItem(&'static str),
     /// A toast (`true` = its close button).
     Toast(u64, chrome::ToastPart),
     /// Peek: keep it as a tab / stop looking at it.
@@ -692,6 +765,8 @@ enum Grab {
     /// A file or folder from the Files/Changes panel: its path is typed
     /// into the terminal (or agent) it is dropped on.
     File(PathBuf),
+    /// An agent in the usage bar: it moves along the bar (`usage_order`).
+    Usage(&'static str),
 }
 
 #[derive(Clone, Debug)]
@@ -904,14 +979,36 @@ impl Win {
 
     /// Reloads the open lists' rows from git or the folder.
     fn refresh_panels(&mut self) {
+        self.reload_panels(false);
+    }
+
+    fn reload_panels(&mut self, periodic: bool) {
         let Some(dir) = self.space_cwd(self.book.current_space()) else {
+            for kind in PANEL_KINDS {
+                if let Some(v) = self.panel_slot(kind).as_mut() {
+                    v.search = None;
+                    v.rows.clear();
+                    v.root = None;
+                    v.note = "Open a project folder first".into();
+                }
+            }
+            self.window.request_redraw();
             return;
         };
+        let sid = self.book.current_space();
+        let remote = self.book.space(sid).is_some_and(|s| s.machine.is_some());
+        let wid = self.window.id();
+        let proxy = self.file_proxy.clone();
         for kind in PANEL_KINDS {
             let Some(v) = self.panel_slot(kind).as_mut() else {
                 continue;
             };
             match kind {
+                panels::Kind::Changes if remote => {
+                    v.rows.clear();
+                    v.root = None;
+                    v.note = "Changes on SSH hosts are not available yet".into();
+                }
                 panels::Kind::Changes => match panels::changes(&dir) {
                     Ok((top, rows)) => {
                         v.note = if rows.is_empty() {
@@ -922,24 +1019,92 @@ impl Win {
                         v.root = Some(top);
                         v.rows = rows;
                     }
-                    Err(_) => {
-                        v.note = "Not a git repository".into();
+                    Err(e) => {
+                        v.note = e;
                         v.root = None;
                         v.rows.clear();
                     }
                 },
                 panels::Kind::Files => {
-                    let root = worktree::toplevel(&dir).unwrap_or(dir.clone());
+                    // Search snapshots refresh on explicit actions. The two-second timer
+                    // must neither rescan huge trees at idle nor starve a pending search.
+                    if periodic
+                        && !remote
+                        && v.browsers.get(&sid).is_some_and(|b| !b.filter.is_empty())
+                    {
+                        continue;
+                    }
+                    v.search = None;
+                    if remote {
+                        v.rows.clear();
+                        v.root = None;
+                        v.note = "Files on SSH hosts are not available yet".into();
+                        continue;
+                    }
+                    let browser = v.browsers.entry(sid).or_default();
+                    if browser.current().is_none()
+                        && let Err(e) = browser.visit(&dir)
+                    {
+                        v.note = e;
+                        v.rows.clear();
+                        continue;
+                    }
+                    let root = browser.current().unwrap().to_path_buf();
                     if v.root.as_ref() != Some(&root) {
                         v.open.clear();
                         v.scroll = 0;
                     }
+                    if !browser.filter.is_empty() {
+                        v.root = Some(root.clone());
+                        v.rows.clear();
+                        v.note = format!("Searching for {}", browser.filter);
+                        let token = std::sync::Arc::new(());
+                        let guard = std::sync::Arc::downgrade(&token);
+                        v.search = Some(token);
+                        let query = browser.filter.clone();
+                        let hidden = browser.hidden;
+                        let text_search = browser.text_search;
+                        let tx = proxy.clone();
+                        std::thread::spawn(move || {
+                            let cancelled = || guard.strong_count() == 0;
+                            let result = if text_search {
+                                panels::search_text(&root, &query, hidden, cancelled)
+                            } else {
+                                panels::search_tree(&root, &query, hidden, cancelled)
+                            };
+                            let _ = tx.send_event(UserEvent::FileResults(wid, guard, result));
+                        });
+                        continue;
+                    }
                     v.rows = panels::tree(&root, &v.open, 3000);
-                    v.note.clear();
+                    if !browser.hidden {
+                        v.rows.retain(|r| {
+                            !r.path
+                                .strip_prefix(&root)
+                                .unwrap_or(&r.path)
+                                .components()
+                                .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+                        });
+                    }
+                    v.selected = v.selected.min(v.rows.len().saturating_sub(1));
+                    v.note = if v.keyboard {
+                        "Files focused · Esc returns to terminal".into()
+                    } else {
+                        browser.filter.clone()
+                    };
                     v.root = Some(root);
                 }
             }
             v.scroll = v.scroll.min(v.rows.len().saturating_sub(1));
+        }
+        // Reuse the status already collected by Changes without polling Git twice.
+        if let Some(files) = &mut self.files
+            && (self.changes.is_some() || !periodic)
+        {
+            panels::mark_files(
+                &mut files.rows,
+                self.changes.as_ref().map_or(&[], |v| v.rows.as_slice()),
+            );
         }
         self.window.request_redraw();
     }
@@ -1331,6 +1496,11 @@ impl Win {
 
     /// Folder of space `sid`: its shown tab's focused pane's.
     fn space_cwd(&self, sid: workspace::SpaceId) -> Option<PathBuf> {
+        if let Some(space) = self.book.space(sid)
+            && space.dir.is_some()
+        {
+            return space.folder(None);
+        }
         let remembered = || self.book.space(sid).and_then(|s| s.dir.clone());
         let Some(tab) = self.book.space_tab(sid) else {
             return remembered();
@@ -1365,6 +1535,7 @@ impl Win {
                     Some(_) => dir,
                 };
                 Some(projects::Project {
+                    env: s.env.clone(),
                     name: s.name.clone(),
                     dir: dir.to_string_lossy().into_owned(),
                     machine: s.machine.clone(),
@@ -1529,6 +1700,7 @@ struct Click {
 }
 
 struct App {
+    activity: activity::Feed,
     proxy: EventLoopProxy<UserEvent>,
     /// Connection to the Ringmaster core (opened on first use).
     core: Option<Arc<daemon::Client>>,
@@ -1595,6 +1767,9 @@ struct App {
     /// The next pane is local whatever space is current (a new space or
     /// window being made).
     local_next: bool,
+    env_next: Option<std::collections::BTreeMap<String, String>>,
+    workspace_retry: HashMap<WindowId, Box<WorkspaceCreation>>,
+    workspace_busy: std::collections::HashSet<WindowId>,
     /// The next window shows this tab (moved from another window).
     adopt_next: Option<(TabState, Vec<(PaneId, Pane)>)>,
     user: UserLayer,
@@ -1721,6 +1896,7 @@ impl App {
             core: None,
             core_routes: Default::default(),
             core_infos: Vec::new(),
+            activity: Default::default(),
             core_refresh_at: None,
             hover_ui: None,
             sidebar_drag: false,
@@ -1763,6 +1939,9 @@ impl App {
             recording_key: false,
             program_keys: false,
             local_next: false,
+            env_next: None,
+            workspace_retry: Default::default(),
+            workspace_busy: Default::default(),
             adopt_next: None,
             modifiers: ModifiersState::empty(),
             mouse: PhysicalPosition::new(0.0, 0.0),
@@ -1847,7 +2026,7 @@ impl App {
         // A space on an SSH machine runs ssh instead of a local shell.
         let machine = existing.is_none().then(|| self.spawn_machine()).flatten();
         let cfg = &self.user.config;
-        let spec = match &machine {
+        let mut spec = match &machine {
             Some(target) => {
                 let home = dirs::home_dir().unwrap_or(cwd);
                 daemon::server::default_spec(&self.user, &machines::ssh_argv(target), home)
@@ -1865,6 +2044,27 @@ impl App {
                 &shell::integration_dir(),
             ),
         };
+        let env = self.env_next.clone().unwrap_or_else(|| {
+            if self.local_next {
+                Default::default()
+            } else {
+                win_ref!(self)
+                    .and_then(|w| w.book.space(w.book.current_space()))
+                    .map(|s| s.env.clone())
+                    .unwrap_or_default()
+            }
+        });
+        if machine.is_none() {
+            spec.env.retain(|(key, _)| !env.contains_key(key));
+            spec.env.extend(env.clone());
+        }
+        let launch = presets::Launch {
+            command: String::new(),
+            cwd: machine
+                .is_none()
+                .then(|| spec.cwd.to_string_lossy().into_owned()),
+            env,
+        };
         let id = self.next_id;
         self.next_id += 1;
         let history = if existing.is_none() {
@@ -1881,7 +2081,10 @@ impl App {
                 existing.clone(),
                 history.as_deref(),
             ) {
-                Ok(pane) => return Ok((id, pane)),
+                Ok(mut pane) => {
+                    pane.launch = launch;
+                    return Ok((id, pane));
+                }
                 Err(e) if existing.is_some() => return Err(e),
                 Err(e) => eprintln!("ring: core: {e}; starting the shell in this window"),
             }
@@ -1908,6 +2111,7 @@ impl App {
             term.requests.clear();
         }
         let pane = Pane {
+            launch,
             term,
             parser,
             pty: Backend::Local(pty),
@@ -1997,6 +2201,13 @@ impl App {
                 && let Some(q) = ev["q"].as_u64()
             {
                 let _ = proxy.send_event(UserEvent::WindowQuery(q));
+                return;
+            }
+            if ev["ev"] == "trust"
+                && let Some(q) = ev["q"].as_u64()
+            {
+                let text = |k: &str| ev[k].as_str().unwrap_or_default().to_string();
+                let _ = proxy.send_event(UserEvent::TrustQuery(q, text("dir"), text("summary")));
                 return;
             }
             if ev["ev"] == "exit"
@@ -2108,6 +2319,7 @@ impl App {
         }
 
         Ok(Pane {
+            launch: presets::Launch::default(),
             term,
             parser,
             pty: Backend::Core(backend::CoreTerm {
@@ -2252,6 +2464,7 @@ impl App {
         };
 
         let mut win = Win {
+            file_proxy: self.proxy.clone(),
             window,
             presenter,
             scene: Default::default(),
@@ -2822,14 +3035,15 @@ impl App {
         w.window.request_redraw();
         let mut run = None;
         let mut jump = None;
+        let mut jump_tab = None;
         if let Some(ask) = pal.ask.take() {
             self.answer(ask.then, std::mem::take(&mut pal.query));
             return;
         } else if let Some(places) = &pal.places {
-            jump = pal
-                .place_hits()
-                .get(pal.selected)
-                .map(|&i| places[i].to.clone());
+            jump = pal.place_hits().get(pal.selected).map(|&i| {
+                jump_tab = places[i].tab;
+                places[i].to.clone()
+            });
             // Adding a machine: what was typed, when nothing matches.
             if jump.is_none() && pal.typed_machine && !pal.query.trim().is_empty() {
                 jump = Some(sidebar::Click::Machine(pal.query.trim().to_string()));
@@ -2846,15 +3060,20 @@ impl App {
         }
         if let Some(to) = jump {
             let to = match to {
-                sidebar::Click::Window(w) => sidebar::Click::Window((w, 0)),
+                sidebar::Click::Window(w) => {
+                    sidebar::Click::Window((w, jump_tab.unwrap_or_default()))
+                }
                 sidebar::Click::Pane(w, p) => sidebar::Click::Pane((w, 0), p),
                 sidebar::Click::Terminal(t) => sidebar::Click::Terminal(t),
                 sidebar::Click::NewSpace => sidebar::Click::NewSpace,
+                sidebar::Click::Archived => sidebar::Click::Archived,
+                sidebar::Click::Member(s, p) => sidebar::Click::Member(s, p),
                 sidebar::Click::Folder(f) => sidebar::Click::Folder(f),
                 sidebar::Click::Machine(m) => sidebar::Click::Machine(m),
                 sidebar::Click::AddMachine => sidebar::Click::AddMachine,
                 sidebar::Click::StopTerminal(t) => sidebar::Click::StopTerminal(t),
                 sidebar::Click::StopBackground => sidebar::Click::StopBackground,
+                sidebar::Click::AgentActivity => sidebar::Click::AgentActivity,
                 sidebar::Click::NewAgent => sidebar::Click::NewAgent,
                 sidebar::Click::Open(t) => sidebar::Click::Open(t),
                 sidebar::Click::CloseSpace(w) => sidebar::Click::CloseSpace((w, 0)),
@@ -2900,6 +3119,8 @@ impl App {
     /// Shows an existing pane as a new tab of the active window.
     fn add_tab(&mut self, id: PaneId, pane: Pane, new_space: bool) {
         let Some(w) = win!(self) else { return };
+        let root = Self::pane_cwd(&pane).or_else(|| pane.launch.cwd.as_deref().map(PathBuf::from));
+        let env = pane.launch.env.clone();
         w.panes.insert(id, pane);
         // An empty window: the new tab gets a fresh space and the ghost
         // tab (with its space) goes.
@@ -2911,6 +3132,13 @@ impl App {
             let space = w.book.current_space();
             w.book.insert(space, TabState::new(id))
         };
+        if new_space
+            && let Some(sid) = w.book.tab(tid).map(|t| t.space)
+            && let Some(space) = w.book.space_mut(sid)
+        {
+            space.dir = root;
+            space.env = env;
+        }
         w.show_tab(tid);
         if let Some(g) = ghost {
             w.book.remove_parked(g);
@@ -3340,6 +3568,7 @@ impl App {
                 sp.dir = Some(PathBuf::from(&p.dir));
                 sp.machine = p.machine.clone();
                 sp.preset = p.preset.clone();
+                sp.env = p.env.clone();
             }
         }
         self.redraw_all();
@@ -3584,6 +3813,7 @@ impl App {
             let mut selected = 0;
             for (si, space) in w.book.spaces.iter().enumerate() {
                 spaces.push(session::SavedSpace {
+                    env: space.env.clone(),
                     name: space.name.clone(),
                     parent: space
                         .parent
@@ -3592,6 +3822,7 @@ impl App {
                     preset: space.preset.clone(),
                     dir: space.dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
                     collapsed: space.collapsed,
+                    muted: space.muted,
                 });
                 for tid in w.book.tabs_of(space.id) {
                     let (layout, focused, title) = if tid == w.book.current {
@@ -3696,6 +3927,11 @@ impl App {
                     .get(tab.space)
                     .and_then(|s| s.dir.clone())
                     .map(PathBuf::from);
+                let saved_env = saved
+                    .spaces
+                    .get(tab.space)
+                    .map(|s| s.env.clone())
+                    .unwrap_or_default();
                 // A space with no terminals comes back without a shell.
                 if tab.empty
                     && let Some(id) = wid
@@ -3721,18 +3957,22 @@ impl App {
                             sp.machine = machine.clone();
                             sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                             sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
+                            sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
                         }
                         sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
+                        sp.env = saved_env.clone();
                     }
                     last_space = Some(tab.space);
                     shown.push(tid);
                     continue;
                 }
                 self.machine_next = machine.clone();
+                self.env_next = Some(saved_env.clone());
                 match wid {
                     None => {
                         self.attach_next = attach;
                         let Ok(id) = self.open_window(event_loop, cwd.clone(), None) else {
+                            self.env_next = None;
                             continue;
                         };
                         self.place_window(event_loop, id, &place);
@@ -3743,6 +3983,7 @@ impl App {
                         let new_space = last_space != Some(tab.space);
                         if let Err(e) = self.new_tab(cwd.clone(), attach, new_space) {
                             eprintln!("ring: restoring a tab: {e}");
+                            self.env_next = None;
                             continue;
                         }
                     }
@@ -3759,9 +4000,11 @@ impl App {
                         sp.machine = machine.clone();
                         sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                         sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
+                        sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
                         // Older sessions kept no folder: the first
                         // terminal's is the space's from now on (its name).
                         sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
+                        sp.env = saved_env.clone();
                     }
                 }
                 last_space = Some(tab.space);
@@ -3769,6 +4012,7 @@ impl App {
                     eprintln!("ring: restoring splits: {e}");
                 }
                 self.machine_next = None;
+                self.env_next = None;
                 // The window's first tab was a placeholder: it needed a
                 // shell to open the window; that shell goes now.
                 if tab.empty
@@ -3809,6 +4053,7 @@ impl App {
             }
         }
         self.machine_next = None;
+        self.env_next = None;
         // Saved scrollbacks are shown once; the next Quit saves them anew.
         self.history_next = None;
         session::clear_history();
@@ -3996,12 +4241,10 @@ impl App {
             let c = &self.user.config;
             (
                 c.usage_style != "text",
-                c.usage_claude,
-                (c.usage_codex, c.usage_opencode),
                 c.usage_resets,
                 c.usage_five_hour,
                 c.usage_week,
-                usage_order(&c.usage_order),
+                usage::shown(c),
             )
         };
         // The settings screen's rows: (title, help, value, kind).
@@ -4340,6 +4583,7 @@ impl App {
                     "▲"
                 };
                 let buttons = [
+                    ("…", Ui::PaneMenu(*id)),
                     (
                         "◧",
                         Ui::PaneAct(*id, Action::NewSplit(engine::layout::Direction::Right)),
@@ -4496,7 +4740,7 @@ impl App {
             // then floating ones on top (over the panes too).
             let draw_usage = |p: &mut chrome::Painter<'_, '_, Ui>, r: Rect| {
                 let names: Vec<(&str, &str)> = usage_cfg
-                    .6
+                    .4
                     .iter()
                     .map(|id| {
                         let name = usage::AGENTS
@@ -4504,11 +4748,6 @@ impl App {
                             .find(|(i, _)| i == id)
                             .map_or(*id, |(_, n)| *n);
                         (*id, name)
-                    })
-                    .filter(|(id, _)| match *id {
-                        "claude" => usage_cfg.1,
-                        "codex" => usage_cfg.2.0,
-                        _ => usage_cfg.2.1,
                     })
                     .collect();
                 let items: Vec<chrome::UsageItem> = names
@@ -4518,12 +4757,13 @@ impl App {
                         chrome::UsageItem {
                             name,
                             icon: icons::find(id),
-                            five_hour: u.and_then(|u| u.five_hour).filter(|_| usage_cfg.4),
-                            week: u.and_then(|u| u.week).filter(|_| usage_cfg.5),
+                            five_hour: u.and_then(|u| u.five_hour).filter(|_| usage_cfg.2),
+                            week: u.and_then(|u| u.week).filter(|_| usage_cfg.3),
                             spent: u.and_then(|u| u.today).map(usage::Spent::text),
                             note: match *id {
                                 "claude" => "click to connect Claude Code",
                                 "opencode" => "no OpenCode stats yet",
+                                "agy" => "no agy usage yet",
                                 _ => "no data yet",
                             },
                         }
@@ -4534,15 +4774,12 @@ impl App {
                     r,
                     &items,
                     usage_cfg.0,
-                    usage_cfg.3,
+                    usage_cfg.1,
                     usage::now(),
                     Ui::Grip(dock::Block::Usage),
-                    &|i| {
-                        let (id, _) = names.get(i)?;
-                        let empty = !usage_now.iter().any(|(u, _)| u == id);
-                        (*id == "claude" && empty)
-                            .then(|| Ui::Act(Action::ConnectAgent("claude".into())))
-                    },
+                    // Each agent can be dragged along the bar (its click is
+                    // the bar's menu, or connecting Claude Code).
+                    &|i| names.get(i).map(|(id, _)| Ui::UsageItem(id)),
                 );
             };
             let draw_side = |p: &mut chrome::Painter<'_, '_, Ui>, side: Rect| {
@@ -4568,64 +4805,96 @@ impl App {
                 })
                 .collect::<Vec<_>>()
             };
-            let draw_panel =
-                |p: &mut chrome::Painter<'_, '_, Ui>, kind: panels::Kind, rect: Rect| {
-                    // The fields themselves: the closure must not borrow
-                    // all of `w` (the renderer is borrowed mutably).
-                    let view = match kind {
-                        panels::Kind::Files => w.files.as_ref(),
-                        panels::Kind::Changes => w.changes.as_ref(),
-                    };
-                    let Some(view) = view else { return };
-                    let pal = &theme.palette;
-                    let c_tint = p.c.tint;
-                    let rows: Vec<chrome::ListRow> = view
-                        .rows
-                        .iter()
-                        .map(|r| chrome::ListRow {
-                            mark: &r.mark,
-                            mark_color: match r.mark.as_str() {
-                                "M" | "R" => pal[11],
-                                "A" | "??" => pal[10],
-                                "D" => pal[9],
-                                _ => theme.foreground,
-                            },
-                            icon: Some(if r.dir {
-                                if r.mark == "▾" {
-                                    "folder.fill"
-                                } else {
-                                    "folder"
-                                }
+            let draw_panel = |p: &mut chrome::Painter<'_, '_, Ui>,
+                              kind: panels::Kind,
+                              rect: Rect| {
+                // The fields themselves: the closure must not borrow
+                // all of `w` (the renderer is borrowed mutably).
+                let view = match kind {
+                    panels::Kind::Files => w.files.as_ref(),
+                    panels::Kind::Changes => w.changes.as_ref(),
+                };
+                let Some(view) = view else { return };
+                let pal = &theme.palette;
+                let c_tint = p.c.tint;
+                let rows: Vec<chrome::ListRow> = view
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| chrome::ListRow {
+                        mark: &r.mark,
+                        mark_color: match r.mark.trim_end_matches(['✓', '±']) {
+                            "M" | "R" => pal[11],
+                            "A" | "??" => pal[10],
+                            "D" => pal[9],
+                            _ => theme.foreground,
+                        },
+                        icon: Some(if r.dir {
+                            if r.mark == "▾" {
+                                "folder.fill"
                             } else {
-                                file_symbol(&r.text)
-                            }),
-                            icon_color: if r.dir { c_tint } else { theme.foreground },
-                            text: &r.text,
-                            depth: r.depth,
-                            bold: r.dir,
-                        })
-                        .collect();
-                    let symbol = match kind {
-                        panels::Kind::Files => chrome::FILES_SYMBOL,
-                        panels::Kind::Changes => chrome::CHANGES_SYMBOL,
-                    };
-                    let title = match kind {
-                        panels::Kind::Changes => format!("CHANGES  {}", rows.len()),
-                        panels::Kind::Files => "FILES".to_string(),
-                    };
-                    chrome::side_list(
+                                "folder"
+                            }
+                        } else {
+                            file_symbol(&r.text)
+                        }),
+                        icon_color: if r.dir || (kind == panels::Kind::Files && view.selected == i)
+                        {
+                            c_tint
+                        } else {
+                            theme.foreground
+                        },
+                        text: &r.text,
+                        depth: r.depth,
+                        bold: r.dir,
+                    })
+                    .collect();
+                let symbol = match kind {
+                    panels::Kind::Files => chrome::FILES_SYMBOL,
+                    panels::Kind::Changes => chrome::CHANGES_SYMBOL,
+                };
+                let title = match kind {
+                    panels::Kind::Changes => format!("CHANGES  {}", rows.len()),
+                    panels::Kind::Files => "FILES".to_string(),
+                };
+                let rect = if kind == panels::Kind::Files {
+                    let path = view
+                        .root
+                        .as_ref()
+                        .map(|r| r.display().to_string())
+                        .unwrap_or_default();
+                    chrome::files_toolbar(p, rect, &path, &|action| match action {
+                        chrome::FilesAction::FindProject => Ui::Act(Action::ProjectSearch(false)),
+                        _ => Ui::Files(action),
+                    })
+                } else if view.root.is_some() {
+                    chrome::changes_toolbar(
                         p,
                         rect,
-                        &title,
-                        &view.note,
-                        symbol,
-                        &rows,
-                        view.scroll,
-                        &|i| Ui::PanelRow(kind, i),
-                        Ui::Act(Action::TogglePanel(panels_kind_name(kind))),
-                        Ui::Grip(panel_block(kind)),
-                    );
+                        [
+                            Ui::Act(Action::GitCommit),
+                            Ui::Act(Action::DraftCommit),
+                            Ui::Act(Action::GitSync(gitreview::Sync::Pull)),
+                            Ui::Act(Action::GitSync(gitreview::Sync::Push)),
+                        ],
+                    )
+                } else {
+                    rect
                 };
+                chrome::side_list(
+                    p,
+                    rect,
+                    &title,
+                    &view.note,
+                    symbol,
+                    &rows,
+                    view.scroll,
+                    &|i| Ui::PanelRow(kind, i),
+                    (kind == panels::Kind::Changes && view.root.is_some()).then_some(Ui::GitMenu),
+                    Ui::Act(Action::TogglePanel(panels_kind_name(kind))),
+                    Ui::Grip(panel_block(kind)),
+                );
+            };
             let floating = |b: dock::Block| matches!(places[b.index()], dock::Place::Float(_));
             if let Some(r) = usage_rect.filter(|_| !floating(dock::Block::Usage)) {
                 draw_usage(&mut p, r);
@@ -5107,7 +5376,7 @@ impl App {
                 full,
                 &pal.query,
                 pal.cursor,
-                label.as_deref(),
+                label.as_deref().or(pal.caption),
                 &rows,
                 pal.selected,
                 if pal.places.is_some() {
@@ -5463,14 +5732,19 @@ impl App {
         // A permission dialog: the toast and the notification get Allow.
         let asks = after == "blocked" && p.asks_permission();
         let fallback = p.term.title.clone();
+
         let wid = w.window.id();
-        let place = w
+        let space = w
             .tab_of_pane(id)
-            .and_then(|t| w.book.tab(t).map(|t| t.space))
-            .map(|s| w.space_label(s))
-            .unwrap_or_default();
+            .and_then(|t| w.book.tab(t).map(|t| t.space));
+        let place = space.map(|s| w.space_label(s)).unwrap_or_default();
+        let muted = space.and_then(|s| w.book.space(s)).is_some_and(|s| s.muted);
         w.update_title();
         w.window.request_redraw();
+        if let Some(report) = w.panes.get(&id).and_then(|p| p.status.as_ref()) {
+            self.activity
+                .record(id, before.as_deref(), report, &place, looking);
+        }
         // Answered (in the terminal or by a button): its notification goes.
         if before.as_deref() == Some("blocked") && after != "blocked" {
             os::withdraw(&id.to_string());
@@ -5479,6 +5753,17 @@ impl App {
             return;
         }
         let cfg = &self.user.config;
+        // Muted space, or a kind of news turned off: no sound, notification
+        // or toast (the activity list above still has it).
+        // A failure needs the person as much as a question does.
+        let wanted = if after == "blocked" || after == "error" {
+            cfg.notify_needs_you
+        } else {
+            cfg.notify_finished
+        };
+        if muted || !wanted {
+            return;
+        }
         sound::play(if after == "done" {
             &cfg.sound_done
         } else {
@@ -5615,6 +5900,40 @@ impl App {
             t.allow = true;
             t.peer = Some(id);
         }
+    }
+
+    /// An agent's `ring agent start` waits on this: the person trusts (or
+    /// not) the project's ringmaster.toml setup for the helper's worktree.
+    fn ask_trust(&mut self, q: u64, dir: &str, summary: &str) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let answer = move |allow| drop(core.request(daemon::proto::Op::TrustAnswer { q, allow }));
+        let wid = self
+            .key_win
+            .into_iter()
+            .chain(self.active)
+            .chain(self.wins.keys().copied())
+            .find(|id| {
+                self.quick != Some(*id)
+                    && self
+                        .wins
+                        .get(id)
+                        .is_some_and(|w| !w.retired && w.closed_until.is_none())
+            });
+        let Some(w) = wid.and_then(|id| self.wins.get(&id)) else {
+            return answer(false);
+        };
+        os::notify("An agent asks to run project setup", dir);
+        os::confirm_answer(
+            &w.window,
+            &format!("Trust project settings in {dir} for a helper agent?"),
+            &format!(
+                "An agent started a helper here. ringmaster.toml asks for:\n{summary}\nOnly continue if you trust this project."
+            ),
+            "Trust and Start",
+            answer,
+        );
     }
 
     /// The user's answer to an agent-to-agent message (`os::ALLOW`,
@@ -6020,6 +6339,8 @@ impl App {
         let home = dirs::home_dir()
             .map(|h| h.to_string_lossy().into_owned())
             .unwrap_or_else(|| "\0".into());
+        let wants_sync =
+            sidebar::RowLayout::parse(&self.user.config.sidebar_space_row).uses("sync");
         let mut spaces = Vec::new();
         for (_, id) in ids {
             let w = &self.wins[&id];
@@ -6080,6 +6401,9 @@ impl App {
                         },
                     ),
                 ];
+                if space.muted {
+                    fields.push(("muted".into(), "muted".into()));
+                }
                 if let Some(d) = &dir {
                     let path = d.to_string_lossy();
                     fields.push(("folder".into(), sidebar::short_place(&path)));
@@ -6089,6 +6413,10 @@ impl App {
                         && let Some(b) = sidebar::git_branch_cached(d)
                     {
                         fields.push(("branch".into(), format!("⎇ {b}")));
+                        // Counting runs git, so only when a row shows it.
+                        if wants_sync && let Some(sync) = sidebar::git_sync_cached(d) {
+                            fields.push(("sync".into(), sync));
+                        }
                     }
                 }
                 spaces.push(SpaceInfo {
@@ -6277,7 +6605,9 @@ impl App {
             space: sidebar::RowLayout::parse(&self.user.config.sidebar_space_row),
             agent: sidebar::RowLayout::parse(&self.user.config.sidebar_agent_row),
         };
-        sidebar::build(&spaces, &agents, &background, &machines, &layouts)
+        let mut rows = sidebar::build(&spaces, &agents, &background, &machines, &layouts);
+        sidebar::show_archived(&mut rows, archived_count(false));
+        rows
     }
 
     /// What a plugin command learns about where it was started from.
@@ -6333,6 +6663,10 @@ impl App {
     /// straight in the core (no shell in between, so it opens at once);
     /// without the core it is typed into a new tab's shell.
     fn open_editor(&mut self, path: &str) {
+        self.open_editor_at(path, None);
+    }
+
+    fn open_editor_at(&mut self, path: &str, line: Option<usize>) {
         let here = if win_ref!(self).is_some_and(|w| !w.empty) {
             self.inherited_cwd(true)
         } else {
@@ -6355,14 +6689,17 @@ impl App {
             .unwrap_or(here);
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ring"));
         // Pictures and PDFs open in the viewer.
-        let tool = if file.as_deref().is_some_and(viewer::handles) {
+        let tool = if line.is_none() && file.as_deref().is_some_and(viewer::handles) {
             "view"
         } else {
             "edit"
         };
         let mut argv = vec!["ring".to_string(), tool.to_string()];
         if let Some(f) = &file {
-            argv.push(f.to_string_lossy().into_owned());
+            argv.push(match line {
+                Some(n) => format!("{}:{n}:1", f.display()),
+                None => f.to_string_lossy().into_owned(),
+            });
         }
         let name = file
             .as_ref()
@@ -6447,7 +6784,7 @@ impl App {
 
     /// Every pane in every window (agents first, then by space and tab)
     /// and every core terminal no window shows: the Go To list.
-    fn places(&self) -> Vec<palette::Place> {
+    fn places(&self, view: Option<activity::View>) -> Vec<palette::Place> {
         use sidebar::Click;
         let mut out: Vec<(u8, palette::Place)> = Vec::new();
         let mut shown = self.undoable_terminals();
@@ -6485,6 +6822,7 @@ impl App {
                 out.push((
                     urgency,
                     palette::Place {
+                        tab: None,
                         title: format!("{mark} {}", p.title()),
                         detail: {
                             // Space, tab, folder and status, each once.
@@ -6521,6 +6859,7 @@ impl App {
             out.push((
                 urgency,
                 palette::Place {
+                    tab: None,
                     title: format!(
                         "▸ {} {}",
                         i.id,
@@ -6552,7 +6891,10 @@ impl App {
         }
         // Agents that need you first; otherwise keep window order.
         out.sort_by_key(|(u, _)| std::cmp::Reverse(*u));
-        out.into_iter().map(|(_, p)| p).collect()
+        out.into_iter()
+            .filter(|(u, _)| view.is_none_or(|v| v.matches(*u)))
+            .map(|(_, p)| p)
+            .collect()
     }
 
     /// Runs what a sidebar row does.
@@ -6625,6 +6967,7 @@ impl App {
                 self.perform(event_loop, &Action::CloseTab(CloseTabMode::This));
             }
             Click::Pane((w, _), p) => {
+                self.activity.read(p);
                 self.focus_window(w);
                 if let Some(win) = self.wins.get_mut(&w) {
                     win.reveal(p);
@@ -6635,6 +6978,18 @@ impl App {
                 // A menu: make a space, or open / delete a saved one.
                 self.show_space_menu(true);
             }
+            Click::Archived => {
+                // Hangs from the button itself.
+                let button = win_ref!(self).and_then(|w| {
+                    w.hits
+                        .iter()
+                        .rev()
+                        .find(|(_, u)| matches!(u, Ui::Side(sidebar::Click::Archived)))
+                        .map(|(r, _)| *r)
+                });
+                self.show_archived_spaces(button);
+            }
+            Click::Member(s, p) => self.open_member(s, p),
             Click::Folder(path) => self.show_folder_space(PathBuf::from(path)),
             Click::Machine(target) => self.show_machine_space(&target),
             Click::StopTerminal(t) => {
@@ -6646,6 +7001,7 @@ impl App {
             Click::AddMachine => {
                 self.perform(event_loop, &Action::AddMachine);
             }
+            Click::AgentActivity => self.show_feed(activity::View::History),
             Click::NewAgent => self.show_new_menu(true),
             Click::CloseSpace((w, tab)) => {
                 // Show it, then close it (asks first if programs run).
@@ -6923,6 +7279,11 @@ impl App {
         if cmd.trim().is_empty() {
             return;
         }
+        if let Some(p) = self.wins.values_mut().find_map(|w| w.panes.get_mut(&id))
+            && p.launch.command.is_empty()
+        {
+            p.launch.command = cmd.to_string();
+        }
         self.pending_type
             .insert(id, (format!("{cmd}\r"), Instant::now() + TYPE_WAIT));
     }
@@ -7074,13 +7435,10 @@ impl App {
     /// its title, split direction and what runs in each pane (an agent's
     /// app, else the program in front, else a shell). Saved, and the space
     /// becomes that preset.
-    fn save_space_preset(&mut self, name: &str) {
-        let Some(w) = win_ref!(self) else { return };
+    fn capture_space_preset(&self, name: &str) -> Result<presets::Preset, String> {
+        let w = win_ref!(self).ok_or("no window")?;
         let sid = w.book.current_space();
-        let Some(dir) = w.space_cwd(sid) else {
-            self.error_toast("Couldn't save the preset", "this space has no folder");
-            return;
-        };
+        let dir = w.space_cwd(sid).ok_or("this space has no folder")?;
         let home = dirs::home_dir().unwrap_or_default();
         let dir_text = match dir.strip_prefix(&home) {
             Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
@@ -7102,34 +7460,64 @@ impl App {
                 } => "down",
                 _ => "right",
             };
-            let panes = layout
+            let launches: Vec<presets::Launch> = layout
                 .panes()
                 .into_iter()
                 .map(|id| {
                     let Some(p) = w.panes.get(&id) else {
-                        return String::new();
+                        return presets::Launch::default();
                     };
-                    p.status
-                        .as_ref()
-                        .map(|s| s.app.clone())
-                        .filter(|a| !a.is_empty())
-                        .or_else(|| p.pty.running_program())
-                        .unwrap_or_default()
+                    let mut launch = p.launch.clone();
+                    if launch.command.is_empty() {
+                        launch.command = p
+                            .status
+                            .as_ref()
+                            .map(|s| s.app.clone())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| p.pty.running_program())
+                            .unwrap_or_default();
+                    }
+                    if w.book.space(sid).is_some_and(|s| s.machine.is_none()) {
+                        launch.cwd = Self::pane_cwd(p)
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .or(launch.cwd);
+                    }
+                    launch
                 })
                 .collect();
+            let panes = launches.iter().map(|p| p.command.clone()).collect();
+            let (tree, floating) = presets::capture_layout(layout);
             tabs.push(presets::Tab {
                 title,
                 split: split.into(),
                 panes,
+                launches,
+                layout: Some(tree),
+                floating,
             });
         }
         let launch = presets::find(name).is_some_and(|p| p.open_on_launch);
-        let preset = presets::Preset {
+        Ok(presets::Preset {
             name: name.to_string(),
             dir: dir_text,
             open_on_launch: launch,
             tabs,
             file: PathBuf::new(),
+            machine: w.book.space(sid).and_then(|s| s.machine.clone()),
+            env: w.book.space(sid).map(|s| s.env.clone()).unwrap_or_default(),
+        })
+    }
+
+    fn save_space_preset(&mut self, name: &str) {
+        let preset = match self.capture_space_preset(name) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error_toast("Couldn't save the preset", &e);
+                return;
+            }
+        };
+        let Some(sid) = win_ref!(self).map(|w| w.book.current_space()) else {
+            return;
         };
         match presets::save(&preset) {
             Ok(file) => {
@@ -7275,58 +7663,286 @@ impl App {
 
     /// Opens a space as `preset` describes (folder, tabs, splits, what
     /// runs). `saved`: the preset's name when it is one on disk.
+    fn create_workspace(
+        &mut self,
+        preset: presets::Preset,
+        source: PathBuf,
+        branch: Option<String>,
+        start: Option<String>,
+        save: bool,
+        fork: Option<ForkTask>,
+    ) {
+        let Some(wid) = self.active else { return };
+        if self.workspace_busy.contains(&wid) {
+            self.error_toast(
+                "Workspace is preparing",
+                "Wait for the current workspace to finish.",
+            );
+            return;
+        }
+        let source = if branch.is_some() {
+            match worktree::toplevel(&source) {
+                Ok(path) => path,
+                Err(e) => {
+                    self.error_toast("New worktree", &e);
+                    return;
+                }
+            }
+        } else {
+            source
+        };
+        let config = match projectsetup::load(&source) {
+            Ok(config) => config,
+            Err(e) => {
+                self.error_toast("Project settings", &e);
+                return;
+            }
+        };
+        let parent = branch.as_ref().and_then(|_| {
+            let w = win_ref!(self)?;
+            let source_space = w
+                .book
+                .spaces
+                .iter()
+                .find(|s| s.dir.as_deref() == Some(source.as_path()));
+            source_space
+                .map(|s| s.parent.unwrap_or(s.id))
+                .or_else(|| w.space_of_dir(&source))
+        });
+        let request = Box::new(WorkspaceCreation {
+            preset,
+            source,
+            branch,
+            start,
+            save,
+            parent,
+            config,
+            created: None,
+            prepared: false,
+            setup_done: false,
+            skipped: Vec::new(),
+            fork,
+        });
+        if request.config.as_ref().is_some_and(|c| !c.is_empty()) {
+            let Some(w) = self.wins.get(&wid) else { return };
+            let proxy = self.proxy.clone();
+            let config = request.config.as_ref().unwrap();
+            let message = format!("Trust project settings in {}?", request.source.display());
+            let details = format!(
+                "ringmaster.toml asks for:\n{}\nOnly continue if you trust this project.",
+                config.trust_summary()
+            );
+            os::confirm_required(
+                &w.window,
+                &message,
+                &details,
+                "Trust and Create",
+                move || {
+                    let _ = proxy.send_event(UserEvent::PrepareWorkspace(wid, request.clone()));
+                },
+            );
+        } else {
+            self.start_workspace(wid, request);
+        }
+    }
+
+    fn start_workspace(&mut self, wid: WindowId, mut request: Box<WorkspaceCreation>) {
+        if !self.wins.contains_key(&wid) || !self.workspace_busy.insert(wid) {
+            return;
+        }
+        let root = worktree::expand(&self.user.config.worktree_dir);
+        let proxy = self.proxy.clone();
+        let shell = self.login_shell();
+        self.push_toast(
+            "Preparing workspace".into(),
+            request.preset.name.clone(),
+            "working",
+            None,
+        );
+        std::thread::spawn(move || {
+            // A panic must still answer, or the window stays "preparing".
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let path = match &request.created {
+                    Some(path) => path.clone(),
+                    None => match &request.branch {
+                        Some(branch) => worktree::add_from(
+                            &request.source,
+                            branch,
+                            &root,
+                            request.start.as_deref(),
+                        )?,
+                        None => request.source.clone(),
+                    },
+                };
+                request.created = Some(path.clone());
+                if let Some(config) = &request.config {
+                    if request.branch.is_some() {
+                        if !request.prepared {
+                            request.skipped =
+                                projectsetup::prepare(&request.source, &path, config)?;
+                            request.prepared = true;
+                        }
+                        // Started from the Dock, the app's PATH lacks the
+                        // user's tools (npm, pnpm...): use the login shell's.
+                        if !request.setup_done {
+                            let login_path = config
+                                .setup
+                                .as_ref()
+                                .filter(|s| !s.trim().is_empty())
+                                .and_then(|_| agenttask::login_path(&shell));
+                            projectsetup::run_setup(
+                                &request.source,
+                                &path,
+                                &request.preset.name,
+                                config,
+                                login_path.as_deref(),
+                            )?;
+                            request.setup_done = true;
+                        }
+                    }
+                    request.preset.env.extend(config.env.clone());
+                }
+                Ok(path)
+            }))
+            .unwrap_or_else(|_| Err("workspace preparation stopped unexpectedly".to_string()));
+            let _ = proxy.send_event(UserEvent::WorkspaceCreated(wid, request, result));
+        });
+    }
+
     fn open_space_from(&mut self, preset: &presets::Preset, saved: Option<&str>) -> bool {
         let folder = preset.folder();
-        if !folder.is_dir() {
+        if preset.machine.is_none() && !folder.is_dir() {
             self.error_toast(
                 "Space preset",
                 &format!("{} is not a folder", folder.display()),
             );
             return false;
         }
-        let mut first_tab = None;
-        for (i, tab) in preset.tabs.iter().enumerate() {
-            let id = match self.new_tab(folder.clone(), None, i == 0) {
-                Ok(id) => id,
-                Err(e) => {
-                    self.error_toast("Couldn't open the space", &e);
-                    break;
+        let checked = toml::to_string(preset)
+            .map_err(|e| e.to_string())
+            .and_then(|text| presets::parse(&text, &preset.name));
+        let preset = match checked {
+            Ok(p) => p,
+            Err(e) => {
+                self.error_toast("Invalid preset", &e);
+                return false;
+            }
+        };
+        let Some(w) = win_ref!(self) else {
+            return false;
+        };
+        let (cols, rows) = {
+            let r = w.area();
+            w.renderer.grid_size(r.w, r.h)
+        };
+        self.local_next = true;
+        self.machine_next = preset.machine.clone();
+        let staged = (|| -> Result<Vec<_>, String> {
+            let mut staged = Vec::new();
+            for tab in &preset.tabs {
+                let launches: Vec<_> = if tab.launches.is_empty() {
+                    tab.panes
+                        .iter()
+                        .map(|command| presets::Launch {
+                            command: command.clone(),
+                            ..Default::default()
+                        })
+                        .collect()
+                } else {
+                    tab.launches.clone()
+                };
+                let mut panes = Vec::new();
+                for launch in &launches {
+                    let mut env = preset.env.clone();
+                    env.extend(launch.env.clone());
+                    self.env_next = Some(env);
+                    let cwd = if preset.machine.is_some() {
+                        self.user.config.start_dir()
+                    } else {
+                        launch
+                            .cwd
+                            .as_deref()
+                            .map(worktree::expand)
+                            .unwrap_or_else(|| folder.clone())
+                    };
+                    let (id, mut pane) = self.open_pane(cols, rows, cwd, None)?;
+                    pane.launch.command = launch.command.clone();
+                    panes.push((id, pane));
                 }
-            };
-            if let Some(w) = win!(self) {
-                if i == 0 {
-                    let sid = w.book.current_space();
-                    if let Some(s) = w.book.space_mut(sid) {
-                        s.name = Some(preset.name.clone()).filter(|n| !n.is_empty());
-                        s.preset = saved.map(str::to_string);
+                let ids: Vec<_> = panes.iter().map(|(id, _)| *id).collect();
+                let layout = match &tab.layout {
+                    Some(tree) => presets::restore_layout(tree, &tab.floating, &ids)?,
+                    None => {
+                        let mut layout = Layout::new(ids[0]);
+                        let direction = if tab.split == "down" {
+                            engine::layout::Direction::Down
+                        } else {
+                            engine::layout::Direction::Right
+                        };
+                        for pair in ids.windows(2) {
+                            layout.split(pair[0], pair[1], direction);
+                        }
+                        layout.equalize();
+                        layout
                     }
-                    first_tab = Some(w.book.current);
-                }
-                w.title_override = tab.title.clone();
+                };
+                staged.push((tab.title.clone(), layout, panes, launches));
             }
-            self.type_into(id, &tab.panes[0]);
-            let dir = if tab.split == "down" {
-                engine::layout::Direction::Down
-            } else {
-                engine::layout::Direction::Right
+            Ok(staged)
+        })();
+        self.local_next = false;
+        self.machine_next = None;
+        self.env_next = None;
+        let staged = match staged {
+            Ok(tabs) => tabs,
+            Err(e) => {
+                self.error_toast("Couldn't open the space", &e);
+                return false;
+            }
+        };
+        let mut space = None;
+        let mut first = None;
+        let mut commands = Vec::new();
+        let Some(w) = win!(self) else { return false };
+        let ghost = w.empty.then_some(w.book.current);
+        for (title, layout, panes, launches) in staged {
+            let focused = panes[0].0;
+            for ((id, pane), launch) in panes.into_iter().zip(launches) {
+                commands.push((id, launch.command));
+                w.panes.insert(id, pane);
+            }
+            let state = TabState {
+                layout,
+                focused,
+                zoomed: false,
+                title_override: title,
             };
-            for cmd in &tab.panes[1..] {
-                if let Some(p) = self.split_at(dir, folder.clone(), None) {
-                    self.type_into(p, cmd);
-                }
-            }
-            if let Some(w) = win!(self) {
-                w.layout.equalize();
-                w.set_focus(id);
-                w.relayout();
-                w.update_title();
-            }
+            let tid = if let Some(sid) = space {
+                w.book.insert(sid, state)
+            } else {
+                let (sid, tid) = w.book.insert_space(Some(preset.name.clone()), state);
+                let s = w.book.space_mut(sid).unwrap();
+                s.dir = Some(folder.clone());
+                s.machine = preset.machine.clone();
+                s.env = preset.env.clone();
+                s.preset = saved.map(str::to_string);
+                space = Some(sid);
+                tid
+            };
+            first.get_or_insert(tid);
         }
-        if let (Some(t), Some(w)) = (first_tab, win!(self)) {
-            w.show_tab(t);
+        if let Some(tid) = first {
+            w.show_tab(tid);
+        }
+        if let Some(tid) = ghost {
+            w.book.remove_parked(tid);
+            w.empty = false;
+        }
+        for (id, command) in commands {
+            self.type_into(id, &command);
         }
         self.redraw_all();
-        true
+        first.is_some()
     }
 
     fn on_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
@@ -7360,6 +7976,9 @@ impl App {
             return;
         }
         if self.settings_key(event_loop, event) {
+            return;
+        }
+        if self.files_key(event) {
             return;
         }
         if self.copy_mode_key(event) {
@@ -7711,6 +8330,10 @@ impl App {
                 | Action::ShowWhatsNew
                 | Action::SpaceMenu
                 | Action::NewSpaceDialog
+                | Action::NewWorktree
+                | Action::ArchivedSpaces
+                | Action::RestoreArchive(_)
+                | Action::RetryWorkspaceSetup
                 | Action::Plugin(_) => {}
                 Action::CloseWindow | Action::CloseTab(_) | Action::CloseSurface => {
                     // The red button on an empty window: hide it; the Dock
@@ -7812,14 +8435,22 @@ impl App {
             }
             Action::GotoTab(t) => return self.goto_tab(*t),
             Action::NewWorktree => {
-                let Some(w) = win!(self) else { return false };
-                w.popup = None;
-                w.palette = Some(palette::Palette::asking(
-                    "New worktree: branch name (made if it doesn't exist)".into(),
-                    String::new(),
-                    palette::Answer::Worktree,
-                ));
-                w.window.request_redraw();
+                if win_ref!(self)
+                    .and_then(|w| w.book.space(w.book.current_space()))
+                    .is_some_and(|s| s.machine.is_some())
+                {
+                    self.error_toast("New worktree", "Choose a local project. Worktree management over SSH is not supported yet.");
+                    return false;
+                }
+                self.open_space_form();
+                if let Some(w) = win!(self) {
+                    if let Some(f) = &mut w.space_form {
+                        f.worktree = true;
+                        f.focus = spaceform::Field::Branch;
+                        f.refresh_refs();
+                    }
+                    w.window.request_redraw();
+                }
                 return true;
             }
             Action::OpenWorktree => return self.pick_worktree(),
@@ -7999,6 +8630,147 @@ impl App {
             }
             Action::NewSpaceDialog => {
                 self.open_space_form();
+                return true;
+            }
+            Action::RetryWorkspaceSetup => {
+                if let Some((wid, request)) = self.active.and_then(|wid| {
+                    self.workspace_retry
+                        .remove(&wid)
+                        .map(|request| (wid, request))
+                }) {
+                    self.start_workspace(wid, request);
+                } else {
+                    self.error_toast("Workspace setup", "There is no failed setup to retry.");
+                }
+                return true;
+            }
+            Action::ProjectSearch(text) => {
+                self.project_search(*text);
+                return true;
+            }
+            Action::AgentFeed(view) => {
+                self.show_feed(*view);
+                return true;
+            }
+            Action::FindRepositories => {
+                self.find_repositories();
+                return true;
+            }
+            Action::WorkspaceNote => {
+                self.workspace_checkpoint(false);
+                return true;
+            }
+            Action::WorkspaceStatus => {
+                self.workspace_checkpoint(true);
+                return true;
+            }
+            Action::SetWorkspaceStatus(sid, status) => {
+                self.write_checkpoint(*sid, Some(status), None);
+                return true;
+            }
+            Action::JumpSpace => {
+                self.jump_workspace();
+                return true;
+            }
+            Action::GitReview(review) => {
+                self.git_view(*review, None);
+                return true;
+            }
+            Action::GitSync(action) => {
+                self.confirm_git_sync(*action);
+                return true;
+            }
+            Action::GitCommit => {
+                self.ask_git_commit();
+                return true;
+            }
+            Action::DraftCommit => {
+                self.draft_commit();
+                return true;
+            }
+            Action::ForkAgent(pane) => {
+                self.fork_agent(*pane);
+                return true;
+            }
+            Action::HandOff(pane, to) => {
+                self.hand_off(*pane, to.as_deref());
+                return true;
+            }
+            Action::MoveSpacePicker => {
+                self.move_space_picker();
+                return true;
+            }
+            Action::MoveSpaceToWindow(ns) => {
+                self.move_space_to_window(event_loop, *ns);
+                return true;
+            }
+            Action::CopyLastOutput => {
+                let out = win_ref!(self)
+                    .and_then(|w| w.panes.get(&w.focused))
+                    .map(|p| p.term.last_output());
+                match out {
+                    Some(Some(text)) => {
+                        let lines = text.lines().count();
+                        pbcopy(&text);
+                        let what = if lines == 1 {
+                            "1 line".to_string()
+                        } else {
+                            format!("{lines} lines")
+                        };
+                        self.push_toast("Output copied".into(), what, "done", None);
+                    }
+                    Some(None) => self.error_toast(
+                        "Copy Last Command Output",
+                        "No finished command output here (needs shell integration)",
+                    ),
+                    None => {}
+                }
+                return true;
+            }
+            Action::MoveToSpace(pane) => {
+                self.move_to_space_picker(*pane);
+                return true;
+            }
+            Action::MoveTo(pane, ns, sid) => {
+                self.move_to(*pane, *ns, *sid);
+                return true;
+            }
+            Action::MoveToNewSpace(pane) => {
+                self.move_to_new_space(*pane);
+                return true;
+            }
+            Action::ToggleSpaceMute => {
+                let Some(w) = win!(self) else { return true };
+                let sid = w.book.current_space();
+                let label = w.space_label(sid);
+                let Some(space) = w.book.space_mut(sid) else {
+                    return true;
+                };
+                space.muted = !space.muted;
+                let muted = space.muted;
+                w.window.request_redraw();
+                let title = if muted {
+                    "Notifications muted"
+                } else {
+                    "Notifications on"
+                };
+                self.push_toast(title.into(), label, "done", None);
+                return true;
+            }
+            Action::ResolveConflicts(agent) => {
+                self.resolve_conflicts(agent.as_deref());
+                return true;
+            }
+            Action::ArchiveSpace => {
+                self.ask_archive_space();
+                return true;
+            }
+            Action::ArchivedSpaces => {
+                self.show_archived_spaces(None);
+                return true;
+            }
+            Action::RestoreArchive(id) => {
+                self.restore_archived_space(id);
                 return true;
             }
             Action::NewMenu => {
@@ -8212,6 +8984,7 @@ impl App {
                     .into_iter()
                     .filter(|h| !self.user.config.machines.contains(h))
                     .map(|h| palette::Place {
+                        tab: None,
                         title: format!("⇄ {h}"),
                         detail: "~/.ssh/config".into(),
                         to: sidebar::Click::Machine(h),
@@ -8363,7 +9136,7 @@ impl App {
                 return true;
             }
             Action::GotoPicker => {
-                let places = self.places();
+                let places = self.places(None);
                 if let Some(w) = win!(self) {
                     w.popup = None;
                     w.palette = Some(palette::Palette::goto(places));
@@ -8912,6 +9685,31 @@ impl App {
             | Action::RestartCore
             | Action::InstallCli
             | Action::NewSpaceDialog
+            | Action::RetryWorkspaceSetup
+            | Action::ProjectSearch(_)
+            | Action::AgentFeed(_)
+            | Action::FindRepositories
+            | Action::WorkspaceNote
+            | Action::WorkspaceStatus
+            | Action::SetWorkspaceStatus(..)
+            | Action::JumpSpace
+            | Action::GitReview(_)
+            | Action::GitSync(_)
+            | Action::GitCommit
+            | Action::DraftCommit
+            | Action::ResolveConflicts(_)
+            | Action::ToggleSpaceMute
+            | Action::MoveToSpace(_)
+            | Action::CopyLastOutput
+            | Action::ForkAgent(_)
+            | Action::HandOff(..)
+            | Action::MoveSpacePicker
+            | Action::MoveSpaceToWindow(_)
+            | Action::MoveTo(..)
+            | Action::MoveToNewSpace(_)
+            | Action::ArchiveSpace
+            | Action::ArchivedSpaces
+            | Action::RestoreArchive(_)
             | Action::NewMenu
             | Action::ShowWelcome
             | Action::ShowWhatsNew
@@ -9014,6 +9812,12 @@ impl App {
                 ..item("Terminal", Action::NewTab)
             },
             Entry::separator(),
+            item(
+                "Agents Needing You",
+                Action::AgentFeed(activity::View::Attention),
+            ),
+            item("Agent Activity", Action::AgentFeed(activity::View::History)),
+            Entry::separator(),
             Entry::heading("Start an agent"),
         ];
         for (i, (name, cmd)) in agents::KNOWN.iter().enumerate() {
@@ -9106,9 +9910,13 @@ impl App {
             detail: detail.into(),
             ..Entry::item(label, a)
         };
-        let repo = self
-            .space_folder()
-            .is_some_and(|d| worktree::toplevel(&d).is_ok());
+        let local = win_ref!(self)
+            .and_then(|w| w.book.space(w.book.current_space()))
+            .is_none_or(|s| s.machine.is_none());
+        let repo = local
+            && self
+                .space_folder()
+                .is_some_and(|d| worktree::toplevel(&d).is_ok());
         let mut out = vec![
             item(
                 "New Space…",
@@ -9165,6 +9973,8 @@ impl App {
         self.drag = None;
         let mut entries = vec![Entry::heading("New space")];
         entries.extend(self.make_space_entries(false));
+        entries.push(Entry::item("Jump to Workspace…", Action::JumpSpace));
+        entries.push(Entry::item("Archived Spaces…", Action::ArchivedSpaces));
         entries.push(Entry::separator());
         entries.push(Entry::heading("Saved spaces"));
         let saved = Self::saved_space_entries();
@@ -9618,57 +10428,23 @@ impl App {
             _ => {
                 let preset = match f.to_preset() {
                     Ok(p) => p,
-                    Err(_) => {
+                    Err(e) => {
                         // The window says what's missing; stay open.
                         w.window.request_redraw();
+                        self.error_toast("Couldn't create workspace", &e);
                         return;
                     }
                 };
                 let (save, make_worktree) = (f.save, f.worktree);
                 let folder = f.folder_path();
+                let branch = make_worktree.then(|| f.branch_name().to_string());
+                let start = make_worktree
+                    .then(|| f.start.query.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "HEAD");
                 let typed = f.folder.query.trim().to_string();
                 w.space_form = None;
                 let _ = spaceform::remember(&recent_folders_path(), &typed);
-                let mut preset = preset;
-                let mut parent = None;
-                if make_worktree {
-                    let root = worktree::expand(&self.user.config.worktree_dir);
-                    match worktree::add(&folder, &preset.name, &root) {
-                        Ok(path) => {
-                            // Grouped under the repo's space, if open here.
-                            let top = worktree::toplevel(&folder).unwrap_or(folder.clone());
-                            parent = win_ref!(self).and_then(|w| w.space_of_dir(&top));
-                            preset.dir = path.to_string_lossy().into_owned();
-                        }
-                        Err(e) => {
-                            self.error_toast("New worktree failed", &e);
-                            self.redraw_all();
-                            return;
-                        }
-                    }
-                }
-                let saved = if save {
-                    match presets::save(&preset) {
-                        Ok(_) => {
-                            self.palette_entries = palette::with_plugins();
-                            Some(preset.name.clone())
-                        }
-                        Err(e) => {
-                            self.error_toast("Couldn't save the preset", &e);
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                if self.open_space_from(&preset, saved.as_deref())
-                    && let Some(w) = win!(self)
-                {
-                    let sid = w.book.current_space();
-                    if let Some(s) = w.book.space_mut(sid) {
-                        s.parent = parent.filter(|p| *p != sid);
-                    }
-                }
+                self.create_workspace(preset, folder, branch, start, save, None);
             }
         }
         self.redraw_all();
@@ -9760,7 +10536,10 @@ impl App {
             Key::Named(n) => Some(*n),
             _ => None,
         };
-        let on_text = matches!(f.focus, Field::Name | Field::Folder);
+        let on_text = matches!(
+            f.focus,
+            Field::Name | Field::Folder | Field::Branch | Field::Start
+        );
         match named {
             Some(NamedKey::Escape) => w.space_form = None,
             Some(NamedKey::Tab) => f.move_focus(if shift { -1 } else { 1 }),
@@ -9792,6 +10571,12 @@ impl App {
                 f.step(field, 1);
             }
             _ => {
+                if f.focus == Field::Folder {
+                    f.refs.clear();
+                    f.start_at = None;
+                } else if f.focus == Field::Start {
+                    f.start_at = None;
+                }
                 if let Some(text) = f.text_mut() {
                     if let Some(e) = edit {
                         text.edit(e);
@@ -9871,12 +10656,39 @@ impl App {
         self.drag = None;
         // On a space or a tab: show it, then its menu.
         match self.ui_hit().map(|h| h.1) {
+            Some(Ui::PanelRow(kind, index)) => {
+                let Some(w) = win_ref!(self) else { return };
+                let Some(view) = w.panel(kind) else { return };
+                let Some(row) = view.rows.get(index) else {
+                    return;
+                };
+                let Some(root) = view.root.clone() else {
+                    return;
+                };
+                let git = kind == panels::Kind::Changes || worktree::toplevel(&root).is_ok();
+                let window = w.window.clone();
+                let target = menu::FileTarget {
+                    line: row.line,
+                    window: window.id(),
+                    space: w.book.current_space(),
+                    kind,
+                    root,
+                    path: row.path.clone(),
+                };
+                let (menu, commands) = menu::file_menu(&self.user.keybinds, target, row.dir, git);
+                self.context_commands = commands;
+                menu::show_context_menu(&menu, &window);
+                return;
+            }
             Some(Ui::Side(sidebar::Click::Window((wid, tab)))) => {
                 if let Some(w) = self.wins.get_mut(&wid) {
                     w.show_tab(tab);
                 }
                 self.redraw_all();
-                let folder = self.space_folder();
+                let folder = win_ref!(self)
+                    .and_then(|w| w.book.space(w.book.current_space()))
+                    .filter(|s| s.machine.is_none())
+                    .and_then(|_| self.space_folder());
                 let top = folder.as_deref().and_then(|d| worktree::toplevel(d).ok());
                 let worktree = folder
                     .as_deref()
@@ -9888,11 +10700,15 @@ impl App {
                         .and_then(|s| s.preset.clone())
                         .and_then(|name| presets::find(&name))
                         .map(|p| (p.name, p.open_on_launch));
+                    let muted = win_ref!(self)
+                        .and_then(|w| w.book.space(w.book.current_space()))
+                        .is_some_and(|s| s.muted);
                     menu::space_menu(
                         &self.user.keybinds,
                         top.is_some(),
                         worktree,
                         preset.as_ref().map(|(n, on)| (n.as_str(), *on)),
+                        muted,
                     )
                 };
                 self.context_commands = commands;
@@ -9943,7 +10759,7 @@ impl App {
                 }
                 return;
             }
-            Some(Ui::Focus(id) | Ui::PaneAct(id, _)) => {
+            Some(Ui::Focus(id) | Ui::PaneAct(id, _) | Ui::PaneMenu(id)) => {
                 let Some(w) = win!(self) else { return };
                 if id != w.focused {
                     w.set_focus(id);
@@ -10024,6 +10840,7 @@ impl App {
             menu::Command::ToggleReadOnly => {
                 self.perform(event_loop, &Action::ToggleReadonly);
             }
+            menu::Command::File(target, op) => self.file_command(target, op),
             menu::Command::RenameTerminal => self.ask_title(false),
             menu::Command::RenameTab => self.ask_title(true),
             menu::Command::ToggleSecureInput => {
@@ -10040,12 +10857,7 @@ impl App {
                 self.perform(event_loop, &Action::KeybindHelp);
             }
             menu::Command::Setting(key, value) => {
-                if let Err(e) = settings::save(&key, &value) {
-                    self.error_toast("Couldn't save the setting", &e);
-                    return;
-                }
-                self.reload_config();
-                self.redraw_all();
+                self.on_command_setting(&key, &value);
             }
             menu::Command::Pin(key, on) => self.pin_agent(&key, on),
             menu::Command::Link(a, b, on) => self.link_agents(&a, &b, on),
@@ -10092,15 +10904,74 @@ impl App {
         }
     }
 
+    /// An agent dragged along the usage bar was let go: it takes the
+    /// place of the agent under the mouse (before it in its left half),
+    /// and `usage_order` is saved.
+    fn drop_usage_item(&mut self, id: &'static str) {
+        let Some(w) = win_ref!(self) else { return };
+        let x = self.mouse.x as usize;
+        let items: Vec<(Rect, &'static str)> = w
+            .hits
+            .iter()
+            .filter_map(|(r, u)| match u {
+                Ui::UsageItem(i) => Some((*r, *i)),
+                _ => None,
+            })
+            .collect();
+        let shown = usage::shown(&self.user.config);
+        let Some(to) = usage_drop_index(&items, &shown, id, x) else {
+            return;
+        };
+        // `to` counts the shown agents; hidden ones keep their places
+        // after the shown one it lands before.
+        let order = usage::order(&self.user.config.usage_order);
+        let mut rest: Vec<&str> = shown.iter().copied().filter(|i| *i != id).collect();
+        rest.insert(to.min(rest.len()), id);
+        let mut full: Vec<&str> = Vec::new();
+        let mut it = rest.iter();
+        for a in &order {
+            if shown.contains(a) {
+                if let Some(n) = it.next() {
+                    full.push(n);
+                }
+            } else {
+                full.push(a);
+            }
+        }
+        let text = full.join(" ");
+        if text == self.user.config.usage_order {
+            return;
+        }
+        self.on_command_setting("usage_order", &format!("{text:?}"));
+    }
+
+    /// Writes one setting to config.toml and applies it (false: it
+    /// couldn't be saved, a toast says why).
+    fn on_command_setting(&mut self, key: &str, value: &str) -> bool {
+        if let Err(e) = settings::save(key, value) {
+            self.error_toast("Couldn't save the setting", &e);
+            return false;
+        }
+        self.reload_config();
+        self.redraw_all();
+        true
+    }
+
     /// The usage bar's menu at the mouse.
     fn usage_menu(&mut self) {
         let Some(w) = win_ref!(self) else { return };
         let c = &self.user.config;
         let st = menu::UsageState {
-            claude: c.usage_claude,
-            codex: c.usage_codex,
-            opencode: c.usage_opencode,
-            codex_first: usage_order(&c.usage_order).first() == Some(&"codex"),
+            agents: usage::order(&c.usage_order)
+                .into_iter()
+                .map(|id| {
+                    (
+                        settings::usage_key(id),
+                        usage_title(id),
+                        usage::picked(c, id),
+                    )
+                })
+                .collect(),
             five_hour: c.usage_five_hour,
             week: c.usage_week,
             resets: c.usage_resets,
@@ -10201,7 +11072,7 @@ impl App {
             w.renderer.grid_size(area.w, area.h)
         };
         self.local_next = true;
-        let made = self.pane_or_shell(cols, rows, path, None);
+        let made = self.pane_or_shell(cols, rows, path.clone(), None);
         self.local_next = false;
         let (id, pane) = match made {
             Ok(p) => p,
@@ -10216,6 +11087,11 @@ impl App {
             Some(p) => w.book.insert_space_under(p, name, TabState::new(id)).1,
             None => w.book.insert_space(name, TabState::new(id)).1,
         };
+        if let Some(space) = w.book.tab(tid).map(|t| t.space)
+            && let Some(space) = w.book.space_mut(space)
+        {
+            space.dir = Some(path);
+        }
         w.show_tab(tid);
         self.redraw_all();
     }
@@ -10329,27 +11205,18 @@ impl App {
         self.redraw_all();
     }
 
-    /// Makes a worktree of `branch` from the current space's repo and
-    /// opens it as a space grouped under this one.
-    fn new_worktree(&mut self, branch: &str) {
-        let Some(dir) = self.space_folder() else {
-            return;
-        };
-        let root = worktree::expand(&self.user.config.worktree_dir);
-        match worktree::add(&dir, branch, &root) {
-            Ok(path) => {
-                let parent = win_ref!(self).map(|w| {
-                    let cur = w.book.current_space();
-                    w.book.space(cur).and_then(|s| s.parent).unwrap_or(cur)
-                });
-                self.open_space_at(path, Some(branch.trim().to_string()), parent);
-            }
-            Err(e) => self.error_toast("New worktree failed", &e),
-        }
-    }
-
     /// The repo's worktrees in the Go To list.
     fn pick_worktree(&mut self) -> bool {
+        if win_ref!(self)
+            .and_then(|w| w.book.space(w.book.current_space()))
+            .is_some_and(|s| s.machine.is_some())
+        {
+            self.error_toast(
+                "Worktrees",
+                "Worktree management over SSH is not supported yet.",
+            );
+            return false;
+        }
         let Some(dir) = self.space_folder() else {
             return false;
         };
@@ -10363,6 +11230,7 @@ impl App {
         let places = list
             .into_iter()
             .map(|wt| palette::Place {
+                tab: None,
                 title: format!(
                     "{} {}",
                     if wt.main { "◆" } else { "⎇" },
@@ -10383,6 +11251,16 @@ impl App {
     /// Asks, then deletes the current space's worktree checkout and closes
     /// the space. `force` after git refused because of changes.
     fn ask_delete_worktree(&mut self, force: bool) -> bool {
+        if win_ref!(self)
+            .and_then(|w| w.book.space(w.book.current_space()))
+            .is_some_and(|s| s.machine.is_some())
+        {
+            self.error_toast(
+                "Worktrees",
+                "Worktree management over SSH is not supported yet.",
+            );
+            return false;
+        }
         let Some(dir) = self.space_folder() else {
             return false;
         };
@@ -10433,7 +11311,7 @@ impl App {
                 "Delete",
             )
         };
-        os::confirm_sheet(&w.window, &message, &info, ok, move || {
+        os::confirm_required(&w.window, &message, &info, ok, move || {
             let _ = proxy.send_event(UserEvent::DeleteWorktree(
                 wid,
                 main.clone(),
@@ -10500,17 +11378,25 @@ impl App {
         let text = text.trim().to_string();
         let value = (!text.is_empty()).then_some(text);
         let event = match then {
+            palette::Answer::WorkspaceNote(sid) => {
+                self.write_checkpoint(sid, None, Some(value.as_deref().unwrap_or("")));
+                return;
+            }
+            palette::Answer::Commit(sid) => {
+                if let Some(message) = value {
+                    self.confirm_git_commit(sid, message);
+                }
+                return;
+            }
+            palette::Answer::Files(action) => {
+                self.files_answer(action, value.as_deref().unwrap_or(""));
+                return;
+            }
             palette::Answer::Title { pane, window } => UserEvent::SetTitle(pane, window, value),
             palette::Answer::SpaceName => match self.active {
                 Some(id) => UserEvent::SetSpaceName(id, value),
                 None => return,
             },
-            palette::Answer::Worktree => {
-                if let Some(branch) = value {
-                    self.new_worktree(&branch);
-                }
-                return;
-            }
             palette::Answer::PresetName => {
                 if let Some(name) = value {
                     self.save_space_preset(&name);
@@ -10546,19 +11432,10 @@ impl App {
 
     /// Which agents the usage poller reads (none when the bar is off).
     fn set_usage_wanted(&self) {
-        let cfg = &self.user.config;
-        let mut ids = Vec::new();
-        if cfg.usage_bar {
-            if cfg.usage_claude {
-                ids.push("claude".to_string());
-            }
-            if cfg.usage_codex {
-                ids.push("codex".to_string());
-            }
-            if cfg.usage_opencode {
-                ids.push("opencode".to_string());
-            }
-        }
+        let ids: Vec<String> = usage::shown(&self.user.config)
+            .into_iter()
+            .map(String::from)
+            .collect();
         if let Ok(mut w) = self.usage_wanted.lock() {
             *w = ids;
         }
@@ -11027,13 +11904,27 @@ impl App {
     /// shows over the tab (its diff, or the file in `less`).
     fn panel_click(&mut self, kind: panels::Kind, i: usize) {
         let Some(w) = win!(self) else { return };
+        let sid = w.book.current_space();
         let Some(view) = w.panel_slot(kind).as_mut() else {
             return;
         };
         let Some(row) = view.rows.get(i).cloned() else {
             return;
         };
+        if kind == panels::Kind::Files {
+            view.selected = i;
+        }
         if row.dir {
+            if let Some(browser) = view.browsers.get_mut(&sid).filter(|b| !b.filter.is_empty()) {
+                if let Err(e) = browser.visit(&row.path) {
+                    self.error_toast("Files", &e);
+                    return;
+                }
+                w.refresh_panels();
+                return;
+            }
+            view.selected = i;
+            view.keyboard = kind == panels::Kind::Files;
             if !view.open.remove(&row.path) {
                 view.open.insert(row.path.clone());
             }
@@ -11045,7 +11936,8 @@ impl App {
             .clone()
             .unwrap_or_else(|| self.user.config.start_dir());
         if kind == panels::Kind::Files {
-            self.open_editor(&row.path.to_string_lossy());
+            view.keyboard = false;
+            self.open_editor_at(&row.path.to_string_lossy(), row.line);
             return;
         }
         let cmd = panels::preview_command(kind, &row);
@@ -11083,7 +11975,9 @@ impl App {
             .pick_lists
             .get_or_init(|| (engine::fonts::list_monospace(), sound::system_sounds()));
         let fonts = settings::font_choices(system_fonts, &self.user.config.font_family);
-        settings::sections(config::list_themes(&dir), fonts, sounds.clone())
+        let mut sections = settings::sections(config::list_themes(&dir), fonts, sounds.clone());
+        settings::sort_usage_rows(&mut sections, &self.user.config.usage_order);
+        sections
     }
 
     /// A template's agent in a new tab: the core starts its command and
@@ -11411,6 +12305,33 @@ impl App {
         self.redraw_all();
     }
 
+    /// Moves a Usage agent row `delta` places (and the agent in the bar).
+    fn settings_move(&mut self, section: usize, row: usize, delta: i32) {
+        let sections = self.settings_sections();
+        let Some(id) = sections
+            .get(section)
+            .and_then(|s| s.items.get(row))
+            .and_then(|i| i.key.strip_prefix("usage:"))
+        else {
+            return;
+        };
+        let order = usage::order(&self.user.config.usage_order);
+        let Some(at) = order.iter().position(|o| *o == id) else {
+            return;
+        };
+        let to = at as i32 + delta;
+        if to < 0 || to as usize >= order.len() {
+            return;
+        }
+        let text = usage::moved(&self.user.config.usage_order, id, to as usize);
+        if !self.on_command_setting("usage_order", &format!("{text:?}")) {
+            return;
+        }
+        if let Some((_, r)) = win!(self).and_then(|w| w.settings.as_mut()) {
+            *r = (row as i32 + delta) as usize;
+        }
+    }
+
     /// Settings that live in each window (sidebar, tab row, headers).
     fn apply_window_settings(&mut self) {
         let cfg = &self.user.config;
@@ -11519,6 +12440,15 @@ impl App {
         };
         let n = counts.get(*section).copied().unwrap_or(0);
         let mut step = None;
+        // ⌥↑ ⌥↓ move a usage bar agent (its row follows).
+        if self.modifiers.alt_key()
+            && let Key::Named(k @ (NamedKey::ArrowUp | NamedKey::ArrowDown)) = &event.logical_key
+        {
+            let d = if *k == NamedKey::ArrowUp { -1 } else { 1 };
+            let (s, r) = (*section, *row);
+            self.settings_move(s, r, d);
+            return true;
+        }
         match &event.logical_key {
             Key::Named(NamedKey::ArrowDown) => *row = (*row + 1).min(n.saturating_sub(1)),
             Key::Named(NamedKey::ArrowUp) => *row = row.saturating_sub(1),
@@ -11581,6 +12511,15 @@ impl App {
             Ui::None | Ui::GripCorner(_) => {}
             Ui::Grip(b) => {
                 if b == dock::Block::Usage && !middle {
+                    self.usage_menu();
+                }
+            }
+            Ui::UsageItem(_) if middle => {}
+            Ui::UsageItem(id) => {
+                // Claude Code without numbers yet: its click connects it.
+                if id == "claude" && !self.usage.iter().any(|(u, _)| u == id) {
+                    self.perform(event_loop, &Action::ConnectAgent("claude".into()));
+                } else {
                     self.usage_menu();
                 }
             }
@@ -11647,6 +12586,23 @@ impl App {
                     w.window.request_redraw();
                 }
             }
+            Ui::PaneMenu(id) => {
+                let Some(w) = win!(self) else { return };
+                let Some(rect) = w
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(_, u)| *u == Ui::PaneMenu(id))
+                    .map(|(r, _)| *r)
+                else {
+                    return;
+                };
+                let Some(pane) = w.panes.get(&id) else { return };
+                let agent = pane_agent(pane, &self.core_infos).is_some();
+                w.set_focus(id);
+                let entries = popup::pane_menu(id, w.layout.is_floating(id), agent);
+                self.place_popup(entries, false, Some(rect));
+            }
             Ui::PaneAct(id, action) => {
                 if let Some(w) = win!(self) {
                     w.set_focus(id);
@@ -11671,6 +12627,27 @@ impl App {
             }
             Ui::Set(hit) => self.settings_hit(event_loop, hit),
             Ui::PanelRow(kind, i) => self.panel_click(kind, i),
+            Ui::GitMenu => {
+                let entries = self
+                    .palette_entries
+                    .iter()
+                    .filter(|(_, action)| {
+                        matches!(
+                            action,
+                            Action::GitReview(_)
+                                | Action::GitCommit
+                                | Action::GitSync(_)
+                                | Action::DraftCommit
+                                | Action::ResolveConflicts(None)
+                        )
+                    })
+                    .map(|(name, action)| {
+                        popup::Entry::item(name.trim_start_matches("Git: "), action.clone())
+                    })
+                    .collect();
+                self.place_popup(entries, true, None);
+            }
+            Ui::Files(action) => self.files_action(action),
             Ui::SettingsClose => {
                 if let Some(w) = win!(self) {
                     w.settings = None;
@@ -11867,6 +12844,7 @@ impl App {
                 None => return false,
             },
             Ui::GripCorner(b) => (Grab::BlockCorner(*b), hit, None),
+            Ui::UsageItem(id) => (Grab::Usage(id), hit, Some(ui.clone())),
             Ui::PanelRow(kind, i) => match w.panel(*kind).and_then(|v| v.rows.get(*i)) {
                 Some(row) => (Grab::File(row.path.clone()), hit, Some(ui.clone())),
                 None => return false,
@@ -12188,6 +13166,20 @@ impl App {
                     self.apply_places();
                 }
             }
+            Grab::Usage(id) => {
+                let name = usage::AGENTS
+                    .iter()
+                    .find(|(i, _)| *i == id)
+                    .map_or(id, |(_, n)| *n);
+                let o = d.origin;
+                w.ghost = Some((
+                    Rect {
+                        x: (x as usize).saturating_sub(o.w / 2),
+                        ..o
+                    },
+                    name.to_string(),
+                ));
+            }
             Grab::Row(drag) => {
                 let o = d.origin;
                 let name = w
@@ -12403,6 +13395,7 @@ impl App {
             }
             (Grab::BlockCorner(_), _) => self.save_ui(),
             (Grab::Row(drag), Some(Target::Row(before))) => self.move_row(&drag, before),
+            (Grab::Usage(id), _) => self.drop_usage_item(id),
             (Grab::Corner(_), _) => self.resize_deadline = Some(Instant::now()),
             _ => {}
         }
@@ -12497,6 +13490,9 @@ impl App {
                 return;
             };
             self.adopt_tab(wid, space, TabState::new(id), vec![(id, pane)]);
+        }
+        if to.is_some() {
+            self.follow_folder(&[id], wid, space);
         }
         self.redraw_all();
     }
@@ -12647,6 +13643,7 @@ impl App {
         let Some(state) = self.detach_tab(t) else {
             return;
         };
+        let moved = state.layout.panes();
         let Some(w) = win!(self) else { return };
         if wid == here {
             let tid = w.book.insert(sid, state);
@@ -12663,7 +13660,49 @@ impl App {
                 .collect();
             self.adopt_tab(wid, sid, state, panes);
         }
+        self.follow_folder(&moved, wid, sid);
         self.redraw_all();
+    }
+
+    /// Shells that moved into space `sid` of window `wid` go to its folder
+    /// (`move_follows_folder`): only local ones waiting at an empty prompt
+    /// whose folder isn't already inside it; a program or typed text is
+    /// never disturbed.
+    fn follow_folder(&mut self, panes: &[PaneId], wid: WindowId, sid: workspace::SpaceId) {
+        if !self.user.config.move_follows_folder {
+            return;
+        }
+        let Some(w) = self.wins.get_mut(&wid) else {
+            return;
+        };
+        let Some(dir) = w
+            .book
+            .space(sid)
+            .filter(|s| s.machine.is_none())
+            .and_then(|s| s.dir.clone())
+        else {
+            return;
+        };
+        // Typed raw, a control character would end the line early.
+        if dir.to_string_lossy().chars().any(char::is_control) {
+            return;
+        }
+        for id in panes {
+            let Some(p) = w.panes.get_mut(id) else {
+                continue;
+            };
+            // A prompt of something run from the shell (ssh, a nested
+            // shell) has the shell's marks too: only the shell itself.
+            if !p.term.input_empty() || p.pty.running_program().is_some() {
+                continue;
+            }
+            let cwd = Self::pane_cwd(p);
+            if cwd.is_some_and(|c| c.starts_with(&dir)) {
+                continue;
+            }
+            let cmd = format!("cd {}\r", shell_quote(&dir.to_string_lossy()));
+            p.pty.write(cmd.as_bytes());
+        }
     }
 
     /// A dragged sidebar row lands before `before` (None: its list's end).
@@ -13382,30 +14421,42 @@ fn pane_program(p: &Pane, infos: &[daemon::proto::Info]) -> Option<String> {
     }
 }
 
-/// The usage bar shows when on and some agent is picked.
-/// The usage bar's agents in `usage_order`'s order (each once; one left
-/// out is added at the end).
-fn usage_order(order: &str) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = Vec::new();
-    for word in order
-        .split([' ', ','])
-        .chain(["claude", "codex", "opencode"])
-    {
-        let id = match word.trim() {
-            "claude" => "claude",
-            "codex" => "codex",
-            "opencode" => "opencode",
-            _ => continue,
-        };
-        if !out.contains(&id) {
-            out.push(id);
-        }
+/// Where an agent dropped at `x` lands among the `shown` ones (index with
+/// it taken out): the place of the item under the mouse, after it past its
+/// middle; left of the first / right of the last item clamp. None: no
+/// items drawn.
+fn usage_drop_index(
+    items: &[(Rect, &'static str)],
+    shown: &[&'static str],
+    id: &str,
+    x: usize,
+) -> Option<usize> {
+    let others: Vec<&'static str> = shown.iter().copied().filter(|i| *i != id).collect();
+    let first = items.iter().map(|(r, _)| r.x).min()?;
+    if x < first {
+        return Some(0);
     }
-    out
+    // Items to the left of the mouse's position (by their middles).
+    let before = items
+        .iter()
+        .filter(|(r, i)| *i != id && r.x + r.w / 2 <= x)
+        .count();
+    Some(before.min(others.len()))
 }
 
+/// An agent's name in the usage bar's menu and Settings.
+fn usage_title(id: &str) -> &'static str {
+    match id {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "OpenCode (Today's Cost)",
+        _ => "Antigravity (agy)",
+    }
+}
+
+/// The usage bar shows when on and some agent is picked.
 fn usage_bar_on(cfg: &config::Config) -> bool {
-    cfg.usage_bar && (cfg.usage_claude || cfg.usage_codex)
+    !usage::shown(cfg).is_empty()
 }
 
 /// RING_NO_ACTIVATE=1: windows open without taking the focus.
@@ -13655,6 +14706,186 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Repositories(wid, sid, result) => {
+                let Some(w) = self.wins.get_mut(&wid).filter(|w| {
+                    w.book.current_space() == sid && w.palette.is_none() && w.popup.is_none()
+                }) else {
+                    return;
+                };
+                match result {
+                    Ok(paths) if !paths.is_empty() => {
+                        let root = w.space_cwd(sid).unwrap_or_default();
+                        let places = paths
+                            .into_iter()
+                            .map(|path| palette::Place {
+                                tab: None,
+                                title: path
+                                    .strip_prefix(&root)
+                                    .unwrap_or(&path)
+                                    .display()
+                                    .to_string(),
+                                detail: path.display().to_string(),
+                                to: sidebar::Click::Member(sid, path),
+                                icon: None,
+                            })
+                            .collect();
+                        w.palette = Some(palette::Palette::goto(places));
+                        w.window.request_redraw();
+                    }
+                    Ok(_) => self.push_toast(
+                        "Repositories".into(),
+                        "No nested repositories found".into(),
+                        "idle",
+                        None,
+                    ),
+                    Err(e) => self.error_toast("Repositories", &e),
+                }
+            }
+            UserEvent::GitSync(wid, plan) => {
+                self.run_local(wid, plan.action.label(), move || plan.run());
+            }
+            UserEvent::CommitStaged(wid, root, message) => {
+                self.run_local(wid, "Git commit", move || {
+                    gitreview::commit(&root, &message)
+                });
+            }
+            UserEvent::LocalOperation(wid, title, result) => {
+                if let Some(w) = self.wins.get_mut(&wid) {
+                    w.refresh_panels();
+                    // In the window that started it, not the front one.
+                    let prev = self.active;
+                    self.active = Some(wid);
+                    match result {
+                        Ok(body) => self.push_toast(title.into(), body, "done", None),
+                        Err(e) => self.error_toast(title, &e),
+                    }
+                    self.active = prev;
+                }
+            }
+            UserEvent::IndexChanged(wid, result) => {
+                if let Some(w) = self.wins.get_mut(&wid) {
+                    w.refresh_panels();
+                    if let Err(e) = result {
+                        let prev = self.active;
+                        self.active = Some(wid);
+                        self.error_toast("Git", &e);
+                        self.active = prev;
+                    }
+                }
+            }
+            UserEvent::FileResults(wid, guard, result) => {
+                let Some(w) = self.wins.get_mut(&wid) else {
+                    return;
+                };
+                let Some(v) = w.files.as_mut() else { return };
+                if guard.upgrade().is_none() {
+                    return;
+                }
+                v.search = None;
+                match result {
+                    Ok(rows) => {
+                        let query = v
+                            .browsers
+                            .get(&w.book.current_space())
+                            .map(|b| b.filter.as_str())
+                            .unwrap_or_default();
+                        v.note = format!(
+                            "{}{} · {}",
+                            rows.len(),
+                            if rows.len() == 3000 { "+" } else { "" },
+                            query
+                        );
+                        v.selected = v.selected.min(rows.len().saturating_sub(1));
+                        v.scroll = v.scroll.min(v.selected);
+                        v.rows = rows;
+                        if let Some(changes) = &w.changes {
+                            panels::mark_files(&mut v.rows, &changes.rows);
+                        }
+                    }
+                    Err(e) => v.note = e,
+                }
+                w.window.request_redraw();
+            }
+            UserEvent::PrepareWorkspace(wid, request) => self.start_workspace(wid, request),
+            UserEvent::WorkspaceCreated(wid, mut request, result) => {
+                self.workspace_busy.remove(&wid);
+                if !self.wins.contains_key(&wid) {
+                    return;
+                }
+                let previous = self.active;
+                self.active = Some(wid);
+                match result {
+                    Ok(path) => {
+                        request.preset.dir = path.to_string_lossy().into_owned();
+                        let saved = if request.save {
+                            match presets::save(&request.preset) {
+                                Ok(_) => Some(request.preset.name.clone()),
+                                Err(e) => {
+                                    self.error_toast("Couldn't save preset", &e);
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if self.open_space_from(&request.preset, saved.as_deref()) {
+                            if let Some(w) = win!(self) {
+                                let parent = request.parent.filter(|p| w.book.space(*p).is_some());
+                                let sid = w.book.current_space();
+                                if let Some(s) = w.book.space_mut(sid) {
+                                    s.parent = parent;
+                                }
+                            }
+                            self.workspace_retry.remove(&wid);
+                            if let Some(fork) = request.fork.take() {
+                                let branch = request.branch.clone().unwrap_or_default();
+                                let at = Some(path.join(&fork.sub))
+                                    .filter(|d| d.is_dir())
+                                    .unwrap_or_else(|| path.clone());
+                                let task = agenttask::fork_prompt(
+                                    &fork.from,
+                                    &at,
+                                    &branch,
+                                    &fork.base,
+                                    &fork.transcript,
+                                );
+                                if let Err(e) = self.start_agent_task(&fork.agent, task, at) {
+                                    self.error_toast("Fork agent", &e);
+                                }
+                            }
+                            self.push_toast(
+                                "Workspace ready".into(),
+                                path.display().to_string(),
+                                "done",
+                                None,
+                            );
+                            if !request.skipped.is_empty() {
+                                self.push_toast(
+                                    "Not shared yet".into(),
+                                    format!(
+                                        "Missing in the source checkout: {}",
+                                        request.skipped.join(", ")
+                                    ),
+                                    "done",
+                                    None,
+                                );
+                            }
+                        } else {
+                            self.workspace_retry.insert(wid, request);
+                        }
+                    }
+                    Err(e) => {
+                        self.error_toast("Workspace preparation failed", &format!("{e}. Use Retry Workspace Setup from the command palette. The checkout is kept."));
+                        self.workspace_retry.insert(wid, request);
+                    }
+                }
+                self.active = previous
+                    .filter(|id| self.wins.contains_key(id))
+                    .or(Some(wid));
+            }
+            UserEvent::ArchiveSpace(wid, sid, preset, empty) => {
+                self.archive_confirmed(event_loop, wid, sid, &preset, empty);
+            }
             UserEvent::PtyOutput(id, bytes) => self.on_pty_output(id, &bytes),
             UserEvent::PtyExited(id) => self.close_pane(event_loop, id, false),
             UserEvent::Reopen => self.on_reopen(event_loop),
@@ -13668,6 +14899,8 @@ impl ApplicationHandler<UserEvent> for App {
                     drop(c.request(daemon::proto::Op::WindowState { q, state }));
                 }
             }
+            UserEvent::TrustQuery(q, dir, summary) => self.ask_trust(q, &dir, &summary),
+            UserEvent::CommitDraft(wid, sid, result) => self.commit_drafted(wid, sid, result),
             UserEvent::Menu(id) => {
                 // Menu commands go to the window the user was typing in.
                 self.active = self.key_win.or(self.active);
@@ -13702,6 +14935,7 @@ impl ApplicationHandler<UserEvent> for App {
                     f.folder.query = spaceform::tilde(&path, &home);
                     f.folder.cursor = f.folder.query.len();
                     f.focus = spaceform::Field::Agent;
+                    f.refresh_refs();
                     w.window.request_redraw();
                 }
             }
@@ -13869,6 +15103,9 @@ impl ApplicationHandler<UserEvent> for App {
             // Files dragged in from Finder: their paths are typed into the
             // terminal under the mouse (else the focused one).
             WindowEvent::DroppedFile(path) => {
+                if self.drop_in_files(&path) {
+                    return;
+                }
                 let target = win_ref!(self).and_then(|w| {
                     w.pane_at(self.mouse.x, self.mouse.y)
                         .map(|(id, _)| id)
@@ -13911,6 +15148,16 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    let in_files = matches!(
+                        self.ui_hit(),
+                        Some((_, Ui::Files(_) | Ui::PanelRow(panels::Kind::Files, _)))
+                    );
+                    if !in_files
+                        && let Some(w) = win!(self)
+                        && let Some(v) = w.files.as_mut()
+                    {
+                        v.keyboard = false;
+                    }
                     if self.over_sidebar_edge() {
                         self.sidebar_drag = true;
                         self.side_drag_from = win_ref!(self).map_or(0, |w| w.sidebar_cols);
@@ -14040,7 +15287,7 @@ impl ApplicationHandler<UserEvent> for App {
         let panel_wake = self.wins.values().any(has_panel).then(|| {
             if self.panel_at.is_none_or(|t| now >= t) {
                 for w in self.wins.values_mut().filter(|w| has_panel(w)) {
-                    w.refresh_panels();
+                    w.reload_panels(true);
                 }
                 self.panel_at = Some(now + Duration::from_secs(2));
             }
@@ -14264,6 +15511,12 @@ fn run_cli(args: &[String]) -> bool {
 fn main() {
     startup_mark("main");
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "checkpoint") {
+        std::process::exit(checkpoint::cli(&args[1..]));
+    }
+    if args.first().is_some_and(|s| s == "markdown") {
+        std::process::exit(markdown::run(&args[1..]));
+    }
     // The editor runs alone in its pane: nothing else of Ringmaster starts.
     if args.first().map(String::as_str) == Some("edit") {
         std::process::exit(editor::run(&args[1..]));
@@ -14322,6 +15575,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_drop_lands_by_item_middles() {
+        let r = |x, w| Rect { x, y: 0, w, h: 10 };
+        // claude [0, 40), codex [50, 70), agy [80, 160)
+        let items = [
+            (r(0, 40), "claude"),
+            (r(50, 20), "codex"),
+            (r(80, 80), "agy"),
+        ];
+        let shown = ["claude", "codex", "agy"];
+        let at = |id, x| usage_drop_index(&items, &shown, id, x);
+        assert_eq!(at("agy", 5), Some(0), "before claude's middle");
+        assert_eq!(at("agy", 30), Some(1), "past claude's middle");
+        assert_eq!(at("claude", 65), Some(1), "past codex's middle");
+        assert_eq!(at("claude", 500), Some(2), "past the end");
+        assert_eq!(at("codex", 0), Some(0));
+        assert_eq!(usage_drop_index(&[], &shown, "agy", 3), None);
+    }
 
     #[test]
     fn shell_prompt_output_needs_no_dialog_timer_but_agent_reports_and_commands_do() {
@@ -14444,22 +15716,6 @@ mod tests {
         assert_eq!(sidebar_drag_step(0, 0.5), SideDrag::Stay);
         assert_eq!(sidebar_drag_step(0, 4.0), SideDrag::Stay);
         assert_eq!(sidebar_drag_step(0, 6.0), SideDrag::Width);
-    }
-
-    #[test]
-    fn usage_order_lists_each_agent_once() {
-        // Agents a config doesn't name (older ones) go at the end.
-        assert_eq!(usage_order("codex claude"), ["codex", "claude", "opencode"]);
-        assert_eq!(usage_order("claude"), ["claude", "codex", "opencode"]);
-        assert_eq!(
-            usage_order("codex, codex, x"),
-            ["codex", "claude", "opencode"]
-        );
-        assert_eq!(usage_order(""), ["claude", "codex", "opencode"]);
-        assert_eq!(
-            usage_order("opencode claude codex"),
-            ["opencode", "claude", "codex"]
-        );
     }
 
     #[test]

@@ -16,9 +16,12 @@ pub enum Click<W, P> {
     Open(String),
     /// A new space in the current window.
     NewSpace,
+    /// The list of archived spaces (the Spaces heading's Archived button).
+    Archived,
     /// A folder (a worktree checkout) as a space: shown if a space is
     /// already there, else opened.
     Folder(String),
+    Member(crate::workspace::SpaceId, std::path::PathBuf),
     /// A space on this SSH machine: shown if there is one, else opened.
     Machine(String),
     /// Add an SSH machine.
@@ -29,6 +32,7 @@ pub enum Click<W, P> {
     StopBackground,
     /// Start an agent (the "+" menu's agents).
     NewAgent,
+    AgentActivity,
     /// Close a space (its terminals end): the × on its row.
     CloseSpace(W),
     /// Fold or unfold a space's terminals (its chevron).
@@ -106,6 +110,8 @@ pub struct Row<W, P> {
     pub fold: Option<(bool, Click<W, P>)>,
     /// A "+" shown under the mouse before the row's button.
     pub add: Option<Click<W, P>>,
+    /// A heading's text button left of its "+" (Spaces: Archived).
+    pub extra: Option<(String, Click<W, P>)>,
 }
 
 impl<W, P> Row<W, P> {
@@ -125,7 +131,22 @@ impl<W, P> Row<W, P> {
             pinned: false,
             fold: None,
             add: None,
+            extra: None,
         }
+    }
+}
+
+/// Puts the Archived button on the Spaces heading while any space is
+/// archived (`archived` = how many).
+pub fn show_archived<W, P>(rows: &mut [Row<W, P>], archived: usize) {
+    if archived == 0 {
+        return;
+    }
+    if let Some(head) = rows
+        .iter_mut()
+        .find(|r| r.kind == Kind::Heading && r.text == "Spaces")
+    {
+        head.extra = Some(("Archived".into(), Click::Archived));
     }
 }
 
@@ -142,7 +163,7 @@ pub struct RowLayout {
     pub detail: Vec<String>,
 }
 
-pub const SPACE_ROW: &str = "name | branch machine";
+pub const SPACE_ROW: &str = "name | branch sync machine muted";
 pub const AGENT_ROW: &str = "agent | place";
 
 impl RowLayout {
@@ -159,6 +180,11 @@ impl RowLayout {
             main: words(main),
             detail: words(detail),
         }
+    }
+
+    /// Whether the row shows `token`.
+    pub fn uses(&self, token: &str) -> bool {
+        self.main.iter().chain(&self.detail).any(|t| t == token)
     }
 
     fn render(tokens: &[String], fields: &Fields) -> String {
@@ -397,6 +423,7 @@ pub fn build<W: Clone, P: Clone + PartialEq>(
     {
         let mut head = Row::new(Kind::Heading, "Agents");
         head.button = Some(("+".into(), Click::NewAgent));
+        head.click = Some(Click::AgentActivity);
         let need = agents
             .iter()
             .filter(|a| matches!(a.state.as_str(), "blocked" | "error"))
@@ -563,6 +590,85 @@ pub fn git_branch_cached(dir: &std::path::Path) -> Option<String> {
         c.insert(dir.to_path_buf(), (now, b.clone()));
     });
     b
+}
+
+/// "↑ahead ↓behind" from `git rev-list --left-right --count @{u}...HEAD`
+/// output ("behind<TAB>ahead"); None when in step or unreadable.
+pub fn sync_label(counts: &str) -> Option<String> {
+    let mut n = counts.split_whitespace().map(|w| w.parse::<u32>().ok());
+    let (behind, ahead) = (n.next()??, n.next()??);
+    let mut parts = Vec::new();
+    if ahead > 0 {
+        parts.push(format!("↑{ahead}"));
+    }
+    if behind > 0 {
+        parts.push(format!("↓{behind}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// How far `dir`'s branch is ahead of / behind its upstream, as last
+/// counted. Counting runs git on a thread, at most every 30 s per folder
+/// and never fetches, so the first call (and a stale one) returns what is
+/// known so far.
+pub fn git_sync_cached(dir: &std::path::Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+    /// (counted at, label, a count running)
+    type Cache = HashMap<std::path::PathBuf, (Option<Instant>, Option<String>, bool)>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+    let mut cache = CACHE.lock().ok()?;
+    if cache.len() > 256 {
+        cache.retain(|_, e| e.2);
+    }
+    let entry = cache
+        .entry(dir.to_path_buf())
+        .or_insert((None, None, false));
+    let stale = entry
+        .0
+        .is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+    if stale && !entry.2 {
+        entry.2 = true;
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            // A hung git (a network folder) is stopped, so the folder is
+            // counted again later instead of never.
+            let child = std::process::Command::new("git")
+                .arg("--no-optional-locks")
+                .arg("-C")
+                .arg(&dir)
+                .args(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            let label = child.ok().and_then(|mut child| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) if status.success() => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(20))
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return None;
+                        }
+                    }
+                }
+                let mut text = String::new();
+                use std::io::Read;
+                child.stdout.take()?.read_to_string(&mut text).ok()?;
+                sync_label(&text)
+            });
+            if let Ok(mut cache) = CACHE.lock() {
+                cache.insert(dir, (Some(Instant::now()), label, false));
+            }
+        });
+    }
+    entry.1.clone()
 }
 
 /// The git branch checked out in `dir` or a parent (reads `.git/HEAD`,
@@ -755,6 +861,7 @@ mod tests {
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts[0], "Spaces");
         assert_eq!(rows[0].button, Some(("+".into(), Click::NewSpace)));
+        assert_eq!(rows[0].extra, None);
         assert_eq!(texts[1], "ring");
         // Unfolded: the folder shows what's inside needs you; the current
         // terminal under it is the one marked current.
@@ -824,6 +931,16 @@ mod tests {
         let rows = build(&spaces, &agents, &bg, &machines, &layouts);
         assert_eq!(rows[1].text, "ring");
         assert_eq!(rows[1].detail, "main");
+    }
+
+    #[test]
+    fn archived_button_only_with_archives() {
+        let mut rows: Vec<Row<u32, u64>> = build(&[], &[], &[], &[], &Layouts::default());
+        show_archived(&mut rows, 0);
+        assert_eq!(rows[0].extra, None);
+        show_archived(&mut rows, 1);
+        assert_eq!(rows[0].extra, Some(("Archived".into(), Click::Archived)));
+        assert_eq!(rows[0].button, Some(("+".into(), Click::NewSpace)));
     }
 
     #[test]
@@ -921,5 +1038,52 @@ mod tests {
                 ("orphan", 0),
             ]
         );
+    }
+
+    #[test]
+    fn sync_counts_ahead_and_behind_its_upstream() {
+        assert_eq!(sync_label("0\t2\n").as_deref(), Some("↑2"));
+        assert_eq!(sync_label("3\t1").as_deref(), Some("↑1 ↓3"));
+        assert_eq!(sync_label("0\t0"), None);
+        assert_eq!(sync_label("fatal"), None);
+        let base = std::env::temp_dir().join(format!("ring-sidebar-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&base, &["init", "-q", "--bare", "origin.git"]);
+        git(&base, &["clone", "-q", "origin.git", "work"]);
+        let work = base.join("work");
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&work, &["push", "-q", "-u", "origin", "HEAD"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        // The first call starts the count; the answer comes a moment later.
+        let mut label = git_sync_cached(&work);
+        for _ in 0..100 {
+            if label.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            label = git_sync_cached(&work);
+        }
+        assert_eq!(label.as_deref(), Some("↑1"));
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

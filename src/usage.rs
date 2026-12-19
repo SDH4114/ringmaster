@@ -14,6 +14,8 @@
 //!   `primary` = 5 h, `secondary` = week.
 //! - OpenCode has no plan limits (it runs on the user's own keys): its
 //!   `opencode stats --days 0 --json` gives today's cost and tokens.
+//! - Antigravity: `agy usage --json` lists quota groups with buckets
+//!   (`window` "weekly", `remaining_fraction`, `reset_time` RFC 3339).
 
 use std::path::{Path, PathBuf};
 
@@ -25,7 +27,55 @@ pub const AGENTS: &[(&str, &str)] = &[
     ("claude", "Claude"),
     ("codex", "Codex"),
     ("opencode", "OpenCode"),
+    ("agy", "Antigravity"),
 ];
+
+/// The bar's agents in `usage_order`'s order (each once; one left out is
+/// added at the end).
+pub fn order(order: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let known = AGENTS.iter().map(|(id, _)| *id);
+    for word in order.split([' ', ',']).map(str::trim).chain(known) {
+        if let Some((id, _)) = AGENTS.iter().find(|(id, _)| *id == word)
+            && !out.contains(id)
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// `order` with `id` moved to position `to` (clamped), as `usage_order`.
+pub fn moved(order_text: &str, id: &str, to: usize) -> String {
+    let mut ids = order(order_text);
+    if let Some(at) = ids.iter().position(|i| *i == id) {
+        let id = ids.remove(at);
+        ids.insert(to.min(ids.len()), id);
+    }
+    ids.join(" ")
+}
+
+/// Whether the bar shows agent `id`.
+pub fn picked(cfg: &crate::config::Config, id: &str) -> bool {
+    match id {
+        "claude" => cfg.usage_claude,
+        "codex" => cfg.usage_codex,
+        "opencode" => cfg.usage_opencode,
+        "agy" => cfg.usage_agy,
+        _ => false,
+    }
+}
+
+/// The agents the bar shows, in order (none when the bar is off).
+pub fn shown(cfg: &crate::config::Config) -> Vec<&'static str> {
+    if !cfg.usage_bar {
+        return Vec::new();
+    }
+    order(&cfg.usage_order)
+        .into_iter()
+        .filter(|id| picked(cfg, id))
+        .collect()
+}
 
 /// What an agent without plan limits spent today.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,11 +120,12 @@ pub fn from_opencode_stats(v: &Value, updated: i64) -> Option<Usage> {
     })
 }
 
-/// Asks OpenCode for today's stats (through a login shell for PATH).
-pub fn ask_opencode(shell: &str, timeout: std::time::Duration) -> Option<Usage> {
+/// Runs `cmd` in a login shell (for PATH) and reads its output as JSON,
+/// giving up after `timeout`.
+fn ask_json(shell: &str, cmd: &str, timeout: std::time::Duration) -> Option<Value> {
     use std::process::{Command, Stdio};
     let mut child = Command::new(shell)
-        .args(["-lc", "exec opencode stats --days 0 --json"])
+        .args(["-lc", cmd])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -90,8 +141,87 @@ pub fn ask_opencode(shell: &str, timeout: std::time::Duration) -> Option<Usage> 
     let text = rx.recv_timeout(timeout).ok();
     let _ = child.kill();
     let _ = child.wait();
-    let v: Value = serde_json::from_str(text?.trim()).ok()?;
+    serde_json::from_str(text?.trim()).ok()
+}
+
+/// Asks OpenCode for today's stats (through a login shell for PATH).
+pub fn ask_opencode(shell: &str, timeout: std::time::Duration) -> Option<Usage> {
+    let v = ask_json(shell, "exec opencode stats --days 0 --json", timeout)?;
     from_opencode_stats(&v, now())
+}
+
+/// Asks Antigravity for its quota (`agy usage --json`).
+pub fn ask_agy(shell: &str, timeout: std::time::Duration) -> Option<Usage> {
+    let v = ask_json(shell, "exec agy usage --json", timeout)?;
+    from_agy_usage(&v, now())
+}
+
+/// `agy usage --json` -> limits. Buckets of every group count; per window
+/// the fullest one is shown (`used` = 1 - `remaining_fraction`).
+pub fn from_agy_usage(v: &Value, updated: i64) -> Option<Usage> {
+    let groups = v.pointer("/command/data/groups")?.as_array()?;
+    let mut u = Usage {
+        updated,
+        ..Usage::default()
+    };
+    for bucket in groups
+        .iter()
+        .filter_map(|g| g.get("buckets")?.as_array())
+        .flatten()
+    {
+        let Some(left) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+            continue;
+        };
+        let window = bucket.get("window").and_then(Value::as_str).unwrap_or("");
+        let slot = match window {
+            "weekly" | "week" | "seven_day" => &mut u.week,
+            w if w.contains("hour") || w == "5h" => &mut u.five_hour,
+            _ => continue,
+        };
+        let limit = Limit {
+            used: ((1.0 - left) * 100.0).clamp(0.0, 100.0),
+            resets_at: bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .and_then(rfc3339_secs),
+        };
+        if slot.is_none_or(|l| l.used < limit.used) {
+            *slot = Some(limit);
+        }
+    }
+    (u.week.is_some() || u.five_hour.is_some()).then_some(u)
+}
+
+/// `2026-12-24T08:21:57Z` (or with `.123` and/or `+02:00`) -> epoch seconds.
+fn rfc3339_secs(s: &str) -> Option<i64> {
+    let (date, time) = s.split_once(['T', 't', ' '])?;
+    let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let i = time.find(['Z', 'z', '+', '-'])?;
+    let (clock, offset) = (&time[..i], &time[i..]);
+    let clock = clock.split('.').next()?;
+    let mut t = clock.splitn(3, ':').map(|p| p.parse::<i64>().ok());
+    let (hh, mm, ss) = (t.next()??, t.next()??, t.next()??);
+    let offset = match offset {
+        "Z" | "z" => 0,
+        o => {
+            let sign = if o.starts_with('-') { -1 } else { 1 };
+            let (oh, om) = o[1..].split_once(':')?;
+            sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60)
+        }
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -364,6 +494,7 @@ pub fn spawn_poller<F>(
         let mut claude_read: Option<Instant> = None;
         let mut claude: Option<Usage> = None;
         let mut opencode: Option<(Instant, Option<Usage>)> = None;
+        let mut agy: Option<(Instant, Option<Usage>)> = None;
         let mut seen: Vec<String> = Vec::new();
         loop {
             let ids = wanted.lock().map(|w| w.clone()).unwrap_or_default();
@@ -394,6 +525,15 @@ pub fn spawn_poller<F>(
                 let u = ask_opencode(&shell, Duration::from_secs(20));
                 opencode = Some((Instant::now(), u));
             }
+            // Asks its account: every 5 minutes, like Codex.
+            if ids.iter().any(|i| i == "agy")
+                && agy
+                    .as_ref()
+                    .is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(300))
+            {
+                let u = ask_agy(&shell, Duration::from_secs(30));
+                agy = Some((Instant::now(), u));
+            }
             let now_list: Vec<(String, Usage)> = ids
                 .iter()
                 .filter_map(|id| {
@@ -401,6 +541,7 @@ pub fn spawn_poller<F>(
                         "claude" => claude.clone(),
                         "codex" => codex.as_ref().and_then(|(_, u)| u.clone()),
                         "opencode" => opencode.as_ref().and_then(|(_, u)| u.clone()),
+                        "agy" => agy.as_ref().and_then(|(_, u)| u.clone()),
                         _ => None,
                     }?;
                     Some((id.clone(), u))
@@ -489,6 +630,65 @@ pub fn default_line(v: &Value, now: i64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn order_lists_each_agent_once() {
+        assert_eq!(
+            order("codex claude"),
+            ["codex", "claude", "opencode", "agy"]
+        );
+        assert_eq!(order("agy, agy, x"), ["agy", "claude", "codex", "opencode"]);
+        assert_eq!(order(""), ["claude", "codex", "opencode", "agy"]);
+        assert_eq!(
+            moved("claude codex opencode agy", "agy", 0),
+            "agy claude codex opencode"
+        );
+        assert_eq!(
+            moved("claude codex", "claude", 9),
+            "codex opencode agy claude"
+        );
+        assert_eq!(moved("claude", "nobody", 0), "claude codex opencode agy");
+        let mut cfg = crate::config::Config {
+            usage_agy: true,
+            usage_order: "agy codex".into(),
+            ..Default::default()
+        };
+        assert_eq!(shown(&cfg), ["agy", "codex", "claude"]);
+        cfg.usage_bar = false;
+        assert!(shown(&cfg).is_empty());
+    }
+
+    #[test]
+    fn reads_agy_usage() {
+        // As `agy usage --json` (1.6.1) prints it, trimmed.
+        let v = json!({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [{"id": "gemini-weekly",
+                "window": "weekly", "remaining_fraction": 0.40367358922958374,
+                "reset_time": "2026-12-24T08:21:57Z"}]},
+            {"name": "Other", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.9},
+                {"window": "monthly", "remaining_fraction": 0.1}]}]}}});
+        let u = from_agy_usage(&v, 5).unwrap();
+        let week = u.week.unwrap();
+        assert!(
+            (week.used - 59.632641077).abs() < 1e-6,
+            "the fuller bucket wins"
+        );
+        assert_eq!(week.resets_at, Some(1_798_100_517));
+        assert_eq!(u.five_hour, None, "an unknown window is left out");
+        assert_eq!(u.updated, 5);
+        assert!(from_agy_usage(&json!({"command": {"data": {"groups": []}}}), 0).is_none());
+        assert!(from_agy_usage(&json!({}), 0).is_none());
+    }
+
+    #[test]
+    fn rfc3339_times() {
+        assert_eq!(rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(rfc3339_secs("2000-02-29T12:00:00.5Z"), Some(951_825_600));
+        assert_eq!(rfc3339_secs("1970-01-01T02:00:00+02:00"), Some(0));
+        assert_eq!(rfc3339_secs("2026-13-01T00:00:00Z"), None);
+        assert_eq!(rfc3339_secs("soon"), None);
+    }
 
     #[test]
     fn reads_claude_statusline_input() {

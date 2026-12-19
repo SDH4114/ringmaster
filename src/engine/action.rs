@@ -172,6 +172,50 @@ pub enum Action {
     Settings,
     /// A git worktree of a branch as a new space (asks the branch).
     NewWorktree,
+    RetryWorkspaceSetup,
+    ProjectSearch(bool),
+    GitReview(crate::gitreview::Review),
+    GitCommit,
+    /// An agent tab that finishes a paused merge/rebase/cherry-pick:
+    /// `resolve_conflicts[:agent]` (no agent: pick one).
+    ResolveConflicts(Option<String>),
+    /// The commit message prompt, filled in by an agent from the staged diff.
+    DraftCommit,
+    /// Mutes or unmutes agent notifications for the current space.
+    ToggleSpaceMute,
+    /// The current space with its tabs to another window (`ns_id`), or a
+    /// new one (None): `move_space_to_new_window`.
+    MoveSpaceToWindow(Option<usize>),
+    /// A picker of windows for the current space: `move_space_to_window`.
+    MoveSpacePicker,
+    /// The agent in a pane (else the focused one) continues in a new
+    /// worktree forked from this checkout: `fork_agent`.
+    ForkAgent(Option<u64>),
+    /// Another agent takes over a pane's agent work in the same folder:
+    /// `hand_off[:agent]` (no agent: pick one).
+    HandOff(Option<u64>, Option<String>),
+    /// The focused pane's last command output to the clipboard (needs
+    /// shell integration marks): `copy_last_output`.
+    CopyLastOutput,
+    /// A picker of spaces (every window) for the focused tab, or for one
+    /// pane of it: `move_to_space`.
+    MoveToSpace(Option<u64>),
+    /// The focused tab (or one pane) to space `.2` of the window whose
+    /// `ns_id` is `.1` (the picker's rows; not typed by users).
+    MoveTo(Option<u64>, usize, u64),
+    /// The focused tab (or one pane) into a new space named after its
+    /// folder: `move_to_new_space`.
+    MoveToNewSpace(Option<u64>),
+    GitSync(crate::gitreview::Sync),
+    AgentFeed(crate::activity::View),
+    FindRepositories,
+    WorkspaceNote,
+    WorkspaceStatus,
+    SetWorkspaceStatus(u64, String),
+    JumpSpace,
+    ArchiveSpace,
+    ArchivedSpaces,
+    RestoreArchive(String),
     /// Pick one of the repo's worktrees to open as a space.
     OpenWorktree,
     /// Delete the current space's worktree checkout (the branch stays).
@@ -497,6 +541,47 @@ impl Action {
             "keybind_help" => Action::KeybindHelp,
             "settings" => Action::Settings,
             "new_worktree" => Action::NewWorktree,
+            "retry_workspace_setup" => Action::RetryWorkspaceSetup,
+            "find_project_files" => Action::ProjectSearch(false),
+            "search_project_text" => Action::ProjectSearch(true),
+            "find_repositories" => Action::FindRepositories,
+            "workspace_note" => Action::WorkspaceNote,
+            "workspace_status" => Action::WorkspaceStatus,
+            "agent_activity" => Action::AgentFeed(crate::activity::View::History),
+            "unread_activity" => Action::AgentFeed(crate::activity::View::Unread),
+            "needs_attention" => Action::AgentFeed(crate::activity::View::Attention),
+            "working_agents" => Action::AgentFeed(crate::activity::View::Working),
+            "jump_space" => Action::JumpSpace,
+            "git_fetch" => Action::GitSync(crate::gitreview::Sync::Fetch),
+            "git_pull" => Action::GitSync(crate::gitreview::Sync::Pull),
+            "git_push" => Action::GitSync(crate::gitreview::Sync::Push),
+            "git_commit" => Action::GitCommit,
+            "draft_commit" => Action::DraftCommit,
+            "toggle_space_mute" => Action::ToggleSpaceMute,
+            "move_to_space" => Action::MoveToSpace(None),
+            "copy_last_output" => Action::CopyLastOutput,
+            "fork_agent" => Action::ForkAgent(None),
+            "hand_off" => Action::HandOff(None, param.filter(|p| !p.is_empty()).map(String::from)),
+            "move_space_to_window" => Action::MoveSpacePicker,
+            "move_space_to_new_window" => Action::MoveSpaceToWindow(None),
+            "move_to_new_space" => Action::MoveToNewSpace(None),
+            "resolve_conflicts" => Action::ResolveConflicts(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(String::from),
+            ),
+            "git_history" => Action::GitReview(crate::gitreview::Review::History),
+            "git_staged" => Action::GitReview(crate::gitreview::Review::Staged),
+            "git_unstaged" => Action::GitReview(crate::gitreview::Review::Unstaged),
+            "archive_space" => Action::ArchiveSpace,
+            "archived_spaces" => Action::ArchivedSpaces,
+            "restore_archive" => Action::RestoreArchive(
+                param
+                    .filter(|p| !p.is_empty())
+                    .ok_or("restore_archive needs an ID")?
+                    .to_string(),
+            ),
             "open_worktree" => Action::OpenWorktree,
             "delete_worktree" => Action::DeleteWorktree,
             "close_space" => Action::CloseSpace,
@@ -686,6 +771,49 @@ fn unescape(s: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_workspace_actions_parse() {
+        assert_eq!(
+            Action::parse("move_to_space"),
+            Ok(Action::MoveToSpace(None))
+        );
+        assert_eq!(
+            Action::parse("move_to_new_space"),
+            Ok(Action::MoveToNewSpace(None))
+        );
+        assert_eq!(
+            Action::parse("copy_last_output"),
+            Ok(Action::CopyLastOutput)
+        );
+        assert_eq!(
+            Action::parse("move_space_to_window"),
+            Ok(Action::MoveSpacePicker)
+        );
+        assert_eq!(
+            Action::parse("move_space_to_new_window"),
+            Ok(Action::MoveSpaceToWindow(None))
+        );
+        assert_eq!(Action::parse("fork_agent"), Ok(Action::ForkAgent(None)));
+        assert_eq!(Action::parse("hand_off"), Ok(Action::HandOff(None, None)));
+        assert_eq!(
+            Action::parse("hand_off:codex"),
+            Ok(Action::HandOff(None, Some("codex".into())))
+        );
+        assert_eq!(
+            Action::parse("toggle_space_mute"),
+            Ok(Action::ToggleSpaceMute)
+        );
+        assert_eq!(Action::parse("draft_commit"), Ok(Action::DraftCommit));
+        assert_eq!(
+            Action::parse("resolve_conflicts"),
+            Ok(Action::ResolveConflicts(None))
+        );
+        assert_eq!(
+            Action::parse("resolve_conflicts:claude"),
+            Ok(Action::ResolveConflicts(Some("claude".into())))
+        );
+    }
 
     #[test]
     fn parses_quick_commands() {

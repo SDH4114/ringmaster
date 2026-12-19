@@ -826,6 +826,11 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                         let bx = (r.x + r.w).saturating_sub(size);
                         let by = y + h.saturating_sub(size) / 2;
                         p.icon_button(bx, by, size, "plus", "+", c.dim, to_hit(click));
+                        if let Some((text, click)) = &row.extra {
+                            let bw = (text.chars().count() + 2) * cw;
+                            let ex = bx.saturating_sub(bw + px * 4);
+                            p.button(ex, y, h, text, c.dim, to_hit(click));
+                        }
                     } else {
                         let bw = p.text_w(label, false) + 2 * cw;
                         let bx = (r.x + r.w).saturating_sub(bw);
@@ -1143,7 +1148,16 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
             }
         }
         if let Some(click) = &row.click {
-            p.hit(r, to_hit(click));
+            // Keep the heading's + button above the clickable activity label.
+            let hit = if row.kind == Kind::Heading && row.button.is_some() {
+                Rect {
+                    w: r.w.saturating_sub(ch + ch / 4),
+                    ..r
+                }
+            } else {
+                r
+            };
+            p.hit(hit, to_hit(click));
         }
         if row.kind != Kind::Heading && row.kind != Kind::Agent {
             // The buttons are on top of their row.
@@ -2127,12 +2141,13 @@ pub fn space_form<H: Clone>(
     use crate::spaceform::{Field, LAYOUTS};
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
-    let row_h = ch * 2;
     let rows: Vec<Field> = [
         Field::Name,
         Field::Folder,
         Field::Recent,
         Field::Worktree,
+        Field::Branch,
+        Field::Start,
         Field::Agent,
         Field::Layout,
         Field::Tabs,
@@ -2142,6 +2157,7 @@ pub fn space_form<H: Clone>(
     .into_iter()
     .filter(|r| f.shows(*r))
     .collect();
+    let row_h = (area.h.saturating_sub(ch * 10) / rows.len().max(1)).clamp(ch + ch / 2, ch * 2);
     let cells = 64.min(area.w / cw.max(1)).max(30);
     let w = cells * cw;
     let h = ch * 3 + rows.len() * row_h + ch * 2 + ch * 3 + ch;
@@ -2160,7 +2176,11 @@ pub fn space_form<H: Clone>(
         r.x + 2 * cw,
         r.y + ch / 2,
         ch * 2,
-        "New Space",
+        if f.worktree {
+            "New Worktree"
+        } else {
+            "New Space"
+        },
         c.fg,
         Style::Title,
         r.w,
@@ -2237,6 +2257,8 @@ pub fn space_form<H: Clone>(
             Field::Tabs => "Tabs",
             Field::Recent => "Recent",
             Field::Worktree => "New worktree",
+            Field::Branch => "Branch",
+            Field::Start => "Start from",
             Field::Every => "Agent runs in",
             Field::Save => "Save as preset",
             _ => "",
@@ -2253,6 +2275,39 @@ pub fn space_form<H: Clone>(
             Field::Name => {
                 let hint = format!("{} (folder name)", f.name());
                 text_field(p, cx, y, cwide, &f.name, focused, &hint);
+            }
+            Field::Branch => {
+                text_field(
+                    p,
+                    cx,
+                    y,
+                    cwide,
+                    &f.branch,
+                    focused,
+                    "branch name (defaults to Name)",
+                );
+            }
+            Field::Start => {
+                let buttons = 6 * cw;
+                text_field(
+                    p,
+                    cx,
+                    y,
+                    cwide.saturating_sub(buttons),
+                    &f.start,
+                    focused,
+                    "HEAD, main, origin/main or commit",
+                );
+                for (offset, label, delta) in [(0, "‹", -1), (3 * cw, "›", 1)] {
+                    let b = Rect {
+                        x: cx + cwide.saturating_sub(buttons) + offset,
+                        y,
+                        w: 3 * cw,
+                        h: row_h,
+                    };
+                    p.label(b.x, b.y, b.h, label, c.fg, Style::Body, b.w);
+                    p.hit(b, hit(FormHit::Step(Field::Start, delta)));
+                }
             }
             Field::Folder => {
                 let bw = 10 * cw;
@@ -2365,7 +2420,7 @@ pub fn space_form<H: Clone>(
                 p.switch(sw, f.worktree);
                 p.hit(sw, hit(FormHit::Step(Field::Worktree, 1)));
                 let note = if f.worktree {
-                    "a checkout of the folder's repo; Name = its branch"
+                    "isolated checkout; the original folder stays intact"
                 } else {
                     ""
                 };
@@ -3115,6 +3170,139 @@ pub struct ListRow<'a> {
 /// The right-hand panel: a title, an optional note (an error, "no
 /// changes"), and rows from `scroll` on. `row_hit(i)` for row i.
 #[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FilesAction {
+    FindProject,
+    SearchText,
+    CopyTo,
+    MoveTo,
+    Duplicate,
+    ChildFile,
+    ChildFolder,
+    Back,
+    Forward,
+    Up,
+    Home,
+    Path,
+    Filter,
+    Hidden,
+    Refresh,
+    NewFile,
+    NewFolder,
+    Rename,
+    CopyPath,
+}
+
+pub fn files_toolbar<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    path: &str,
+    hit: &dyn Fn(FilesAction) -> H,
+) -> Rect {
+    p.fill(area, p.c.chrome);
+    let ch = p.ch();
+    let color = p.c.dim;
+    let buttons = [
+        ("chevron.left", "‹", FilesAction::Back),
+        ("chevron.right", "›", FilesAction::Forward),
+        ("arrow.up", "↑", FilesAction::Up),
+        ("house", "⌂", FilesAction::Home),
+        ("magnifyingglass", "?", FilesAction::Filter),
+        ("text.magnifyingglass", "T", FilesAction::SearchText),
+        (
+            "folder.badge.magnifyingglass",
+            "F",
+            FilesAction::FindProject,
+        ),
+        ("eye", "·", FilesAction::Hidden),
+        ("arrow.clockwise", "↻", FilesAction::Refresh),
+        ("doc.badge.plus", "+", FilesAction::NewFile),
+        ("folder.badge.plus", "+D", FilesAction::NewFolder),
+        ("pencil", "R", FilesAction::Rename),
+        ("doc.on.doc", "C", FilesAction::CopyPath),
+    ];
+    let size = (area.w / buttons.len()).min(ch * 2).max(1);
+    for (i, (symbol, fallback, action)) in buttons.into_iter().enumerate() {
+        p.icon_button(
+            area.x + i * size,
+            area.y,
+            size,
+            symbol,
+            fallback,
+            color,
+            hit(action),
+        );
+    }
+    let r = Rect {
+        x: area.x,
+        y: area.y + size,
+        w: area.w,
+        h: ch * 2,
+    };
+    p.label(
+        r.x + p.cw(),
+        r.y,
+        r.h,
+        path,
+        color,
+        Style::Caption,
+        r.w.saturating_sub(p.cw() * 2),
+    );
+    p.hit(r, hit(FilesAction::Path));
+    Rect {
+        y: r.y + r.h,
+        h: area.h.saturating_sub(size + r.h),
+        ..area
+    }
+}
+
+/// The Changes list's buttons (commit, draft with an agent, pull, push):
+/// labels when they fit, icons otherwise. Returns the list's area under
+/// them (the whole area when it's too short for both).
+pub fn changes_toolbar<H: Clone>(p: &mut Painter<H>, area: Rect, actions: [H; 4]) -> Rect {
+    let height = p.ch() * 3 / 2;
+    if area.h < height * 2 {
+        return area;
+    }
+    p.fill(Rect { h: height, ..area }, p.c.chrome);
+    let buttons = [
+        ("Commit…", "checkmark.circle", "✓"),
+        ("Draft", "pencil", "D"),
+        ("Pull", "arrow.down", "↓"),
+        ("Push", "arrow.up", "↑"),
+    ];
+    let width = buttons
+        .iter()
+        .map(|(label, ..)| label.chars().count() + 2)
+        .sum::<usize>()
+        * p.cw();
+    let slot = area.w / buttons.len();
+    let size = height.min(slot);
+    let mut x = area.x;
+    for ((label, symbol, fallback), hit) in buttons.into_iter().zip(actions) {
+        if width <= area.w {
+            x += p.button(x, area.y, height, label, p.c.dim, hit).w;
+        } else {
+            p.icon_button(
+                x + (slot - size) / 2,
+                area.y + (height - size) / 2,
+                size,
+                symbol,
+                fallback,
+                p.c.dim,
+                hit,
+            );
+            x += slot;
+        }
+    }
+    Rect {
+        y: area.y + height,
+        h: area.h - height,
+        ..area
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn side_list<H: Clone>(
     p: &mut Painter<H>,
     area: Rect,
@@ -3124,6 +3312,7 @@ pub fn side_list<H: Clone>(
     rows: &[ListRow],
     scroll: usize,
     row_hit: &dyn Fn(usize) -> H,
+    options: Option<H>,
     close: H,
     none: H,
 ) {
@@ -3163,9 +3352,27 @@ pub fn side_list<H: Clone>(
         title,
         c.dim,
         true,
-        (area.w.saturating_sub(lead) / cw).saturating_sub(5),
+        (area.w.saturating_sub(lead) / cw).saturating_sub(if options.is_some() { 9 } else { 5 }),
     );
-    p.button(area.x + area.w - 3 * cw, area.y, head, "×", c.dim, close);
+    if let Some(options) = options.filter(|_| area.w >= 9 * cw) {
+        p.icon_button(
+            area.x + area.w - 7 * cw,
+            area.y,
+            head,
+            "ellipsis.circle",
+            "…",
+            c.dim,
+            options,
+        );
+    }
+    p.button(
+        area.x + area.w.saturating_sub(3 * cw),
+        area.y,
+        head,
+        "×",
+        c.dim,
+        close,
+    );
     let mut y = area.y + head;
     let cells = (area.w / cw).saturating_sub(2);
     if !note.is_empty() {
@@ -3269,6 +3476,7 @@ pub fn pane_header<H: Clone>(
     let keep = r.x + cw * 8;
     for (label, h) in buttons.iter().rev() {
         let sym = match *label {
+            "…" => Some("ellipsis"),
             "◧" => Some("rectangle.split.2x1"),
             "⬒" => Some("rectangle.split.1x2"),
             "□" => Some("arrow.up.left.and.arrow.down.right"),
@@ -4642,7 +4850,8 @@ pub mod tests {
         let theme = theme();
         let c = Colors::of(&theme);
         let mut frame = Frame::pixels(&mut buf, w, h);
-        let rows = rows();
+        let mut rows = rows();
+        crate::sidebar::show_archived(&mut rows, 1);
         let mut p = Painter {
             r: &mut r,
             frame: &mut frame,
@@ -4663,6 +4872,17 @@ pub mod tests {
         assert_eq!(hits[0].1, T::None, "the whole sidebar first");
         let rows_hit: Vec<&T> = hits.iter().map(|h| &h.1).collect();
         assert!(rows_hit.contains(&&T::Row("NewSpace".into())), "SPACES +");
+        let hit_for = |label: &str| {
+            hits.iter()
+                .find(|(_, hit)| *hit == T::Row(label.into()))
+                .unwrap()
+                .0
+        };
+        let (archived, new_space) = (hit_for("Archived"), hit_for("NewSpace"));
+        assert!(archived.w > 0 && archived.x + archived.w <= new_space.x);
+        let history = hit_for("AgentActivity");
+        let plus = hit_for("NewAgent");
+        assert!(history.w > 0 && history.x + history.w <= plus.x);
         assert!(
             rows_hit.contains(&&T::Row("Pane(2, 7)".into())),
             "agent card"
@@ -4981,6 +5201,21 @@ pub mod tests {
             assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
         }
         snapshot("space_form", &buf, w, h);
+        f.worktree = true;
+        f.branch.query = "feat/example".into();
+        f.branch.cursor = f.branch.query.len();
+        f.start.query = "origin/main".into();
+        let (buf, w, h) = painter_test(90, 36, |p, area| {
+            space_form(
+                p,
+                area,
+                &f,
+                &|h| T::Row(format!("{h:?}")),
+                T::None,
+                T::Foot("in"),
+            );
+        });
+        snapshot("new_worktree", &buf, w, h);
     }
 
     #[test]
@@ -5209,6 +5444,71 @@ pub mod tests {
     }
 
     #[test]
+    fn pane_menu_drops_before_other_buttons() {
+        painter_test(48, 4, |p, area| {
+            let buttons = ["…", "◧", "⬒", "▲", "□", "×"].map(|label| (label, T::Foot(label)));
+            let h = p.ch() * 3 / 2;
+            let step = (h - 6 * p.px()).max(p.ch()) + 2 * p.px();
+            let full = 8 * p.cw() + 4 * p.px() + buttons.len() * step;
+            for (w, count) in [(full, 6), (full - 1, 5)] {
+                p.hits.clear();
+                pane_header(
+                    p,
+                    Rect { w, h, ..area },
+                    "shell",
+                    "",
+                    None,
+                    None,
+                    true,
+                    &buttons,
+                    T::None,
+                );
+                let hits = &p.hits[1..]; // The whole header also focuses the pane.
+                assert_eq!(hits.len(), count);
+                assert_eq!(hits.last().unwrap().1, buttons[buttons.len() - count].1);
+                assert!(
+                    hits.windows(2)
+                        .all(|pair| pair[1].0.x + pair[1].0.w <= pair[0].0.x)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn panel_buttons_have_separate_hits_above_list() {
+        for cells in [20, 40] {
+            painter_test(cells, 12, |p, area| {
+                let actions = ["commit", "draft", "pull", "push"].map(T::Foot);
+                let list = changes_toolbar(p, area, actions.clone());
+                assert_eq!(p.hits.len(), actions.len());
+                for ((r, hit), expected) in p.hits.iter().zip(actions) {
+                    assert_eq!(*hit, expected);
+                    assert!(r.y + r.h <= list.y && r.x + r.w <= area.w);
+                }
+                assert!(
+                    p.hits
+                        .windows(2)
+                        .all(|pair| pair[0].0.x + pair[0].0.w <= pair[1].0.x)
+                );
+                p.hits.clear();
+                let list = files_toolbar(p, area, "src", &|a| T::Row(format!("{a:?}")));
+                for label in ["FindProject", "NewFile", "NewFolder"] {
+                    assert!(p.hits.iter().any(|(_, hit)| *hit == T::Row(label.into())));
+                }
+                assert!(
+                    p.hits
+                        .iter()
+                        .all(|(r, _)| r.y + r.h <= list.y && r.x + r.w <= area.w)
+                );
+                assert!(p.hits.windows(2).all(|pair| {
+                    let (a, b) = (pair[0].0, pair[1].0);
+                    a.x + a.w <= b.x || a.y + a.h <= b.y
+                }));
+            });
+        }
+    }
+
+    #[test]
     fn header_and_toasts() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
         let (w, h) = (r.ui_w * 70, r.ui_h * 12);
@@ -5334,6 +5634,41 @@ pub mod tests {
         assert_eq!(shown.len(), 10, "ten rows, like Spotlight");
         assert_eq!(*shown.last().unwrap(), 17, "the selection is in view");
         snapshot("palette", &buf, w, h);
+        let (buf, w, h) = painter_test(80, 16, |p, area| {
+            let rows = vec![
+                (
+                    "● 14:08  codex · needs you  Review edits".into(),
+                    "web".into(),
+                    crate::icons::find("codex"),
+                ),
+                (
+                    "14:04  claude · done  Tests passed".into(),
+                    "api".into(),
+                    crate::icons::find("claude"),
+                ),
+            ];
+            palette(
+                p,
+                area,
+                "",
+                0,
+                Some("Agent Activity"),
+                &rows,
+                0,
+                PaletteMode::Places,
+                &|i| T::Tab(i, false),
+                T::None,
+                T::New,
+            );
+            assert_eq!(
+                p.hits
+                    .iter()
+                    .filter(|h| matches!(h.1, T::Tab(_, false)))
+                    .count(),
+                2
+            );
+        });
+        snapshot("agent_activity", &buf, w, h);
     }
 
     #[test]
@@ -5636,6 +5971,7 @@ pub mod tests {
             &rows,
             5,
             &|i| T::Tab(i, false),
+            Some(T::Row("Git".into())),
             T::New,
             T::None,
         );
@@ -5650,7 +5986,69 @@ pub mod tests {
         assert_eq!(shown.first(), Some(&5), "starts at the scroll row");
         assert!(shown.len() >= 5 && shown.len() < 10, "{shown:?}");
         assert!(p.hits.iter().any(|h| h.1 == T::New), "close button");
+        assert!(p.hits.iter().any(|h| h.1 == T::Row("Git".into())));
         snapshot("side_list", &buf, w, h);
+        let (buf, w, h) = painter_test(40, 22, |p, area| {
+            let area = files_toolbar(p, area, "~/Projects/example/src", &|a| {
+                T::Row(format!("{a:?}"))
+            });
+            side_list(
+                p,
+                area,
+                "FILES",
+                "Files focused · Esc returns to terminal",
+                FILES_SYMBOL,
+                &rows,
+                0,
+                &|i| T::Tab(i, false),
+                None,
+                T::New,
+                T::None,
+            );
+        });
+        snapshot("files_navigation", &buf, w, h);
+        let status = crate::panels::parse_status(
+            "M  src/main.rs\0MM src/panels.rs\0 A docs/example.md\0?? src/search.rs\0",
+        );
+        let (buf, w, h) = painter_test(38, 9, |p, area| {
+            let changes: Vec<_> = status
+                .iter()
+                .map(|(mark, name)| ListRow {
+                    mark,
+                    mark_color: if mark.starts_with('M') {
+                        0xf9ce75
+                    } else {
+                        0x81d69e
+                    },
+                    icon: Some("doc"),
+                    icon_color: p.c.fg,
+                    text: name,
+                    depth: 0,
+                    bold: false,
+                })
+                .collect();
+            side_list(
+                p,
+                area,
+                "CHANGES  4",
+                "",
+                CHANGES_SYMBOL,
+                &changes,
+                0,
+                &|i| T::Tab(i, false),
+                Some(T::Row("Git".into())),
+                T::New,
+                T::None,
+            );
+            assert_eq!(
+                p.hits
+                    .iter()
+                    .filter(|h| matches!(h.1, T::Tab(_, false)))
+                    .count(),
+                changes.len()
+            );
+        });
+        snapshot("index_status", &buf, w, h);
     }
 
     #[test]

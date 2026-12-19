@@ -25,6 +25,16 @@ pub struct Space {
     pub dir: Option<std::path::PathBuf>,
     /// Its terminals are hidden in the sidebar (the row is folded).
     pub collapsed: bool,
+    /// Its agents' news makes no notification, toast or sound (the
+    /// activity list and badges still show it).
+    pub muted: bool,
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl Space {
+    pub fn folder(&self, pane_cwd: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+        self.dir.clone().or(pane_cwd)
+    }
 }
 
 #[derive(Debug)]
@@ -58,6 +68,8 @@ impl<T> Book<T> {
                 preset: None,
                 dir: None,
                 collapsed: false,
+                muted: false,
+                env: Default::default(),
             }],
             tabs: vec![Tab {
                 id: 2,
@@ -181,6 +193,8 @@ impl<T> Book<T> {
                 preset: None,
                 dir: None,
                 collapsed: false,
+                muted: false,
+                env: Default::default(),
             },
         );
         let tid = self.insert(sid, state);
@@ -215,6 +229,8 @@ impl<T> Book<T> {
                 preset: None,
                 dir: None,
                 collapsed: false,
+                muted: false,
+                env: Default::default(),
             },
         );
         let tid = self.insert(sid, state);
@@ -421,6 +437,22 @@ impl<T> Book<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_folder_is_independent_of_terminal_cd() {
+        let mut book: Book<()> = Book::new();
+        book.spaces[0].dir = Some("/project".into());
+        assert_eq!(
+            book.spaces[0].folder(Some("/project/src".into())),
+            Some("/project".into())
+        );
+        assert_eq!(book.spaces[0].folder(None), Some("/project".into()));
+        book.spaces[0].dir = None;
+        assert_eq!(
+            book.spaces[0].folder(Some("/legacy".into())),
+            Some("/legacy".into())
+        );
+    }
 
     #[test]
     fn tabs_and_spaces() {

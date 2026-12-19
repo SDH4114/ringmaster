@@ -85,6 +85,8 @@ pub fn place(saved: Frame, display: Option<&str>, displays: &[(String, Frame)]) 
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SavedSpace {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Index of the space it is grouped under (a worktree).
@@ -102,6 +104,9 @@ pub struct SavedSpace {
     /// Folded in the sidebar.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collapsed: bool,
+    /// Its agents' notifications are muted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -357,11 +362,13 @@ mod tests {
                 spaces: vec![
                     SavedSpace {
                         name: Some("api".into()),
+                        env: Default::default(),
                         parent: None,
                         machine: Some("vps".into()),
                         preset: Some("work".into()),
                         dir: None,
                         collapsed: true,
+                        muted: true,
                     },
                     SavedSpace {
                         dir: Some("/Users/x/proj".into()),

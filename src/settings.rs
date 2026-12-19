@@ -73,6 +73,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Bool,
                 ),
                 item(
+                    "move_follows_folder",
+                    "Moved shells follow the folder",
+                    "A shell moved to another space goes to its folder",
+                    Kind::Bool,
+                ),
+                item(
                     "confirm_close",
                     "Ask before closing",
                     "When a program still runs",
@@ -218,29 +224,31 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "Plan limits (5 hours, week) at the bottom of the window",
                     Kind::Bool,
                 ),
+                // One row per agent, in the bar's order (main.rs sorts
+                // them); ⌥↑ ⌥↓ move the selected one.
                 item(
-                    "usage_claude",
+                    "usage:claude",
                     "Claude Code",
-                    "Needs `ring integration install claude` (its status line)",
+                    "Needs `ring integration install claude` · ⌥↑ ⌥↓ move",
                     Kind::Bool,
                 ),
                 item(
-                    "usage_codex",
+                    "usage:codex",
                     "Codex",
-                    "Asked from Codex every few minutes",
+                    "Asked from Codex every few minutes · ⌥↑ ⌥↓ move",
                     Kind::Bool,
                 ),
                 item(
-                    "usage_opencode",
+                    "usage:opencode",
                     "OpenCode",
-                    "No plan limits: today's cost and tokens (opencode stats)",
+                    "Today's cost and tokens (no plan limits) · ⌥↑ ⌥↓ move",
                     Kind::Bool,
                 ),
                 item(
-                    "usage_order",
-                    "Order",
-                    "Which agent comes first",
-                    choice(&["claude codex opencode", "codex claude opencode"]),
+                    "usage:agy",
+                    "Antigravity (agy)",
+                    "Weekly quota from `agy usage` · ⌥↑ ⌥↓ move",
+                    Kind::Bool,
                 ),
                 item(
                     "usage_five_hour",
@@ -275,6 +283,18 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "agent_toasts",
                     "Toasts",
                     "A notice in the window when an agent finishes or needs you",
+                    Kind::Bool,
+                ),
+                item(
+                    "notify_finished",
+                    "Alert when finished",
+                    "Notify, toast and sound when an agent finishes",
+                    Kind::Bool,
+                ),
+                item(
+                    "notify_needs_you",
+                    "Alert when it needs you",
+                    "Notify, toast and sound when an agent waits for you or fails",
                     Kind::Bool,
                 ),
                 item(
@@ -406,9 +426,10 @@ pub fn reset_keys() -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = sections(Vec::new(), Vec::new(), Vec::new())
         .iter()
         .flat_map(|s| s.items.iter().map(|i| i.key))
-        .filter(|k| !k.starts_with("status:"))
+        .filter(|k| !k.starts_with("status:") && !k.starts_with("usage:"))
         .collect();
-    keys.extend(["tab_bar_status", "tab_bar_command_interval"]);
+    keys.extend(["tab_bar_status", "tab_bar_command_interval", "usage_order"]);
+    keys.extend(crate::usage::AGENTS.iter().map(|(id, _)| usage_key(id)));
     keys
 }
 
@@ -489,8 +510,41 @@ pub fn change(cfg: &Config, item: &Item, delta: i32) -> (&'static str, String) {
             toml_string(&status_toggle(&cfg.tab_bar_status, word)),
         );
     }
+    if let Some(id) = item.key.strip_prefix("usage:") {
+        let on = crate::usage::picked(cfg, id);
+        return (usage_key(id), (!on).to_string());
+    }
     let now = current(cfg, item.key);
     (item.key, step(&item.kind, &now, delta))
+}
+
+/// The config key that shows agent `id` in the usage bar.
+pub fn usage_key(id: &str) -> &'static str {
+    match id {
+        "claude" => "usage_claude",
+        "codex" => "usage_codex",
+        "opencode" => "usage_opencode",
+        _ => "usage_agy",
+    }
+}
+
+/// Puts the Usage section's agent rows in the bar's order.
+pub fn sort_usage_rows(sections: &mut [Section], order: &str) {
+    let order = crate::usage::order(order);
+    for s in sections {
+        let rows: Vec<usize> = (0..s.items.len())
+            .filter(|&i| s.items[i].key.starts_with("usage:"))
+            .collect();
+        let Some(&first) = rows.first() else { continue };
+        let mut agents: Vec<Item> = rows.iter().rev().map(|&i| s.items.remove(i)).collect();
+        agents.sort_by_key(|it| {
+            let id = it.key.trim_start_matches("usage:");
+            order.iter().position(|o| *o == id)
+        });
+        for (n, it) in agents.into_iter().enumerate() {
+            s.items.insert(first + n, it);
+        }
+    }
 }
 
 /// The option's current value as shown (and as written, minus quotes).
@@ -522,12 +576,17 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "pane_header" => cfg.pane_header.clone(),
         "window_save_state" => cfg.window_save_state.clone(),
         "confirm_close" => b(cfg.confirm_close),
+        "move_follows_folder" => b(cfg.move_follows_folder),
         "undo_timeout" => n(cfg.undo_timeout as f64),
         "agent_toasts" => b(cfg.agent_toasts),
+        "notify_finished" => b(cfg.notify_finished),
+        "notify_needs_you" => b(cfg.notify_needs_you),
         "usage_bar" => b(cfg.usage_bar),
         "usage_claude" => b(cfg.usage_claude),
         "usage_codex" => b(cfg.usage_codex),
         "usage_opencode" => b(cfg.usage_opencode),
+        "usage_agy" => b(cfg.usage_agy),
+        k if k.starts_with("usage:") => b(crate::usage::picked(cfg, &k[6..])),
         "usage_style" => cfg.usage_style.clone(),
         "usage_resets" => b(cfg.usage_resets),
         "usage_five_hour" => b(cfg.usage_five_hour),
@@ -671,6 +730,36 @@ pub fn save(key: &str, value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_agents_are_rows_in_the_bar_order() {
+        let mut secs = sections(Vec::new(), Vec::new(), Vec::new());
+        sort_usage_rows(&mut secs, "agy codex");
+        let usage = secs.iter().find(|s| s.title == "Usage").unwrap();
+        let keys: Vec<&str> = usage
+            .items
+            .iter()
+            .map(|i| i.key)
+            .filter(|k| k.starts_with("usage:"))
+            .collect();
+        assert_eq!(
+            keys,
+            ["usage:agy", "usage:codex", "usage:claude", "usage:opencode"]
+        );
+        assert!(usage.items.iter().all(|i| i.key != "usage_order"));
+        let mut cfg = Config::default();
+        let agy = usage.items.iter().find(|i| i.key == "usage:agy").unwrap();
+        assert_eq!(current(&cfg, agy.key), "off");
+        assert_eq!(change(&cfg, agy, 1), ("usage_agy", "true".to_string()));
+        cfg.usage_agy = true;
+        assert_eq!(current(&cfg, agy.key), "on");
+        assert_eq!(change(&cfg, agy, -1), ("usage_agy", "false".to_string()));
+        let reset = reset_keys();
+        for k in ["usage_agy", "usage_claude", "usage_order"] {
+            assert!(reset.contains(&k), "{k}");
+        }
+        assert!(!reset.iter().any(|k| k.starts_with("usage:")));
+    }
 
     #[test]
     fn stepping_fonts_walks_a_full_circle() {

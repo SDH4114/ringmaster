@@ -1704,9 +1704,29 @@ pub struct Item {
 }
 
 pub enum Target {
-    File(PathBuf),
+    File(PathBuf, Option<Pos>),
     Command(&'static str),
-    Line(usize),
+    Position(Pos),
+}
+
+/// Text for an agent: where it is (path relative to the project, one-based
+/// lines) and the code in a fence one backtick longer than any run inside,
+/// so the code can't close it early.
+pub fn context_copy(path: &str, first: usize, last: usize, text: &str, lang: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    let lines = if first == last {
+        format!("Line: {first}")
+    } else {
+        format!("Lines: {first}-{last}")
+    };
+    let tag = match lang {
+        "Text" => String::new(),
+        "Shell" => "sh".into(),
+        other => other.to_ascii_lowercase(),
+    };
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    format!("File: {path}\n{lines}\n{fence}{tag}\n{body}\n{fence}\n")
 }
 
 /// The command palette: id, title, keys.
@@ -1750,6 +1770,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("reverse", "Reverse Lines", ""),
     ("unique", "Remove Duplicate Lines", ""),
     ("trim", "Trim Trailing Whitespace", "⌘K ⌘X"),
+    ("copy_context", "Copy with File and Lines", "⌘K ⌘C"),
     ("undo", "Undo", "⌘Z"),
     ("redo", "Redo", "⌘⇧Z"),
     ("next_file", "Next File", "Ctrl+PageDown"),
@@ -1776,6 +1797,8 @@ pub struct Editor {
     /// The folder the finder lists (the project).
     pub root: PathBuf,
     files: Option<Vec<String>>,
+    /// Previously active buffer indices, newest first. Tab order stays fixed.
+    recent: Vec<usize>,
     /// The last click (time, place, count) for double/triple clicks.
     click: Option<(Instant, Pos, u8)>,
     /// A mouse drag selecting text: the first selection's anchor range.
@@ -1813,6 +1836,7 @@ impl Editor {
             clipboard,
             root,
             files: None,
+            recent: Vec::new(),
             click: None,
             drag: None,
             rows: 24,
@@ -1844,7 +1868,15 @@ impl Editor {
             .map(|(m, _)| m.as_str())
     }
 
-    pub fn open(&mut self, path: &Path) {
+    fn switch_to(&mut self, i: usize) {
+        if self.cur != i {
+            self.recent.retain(|&index| index != i && index != self.cur);
+            self.recent.insert(0, self.cur);
+            self.cur = i;
+        }
+    }
+
+    fn open(&mut self, path: &Path) -> bool {
         let path = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -1858,7 +1890,7 @@ impl Editor {
             self.say(format!(
                 "{name} is a picture or PDF: open it with ring view (or from the Files panel)"
             ));
-            return;
+            return false;
         }
         let canon = std::fs::canonicalize(&path).unwrap_or(path.clone());
         if let Some(i) = self.docs.iter().position(|d| {
@@ -1866,8 +1898,8 @@ impl Editor {
                 .as_ref()
                 .is_some_and(|p| std::fs::canonicalize(p).unwrap_or(p.clone()) == canon)
         }) {
-            self.cur = i;
-            return;
+            self.switch_to(i);
+            return true;
         }
         match Doc::open(&path) {
             Ok(d) => {
@@ -1880,10 +1912,14 @@ impl Editor {
                     self.cur = 0;
                 } else {
                     self.docs.push(d);
-                    self.cur = self.docs.len() - 1;
+                    self.switch_to(self.docs.len() - 1);
                 }
+                true
             }
-            Err(e) => self.say(e),
+            Err(e) => {
+                self.say(e);
+                false
+            }
         }
     }
 
@@ -1922,7 +1958,19 @@ impl Editor {
     /// What the finder shows for `query`: (label, path), best first.
     pub fn finder_items(&mut self, query: &str, mode: Pick) -> Vec<Item> {
         let items: Vec<Item> = match mode {
-            Pick::Files => self.file_items(),
+            Pick::Files => {
+                let (path, place) = self.file_query(query);
+                if path.is_empty()
+                    && let Some(p) = place
+                {
+                    return vec![Item {
+                        label: self.doc_ref().name(),
+                        detail: "current".into(),
+                        target: Target::Position(p),
+                    }];
+                }
+                return self.file_items(path, place);
+            }
             Pick::Commands => COMMANDS
                 .iter()
                 .map(|(id, title, keys)| Item {
@@ -1938,7 +1986,7 @@ impl Editor {
                 .map(|(l, text)| Item {
                     label: text,
                     detail: format!("{}", l + 1),
-                    target: Target::Line(l),
+                    target: Target::Position(Pos::new(l, 0)),
                 })
                 .collect(),
         };
@@ -1948,14 +1996,7 @@ impl Editor {
         let mut scored: Vec<(i32, usize)> = items
             .iter()
             .enumerate()
-            .filter_map(|(i, it)| {
-                let label = &it.label;
-                let name = label.rsplit('/').next().unwrap_or(label);
-                // The file's own name counts more than its folders.
-                let s = crate::palette::score(label, query)?;
-                let bonus = crate::palette::score(name, query).map_or(0, |n| n + 10);
-                Some((s + bonus, i))
-            })
+            .filter_map(|(i, it)| Some((crate::palette::score(&it.label, query)?, i)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut items: Vec<Option<Item>> = items.into_iter().map(Some).collect();
@@ -1966,41 +2007,75 @@ impl Editor {
             .collect()
     }
 
-    fn file_items(&mut self) -> Vec<Item> {
-        let mut items: Vec<Item> = Vec::new();
+    fn file_query<'a>(&self, query: &'a str) -> (&'a str, Option<Pos>) {
+        let query = query.trim();
+        let (path, place) = super::place_suffix(query);
+        if place.is_some() && expand(query, &self.root).exists() {
+            return (query, None);
+        }
+        (
+            path.trim(),
+            place.map(|(line, col)| Pos::new(line.saturating_sub(1), col.saturating_sub(1))),
+        )
+    }
+
+    fn file_items(&mut self, query: &str, place: Option<Pos>) -> Vec<Item> {
         let root = self.root.clone();
-        let rel = |p: &Path| {
-            p.strip_prefix(&root)
-                .map(|r| r.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| p.to_string_lossy().into_owned())
-        };
-        let mut open: Vec<String> = Vec::new();
-        for (i, d) in self.docs.iter().enumerate() {
-            if i == self.cur {
-                continue;
-            }
-            if let Some(p) = &d.path {
-                let label = rel(p);
-                open.push(label.clone());
-                items.push(Item {
-                    label,
-                    detail: "open".into(),
-                    target: Target::File(p.clone()),
-                });
+        let mut open = std::collections::HashSet::new();
+        let mut labels = Vec::new();
+        for i in self.recent.iter().copied().chain(0..self.docs.len()) {
+            if let Some(p) = &self.docs[i].path {
+                let label = p
+                    .strip_prefix(&root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .into_owned();
+                if open.insert(label.clone()) && (i != self.cur || !query.is_empty()) {
+                    labels.push(label);
+                }
             }
         }
-        let files: Vec<String> = self.files().clone();
-        for f in files {
-            if !open.contains(&f) {
-                let path = root.join(&f);
-                items.push(Item {
-                    label: f,
-                    detail: String::new(),
-                    target: Target::File(path),
-                });
+
+        let parts: Vec<_> = query.split_whitespace().collect();
+        let files = self.files();
+        let candidates = labels
+            .iter()
+            .chain(files.iter().filter(|f| !open.contains(*f)));
+        // Rank borrowed paths and allocate rows only for the visible results.
+        let mut hits = Vec::new();
+        for label in candidates {
+            let name = label.rsplit('/').next().unwrap_or(label);
+            let score = parts.iter().try_fold(0, |total, part| {
+                let score = crate::palette::score(name, part)
+                    .map(|score| score + 12)
+                    .or_else(|| crate::palette::score(label, part))?;
+                let exact = if name.eq_ignore_ascii_case(part) {
+                    20
+                } else {
+                    0
+                };
+                Some(total + score + exact)
+            });
+            if let Some(score) = score {
+                hits.push((label == query, score, label));
+                if parts.is_empty() && hits.len() == 200 {
+                    break;
+                }
             }
         }
-        items
+        hits.sort_by_key(|&(exact, score, _)| std::cmp::Reverse((exact, score)));
+        hits.into_iter()
+            .take(200)
+            .map(|(_, _, label)| Item {
+                label: label.clone(),
+                detail: if open.contains(label) {
+                    "open".into()
+                } else {
+                    String::new()
+                },
+                target: Target::File(root.join(label), place),
+            })
+            .collect()
     }
 
     /// Opens the finder in `mode`.
@@ -2050,8 +2125,40 @@ impl Editor {
         d.scroll_into_view(rows, cols);
     }
 
+    /// ⌘K ⌘C: the selection (or the cursor's line) with its file and lines.
+    fn copy_context(&mut self) {
+        let d = &self.docs[self.cur];
+        let rel = match &d.path {
+            Some(p) => p
+                .strip_prefix(&self.root)
+                .unwrap_or(p)
+                .display()
+                .to_string(),
+            None => "untitled".into(),
+        };
+        let sel = d.sels[d.primary];
+        let (start, end) = (sel.start(), sel.end());
+        // A selection ending at a line's start doesn't take that line.
+        let last = if end.line > start.line && end.col == 0 {
+            end.line - 1
+        } else {
+            end.line
+        };
+        let text = if sel.is_empty() {
+            d.buf.line(start.line).to_string()
+        } else {
+            d.buf.slice(start, end)
+        };
+        let copied = context_copy(&rel, start.line + 1, last + 1, &text, d.lang.name);
+        self.clipboard.set(&copied);
+        self.say("Copied with file and lines");
+    }
+
     /// Runs a palette command.
     pub fn run_command(&mut self, id: &str) {
+        if id == "copy_context" {
+            return self.copy_context();
+        }
         let d = self.doc();
         match id {
             "save" => self.save(),
@@ -2125,11 +2232,11 @@ impl Editor {
             "next_file" | "prev_file" => {
                 let n = self.docs.len();
                 if n > 1 {
-                    self.cur = if id == "next_file" {
+                    self.switch_to(if id == "next_file" {
                         (self.cur + 1) % n
                     } else {
                         (self.cur + n - 1) % n
-                    };
+                    });
                 }
             }
             "close" => self.close_doc(),
@@ -2207,6 +2314,7 @@ impl Editor {
                 (Char('l'), 0) => Some("lower"),
                 (Char('d'), 0) => Some("skip_next"),
                 (Char('x'), 0) => Some("trim"),
+                (Char('c'), 0) => Some("copy_context"),
                 (Char('p'), 0) => Some("commands"),
                 _ => None,
             };
@@ -2220,7 +2328,9 @@ impl Editor {
         let command = match (&k.key, mods) {
             (Char('k'), S) if !shift => {
                 self.chord = true;
-                self.say("⌘K: U upper · L lower · D skip · X trim · P commands");
+                self.say(
+                    "⌘K: U upper · L lower · D skip · X trim · C copy with lines · P commands",
+                );
                 return;
             }
             (Char('m'), C) => Some(if shift { "bracket_select" } else { "bracket" }),
@@ -2450,16 +2560,8 @@ impl Editor {
             (Char('o'), x) if x == S | SH => self.finder(Pick::Symbols),
             (F(1), _) => self.finder(Pick::Commands),
             (Char('a'), x) if x == S | SH => self.finder(Pick::Commands),
-            (PageUp, C) => {
-                if self.docs.len() > 1 {
-                    self.cur = (self.cur + self.docs.len() - 1) % self.docs.len();
-                }
-            }
-            (PageDown, C) => {
-                if self.docs.len() > 1 {
-                    self.cur = (self.cur + 1) % self.docs.len();
-                }
-            }
+            (PageUp, C) => self.run_command("prev_file"),
+            (PageDown, C) => self.run_command("next_file"),
             (Char('q'), C) => {
                 if self.any_modified() && !self.quit_armed {
                     self.quit_armed = true;
@@ -2490,6 +2592,15 @@ impl Editor {
         self.close_armed = false;
         let name = self.doc_ref().name();
         self.docs.remove(self.cur);
+        self.recent.retain_mut(|i| {
+            if *i == self.cur {
+                return false;
+            }
+            if *i > self.cur {
+                *i -= 1;
+            }
+            true
+        });
         self.say(format!("Closed {name}"));
         if self.docs.is_empty() {
             self.quit = true;
@@ -2678,18 +2789,24 @@ impl Editor {
                     K::Up => *selected = selected.saturating_sub(1),
                     K::Down => *selected = (*selected + 1).min(items.len().saturating_sub(1)),
                     K::Enter => {
-                        match items.into_iter().nth(*selected).map(|i| i.target) {
-                            Some(Target::File(p)) => self.open(&p),
-                            Some(Target::Command(id)) => self.run_command(id),
-                            Some(Target::Line(l)) => self.jump(Pos::new(l, 0)),
-                            // A path that isn't there yet: a new file.
-                            None if mode == Pick::Files => {
-                                let t = query.text.trim();
-                                if !t.is_empty() {
-                                    let p = expand(t, &self.root);
-                                    self.open(&p);
+                        let mut target = items.into_iter().nth(*selected).map(|i| i.target);
+                        // A path that isn't there yet: a new file.
+                        if target.is_none() && mode == Pick::Files {
+                            let (path, place) = self.file_query(&query.text);
+                            if !path.is_empty() {
+                                target = Some(Target::File(expand(path, &self.root), place));
+                            }
+                        }
+                        match target {
+                            Some(Target::File(path, place)) => {
+                                if self.open(&path)
+                                    && let Some(p) = place
+                                {
+                                    self.jump(p);
                                 }
                             }
+                            Some(Target::Command(id)) => self.run_command(id),
+                            Some(Target::Position(p)) => self.jump(p),
                             None => {}
                         }
                         return;
@@ -3623,6 +3740,30 @@ mod tests {
     }
 
     #[test]
+    fn copies_code_with_its_file_and_lines() {
+        assert_eq!(
+            context_copy("src/a.md", 3, 4, "x ```` y\nz\n", "Markdown"),
+            "File: src/a.md\nLines: 3-4\n`````markdown\nx ```` y\nz\n`````\n"
+        );
+        let mut e = Editor::new(
+            vec![Doc::new(
+                Some("/tmp/proj/src/main.rs".into()),
+                "fn a() {}\nfn b() {}\nfn c() {}",
+            )],
+            "/tmp/proj".into(),
+            Box::new(Clip(String::new())),
+        );
+        press(&mut e, K::Down, 0);
+        press(&mut e, K::Down, m::SHIFT);
+        press(&mut e, K::Char('k'), m::SUPER);
+        press(&mut e, K::Char('c'), m::SUPER);
+        assert_eq!(
+            e.clipboard.get(),
+            "File: src/main.rs\nLine: 2\n```rust\nfn b() {}\n```\n"
+        );
+    }
+
+    #[test]
     fn block_comments_for_markup() {
         let mut e = Editor::new(
             vec![Doc::new(Some("/tmp/a.html".into()), "  <b>x</b>")],
@@ -3984,6 +4125,71 @@ mod tests {
         press(&mut e, K::Enter, 0);
         assert!(e.prompt.is_none());
         assert_eq!(text(&e), "a\nb");
+    }
+
+    #[test]
+    fn quick_open_matches_parts_in_any_order_and_prefers_file_names() {
+        let mut e = ed("");
+        e.files = Some(vec![
+            "editor/parser.rs/fixtures.txt".into(),
+            "src/editor/parser.rs".into(),
+            "other/parser.rs".into(),
+        ]);
+        let hits = e.finder_items("prs.rs edi:19:3", Pick::Files);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].label, "src/editor/parser.rs");
+        assert_eq!(
+            e.finder_items("other/parser.rs", Pick::Files)[0].label,
+            "other/parser.rs"
+        );
+    }
+
+    #[test]
+    fn quick_open_remembers_buffers_and_jumps_in_unsaved_text() {
+        let mut e = ed("");
+        e.files = Some(vec!["a.rs".into(), "b.rs".into()]);
+        for name in ["a.rs", "b.rs"] {
+            e.docs.push(Doc::new(Some(e.root.join(name)), "one\ntwo"));
+        }
+        press(&mut e, K::PageUp, m::CTRL);
+        typ(&mut e, "!");
+        press(&mut e, K::PageDown, m::CTRL);
+        let hits = e.finder_items("", Pick::Files);
+        assert_eq!(hits[0].label, "b.rs");
+        assert_eq!(hits.len(), 2);
+        press(&mut e, K::Char('p'), m::SUPER);
+        typ(&mut e, "b.rs:2:3\n");
+        assert_eq!(text(&e), "!one\ntwo");
+        assert_eq!(e.doc_ref().head(), Pos::new(1, 2));
+        assert!(e.doc_ref().buf.modified());
+        press(&mut e, K::Char('p'), m::SUPER);
+        typ(&mut e, ":1\n");
+        assert_eq!(e.doc_ref().head(), Pos::new(0, 0));
+        assert_eq!(e.cur, 2);
+    }
+
+    #[test]
+    fn quick_open_keeps_literal_colons_and_never_jumps_on_failure() {
+        let dir = std::env::temp_dir().join(format!("ring-finder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file:12"), "literal").unwrap();
+        std::fs::write(dir.join("bad.bin"), [0]).unwrap();
+        let mut e = ed("original\ntext");
+        e.root = dir.clone();
+        press(&mut e, K::Char('p'), m::SUPER);
+        typ(&mut e, "bad.bin:2\n");
+        assert_eq!(e.doc_ref().head(), Pos::new(0, 0));
+        assert_eq!(e.cur, 0);
+        press(&mut e, K::Char('p'), m::SUPER);
+        typ(&mut e, "file:12\n");
+        assert_eq!(text(&e), "literal");
+        e.close_doc();
+        assert!(
+            e.finder_items("", Pick::Files)
+                .iter()
+                .all(|it| it.detail.is_empty())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

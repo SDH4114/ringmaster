@@ -172,9 +172,49 @@ impl Popup {
     }
 }
 
+/// A pane header's "…" menu; the agent entries only for a pane running a
+/// coding agent.
+pub fn pane_menu(id: u64, floating: bool, agent: bool) -> Vec<Entry> {
+    let mut entries = vec![
+        Entry::item("Copy Last Command Output", Action::CopyLastOutput),
+        Entry::item("Move to Space…", Action::MoveToSpace(Some(id))),
+        Entry::item("Move to New Space", Action::MoveToNewSpace(Some(id))),
+        Entry::item(
+            if floating { "Dock Pane" } else { "Float Pane" },
+            Action::ToggleFloatingPane,
+        ),
+    ];
+    if agent {
+        entries.push(Entry::item(
+            "Fork Agent into New Worktree",
+            Action::ForkAgent(Some(id)),
+        ));
+        entries.push(Entry::item(
+            "Hand Off to Another Agent…",
+            Action::HandOff(Some(id), None),
+        ));
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_menu_targets_clicked_pane_and_limits_agent_actions() {
+        let shell = pane_menu(7, false, false);
+        assert_eq!(shell.len(), 4);
+        assert_eq!(shell[0].action, Some(Action::CopyLastOutput));
+        assert_eq!(shell[1].action, Some(Action::MoveToSpace(Some(7))));
+        assert_eq!(shell[2].action, Some(Action::MoveToNewSpace(Some(7))));
+        assert_eq!(shell[3].label, "Float Pane");
+        let agent = pane_menu(8, true, true);
+        assert_eq!(agent[3].label, "Dock Pane");
+        assert_eq!(agent[3].action, Some(Action::ToggleFloatingPane));
+        assert_eq!(agent[4].action, Some(Action::ForkAgent(Some(8))));
+        assert_eq!(agent[5].action, Some(Action::HandOff(Some(8), None)));
+    }
 
     fn menu() -> Popup {
         let claude = crate::icons::find("claude");

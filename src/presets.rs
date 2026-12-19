@@ -18,6 +18,9 @@
 //! A pane's command is typed into its shell, so the pane stays a shell
 //! after the program exits.
 
+use crate::engine::layout::{Layout, PaneId, Tree};
+use crate::session::SavedFloat;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +31,10 @@ pub struct Preset {
     #[serde(default)]
     pub name: String,
     pub dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub open_on_launch: bool,
     #[serde(default = "one_shell")]
@@ -37,7 +44,7 @@ pub struct Preset {
     pub file: PathBuf,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Tab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +53,133 @@ pub struct Tab {
     pub split: String,
     #[serde(default = "shell")]
     pub panes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floating: Vec<SavedFloat>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launches: Vec<Launch>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Launch {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<Box<SplitSpec>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SplitSpec {
+    pub horizontal: bool,
+    pub ratio: f32,
+    pub a: LayoutSpec,
+    pub b: LayoutSpec,
+}
+
+pub fn capture_layout(layout: &Layout) -> (LayoutSpec, Vec<SavedFloat>) {
+    fn convert(tree: Tree<PaneId>, ids: &[PaneId]) -> LayoutSpec {
+        match tree {
+            Tree::Leaf(id) => LayoutSpec {
+                pane: Some(ids.iter().position(|p| *p == id).unwrap()),
+                split: None,
+            },
+            Tree::Split {
+                horizontal,
+                ratio,
+                a,
+                b,
+            } => LayoutSpec {
+                pane: None,
+                split: Some(Box::new(SplitSpec {
+                    horizontal,
+                    ratio,
+                    a: convert(*a, ids),
+                    b: convert(*b, ids),
+                })),
+            },
+        }
+    }
+    let ids = layout.panes();
+    let floats = layout
+        .floating
+        .iter()
+        .map(|f| SavedFloat {
+            pane: ids.iter().position(|p| *p == f.pane).unwrap(),
+            x: f.x,
+            y: f.y,
+            w: f.w,
+            h: f.h,
+        })
+        .collect();
+    (convert(layout.tree(), &ids), floats)
+}
+
+pub fn restore_layout(
+    spec: &LayoutSpec,
+    floating: &[SavedFloat],
+    ids: &[PaneId],
+) -> Result<Layout, String> {
+    fn walk(
+        spec: &LayoutSpec,
+        ids: &[PaneId],
+        seen: &mut [bool],
+        depth: usize,
+    ) -> Result<Tree<PaneId>, String> {
+        if depth > 64 {
+            return Err("preset layout is too deep".into());
+        }
+        match (&spec.pane, &spec.split) {
+            (Some(i), None) if *i < ids.len() && !seen[*i] => { seen[*i]=true; Ok(Tree::Leaf(ids[*i])) },
+            (None, Some(s)) if s.ratio.is_finite() && (0.05..=0.95).contains(&s.ratio) => Ok(Tree::Split {
+                horizontal:s.horizontal, ratio:s.ratio,
+                a:Box::new(walk(&s.a,ids,seen,depth+1)?), b:Box::new(walk(&s.b,ids,seen,depth+1)?),
+            }),
+            _ => Err("invalid preset layout: each pane must occur exactly once, with split ratios from 0.05 to 0.95".into()),
+        }
+    }
+    if ids.is_empty() || ids.len() > 1024 {
+        return Err("invalid preset pane count".into());
+    }
+    let mut seen = vec![false; ids.len()];
+    let tree = walk(spec, ids, &mut seen, 0)?;
+    if seen.contains(&false) {
+        return Err("preset layout omits panes".into());
+    }
+    let mut layout = Layout::from_tree(&tree);
+    let mut floated = vec![false; ids.len()];
+    for f in floating {
+        if f.pane >= ids.len()
+            || floated[f.pane]
+            || ![f.x, f.y, f.w, f.h].iter().all(|v| v.is_finite())
+            || f.x < 0.0
+            || f.y < 0.0
+            || f.w < 0.15
+            || f.h < 0.15
+            || f.x + f.w > 1.001
+            || f.y + f.h > 1.001
+        {
+            return Err("invalid floating pane in preset".into());
+        }
+        floated[f.pane] = true;
+        if !layout.float_at(ids[f.pane], f.x, f.y, f.w, f.h) {
+            return Err("preset must retain a tiled pane".into());
+        }
+    }
+    Ok(layout)
 }
 
 fn one_shell() -> Vec<Tab> {
@@ -53,6 +187,7 @@ fn one_shell() -> Vec<Tab> {
         title: None,
         split: right(),
         panes: shell(),
+        ..Tab::default()
     }]
 }
 
@@ -86,6 +221,15 @@ pub fn parse(text: &str, stem: &str) -> Result<Preset, String> {
         }
         if t.panes.is_empty() {
             t.panes = shell();
+        }
+        if !t.launches.is_empty() && t.launches.len() != t.panes.len() {
+            return Err(format!("tab {}: launches must match panes", i + 1));
+        }
+        if let Some(spec) = &t.layout {
+            let ids: Vec<PaneId> = (0..t.panes.len() as u64).collect();
+            restore_layout(spec, &t.floating, &ids)?;
+        } else if !t.floating.is_empty() {
+            return Err("floating preset panes require a layout".into());
         }
     }
     Ok(p)
@@ -203,6 +347,83 @@ mod tests {
     }
 
     #[test]
+    fn preserves_nested_layout_and_rejects_duplicate_leaves() {
+        use crate::engine::layout::{Layout, Tree};
+        let tree = Tree::Split {
+            horizontal: false,
+            ratio: 0.3,
+            a: Box::new(Tree::Leaf(10)),
+            b: Box::new(Tree::Split {
+                horizontal: true,
+                ratio: 0.7,
+                a: Box::new(Tree::Leaf(20)),
+                b: Box::new(Tree::Leaf(30)),
+            }),
+        };
+        let layout = Layout::from_tree(&tree);
+        let (spec, floats) = capture_layout(&layout);
+        assert_eq!(
+            restore_layout(&spec, &floats, &[10, 20, 30])
+                .unwrap()
+                .tree(),
+            tree
+        );
+        assert!(restore_layout(&spec, &floats, &[10, 20]).is_err());
+        let mut p = parse("dir = '/tmp'\n[[tabs]]\npanes = ['a', 'b', 'c']\n", "x").unwrap();
+        p.tabs[0].layout = Some(spec);
+        let text = toml::to_string(&p).unwrap();
+        assert_eq!(parse(&text, "x").unwrap().tabs, p.tabs);
+        let bad = text.replace("pane = 1", "pane = 0");
+        assert!(parse(&bad, "x").is_err());
+    }
+
+    #[test]
+    fn floating_geometry_and_launch_metadata_round_trip() {
+        use crate::engine::layout::{Direction, Rect};
+        let mut layout = Layout::new(10);
+        layout.split(10, 20, Direction::Right);
+        layout.split(20, 30, Direction::Down);
+        assert!(layout.float_at(30, 0.2, 0.3, 0.4, 0.5));
+        let (spec, floats) = capture_layout(&layout);
+        let restored = restore_layout(&spec, &floats, &[10, 20, 30]).unwrap();
+        assert_eq!(restored.tree(), layout.tree());
+        assert_eq!(restored.floating, layout.floating);
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 800,
+        };
+        assert_eq!(restored.rects(area), layout.rects(area));
+        let mut p = parse(
+            "dir = '/tmp'\n[[tabs]]\npanes = ['agent --model x', '', '']\n",
+            "x",
+        )
+        .unwrap();
+        p.machine = Some("server".into());
+        p.env.insert("PROJECT".into(), "value".into());
+        p.tabs[0].layout = Some(spec.clone());
+        p.tabs[0].floating = floats.clone();
+        p.tabs[0].launches = vec![
+            Launch {
+                command: "agent --model x".into(),
+                cwd: Some("/tmp/src".into()),
+                env: BTreeMap::from([("MODEL".into(), "x".into())]),
+            },
+            Launch::default(),
+            Launch::default(),
+        ];
+        let back = parse(&toml::to_string(&p).unwrap(), "x").unwrap();
+        assert_eq!(back, p);
+        let mut bad = floats.clone();
+        bad[0].w = f32::NAN;
+        assert!(restore_layout(&spec, &bad, &[10, 20, 30]).is_err());
+        let mut bad_spec = spec;
+        bad_spec.split.as_mut().unwrap().ratio = 0.0;
+        assert!(restore_layout(&bad_spec, &floats, &[10, 20, 30]).is_err());
+    }
+
+    #[test]
     fn lists_a_folder() {
         let d = std::env::temp_dir().join(format!("ring-presets-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -223,17 +444,21 @@ mod tests {
         let p = Preset {
             name: "My Work".into(),
             dir: "/tmp".into(),
+            machine: None,
+            env: BTreeMap::new(),
             open_on_launch: true,
             tabs: vec![
                 Tab {
                     title: Some("agents".into()),
                     split: "down".into(),
                     panes: vec!["claude".into(), "".into()],
+                    ..Tab::default()
                 },
                 Tab {
                     title: None,
                     split: "right".into(),
                     panes: vec!["".into()],
+                    ..Tab::default()
                 },
             ],
             file: PathBuf::new(),

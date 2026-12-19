@@ -76,6 +76,9 @@ working_directory = "home"
 split_inherit_cwd = true
 tab_inherit_cwd = true
 window_inherit_cwd = true
+# A shell moved to another space (menu or drag) goes to that space's
+# folder with `cd`, when it waits at an empty prompt.
+move_follows_folder = true
 
 # --- Prompt (zsh and bash) -------------------------------------------
 # "" keeps your shell's own prompt. Presets: "ringmaster", "minimal",
@@ -140,10 +143,11 @@ sidebar = true
 sidebar_width = 30
 # What a sidebar row shows: tokens before | make its text, those after it
 # the dimmer detail (joined with " · "; a token without a value is left out).
-# Space rows: name, branch, machine, folder, path, tabs.
+# Space rows: name, branch, sync (↑ahead ↓behind its upstream, counted every
+# 30 s without fetching), machine, folder, path, tabs, muted.
 # Agent cards: agent, state, place, space, tab, folder, title, terminal,
 # and $<key> for a terminal's label (`ring label t3 task="fix login"`).
-sidebar_space_row = "name | branch machine"
+sidebar_space_row = "name | branch sync machine muted"
 sidebar_agent_row = "agent | place"
 # The tab row above the panes: "always", "auto" (only when the space has
 # more than one tab) or "never".
@@ -168,6 +172,10 @@ machines = []
 # the window (Ringmaster in front) or a system notification (Ringmaster behind), and
 # a sound: a macOS sound name (Glass, Ping, Tink...), a file path, or "".
 agent_toasts = true
+# Which agent news alerts you (notification, toast, sound): finishing, and
+# needing you (a question or a failure). A space can be muted from its right-click menu.
+notify_finished = true
+notify_needs_you = true
 # Agents directing helper agents (`ring agent start`, `ring approve`): may
 # an agent answer its helpers' permission dialogs? "safe" = only commands
 # on agent_safe_commands (and refusals), "all" = anything, "off" = only you.
@@ -178,7 +186,8 @@ agent_helpers_max = 4
 sound_done = "Glass"
 sound_blocked = "Ping"
 # Usage bar at the bottom of the window: the 5-hour and weekly plan
-# limits of Claude Code and Codex (`ring usage` prints them).
+# limits of Claude Code, Codex and Antigravity (`ring usage` prints the
+# saved Claude Code and Codex numbers).
 # usage_style: "bars" (meters and percents) or "text" (percents only).
 # Claude Code reports its limits after `ring integration install claude`.
 usage_bar = true
@@ -186,13 +195,15 @@ usage_claude = true
 usage_codex = true
 # OpenCode has no plan limits: today's cost and tokens (opencode stats).
 usage_opencode = false
+# Antigravity's quota (`agy usage`).
+usage_agy = false
 usage_style = "bars"
 usage_resets = true
-# Which limits each agent shows, and which agent comes first ("claude
-# codex" or "codex claude"). Click the usage bar for these too.
+# Which limits each agent shows, and the agents' order left to right
+# (drag them in the bar to change it). Click the usage bar for these too.
 usage_five_hour = true
 usage_week = true
-usage_order = "claude codex opencode"
+usage_order = "claude codex opencode agy"
 # Reopen windows, tabs and splits (in the same folders) after quitting
 # with Cmd+Q: "always", "never", or "default" = follow macOS "Close
 # windows when quitting an application" (Desktop & Dock settings).
@@ -316,6 +327,9 @@ pub struct Config {
     pub panel_width: u16,
     pub machines: Vec<String>,
     pub agent_toasts: bool,
+    pub notify_finished: bool,
+    pub move_follows_folder: bool,
+    pub notify_needs_you: bool,
     pub agent_approvals: String,
     pub agent_safe_commands: Vec<String>,
     pub agent_helpers_max: usize,
@@ -323,6 +337,7 @@ pub struct Config {
     pub usage_claude: bool,
     pub usage_codex: bool,
     pub usage_opencode: bool,
+    pub usage_agy: bool,
     pub usage_style: String,
     /// Show when each window starts over.
     pub usage_resets: bool,
@@ -401,6 +416,9 @@ impl Default for Config {
             panel_width: 34,
             machines: Vec::new(),
             agent_toasts: true,
+            notify_finished: true,
+            move_follows_folder: true,
+            notify_needs_you: true,
             agent_approvals: "safe".into(),
             agent_safe_commands: [
                 "git status",
@@ -443,11 +461,12 @@ impl Default for Config {
             usage_claude: true,
             usage_codex: true,
             usage_opencode: false,
+            usage_agy: false,
             usage_style: "bars".into(),
             usage_resets: true,
             usage_five_hour: true,
             usage_week: true,
-            usage_order: "claude codex opencode".into(),
+            usage_order: "claude codex opencode agy".into(),
             sound_done: "Glass".into(),
             sound_blocked: "Ping".into(),
             window_save_state: "always".into(),

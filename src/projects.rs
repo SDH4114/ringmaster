@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
     /// Set by the user; None = named after its folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -89,6 +91,7 @@ mod tests {
 
     fn p(dir: &str, machine: Option<&str>) -> Project {
         Project {
+            env: Default::default(),
             name: None,
             dir: dir.into(),
             machine: machine.map(String::from),
@@ -129,5 +132,82 @@ mod tests {
             missing(&[p("/a", None), p("/b", None)], &[p("/a", None)]),
             [p("/b", None)]
         );
+    }
+}
+
+/// One discovery pass from a parent project. A .git file marks a linked
+/// worktree too. Stop at each repository and never follow directory links.
+pub fn nested(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut pending = std::collections::VecDeque::from([root.to_owned()]);
+    let mut repos = Vec::new();
+    let mut visited = 0;
+    while let Some(dir) = pending.pop_front() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if dir == root => return Err(e.to_string()),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 50000 {
+                return Err("Too many entries. Select a smaller folder.".into());
+            }
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                || matches!(
+                    name.as_ref(),
+                    "node_modules" | "target" | "build" | "dist" | "__pycache__"
+                )
+            {
+                continue;
+            }
+            let path = entry.path();
+            if path
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() || m.is_file())
+            {
+                repos.push(path);
+            } else {
+                pending.push_back(path);
+            }
+        }
+    }
+    repos.sort();
+    Ok(repos)
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use super::*;
+    #[test]
+    fn discovers_sibling_repositories_and_worktrees_only_once() {
+        let root = std::env::temp_dir().join(format!("ring-members-{}", std::process::id()));
+        for folder in [
+            "api/.git",
+            "api/sub/.git",
+            "packages/web",
+            "node_modules/pkg/.git",
+            "child/.git",
+            ".git",
+        ] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("packages/web/.git"), "gitdir: other").unwrap();
+        std::os::unix::fs::symlink(root.join("api"), root.join("alias")).unwrap();
+        assert_eq!(
+            nested(&root).unwrap(),
+            vec![
+                root.join("api"),
+                root.join("child"),
+                root.join("packages/web")
+            ]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(nested(&root).is_err());
     }
 }

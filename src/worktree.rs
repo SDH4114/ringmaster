@@ -142,9 +142,46 @@ pub fn branch_exists(dir: &Path, branch: &str) -> bool {
 /// Makes a checkout of `branch` (made from HEAD if it doesn't exist yet)
 /// under `root/<repo>/<slug>`. Returns its folder.
 pub fn add(dir: &Path, branch: &str, root: &Path) -> Result<PathBuf, String> {
+    add_from(dir, branch, root, None)
+}
+
+pub fn refs(dir: &Path) -> Result<Vec<String>, String> {
+    git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .map(|s| {
+        s.lines()
+            .filter(|r| !r.ends_with("/HEAD"))
+            .map(String::from)
+            .collect()
+    })
+}
+
+pub fn add_from(
+    dir: &Path,
+    branch: &str,
+    root: &Path,
+    start: Option<&str>,
+) -> Result<PathBuf, String> {
     let branch = branch.trim();
-    if branch.is_empty() {
+    if branch.is_empty() || branch.starts_with('-') {
         return Err("no branch name".into());
+    }
+    let start = start.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(s) = start {
+        if s.starts_with('-') {
+            return Err("invalid start ref".into());
+        }
+        git(dir, &["rev-parse", "--verify", &format!("{s}^{{commit}}")])?;
+        if branch_exists(dir, branch) {
+            return Err("An existing branch cannot have a new start ref".into());
+        }
     }
     git(dir, &["check-ref-format", "--branch", branch])
         .map_err(|_| format!("`{branch}` is not a valid branch name"))?;
@@ -169,7 +206,10 @@ pub fn add(dir: &Path, branch: &str, root: &Path) -> Result<PathBuf, String> {
     if exists {
         git(dir, &["worktree", "add", &p, branch])?;
     } else {
-        git(dir, &["worktree", "add", "-b", branch, &p])?;
+        git(
+            dir,
+            &["worktree", "add", "-b", branch, &p, start.unwrap_or("HEAD")],
+        )?;
     }
     Ok(path)
 }
@@ -278,6 +318,12 @@ mod tests {
             Some(root.join("proj").join("feat-x"))
         );
         let wt = add(&repo, "feat/x", &root).unwrap();
+        let from = add_from(&wt, "from-main", &root, Some("main")).unwrap();
+        assert_eq!(current_branch(&from).unwrap().as_deref(), Some("from-main"));
+        assert!(refs(&repo).unwrap().contains(&"main".to_string()));
+        assert!(add_from(&repo, "bad-ref", &root, Some("--help")).is_err());
+        remove(&repo, &from, false).unwrap();
+        assert!(add_from(&repo, "from-main", &root, Some("main")).is_err());
         assert_eq!(wt, root.join("proj").join("feat-x"));
         assert!(branch_exists(&repo, "feat/x"));
         assert_eq!(current_branch(&wt).unwrap().as_deref(), Some("feat/x"));
@@ -326,6 +372,12 @@ mod tests {
         in_wt(&["add", "."]);
         in_wt(&["commit", "-qm", "helper"]);
         assert!(is_clean(&again).unwrap());
+        let from_main = add_from(&again, "explicit-base", &root, Some("main")).unwrap();
+        assert!(
+            !from_main.join("b.txt").exists(),
+            "start ref overrides current HEAD"
+        );
+        remove(&repo, &from_main, false).unwrap();
         // Fast-forward: no merge commit, so no identity needed here.
         merge(&repo, "feat/x").unwrap();
         assert!(repo.join("b.txt").is_file());

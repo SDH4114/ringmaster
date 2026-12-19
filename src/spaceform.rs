@@ -24,6 +24,8 @@ pub enum Field {
     Folder,
     Recent,
     Worktree,
+    Branch,
+    Start,
     Agent,
     Layout,
     Tabs,
@@ -40,6 +42,8 @@ const ORDER: &[Field] = &[
     Field::Folder,
     Field::Recent,
     Field::Worktree,
+    Field::Branch,
+    Field::Start,
     Field::Agent,
     Field::Layout,
     Field::Tabs,
@@ -54,6 +58,10 @@ pub struct SpaceForm {
     /// Text fields reuse the palette's editing (`query`, `cursor`).
     pub name: Palette,
     pub folder: Palette,
+    pub branch: Palette,
+    pub start: Palette,
+    pub refs: Vec<String>,
+    pub start_at: Option<usize>,
     /// (name, command); the first is "None" with an empty command.
     pub agents: Vec<(String, String)>,
     pub agent: usize,
@@ -128,6 +136,10 @@ impl SpaceForm {
         SpaceForm {
             name: field(""),
             folder: field(folder),
+            branch: field(""),
+            start: field("HEAD"),
+            refs: Vec::new(),
+            start_at: None,
             agents: all,
             agent: 0,
             layout: 0,
@@ -153,6 +165,7 @@ impl SpaceForm {
         match f {
             Field::Every => self.agent > 0 && LAYOUTS[self.layout].1 > 1,
             Field::Recent => !self.recent.is_empty(),
+            Field::Branch | Field::Start => self.worktree,
             _ => true,
         }
     }
@@ -169,6 +182,8 @@ impl SpaceForm {
         match self.focus {
             Field::Name => Some(&mut self.name),
             Field::Folder => Some(&mut self.folder),
+            Field::Branch => Some(&mut self.branch),
+            Field::Start => Some(&mut self.start),
             _ => None,
         }
     }
@@ -181,7 +196,20 @@ impl SpaceForm {
             Field::Layout => self.layout = wrap(self.layout, LAYOUTS.len()),
             Field::Every => self.every = !self.every,
             Field::Save => self.save = !self.save,
-            Field::Worktree => self.worktree = !self.worktree,
+            Field::Worktree => {
+                self.worktree = !self.worktree;
+                self.refresh_refs();
+            }
+            Field::Start if !self.refs.is_empty() => {
+                let i = match self.start_at {
+                    Some(i) => wrap(i, self.refs.len()),
+                    None if delta < 0 => self.refs.len() - 1,
+                    None => 0,
+                };
+                self.start_at = Some(i);
+                self.start.query = self.refs[i].clone();
+                self.start.cursor = self.start.query.len();
+            }
             Field::Tabs => {
                 self.tabs = (self.tabs as i32 + delta).clamp(1, MAX_TABS as i32) as usize
             }
@@ -195,6 +223,8 @@ impl SpaceForm {
                 self.recent_at = Some(i);
                 self.folder.query = self.recent[i].clone();
                 self.folder.cursor = self.folder.query.len();
+                self.refs.clear();
+                self.start_at = None;
             }
             _ => {}
         }
@@ -202,6 +232,24 @@ impl SpaceForm {
 
     pub fn folder_path(&self) -> PathBuf {
         crate::worktree::expand(self.folder.query.trim())
+    }
+
+    pub fn branch_name(&self) -> &str {
+        let branch = self.branch.query.trim();
+        if branch.is_empty() {
+            self.name.query.trim()
+        } else {
+            branch
+        }
+    }
+
+    pub fn refresh_refs(&mut self) {
+        self.refs = if self.worktree {
+            crate::worktree::refs(&self.folder_path()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.start_at = self.refs.iter().position(|r| r == &self.start.query);
     }
 
     /// Why Create can't work yet, if it can't.
@@ -213,8 +261,8 @@ impl SpaceForm {
             Some(format!("No folder {}", self.folder.query.trim()))
         } else if self.save && self.name().is_empty() {
             Some("A preset needs a name".into())
-        } else if self.worktree && self.name.query.trim().is_empty() {
-            Some("Name the worktree's branch (Name)".into())
+        } else if self.worktree && self.branch_name().is_empty() {
+            Some("Enter a branch name".into())
         } else {
             None
         }
@@ -237,6 +285,10 @@ impl SpaceForm {
         if let Some(p) = self.problem() {
             return Err(p);
         }
+        if self.worktree {
+            crate::worktree::toplevel(&self.folder_path())
+                .map_err(|_| "Choose a Git repository for the worktree".to_string())?;
+        }
         let (_, n, split) = LAYOUTS[self.layout];
         let cmd = &self.agents[self.agent].1;
         let panes = (0..n)
@@ -252,10 +304,13 @@ impl SpaceForm {
             title: None,
             split: split.to_string(),
             panes,
+            ..Tab::default()
         };
         Ok(Preset {
             name: self.name(),
             dir: self.folder.query.trim().to_string(),
+            machine: None,
+            env: Default::default(),
             open_on_launch: false,
             tabs: vec![tab; self.tabs],
             file: PathBuf::new(),
@@ -293,6 +348,26 @@ mod tests {
         assert_eq!(p.tabs[0].split, "down");
         f.name.query = "work".into();
         assert_eq!(f.to_preset().unwrap().name, "work");
+    }
+
+    #[test]
+    fn worktree_branch_is_independent_of_workspace_name() {
+        let mut f = form();
+        f.name.query = "Readable task name".into();
+        f.branch.query = "feat/task".into();
+        assert_eq!(f.branch_name(), "feat/task");
+        f.branch.query.clear();
+        assert_eq!(f.branch_name(), "Readable task name");
+        assert!(!f.shows(Field::Branch));
+        f.worktree = true;
+        assert!(f.shows(Field::Branch));
+        assert!(f.shows(Field::Start));
+        assert_eq!(f.start.query, "HEAD");
+        f.refs = vec!["main".into(), "origin/main".into()];
+        f.step(Field::Start, 1);
+        assert_eq!(f.start.query, "main");
+        f.step(Field::Start, 1);
+        assert_eq!(f.start.query, "origin/main");
     }
 
     #[test]

@@ -1,0 +1,134 @@
+# Projects, worktrees and Files
+
+## Create a worktree
+
+Open **Spaces + → New Worktree…**, or right-click a project's space.
+
+- **Folder:** the existing Git checkout to start from.
+- **Name:** the workspace's display name.
+- **Branch:** a new branch or an existing local branch; blank uses Name.
+- **Start from:** HEAD, a local/remote ref, tag or commit. The arrows cycle through known branches. No network fetch happens automatically. Existing local branches use their existing history; leave Start from at HEAD for those.
+- Choose the agent, panels and tabs, then **Create**.
+
+Creation runs in the background. New worktrees appear under their source project's space when it is open. The worktree location still follows `worktree_dir` in Ringmaster's config.
+
+The project's saved root stays fixed when a terminal changes directory. Terminal cwd is still used to restore each shell and for commands that inherit its cwd.
+
+## Prepare a new worktree
+
+An optional `ringmaster.toml` at the checkout root configures preparation:
+
+```toml
+[workspace]
+copy_files = [".env"]
+shared_dirs = ["node_modules"]
+setup = "npm run build"
+
+[workspace.env]
+APP_MODE = "development"
+```
+
+Ringmaster asks you to trust these settings before applying them; the question lists every environment variable name, the copied and shared paths and the setup command. Copied/shared paths must be relative and not already exist in the new checkout. Copied paths must exist in the source; a shared directory the source doesn't have yet (say `node_modules` before the first install) is skipped with a notice. Copying rejects symlinks. If copying fails part way, the entries this attempt created are removed, so a retry starts clean. Shared directories are live symlinks: edits inside them affect the source directory. Preparation and setup run only for newly created worktrees; opening an ordinary folder applies its trusted environment without rerunning setup.
+
+Setup runs on the local host using `sh -c`, with its working directory set to the new checkout and no input. When Ringmaster runs it from the window, PATH comes from your login shell (an app started from the Dock has only the system's short PATH), unless `[workspace.env]` sets PATH. Besides `[workspace.env]` it gets `RING_ROOT_PATH` (the checkout it was made from), `RING_WORKTREE_PATH` and `RING_WORKSPACE_NAME`; these three take precedence over the file. It is stopped, with everything it started in its process group, after 30 minutes; error messages keep the last 16 KiB of each output stream. If setup fails, the checkout is kept. Fix the problem, then use **Retry Workspace Setup** in the command palette. A setup failure does not start the agent. The retry uses the settings approved for that attempt; recreate the request to load edited configuration.
+
+When an agent runs `ring agent start` in a project whose `ringmaster.toml` has workspace settings, the command waits while the Ringmaster window asks you (a sheet plus a notification listing the variables, paths and setup). Trust and Start continues; Cancel, no open window or no answer within 2 minutes refuses the helper. Only a connection registered as a window app can answer, so an agent's flag is not consent; the old `--trust-project` flag is still accepted and changes nothing. This is a guardrail for cooperating agents, not a sandbox: a process that registers itself as a window app could answer too. `ring agent finish <terminal> --merge` names its source and destination, checks that both are clean, and merges into the original coordinator checkout. `--keep` preserves the worktree.
+
+## Presets and archives
+
+**Save as Preset** stores the space's nested layout, split sizes, floating panes, host, environment and known launch commands including their arguments. You can edit per-pane `launches` in the preset TOML. Commands launched through Ringmaster are recorded; arbitrary commands typed manually into a terminal are not reconstructed from the shell's process list. Old presets remain supported.
+
+**Archive Space…** asks before stopping programs, saves the space and removes it from the open spaces. It never deletes the checkout or its files. A preset's auto-open is disabled when its space is archived. The **Archived** button on the Spaces heading (shown while anything is archived; also Spaces + → Archived Spaces…) lists them; picking one restores the layout and recorded launch commands; it does not resume the old processes or their agent conversations. An empty archived space restores without starting a terminal. Close an already-open space with the same folder and host before restoring its archive.
+
+## Files
+
+Files browses independently from both the project's root and terminal cwd. Its toolbar provides **Back**, **Forward**, **Up**, **Project root**, a name filter, hidden files, refresh, create file/folder, rename and copy path. Click the path to enter an absolute path, `~/…`, or a path relative to the current Files location.
+
+Click a folder to expand it. While Files has keyboard focus, use arrows to select, **Enter/Right** to enter a folder, **Left/Backspace** to go up, and **Escape** to return input to the terminal. Files open in Ringmaster's editor/viewer. The magnifying glass searches relative paths recursively, even in collapsed folders. Press Enter to submit a query. Use the arrows and Enter to open a result. Escape clears a focused search. With Files focused, Cmd-F on macOS or Ctrl-F on Linux opens search. Results are a snapshot of up to 3,000 matches. Refresh to rescan after external edits. Search skips .git, .DS_Store, inaccessible subfolders and symlink traversal. The hidden-files switch also applies to searches. Create and rename refuse to replace existing entries.
+
+Directory history is kept per space while the Files panel remains open. Files operations currently support local spaces; SSH spaces show an explicit unsupported message. Project settings and worktree preparation are also local operations.
+
+
+## File and Git menus
+
+Right-click a file in **Files** or **Changes** to open it, start a terminal in its folder, reveal it in Finder (open its parent on Linux), or copy a full or relative path. Relative paths start at the project folder when possible, otherwise at the panel root. Right-click a folder in **Files** for **Open Folder** or **Find in Folder…**. Rename is also available in Files.
+
+In a local repository, **Stage File** puts the selected file's current changes into the Git index. **Unstage File** removes that path from the proposed commit and keeps the working file. These actions apply to the entire selected path, including any previously staged hunks. Neither action creates a commit. Changes appends ✓ to staged entries and ± to entries with both staged and unstaged edits.
+
+## Search and jump
+
+- **Jump to Workspace…** in the command palette searches open spaces across windows by name, branch, host or path.
+- **Find Files in Project…** matches words in any order and favors names over directories. **Search Text in Project…** opens the project root in Files and searches contents. Use the two magnifying glasses for the current folder, or right-click a folder to narrow the search.
+- With Files focused, Cmd-Shift-F on macOS or Ctrl-Shift-F on Linux starts text search. Match text is literal and case insensitive. Click a result or press Enter to open the line. Text search reads UTF-8 files up to 2 MiB and skips binaries, links, build outputs and common dependency caches.
+- In the editor, Cmd-P accepts path fragments in any order, favors recent buffers on ties, and accepts `file:line:column` or `:line`. Selecting an open buffer keeps its unsaved edits.
+
+## Moving and copying
+
+Right-click a folder to create a file or subfolder inside it. **Duplicate** makes a sibling with an available name. **Copy To…** and **Move To…** accept a destination directory or a full destination path with a new name. Relative paths start at the current Files directory. Drop files or folders from the desktop onto a folder to copy them inside, or onto a file to copy into its parent. Drops outside Files keep the terminal's path insertion behavior. **Move to Trash…** asks first and moves the selected file or folder to the system Trash (a link goes there itself, not its target), where it can be put back; Files never deletes permanently. The panel's folder, the space's project folder and folders holding them can't be trashed. On Linux this uses `gio trash`; without a confirmation dialog (zenity or kdialog) nothing is moved.
+
+Existing entries are never replaced. Moves use a single filesystem rename and cannot cross volumes. Copies keep symbolic links as links with the same target text, never following them (as Finder and `cp -R` do); sockets and other special files anywhere in the source tree stop the copy. Copies preserve ordinary permission bits (a read-only folder gets its mode once the copy is in place), without extended attributes, ACLs or modification times.
+
+## Git menu
+
+Open **Changes → …** or search for Git in the command palette. Review the working tree, staged or unstaged diffs, commit graph, branches and stashes. Right-click a file for its diffs, history and blame. Git views use a terminal preview with `less`. Press **q** to close it. When Changes is open, Files also shows its Git marks.
+
+**Commit Staged Changes…** asks for a message and confirmation, then commits the current index with normal Git hooks. Fetch, fast-forward-only pull and push each ask for confirmation and use `origin`. Pull and push use the current branch's name on both sides. Push sends the reviewed commit without force. Configure authentication first. Linux requires Zenity or KDialog for these confirmations and for project trust, archive and worktree removal.
+
+**Draft Commit Message With Agent…** sends the staged file list and staged diff (at most 200,000 characters, shared between files so one large generated file can't crowd out the rest) to the non-interactive mode of Claude Code, or Codex when Claude Code isn't installed, through your login shell. It runs with no tools, no hooks and no saved session (Codex: ephemeral, read-only sandbox), stops after 2 minutes, and opens the usual commit prompt with the drafted subject to edit or accept. Nothing is committed until you confirm.
+
+**Resolve Conflicts With Agent…** works while a merge, rebase, cherry-pick or revert is paused. It opens an agent tab in the current space at the repository root and gives it the operation, the continue/skip commands and the unmerged files with how each conflicted. The agent is told to keep unrelated changes, avoid reset/checkout/stash/abort, not to push, and to report per file. With several agents installed, a menu asks which one to use.
+
+The sidebar's `sync` token (on by default in `sidebar_space_row`) shows `↑ahead ↓behind` against the branch's upstream for local spaces. It is counted with `git rev-list` on a thread at most every 30 seconds per folder and never fetches, so it reflects the last fetch.
+
+Bindable actions include `jump_space`, `find_project_files`, `search_project_text`, `git_history`, `git_staged`, `git_unstaged`, `git_commit`, `draft_commit`, `resolve_conflicts[:agent]`, `git_fetch`, `git_pull` and `git_push`.
+
+## Moving terminals and agents
+
+Terminals keep running when they move; nothing restarts.
+
+- **Move Tab to Space…** (tab right-click, palette, `move_to_space`) lists every space of every window with its folder or machine; **Move Tab to New Space** (`move_to_new_space`) makes a space named after the tab's folder. A split pane's right-click has **Move to Space…** and **Move to New Space**: the pane becomes a tab there. Dragging a tab or pane onto a sidebar space still works too.
+- A shell that moves into a space with another folder goes there with `cd`, but only when it waits at an empty prompt, is local and isn't already inside that folder (`move_follows_folder`, Settings → General). Programs, agents and half-typed commands are left alone.
+- **Move Space to Window…** (space right-click, palette, `move_space_to_window`; `move_space_to_new_window`) takes a whole space with its tabs, name, folder, machine and mute to another window or a new one. A window's only space doesn't move.
+- **Fork Agent into New Worktree** (pane right-click, palette, `fork_agent`): the agent running in the pane continues in a new worktree on branch `<branch>-fork` made from the current branch (the usual trust and setup apply). The same agent starts there with the end of the old terminal (up to 30 KB) as its first message. Only committed work comes along; the old session keeps running. Local Git projects only.
+- **Hand Off to Another Agent…** (`hand_off[:agent]`): another installed agent starts in a new tab of the same space, in its folder, with the end of the old terminal as its first message.
+- **Copy Last Command Output** (pane right-click, palette, `copy_last_output`) copies what the last finished command printed. It needs shell integration (OSC 133 marks).
+
+## Agent activity
+
+Right-click a space → **Mute Notifications** (or the palette's Mute or Unmute This Space's Notifications, `toggle_space_mute`) stops notifications, toasts and sounds from that space's agents; the activity list, badges and Dock count still show them, and the sidebar row says “muted”. Settings → Agents → Alert when finished / Alert when it needs you (`notify_finished`, `notify_needs_you`; a failure counts as needing you) turn each kind off everywhere. Muting is saved with the session.
+
+Click the **Agents** heading for a searchable list of recent questions, errors and completions. The **+** still opens the launch menu. Choose an event to focus its pane and mark that pane's history read. A dot marks unread activity. The app keeps the last 200 events in memory and shows entries for panes still open in a window. A working agent returning to idle also counts as a completion. The feed uses reported messages and titles, without recording terminal scrollback.
+
+From the command palette, **Agents Needing You** lists blocked and failed agents. **Working Agents** lists active work. Both include background terminals reporting those states. **Unread Agent Activity** shows unread history. Reopen a picker to refresh it.
+
+```sh
+ring inbox
+ring inbox --working --json
+```
+
+These commands query the core's live terminals. Screen-only notices detected in the GUI may appear only in the app.
+
+## Workspace notes and repositories
+
+Right-click a local workspace for **Workspace Note…**, **Workspace Status…** or **Find Nested Repositories…**. Notes and status are searchable with **Spaces + → Jump to Workspace…**. Each folder has one current note and one status, stored locally in the state directory. Changing a field leaves the other intact. Empty text clears a note. The status picker offers **No status**.
+
+```sh
+ring checkpoint --status in-progress --note "Working on the sidebar"
+ring checkpoint --status in-review
+ring checkpoint --json
+ring checkpoint --dir ~/Projects/example --note ""
+```
+
+The CLI defaults to the Git checkout root or current folder outside Git. Use `--dir` to match a space rooted in a subfolder. Supported states are `todo`, `in-progress`, `in-review`, `blocked` and `completed`. These checkpoints describe work and do not snapshot source files.
+
+Repository discovery scans child folders in the background, skips hidden directories, common build and dependency folders and links, and stops at each checkout. A scan exceeding 50,000 entries asks you to choose a smaller folder. Select a result to open its folder as a child workspace. Files also offers **Open as Workspace** for ordinary folders. Already open local folders in the same window are reused. Each workspace keeps independent Git actions.
+
+## Markdown
+
+Right-click a Markdown file in Files or Changes and choose **Preview Markdown**. The terminal preview supports headings, lists, checkboxes, tables, quotes, code blocks and inline formatting. Press **q** to close it. Links and HTML remain text. The preview accepts UTF-8 files up to 2 MiB. Use `ring markdown README.md` for the same preview in a terminal or pipe it for plain text.
+
+Additional bindable actions include `agent_activity`, `unread_activity`, `needs_attention`, `working_agents`, `workspace_note`, `workspace_status` and `find_repositories`.
+
+## Editor
+
+In `ring edit`, **⌘K ⌘C** (or Copy with File and Lines in the command list) copies the selection, or the cursor's line, as `File: path` relative to the project, `Line: N` or `Lines: a-b`, and the code in a fenced block tagged with its language. The fence is one backtick longer than any run of backticks in the code, so pasting it into an agent keeps the block intact.

@@ -18,9 +18,126 @@ use crate::engine::action::{Action, CloseTabMode, SplitTarget, TabTarget};
 use crate::engine::keybind::{KeyName, Keybinds, Trigger, mods};
 use crate::engine::layout::Direction;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FileOp {
+    OpenWorkspace,
+    Markdown,
+    Open,
+    Terminal,
+    Reveal,
+    Copy,
+    Relative,
+    Rename,
+    Trash,
+    Stage,
+    Unstage,
+    Find,
+    SearchText,
+    FileAction(crate::chrome::FilesAction),
+    Review(crate::gitreview::Review),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileTarget {
+    pub line: Option<usize>,
+    pub window: winit::window::WindowId,
+    pub space: crate::workspace::SpaceId,
+    pub kind: crate::panels::Kind,
+    pub root: std::path::PathBuf,
+    pub path: std::path::PathBuf,
+}
+
+pub fn file_menu(
+    keybinds: &Keybinds,
+    target: FileTarget,
+    dir: bool,
+    git: bool,
+) -> (Menu, HashMap<MenuId, Command>) {
+    use FileOp::*;
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 9000,
+    };
+    let mut actions = vec![
+        (if dir { "Open Folder" } else { "Open File" }, Open),
+        ("Open Terminal Here", Terminal),
+    ];
+    if !dir
+        && target
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"))
+    {
+        actions.push(("Preview Markdown", Markdown));
+    }
+    if dir {
+        actions.extend([
+            ("Open as Workspace", OpenWorkspace),
+            ("Find in Folder…", Find),
+            ("Search Text in Folder…", SearchText),
+            (
+                "New File Here…",
+                FileAction(crate::chrome::FilesAction::ChildFile),
+            ),
+            (
+                "New Folder Here…",
+                FileAction(crate::chrome::FilesAction::ChildFolder),
+            ),
+        ]);
+    }
+    actions.extend([
+        (
+            if cfg!(target_os = "macos") {
+                "Reveal in Finder"
+            } else {
+                "Open Containing Folder"
+            },
+            Reveal,
+        ),
+        ("Copy Path", Copy),
+        ("Copy Relative Path", Relative),
+    ]);
+    if target.kind == crate::panels::Kind::Files {
+        use crate::chrome::FilesAction as F;
+        actions.extend([
+            ("Rename…", Rename),
+            ("Duplicate", FileAction(F::Duplicate)),
+            ("Copy To…", FileAction(F::CopyTo)),
+            ("Move To…", FileAction(F::MoveTo)),
+            ("Move to Trash…", Trash),
+        ]);
+    }
+    if git && !dir {
+        use crate::gitreview::Review as R;
+        actions.extend([
+            ("Stage File", Stage),
+            ("Unstage File", Unstage),
+            ("Staged Diff", Review(R::FileStaged)),
+            ("Unstaged Diff", Review(R::FileUnstaged)),
+            ("File History", Review(R::FileHistory)),
+            ("Blame", Review(R::Blame)),
+        ]);
+    }
+    let entries: Vec<_> = actions
+        .into_iter()
+        .map(|(label, op)| b.command(label, Command::File(target.clone(), op)))
+        .collect();
+    let items: Vec<_> = entries
+        .iter()
+        .map(|entry| entry as &dyn IsMenuItem)
+        .collect();
+    (
+        Menu::with_items(&items).expect("valid file menu"),
+        b.commands,
+    )
+}
+
 /// What a menu item does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    File(FileTarget, FileOp),
     Action(Action),
     /// Switch theme for this session.
     Theme(String),
@@ -617,11 +734,16 @@ pub fn space_menu(
     repo: bool,
     worktree: bool,
     preset: Option<(&str, bool)>,
+    muted: bool,
 ) -> (Menu, HashMap<MenuId, Command>) {
     let mut b = Builder {
         keybinds,
         commands: HashMap::new(),
         next: 2000,
+    };
+    let mute = {
+        let id = b.id(Command::Action(Action::ToggleSpaceMute));
+        muda::CheckMenuItem::with_id(id, "Mute Notifications", true, muted, None)
     };
     let rename = b.action("Rename Space…", Action::RenameSpace);
     let new_tab = b.action("New Tab", Action::NewTab);
@@ -636,6 +758,9 @@ pub fn space_menu(
     let down = b.action("Move Space Down", Action::MoveSpace(1));
     let new_space = b.action("New Space", Action::NewSpace);
     let close = b.action("Close Space", Action::CloseSpace);
+    let to_window = b.action("Move Space to Window…", Action::MoveSpacePicker);
+    let archive = b.action("Archive Space…", Action::ArchiveSpace);
+    let archived = b.action("Archived Spaces…", Action::ArchivedSpaces);
     let save = b.action(
         if preset.is_some() {
             "Update Preset…"
@@ -656,7 +781,11 @@ pub fn space_menu(
             Action::DeleteSpacePreset(name.to_string()),
         )
     });
-    let mut items: Vec<&dyn IsMenuItem> = vec![&rename, &new_tab, &save];
+    let note = b.action("Workspace Note…", Action::WorkspaceNote);
+    let status = b.action("Workspace Status…", Action::WorkspaceStatus);
+    let nested = b.action("Find Nested Repositories…", Action::FindRepositories);
+    let mut items: Vec<&dyn IsMenuItem> =
+        vec![&rename, &new_tab, &note, &status, &mute, &nested, &save];
     if let Some(l) = &launch {
         items.push(l);
     }
@@ -666,7 +795,16 @@ pub fn space_menu(
     let (s1, s2) = (sep(), sep());
     items.extend([&s1 as &dyn IsMenuItem, &new_wt, &open_wt, &del_wt, &s2]);
     let s3 = sep();
-    items.extend([&up as &dyn IsMenuItem, &down, &s3, &new_space, &close]);
+    items.extend([
+        &up as &dyn IsMenuItem,
+        &down,
+        &s3,
+        &new_space,
+        &to_window,
+        &archive,
+        &archived,
+        &close,
+    ]);
     let menu = Menu::with_items(&items).expect("menu items are valid");
     (menu, b.commands)
 }
@@ -703,6 +841,8 @@ pub fn tab_menu(keybinds: &Keybinds, tabs: usize) -> (Menu, HashMap<MenuId, Comm
         Action::MoveTabToNewWindow,
         several,
     );
+    let to_space = b.action("Move Tab to Space…", Action::MoveToSpace(None));
+    let to_new_space = b.action("Move Tab to New Space", Action::MoveToNewSpace(None));
     let close = b.action("Close Tab", Action::CloseTab(CloseTabMode::This));
     let others = b.action_enabled(
         "Close Other Tabs",
@@ -720,6 +860,8 @@ pub fn tab_menu(keybinds: &Keybinds, tabs: usize) -> (Menu, HashMap<MenuId, Comm
         &left,
         &right,
         &out,
+        &to_space,
+        &to_new_space,
         &sep(),
         &close,
         &others,
@@ -780,10 +922,9 @@ pub fn block_menu(
 
 /// What the usage bar shows and where it sits.
 pub struct UsageState {
-    pub claude: bool,
-    pub codex: bool,
-    pub opencode: bool,
-    pub codex_first: bool,
+    /// Every agent the bar can show, in the bar's order: (setting key,
+    /// name, shown).
+    pub agents: Vec<(&'static str, &'static str, bool)>,
     pub five_hour: bool,
     pub week: bool,
     pub resets: bool,
@@ -801,30 +942,17 @@ pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId
     };
     let flip = |on: bool| (if on { "false" } else { "true" }).to_string();
     let set = |key: &str, value: String| Command::Setting(key.into(), value);
-    let claude = b.check(
-        "Claude Code",
-        set("usage_claude", flip(st.claude)),
-        st.claude,
+    let agents: Vec<muda::CheckMenuItem> = st
+        .agents
+        .iter()
+        .map(|(key, name, on)| b.check(name, set(key, flip(*on)), *on))
+        .collect();
+    // Reordering is a drag in the bar itself; the menu only says so.
+    let how = b.command(
+        "Drag an Agent in the Bar to Move It",
+        Command::Action(Action::Settings),
     );
-    let codex = b.check("Codex", set("usage_codex", flip(st.codex)), st.codex);
-    let opencode = b.check(
-        "OpenCode (Today's Cost)",
-        set("usage_opencode", flip(st.opencode)),
-        st.opencode,
-    );
-    let first = b.check(
-        "Codex First",
-        set(
-            "usage_order",
-            if st.codex_first {
-                "\"claude codex opencode\"".into()
-            } else {
-                "\"codex claude opencode\"".into()
-            },
-        ),
-        st.codex_first,
-    );
-    first.set_enabled(st.claude && st.codex);
+    how.set_enabled(false);
     let five = b.check(
         "5-Hour Limit",
         set("usage_five_hour", flip(st.five_hour)),
@@ -852,9 +980,16 @@ pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId
     let hide = b.command("Hide Usage Bar", set("usage_bar", "false".into()));
     let settings = b.action("Settings…", Action::Settings);
     let (s1, s2, s3, s4) = (sep(), sep(), sep(), sep());
-    let mut items: Vec<&dyn IsMenuItem> = vec![
-        &claude, &codex, &opencode, &first, &s1, &five, &week, &resets, &meters, &s2,
-    ];
+    let mut items: Vec<&dyn IsMenuItem> = agents.iter().map(|i| i as &dyn IsMenuItem).collect();
+    items.extend([
+        &how as &dyn IsMenuItem,
+        &s1,
+        &five,
+        &week,
+        &resets,
+        &meters,
+        &s2,
+    ]);
     items.extend(docks.iter().map(|i| i as &dyn IsMenuItem));
     items.extend([&s3 as &dyn IsMenuItem, &hide, &s4, &settings]);
     let menu = Menu::with_items(&items).expect("menu items are valid");
@@ -890,6 +1025,17 @@ pub fn pane_menu(
     to_tab.set_enabled(several);
     let to_window = b.command("Move to New Window", Command::PaneToWindow(pane));
     to_window.set_enabled(several || tabs > 1);
+    let to_space = b.action("Move to Space…", Action::MoveToSpace(Some(pane)));
+    let to_new_space = b.action("Move to New Space", Action::MoveToNewSpace(Some(pane)));
+    let last_output = b.action("Copy Last Command Output", Action::CopyLastOutput);
+    let fork = b.action(
+        "Fork Agent into New Worktree",
+        Action::ForkAgent(Some(pane)),
+    );
+    let hand_off = b.action(
+        "Hand Off to Another Agent…",
+        Action::HandOff(Some(pane), None),
+    );
     let rename = b.command("Change Terminal Title…", Command::RenameTerminal);
     let read_only = b.check(
         "Terminal Read-only",
@@ -911,7 +1057,13 @@ pub fn pane_menu(
         &sep(),
         &to_tab,
         &to_window,
+        &to_space,
+        &to_new_space,
         &sep(),
+        &fork,
+        &hand_off,
+        &sep(),
+        &last_output,
         &rename,
         &read_only,
         &sep(),
