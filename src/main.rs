@@ -1076,6 +1076,13 @@ impl Win {
                         });
                         continue;
                     }
+                    if let Some(problem) = panels::folder_problem(&root) {
+                        v.rows.clear();
+                        (v.scroll, v.selected) = (0, 0);
+                        v.note = problem;
+                        v.root = Some(root);
+                        continue;
+                    }
                     v.rows = panels::tree(&root, &v.open, 3000);
                     if !browser.hidden {
                         v.rows.retain(|r| {
@@ -6695,6 +6702,11 @@ impl App {
             "edit"
         };
         let mut argv = vec!["ring".to_string(), tool.to_string()];
+        if tool == "edit" {
+            // A file it refuses (not UTF-8...) would close the tab at once:
+            // the editor shows why and waits for a key instead.
+            argv.push(editor::HOLD_ERRORS.to_string());
+        }
         if let Some(f) = &file {
             argv.push(match line {
                 Some(n) => format!("{}:{n}:1", f.display()),

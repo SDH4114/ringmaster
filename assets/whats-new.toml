@@ -2,6 +2,12 @@
 # (src/notice.rs). Newest first. `symbol` is an SF Symbol name.
 
 [[release]]
+version = "1.6.1"
+items = [
+  { symbol = "wrench.and.screwdriver", title = "Fixes", text = "A file renamed in Files while it's open in the editor keeps its tab: ⌘S saves to the new name instead of bringing back the old one, and the editor never writes over a file that was moved, deleted or replaced without asking you to press ⌘S again. Files says when macOS keeps it out of a folder (such as Documents) instead of showing it empty, and opening a file that isn't UTF-8 text says why in its tab." },
+]
+
+[[release]]
 version = "1.6.0"
 items = [
   { symbol = "chart.bar", title = "Usage bar your way", text = "Tick the agents you want in the usage bar, then drag them into any order. Antigravity's weekly quota can be shown too." },

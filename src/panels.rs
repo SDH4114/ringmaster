@@ -105,6 +105,22 @@ pub fn changes(dir: &Path) -> Result<(PathBuf, Vec<Row>), String> {
     Ok((top, rows))
 }
 
+/// Why Files can't list `dir`, said so the user can fix it (None: it can).
+/// macOS answers "Operation not permitted" for Documents, Desktop and
+/// Downloads until the app is allowed in Privacy & Security.
+pub fn folder_problem(dir: &Path) -> Option<String> {
+    let e = std::fs::read_dir(dir).err()?;
+    Some(
+        if e.kind() == std::io::ErrorKind::PermissionDenied && cfg!(target_os = "macos") {
+            format!(
+                "Can't read this folder ({e}). Allow Ringmaster in System Settings → Privacy & Security → Files and Folders"
+            )
+        } else {
+            format!("Can't read this folder ({e})")
+        },
+    )
+}
+
 /// The folder tree under `root`, with `open` folders expanded: folders
 /// first, then files, by name; `.git` left out; at most `limit` rows.
 pub fn tree(root: &Path, open: &HashSet<PathBuf>, limit: usize) -> Vec<Row> {
@@ -114,8 +130,16 @@ pub fn tree(root: &Path, open: &HashSet<PathBuf>, limit: usize) -> Vec<Row> {
 }
 
 fn walk(dir: &Path, depth: usize, open: &HashSet<PathBuf>, limit: usize, rows: &mut Vec<Row>) {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return;
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(e) => {
+            // An opened folder that can't be read (macOS privacy, modes)
+            // says so on its row instead of looking empty.
+            if let Some(row) = rows.last_mut().filter(|r| r.path == dir) {
+                row.text = format!("{} · can't read ({e})", row.text);
+            }
+            return;
+        }
     };
     let mut entries: Vec<(bool, String, PathBuf)> = read
         .flatten()
@@ -224,6 +248,50 @@ pub fn drop_text(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_folders_say_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ring-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(folder_problem(&dir), None);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let problem = folder_problem(&dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir(&dir);
+        // Root reads anything (Linux test image runs as root).
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(problem.unwrap().starts_with("Can't read this folder"));
+        }
+        assert!(
+            folder_problem(&dir)
+                .unwrap()
+                .starts_with("Can't read this folder")
+        );
+    }
+
+    #[test]
+    fn an_opened_folder_that_cant_be_read_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads anything
+        }
+        let root = std::env::temp_dir().join(format!("ring-denied-{}", std::process::id()));
+        let shut = root.join("Documents");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let open = HashSet::from([shut.clone()]);
+        let rows = tree(&root, &open, 100);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].text.starts_with("Documents · can't read ("),
+            "{}",
+            rows[0].text
+        );
+    }
+
     #[test]
     fn names_sort_naturally_without_integer_overflow() {
         let mut names = [

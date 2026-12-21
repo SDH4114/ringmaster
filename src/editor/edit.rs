@@ -80,6 +80,14 @@ pub struct Doc {
     states: Vec<State>,
     states_version: u64,
     pub mtime: Option<SystemTime>,
+    /// The directory entry the doc was read from or last saved to: ⌘S
+    /// writes only while the path still names it (or after a warning).
+    pub entry: Option<Entry>,
+    /// What a refused save warned about: ⌘S again while it's still so
+    /// writes anyway.
+    confirm: Option<(PathBuf, Option<Entry>)>,
+    /// The poll already said the file is gone (a note only, no consent).
+    pub gone_noted: bool,
     /// Where jumps (go to line, symbol, bracket, file start/end) left
     /// from, for Ctrl+- (back) and Ctrl+Shift+- (forward).
     back: Vec<Pos>,
@@ -87,6 +95,54 @@ pub struct Doc {
 }
 
 pub const TAB_W: usize = 4;
+
+/// Why these bytes can't be edited as text, if they can't.
+pub fn text_problem(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() > 64 << 20 {
+        Some("too big to edit (over 64 MB)")
+    } else if bytes.iter().take(8192).any(|b| *b == 0) {
+        Some("a binary file")
+    } else if std::str::from_utf8(bytes).is_err() {
+        Some("not UTF-8 text")
+    } else {
+        None
+    }
+}
+
+/// A directory entry as it was seen (lstat: a link is itself, not what
+/// it points to).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    dev: u64,
+    ino: u64,
+    mtime: Option<SystemTime>,
+    /// Hard links when opened: with several, a rename can't be told from
+    /// another name that was there all along.
+    links: u64,
+}
+
+impl Entry {
+    fn at(path: &Path) -> Option<Entry> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).ok()?;
+        Some(Entry {
+            dev: m.dev(),
+            ino: m.ino(),
+            mtime: m.modified().ok(),
+            links: m.nlink(),
+        })
+    }
+
+    fn inode(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    /// The same file, unchanged (a rename keeps both; a reused inode or
+    /// an edit elsewhere changes the time).
+    fn same(&self, other: &Entry) -> bool {
+        self.inode() == other.inode() && self.mtime == other.mtime
+    }
+}
 
 /// Display width of a char at display column `col`.
 pub fn char_w(c: char, col: usize, tab: usize) -> usize {
@@ -170,6 +226,9 @@ impl Doc {
             states: Vec::new(),
             states_version: u64::MAX,
             mtime: None,
+            entry: None,
+            confirm: None,
+            gone_noted: false,
             back: Vec::new(),
             ahead: Vec::new(),
         }
@@ -179,14 +238,10 @@ impl Doc {
         let meta = std::fs::metadata(path);
         let text = match std::fs::read(path) {
             Ok(bytes) => {
-                if bytes.len() > 64 << 20 {
-                    return Err(format!("{}: too big to edit (over 64 MB)", path.display()));
+                if let Some(problem) = text_problem(&bytes) {
+                    return Err(format!("{}: {problem}", path.display()));
                 }
-                if bytes.iter().take(8192).any(|b| *b == 0) {
-                    return Err(format!("{}: a binary file", path.display()));
-                }
-                String::from_utf8(bytes)
-                    .map_err(|_| format!("{}: not UTF-8 text", path.display()))?
+                String::from_utf8(bytes).unwrap_or_default()
             }
             // A new file: empty until saved.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -194,7 +249,33 @@ impl Doc {
         };
         let mut d = Doc::new(Some(path.to_path_buf()), &text);
         d.mtime = meta.ok().and_then(|m| m.modified().ok());
+        d.entry = Entry::at(path);
         Ok(d)
+    }
+
+    /// The file was renamed in its folder (Files → Rename) while open:
+    /// the doc takes the new name. None when the path still names it, or
+    /// it isn't found as exactly one other entry of that folder.
+    pub fn follow_rename(&mut self) -> Option<PathBuf> {
+        let path = self.path.as_ref()?;
+        let e = self.entry?;
+        if e.links > 1 || Entry::at(path).is_some_and(|c| c.inode() == e.inode()) {
+            return None;
+        }
+        let mut found = std::fs::read_dir(path.parent()?)
+            .ok()?
+            .flatten()
+            .map(|d| d.path())
+            .filter(|p| p != path && Entry::at(p).is_some_and(|c| c.same(&e)));
+        let new = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        self.path = Some(new.clone());
+        self.lang = syntax::for_path(&new.to_string_lossy());
+        self.states.clear();
+        self.gone_noted = false;
+        Some(new)
     }
 
     pub fn name(&self) -> String {
@@ -206,7 +287,26 @@ impl Doc {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
+        self.follow_rename();
         let shown = self.path.clone().ok_or("no file name")?;
+        // Write only over the file that was opened (or nothing, for a new
+        // one). Anything else, moved, deleted, replaced or made meanwhile,
+        // is said first; ⌘S again while it's still so writes anyway.
+        let now = Entry::at(&shown);
+        let same = match (self.entry, now) {
+            (Some(e), Some(n)) => e.same(&n),
+            (e, n) => e.is_none() && n.is_none(),
+        };
+        let seen = Some((shown.clone(), now));
+        if !same && self.confirm != seen {
+            self.confirm = seen;
+            let name = self.name();
+            return Err(match (self.entry, now) {
+                (_, None) => format!("{name} was moved or deleted: ⌘S again writes it here"),
+                (Some(_), Some(_)) => format!("{name} changed on disk: ⌘S again replaces it"),
+                (None, Some(_)) => format!("{name} now exists on disk: ⌘S again replaces it"),
+            });
+        }
         // Through a link: write the file it points to, keep the link.
         let path = std::fs::canonicalize(&shown).unwrap_or_else(|_| shown.clone());
         let mut text = self.buf.text();
@@ -229,9 +329,13 @@ impl Doc {
             format!("{}: {e}", path.display())
         })?;
         self.buf.mark_saved();
+        // The rename made a new file: remember that one.
         self.mtime = std::fs::metadata(&path)
             .ok()
             .and_then(|m| m.modified().ok());
+        self.entry = Entry::at(&shown);
+        self.confirm = None;
+        self.gone_noted = false;
         if self.lang.name == "Text" {
             self.lang = syntax::for_path(&shown.to_string_lossy());
             self.states.clear();
@@ -1928,14 +2032,16 @@ impl Editor {
             self.prompt = Some(Prompt::SaveAs(Field::default()));
             return;
         }
-        let name = self.doc_ref().name();
         // Like Zed: trailing whitespace off (not in Markdown, where two
-        // spaces break a line) and a newline at the end.
+        // spaces break a line) and a newline at the end. A rename first, so
+        // the new name's language decides.
         let d = self.doc();
+        d.follow_rename();
         let markdown = d.lang.name == "Markdown";
         d.tidy(!markdown, true);
         match self.doc().save() {
-            Ok(()) => self.say(format!("Saved {name}")),
+            // The name after a rename it followed.
+            Ok(()) => self.say(format!("Saved {}", self.doc_ref().name())),
             Err(e) => self.say(format!("Not saved: {e}")),
         }
     }
@@ -2759,6 +2865,10 @@ impl Editor {
                         return;
                     }
                     self.overwrite_armed = None;
+                    // Another file now, and an existing one was confirmed
+                    // in this prompt already.
+                    let entry = self.doc().entry.take();
+                    self.doc().confirm = Some((path.clone(), Entry::at(&path)));
                     self.doc().path = Some(path);
                     let name = self.doc_ref().name();
                     match self.doc().save() {
@@ -2767,6 +2877,8 @@ impl Editor {
                             // Keep the file it was (its name, ⌘S target)
                             // and the prompt, to fix the name.
                             self.doc().path = current;
+                            self.doc().entry = entry;
+                            self.doc().confirm = None;
                             self.say(format!("Not saved: {e}"));
                             self.prompt = Some(prompt);
                         }
@@ -3858,6 +3970,157 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "Xone\r\ntwo\r\n");
         assert!(!d.buf.modified());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ring-edit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saving_a_renamed_file_follows_its_new_name() {
+        // Files → Rename while the file is open, then ⌘S.
+        let dir = scratch("renamed");
+        let old = dir.join("образец copy.txt");
+        let new = dir.join("образец copy.txt.renamed");
+        std::fs::write(&old, "one\n").unwrap();
+        let mut d = Doc::open(&old).unwrap();
+        d.save().unwrap(); // a save makes a new file: its id must follow
+        std::fs::rename(&old, &new).unwrap();
+        d.sels = vec![Sel::at(Pos::new(1, 0))];
+        d.type_text("two\n");
+        d.save().unwrap();
+        assert!(!old.exists(), "the old name must not come back");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "one\ntwo\n");
+        assert_eq!(d.path.as_deref(), Some(new.as_path()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_a_deleted_file_warns_first() {
+        let dir = scratch("deleted");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one\n").unwrap();
+        let mut d = Doc::open(&f).unwrap();
+        std::fs::remove_file(&f).unwrap();
+        d.type_text("X");
+        let e = d.save().unwrap_err();
+        assert!(e.contains("moved or deleted"), "{e}");
+        assert!(!f.exists());
+        d.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "Xone\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn disk(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn a_new_file_under_the_old_name_is_left_alone() {
+        // Rename A → B, make another A, ⌘S before the poll sees it.
+        let dir = scratch("reused");
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, "one\n").unwrap();
+        let mut d = Doc::open(&a).unwrap();
+        std::fs::rename(&a, &b).unwrap();
+        std::fs::write(&a, "other\n").unwrap();
+        d.type_text("X");
+        d.save().unwrap();
+        assert_eq!(disk(&a), "other\n");
+        assert_eq!(disk(&b), "Xone\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_replaced_or_new_file_is_only_overwritten_after_a_warning() {
+        let dir = scratch("replaced");
+        let a = dir.join("a.txt");
+        std::fs::write(&a, "one\n").unwrap();
+        let mut d = Doc::open(&a).unwrap();
+        std::fs::remove_file(&a).unwrap();
+        std::fs::write(&a, "other\n").unwrap();
+        d.type_text("X");
+        let e = d.save().unwrap_err();
+        assert!(e.contains("changed on disk"), "{e}");
+        assert_eq!(disk(&a), "other\n");
+        d.save().unwrap();
+        assert_eq!(disk(&a), "Xone\n");
+        // Opened before it existed, made meanwhile by someone else.
+        let n = dir.join("new.txt");
+        let mut d = Doc::open(&n).unwrap();
+        d.type_text("mine");
+        std::fs::write(&n, "theirs\n").unwrap();
+        let e = d.save().unwrap_err();
+        assert!(e.contains("now exists"), "{e}");
+        assert_eq!(disk(&n), "theirs\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn other_names_of_a_deleted_file_are_not_written() {
+        let dir = scratch("aliases");
+        // A hard link: its other name is not a rename.
+        let (a, c) = (dir.join("a.txt"), dir.join("c.txt"));
+        std::fs::write(&c, "one\n").unwrap();
+        std::fs::hard_link(&c, &a).unwrap();
+        let mut d = Doc::open(&a).unwrap();
+        std::fs::remove_file(&a).unwrap();
+        d.type_text("X");
+        assert!(d.save().unwrap_err().contains("moved or deleted"));
+        assert_eq!(disk(&c), "one\n");
+        // A link removed: not its target.
+        let (l, t) = (dir.join("link.txt"), dir.join("target.txt"));
+        std::fs::write(&t, "one\n").unwrap();
+        std::os::unix::fs::symlink(&t, &l).unwrap();
+        let mut d = Doc::open(&l).unwrap();
+        std::fs::remove_file(&l).unwrap();
+        d.type_text("X");
+        assert!(d.save().unwrap_err().contains("moved or deleted"));
+        assert_eq!(disk(&t), "one\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_renamed_link_stays_a_link() {
+        let dir = scratch("link-renamed");
+        let (l, t, l2) = (dir.join("l.txt"), dir.join("t.txt"), dir.join("l2.txt"));
+        std::fs::write(&t, "one\n").unwrap();
+        std::os::unix::fs::symlink(&t, &l).unwrap();
+        let mut d = Doc::open(&l).unwrap();
+        std::fs::rename(&l, &l2).unwrap();
+        d.type_text("X");
+        d.save().unwrap();
+        assert_eq!(d.path.as_deref(), Some(l2.as_path()));
+        assert!(std::fs::symlink_metadata(&l2).unwrap().is_symlink());
+        assert_eq!(disk(&t), "Xone\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rename_to_markdown_keeps_hard_breaks_when_saved_at_once() {
+        let dir = scratch("md");
+        let (a, b) = (dir.join("a.txt"), dir.join("b.md"));
+        std::fs::write(&a, "").unwrap();
+        let mut e = Editor::new(
+            vec![Doc::open(&a).unwrap()],
+            dir.clone(),
+            Box::new(Clip(String::new())),
+        );
+        e.doc().type_text("line  \nnext");
+        std::fs::rename(&a, &b).unwrap();
+        e.run_command("save");
+        assert_eq!(disk(&b), "line  \nnext\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_problems() {
+        assert_eq!(text_problem(b"test\n"), None);
+        assert_eq!(text_problem(b"\xfftest\n"), Some("not UTF-8 text"));
+        assert_eq!(text_problem(b"a\0b"), Some("a binary file"));
     }
 
     fn select(e: &mut Editor, a: (usize, usize), b: (usize, usize)) {

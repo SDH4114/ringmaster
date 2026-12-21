@@ -94,6 +94,19 @@ fn place_suffix(arg: &str) -> (&str, Option<(usize, usize)>) {
     (prefix, Some((n, 1)))
 }
 
+/// Started from Ringmaster's Files: a file it can't open is said in the
+/// pane, which then waits for a key (else the tab would close at once).
+pub const HOLD_ERRORS: &str = "--hold-errors";
+
+/// Says `e` and waits for a key, for `--hold-errors`.
+fn hold_error(e: &str) {
+    print!("ring edit: {e}\r\nPress any key to close.");
+    let _ = std::io::stdout().flush();
+    if let Ok(_restore) = raw_mode() {
+        let _ = std::io::stdin().read(&mut [0u8; 16]);
+    }
+}
+
 pub(crate) static RESIZED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_winch(_: libc::c_int) {
@@ -174,25 +187,35 @@ pub(crate) fn wait_input(timeout: Option<Duration>) -> bool {
 /// Files changed on disk (an agent edited them): reloaded when not
 /// changed here, else a note.
 fn check_disk(ed: &mut Editor) {
-    let mut note = None;
+    // Every doc's news, not just the last one's.
+    let mut notes = Vec::new();
     for d in &mut ed.docs {
-        let Some(path) = &d.path else { continue };
-        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        // Renamed (Files → Rename): keep editing it under its new name.
+        let old = d.name();
+        if d.follow_rename().is_some() {
+            notes.push(format!("{old} was renamed to {}", d.name()));
+            continue;
+        }
+        let Some(path) = d.path.clone() else { continue };
+        let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+            // Only news: saving still asks first (`Doc::save`).
+            if d.entry.is_some() && !d.gone_noted {
+                d.gone_noted = true;
+                notes.push(format!("{old} was moved or deleted"));
+            }
             continue;
         };
+        d.gone_noted = false;
         if d.mtime.is_none_or(|t| t == mtime) {
             d.mtime.get_or_insert(mtime);
             continue;
         }
         d.mtime = Some(mtime);
         if d.buf.modified() {
-            note = Some(format!(
-                "{} changed on disk (yours kept; ⌘S overwrites)",
-                d.name()
-            ));
+            notes.push(format!("{} changed on disk (yours kept)", d.name()));
             continue;
         }
-        if let Ok(fresh) = Doc::open(path) {
+        if let Ok(fresh) = Doc::open(&path) {
             let (top, left) = (d.top, d.left);
             let sels = d.sels.clone();
             let primary = d.primary;
@@ -208,11 +231,11 @@ fn check_disk(ed: &mut Editor) {
                 })
                 .collect();
             d.primary = primary.min(d.sels.len() - 1);
-            note = Some(format!("{} reloaded from disk", d.name()));
+            notes.push(format!("{} reloaded from disk", d.name()));
         }
     }
-    if let Some(n) = note {
-        ed.say(n);
+    if !notes.is_empty() {
+        ed.say(notes.join(" · "));
     }
 }
 
@@ -221,6 +244,9 @@ pub fn run(args: &[String]) -> i32 {
         print!("{HELP}");
         return 0;
     }
+    let hold = args.iter().any(|a| a == HOLD_ERRORS);
+    let args: Vec<String> = args.iter().filter(|a| *a != HOLD_ERRORS).cloned().collect();
+    let args = &args[..];
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut docs = Vec::new();
     let mut jump: Option<(usize, usize)> = None;
@@ -242,7 +268,11 @@ pub fn run(args: &[String]) -> i32 {
                 docs.push(d);
             }
             Err(e) => {
-                eprintln!("ring edit: {e}");
+                if hold {
+                    hold_error(&e);
+                } else {
+                    eprintln!("ring edit: {e}");
+                }
                 return 1;
             }
         }
@@ -383,6 +413,35 @@ fn event_loop(ed: &mut Editor) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoClip;
+    impl edit::Clipboard for NoClip {
+        fn get(&mut self) -> String {
+            String::new()
+        }
+        fn set(&mut self, _: &str) {}
+    }
+
+    #[test]
+    fn the_poll_tells_of_every_deleted_file_and_consents_to_nothing() {
+        let dir = std::env::temp_dir().join(format!("ring-poll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, c) = (dir.join("a.txt"), dir.join("c.txt"));
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&c, "c\n").unwrap();
+        let docs = vec![Doc::open(&a).unwrap(), Doc::open(&c).unwrap()];
+        let mut ed = Editor::new(docs, dir.clone(), Box::new(NoClip));
+        ed.docs[0].type_text("X");
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&c).unwrap();
+        check_disk(&mut ed);
+        let said = ed.message().unwrap_or_default().to_string();
+        assert!(said.contains("a.txt") && said.contains("c.txt"), "{said}");
+        assert!(ed.docs[0].save().is_err(), "the first ⌘S still asks");
+        assert!(!a.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn splits_line_and_column_from_arguments() {
