@@ -1,0 +1,32 @@
+# BB → Ringmaster: a manager and its helpers
+
+Plan from 2026-12-23. Source: the BB 0.52.0 overview in Haos's notes (ideas
+only; nothing of BB was tried or copied). Why BB and not Herdr: almost all of
+Herdr is built (`herdr.md`); what is left there needs a core on remote
+machines. Schedules with a history, drafts, idle agents that stop, changed
+files beside the chat and Keep Awake came with 1.7.0.
+
+What Ringmaster has: `ring agent start|list|finish`, a worktree for each
+helper, approvals, links, cards under their agent in the sidebar. What is
+missing: a helper that is done says nothing to the agent that started it, a
+person sees neither its task nor what came of it, and one helper too many is
+an error.
+
+1. **The result comes back.** A helper that finishes a turn tells the agent
+   above it: its last answer (shortened), its branch, how many commits and
+   whether something isn't committed. Not when that agent is just waiting
+   for it with `ring wait`: that prints the same. Helpers run as chats when
+   `agent_view` says so, since only a chat knows its answer; of others the
+   state is told, without guessing from the screen.
+2. **Helpers in a pane** (`ring helpers`, the palette, the card's menu): the
+   tree with task, state, result, branch; open, message, stop, review, merge,
+   keep, drop, for the person too, not only for the agent.
+3. **A queue instead of an error**: over `agent_helpers_max` a helper waits
+   for a place, says so, and can be taken back. It starts once, also after a
+   restart of the core.
+4. **A reviewer**: `ring agent review <t> [agent]` looks at a helper's
+   commits read-only and its findings go to the same agent.
+5. Warm worktrees only if measuring shows that starting is slow.
+
+Not now: browser notes, MCP, a plugin catalog, remote access, phones
+(accounts, servers or a trust model of their own).
