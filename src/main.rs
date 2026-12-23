@@ -108,6 +108,7 @@ include!("chat_ui.rs");
 include!("goto_ui.rs");
 include!("shortcuts_ui.rs");
 include!("send_ui.rs");
+include!("clean_ui.rs");
 
 use backend::Backend;
 use std::time::{Duration, Instant};
@@ -1742,6 +1743,7 @@ impl Win {
                     machine: s.machine.clone(),
                     preset: s.preset.clone(),
                     asleep: s.asleep.clone(),
+                    pinned: s.pinned,
                 })
             })
             .collect()
@@ -3879,8 +3881,10 @@ impl App {
                 sp.machine = p.machine.clone();
                 sp.preset = p.preset.clone();
                 sp.asleep = p.asleep.clone();
+                sp.pinned = p.pinned;
                 sp.env = p.env.clone();
             }
+            w.book.arrange();
         }
         self.redraw_all();
     }
@@ -4143,6 +4147,7 @@ impl App {
                     dir: space.dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
                     collapsed: space.collapsed,
                     muted: space.muted,
+                    pinned: space.pinned,
                     asleep: space.asleep.clone(),
                 });
                 for tid in w.book.tabs_of(space.id) {
@@ -4279,6 +4284,7 @@ impl App {
                             sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                             sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
                             sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
+                            sp.pinned = saved.spaces.get(tab.space).is_some_and(|s| s.pinned);
                             sp.asleep = saved.spaces.get(tab.space).and_then(|s| s.asleep.clone());
                         }
                         sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
@@ -4323,6 +4329,7 @@ impl App {
                         sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                         sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
                         sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
+                        sp.pinned = saved.spaces.get(tab.space).is_some_and(|s| s.pinned);
                         sp.asleep = saved.spaces.get(tab.space).and_then(|s| s.asleep.clone());
                         // Older sessions kept no folder: the first
                         // terminal's is the space's from now on (its name).
@@ -4367,6 +4374,7 @@ impl App {
                         s.parent = Some(psid);
                     }
                 }
+                w.book.arrange();
                 if let Some(t) = shown.get(saved.selected) {
                     w.show_tab(*t);
                 }
@@ -6997,6 +7005,9 @@ impl App {
                 if space.muted {
                     fields.push(("muted".into(), "muted".into()));
                 }
+                if space.pinned {
+                    fields.push(("pinned".into(), "pinned".into()));
+                }
                 if space.asleep.is_some() {
                     fields.push(("asleep".into(), "asleep".into()));
                 }
@@ -7035,18 +7046,23 @@ impl App {
                         }
                     }
                 }
-                spaces.push(SpaceInfo {
+                let info = SpaceInfo {
                     fields,
-                    child: space.parent.is_some(),
+                    child: space.group().is_some(),
                     name: w.space_label(space.id),
                     at: (id, at),
                     current: is_current,
                     mark: w.mark_of(&all).map(|b| b.1),
                     tabs,
                     expanded: !space.collapsed,
-                });
+                };
+                spaces.push((info, w.book.at_top(space)));
             }
         }
+
+        // The pinned ones of every window; the rest keeps its order.
+        spaces.sort_by_key(|s| !s.1);
+        let spaces: Vec<SpaceInfo<Spot, PaneId>> = spaces.into_iter().map(|s| s.0).collect();
 
         let mut agents = Vec::new();
         let mut shown = self.undoable_terminals();
@@ -9604,6 +9620,10 @@ impl App {
                 self.push_toast(title.into(), label, "done", None);
                 return true;
             }
+            Action::ToggleSpacePin => {
+                self.toggle_space_pin();
+                return true;
+            }
             Action::ToggleSpaceSleep => {
                 match win_ref!(self).is_some_and(Win::asleep) {
                     true => self.wake_space(),
@@ -10603,6 +10623,7 @@ impl App {
             | Action::ReviewConflicts
             | Action::ResolveConflicts(_)
             | Action::ToggleSpaceMute
+            | Action::ToggleSpacePin
             | Action::ToggleSpaceSleep
             | Action::MoveToSpace(_)
             | Action::CopyLastOutput
@@ -11704,6 +11725,9 @@ impl App {
                         worktree: worktree || task,
                         preset,
                         muted,
+                        pinned: win_ref!(self)
+                            .and_then(|w| w.book.space(w.book.current_space()))
+                            .is_some_and(|s| s.pinned),
                         asleep: win_ref!(self).is_some_and(Win::asleep),
                         ports: self.ports_in(&self.space_panes()),
                         apps: match &folder {
@@ -14682,7 +14706,7 @@ impl App {
                     }
                     _ => None,
                 };
-                w.book.move_space_to(sid, before);
+                w.book.drag_space(sid, before);
             }
             sidebar::Drag::Machine(target) => {
                 let mut list = self.user.config.machines.clone();
@@ -15303,7 +15327,7 @@ fn row_target(w: &Win, drag: &sidebar::Drag<Spot>, y: f64) -> Option<DropHint> {
         match d {
             sidebar::Drag::Space((wid, tab)) if w.window.id() == *wid => {
                 let sid = w.book.tab(*tab)?.space;
-                Some(w.book.space(sid)?.parent)
+                Some(w.book.space(sid)?.group())
             }
             _ => None,
         }

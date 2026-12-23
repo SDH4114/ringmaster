@@ -107,6 +107,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "workspace_",
             "retry_workspace_setup",
             "toggle_space_mute",
+            "toggle_space_pin",
             "toggle_space_sleep",
             "add_machine",
         ],

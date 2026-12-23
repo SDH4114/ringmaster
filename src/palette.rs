@@ -448,6 +448,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "Mute or Unmute This Space's Notifications",
         "toggle_space_mute",
     ),
+    ("Pin or Unpin This Space", "toggle_space_pin"),
     ("Put This Space to Sleep or Wake It", "toggle_space_sleep"),
     ("Agent Activity", "agent_activity"),
     ("Unread Agent Activity", "unread_activity"),

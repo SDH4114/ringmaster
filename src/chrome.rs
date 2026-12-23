@@ -1102,7 +1102,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     _ if row.tone == Tone::Dim => c.dim,
                     _ => c.fg,
                 };
-                let right = (r.x + r.w).saturating_sub(px * 8);
+                let mut right = (r.x + r.w).saturating_sub(px * 8);
                 // A row's own buttons (+ a terminal in a space, × close it,
                 // stop a background terminal) show under the mouse, in
                 // place of the detail. Their hits are added below, after
@@ -1134,6 +1134,17 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                         }
                     }
                 } else {
+                    // Pinned: a small pin at the end, like an agent's.
+                    if row.pinned {
+                        let ps = s * 3 / 4;
+                        right = right.saturating_sub(ps);
+                        let py = y + h.saturating_sub(ps) / 2;
+                        let light = crate::symbols::Weight::Regular;
+                        if !p.symbol("pin.fill", right, py, ps, c.tint, light) {
+                            p.text(right, ty, "⚑", c.tint, false, 1);
+                        }
+                        right = right.saturating_sub(px * 6);
+                    }
                     let dw = if row.detail.is_empty() {
                         0
                     } else {
@@ -5048,7 +5059,10 @@ pub mod tests {
             },
             SpaceInfo {
                 name: "api".into(),
-                fields: vec![("branch".into(), "main".into())],
+                fields: vec![
+                    ("branch".into(), "main".into()),
+                    ("pinned".into(), "pinned".into()),
+                ],
                 at: 2,
                 current: false,
                 mark: Some("●"),

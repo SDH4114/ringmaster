@@ -107,6 +107,9 @@ pub struct SavedSpace {
     /// Its agents' notifications are muted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
+    /// Kept first in the sidebar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// The record of its tabs while it is asleep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asleep: Option<String>,
@@ -382,6 +385,7 @@ mod tests {
                         dir: None,
                         collapsed: true,
                         muted: true,
+                        pinned: true,
                         asleep: Some("1-2-3".into()),
                     },
                     SavedSpace {

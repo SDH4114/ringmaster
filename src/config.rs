@@ -146,7 +146,7 @@ sidebar_width = 30
 # Space rows: name, branch, sync (↑ahead ↓behind its upstream, counted every
 # 30 s without fetching), pr (the branch's pull request, asked through
 # `gh`), ports (servers running in its terminals), machine, folder, path,
-# tabs, muted.
+# tabs, muted, pinned (a pinned space has a pin anyway).
 # Agent cards: agent, state, place, space, tab, folder, title, terminal,
 # and $<key> for a terminal's label (`ring label t3 task="fix login"`).
 sidebar_space_row = "name | branch sync machine ports muted asleep"

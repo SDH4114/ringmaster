@@ -28,6 +28,9 @@ pub struct Space {
     /// Its agents' news makes no notification, toast or sound (the
     /// activity list and badges still show it).
     pub muted: bool,
+    /// Kept first in the sidebar, and its worktree out of any cleanup. A
+    /// grouped space stands on its own while it is pinned.
+    pub pinned: bool,
     /// Put to sleep: the record of its tabs (`archive::sleeping`), which
     /// open again when it wakes.
     pub asleep: Option<String>,
@@ -37,6 +40,11 @@ pub struct Space {
 impl Space {
     pub fn folder(&self, pane_cwd: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
         self.dir.clone().or(pane_cwd)
+    }
+
+    /// The space it is listed under.
+    pub fn group(&self) -> Option<SpaceId> {
+        self.parent.filter(|_| !self.pinned)
     }
 }
 
@@ -72,6 +80,7 @@ impl<T> Book<T> {
                 dir: None,
                 collapsed: false,
                 muted: false,
+                pinned: false,
                 asleep: None,
                 env: Default::default(),
             }],
@@ -198,6 +207,7 @@ impl<T> Book<T> {
                 dir: None,
                 collapsed: false,
                 muted: false,
+                pinned: false,
                 asleep: None,
                 env: Default::default(),
             },
@@ -205,6 +215,10 @@ impl<T> Book<T> {
         let tid = self.insert(sid, state);
         if let Some(s) = self.space_mut(sid) {
             s.last = tid;
+        }
+        // Never among the pinned ones.
+        if self.spaces.iter().any(|s| s.pinned) {
+            self.arrange();
         }
         (sid, tid)
     }
@@ -221,7 +235,7 @@ impl<T> Book<T> {
         let at = self
             .spaces
             .iter()
-            .rposition(|s| s.id == parent || s.parent == Some(parent))
+            .rposition(|s| s.id == parent || s.group() == Some(parent))
             .map_or(self.spaces.len(), |i| i + 1);
         self.spaces.insert(
             at,
@@ -235,6 +249,7 @@ impl<T> Book<T> {
                 dir: None,
                 collapsed: false,
                 muted: false,
+                pinned: false,
                 asleep: None,
                 env: Default::default(),
             },
@@ -242,6 +257,10 @@ impl<T> Book<T> {
         let tid = self.insert(sid, state);
         if let Some(s) = self.space_mut(sid) {
             s.last = tid;
+        }
+        // Never among the pinned ones.
+        if self.spaces.iter().any(|s| s.pinned) {
+            self.arrange();
         }
         (sid, tid)
     }
@@ -318,6 +337,71 @@ impl<T> Book<T> {
         }
     }
 
+    /// Pinned spaces first, every group right after its space; else the
+    /// order stays.
+    pub fn arrange(&mut self) {
+        let mut roots: Vec<SpaceId> = Vec::new();
+        for pinned in [true, false] {
+            let its = |s: &&Space| s.group().is_none() && s.pinned == pinned;
+            roots.extend(self.spaces.iter().filter(its).map(|s| s.id));
+        }
+        let place = |s: &Space| {
+            let top = s.group().unwrap_or(s.id);
+            let at = roots.iter().position(|r| *r == top);
+            (at.unwrap_or(roots.len()), s.group().is_some())
+        };
+        self.spaces.sort_by_key(place);
+    }
+
+    /// Whether it is among the pinned ones at the top: pinned, or in the
+    /// group of one that is.
+    pub fn at_top(&self, s: &Space) -> bool {
+        s.pinned
+            || s.group()
+                .and_then(|g| self.space(g))
+                .is_some_and(|g| g.pinned)
+    }
+
+    /// One that is pinned now stands last among the pinned ones, one that
+    /// isn't any more first among the others.
+    pub fn pin_space(&mut self, id: SpaceId, on: bool) {
+        if let Some(s) = self.space_mut(id) {
+            s.pinned = on;
+            self.arrange();
+        }
+    }
+
+    /// A row dragged before `before`, or to the list's end: above a pinned
+    /// space it is pinned too, below the first one that isn't it is not.
+    pub fn drag_space(&mut self, id: SpaceId, before: Option<SpaceId>) -> bool {
+        let Some(me) = self.space(id) else {
+            return false;
+        };
+        if before == Some(id) {
+            return false;
+        }
+        if me.group().is_none() {
+            let was = me.pinned;
+            let rest = self.spaces.iter();
+            let rest: Vec<&Space> = rest.filter(|s| s.group().is_none() && s.id != id).collect();
+            let pins = rest.iter().take_while(|s| s.pinned).count();
+            let at = before.and_then(|b| rest.iter().position(|s| s.id == b));
+            let at = at.unwrap_or(rest.len());
+            // Right below the last pinned one both make sense: it stays
+            // what it is. With nothing pinned nothing gets pinned.
+            let on = at < pins || at == pins && was;
+            if on != was {
+                if let Some(s) = self.space_mut(id) {
+                    s.pinned = on;
+                }
+                self.move_space_to(id, before);
+                self.arrange();
+                return true;
+            }
+        }
+        self.move_space_to(id, before)
+    }
+
     /// Moves the shown tab `delta` places within its space.
     pub fn move_current(&mut self, delta: isize) -> bool {
         let space = self.current_space();
@@ -346,16 +430,21 @@ impl<T> Book<T> {
 
     /// Moves a space `delta` places in the sidebar.
     pub fn move_space(&mut self, id: SpaceId, delta: isize) -> bool {
-        let Some(i) = self.spaces.iter().position(|s| s.id == id) else {
+        let Some(me) = self.space(id) else {
             return false;
         };
-        let to = (i as isize + delta).clamp(0, self.spaces.len() as isize - 1) as usize;
+        // Among those it can stand beside, with what is under it.
+        let beside = |s: &&Space| s.group() == me.group() && s.pinned == me.pinned;
+        let list: Vec<SpaceId> = self.spaces.iter().filter(beside).map(|s| s.id).collect();
+        let i = list.iter().position(|s| *s == id).unwrap_or(0) as isize;
+        let to = (i + delta).clamp(0, list.len() as isize - 1);
         if to == i {
             return false;
         }
-        let s = self.spaces.remove(i);
-        self.spaces.insert(to, s);
-        true
+        let before = list.get(if to > i { to + 1 } else { to } as usize);
+        let moved = self.move_space_to(id, before.copied());
+        self.arrange();
+        moved
     }
 
     /// Moves tab `id` within its space to just before `before` (a tab of
@@ -392,13 +481,13 @@ impl<T> Book<T> {
         let Some(me) = self.space(id) else {
             return false;
         };
-        let parent = me.parent;
+        let parent = me.group();
         if before == Some(id) {
             return false;
         }
         if let Some(b) = before {
             match self.space(b) {
-                Some(s) if s.parent == parent => {}
+                Some(s) if s.group() == parent => {}
                 _ => return false,
             }
         }
@@ -408,7 +497,7 @@ impl<T> Book<T> {
         let mut block = Vec::new();
         let mut rest = Vec::new();
         for s in self.spaces.drain(..) {
-            if s.id == id || (parent.is_none() && s.parent == Some(id)) {
+            if s.id == id || (parent.is_none() && s.group() == Some(id)) {
                 block.push(s);
             } else {
                 rest.push(s);
@@ -419,7 +508,7 @@ impl<T> Book<T> {
             (None, None) => rest.len(),
             (None, Some(p)) => rest
                 .iter()
-                .rposition(|s| s.id == p || s.parent == Some(p))
+                .rposition(|s| s.id == p || s.group() == Some(p))
                 .map_or(rest.len(), |j| j + 1),
         };
         let tail = rest.split_off(at);
@@ -569,5 +658,51 @@ mod tests {
         assert!(!b.move_space_to(c1, Some(s3)), "a child stays in its group");
         assert!(!b.move_space_to(s2, Some(c1)), "not into a group");
         assert!(!b.move_space_to(s2, Some(s2)));
+    }
+
+    #[test]
+    fn pinned_spaces_stand_first() {
+        let mut b: Book<u8> = Book::new();
+        let a = b.current_space();
+        let (a1, _) = b.insert_space_under(a, None, 1);
+        let (a2, _) = b.insert_space_under(a, None, 2);
+        let (d, _) = b.insert_space(None, 3);
+        let (c, _) = b.insert_space(None, 4);
+        let ids = |b: &Book<u8>| b.spaces.iter().map(|s| s.id).collect::<Vec<_>>();
+        let pins = |b: &Book<u8>| b.spaces.iter().filter(|s| s.pinned).count();
+        assert_eq!(ids(&b), [a, c, d, a1, a2]);
+        // A worktree's space leaves its group while it is pinned.
+        b.pin_space(a1, true);
+        b.pin_space(d, true);
+        assert_eq!(ids(&b), [a1, d, a, a2, c]);
+        assert_eq!(b.space(a1).unwrap().group(), None);
+        b.pin_space(a1, false);
+        assert_eq!(ids(&b), [d, a, a1, a2, c]);
+        // Dragged above a pinned one it is pinned with its group, below
+        // the others not any more.
+        assert!(b.drag_space(a, Some(d)));
+        assert_eq!((ids(&b), pins(&b)), (vec![a, a1, a2, d, c], 2));
+        assert!(b.at_top(b.space(a1).unwrap()) && !b.at_top(b.space(c).unwrap()));
+        // Between the two lists it stays what it is.
+        assert!(b.drag_space(a, Some(c)));
+        assert_eq!((ids(&b), pins(&b)), (vec![d, a, a1, a2, c], 2));
+        assert!(!b.drag_space(c, Some(c)));
+        assert!(b.drag_space(a, None));
+        assert_eq!((ids(&b), pins(&b)), (vec![d, c, a, a1, a2], 1));
+        // Children are dragged in their group only.
+        assert!(!b.drag_space(a1, Some(d)));
+        assert!(b.drag_space(a1, None));
+        assert_eq!(ids(&b), [d, c, a, a2, a1]);
+        // Up and down stop at the end of the list it is in.
+        assert!(!b.move_space(d, 1) && !b.move_space(c, -1));
+        assert!(b.move_space(c, 1));
+        assert_eq!(ids(&b), [d, a, a2, a1, c]);
+        // A new one is never put among them.
+        let t = b.space_tab(d).unwrap();
+        b.switch(t, 0).unwrap();
+        let (e, _) = b.insert_space(None, 5);
+        assert_eq!(ids(&b)[..2], [d, e]);
+        b.pin_space(d, false);
+        assert_eq!((ids(&b)[0], pins(&b)), (d, 0));
     }
 }

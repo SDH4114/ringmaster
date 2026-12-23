@@ -25,6 +25,9 @@ pub struct Project {
     /// The record of its tabs while it is asleep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asleep: Option<String>,
+    /// Kept first in the sidebar, its worktree out of any cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 impl Project {
@@ -101,6 +104,7 @@ mod tests {
             machine: machine.map(String::from),
             preset: None,
             asleep: None,
+            pinned: false,
         }
     }
 
@@ -113,12 +117,16 @@ mod tests {
             Project {
                 name: Some("web".into()),
                 asleep: Some("1-2-3".into()),
+                pinned: true,
                 ..p("/code/web", None)
             },
             p("/srv", Some("box")),
         ];
         save(&file, &list).unwrap();
         assert_eq!(load(&file), list);
+        // One of before there were pins.
+        std::fs::write(&file, "[[space]]\ndir = \"/old\"\n").unwrap();
+        assert_eq!(load(&file), [p("/old", None)]);
         std::fs::write(&file, "not toml [").unwrap();
         assert!(load(&file).is_empty(), "a broken file is ignored");
         let _ = std::fs::remove_dir_all(dir);

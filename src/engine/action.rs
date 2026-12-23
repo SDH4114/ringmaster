@@ -199,6 +199,8 @@ pub enum Action {
     WorkspaceFrom(String),
     /// Mutes or unmutes agent notifications for the current space.
     ToggleSpaceMute,
+    /// Keeps the current space first in the sidebar, or not any more.
+    ToggleSpacePin,
     /// Puts the space to sleep (its programs end, its tabs are kept), or
     /// wakes it.
     ToggleSpaceSleep,
@@ -639,6 +641,7 @@ impl Action {
             "pull_request" => Action::PullRequest(param.unwrap_or_default().to_string()),
             "workspace_from" => Action::WorkspaceFrom(param.unwrap_or_default().to_string()),
             "toggle_space_mute" => Action::ToggleSpaceMute,
+            "toggle_space_pin" => Action::ToggleSpacePin,
             "toggle_space_sleep" => Action::ToggleSpaceSleep,
             "move_to_space" => Action::MoveToSpace(None),
             "offer_to_agent" => match param.and_then(|p| p.split_once('\n')) {
@@ -982,6 +985,10 @@ mod tests {
         assert_eq!(
             Action::parse("toggle_space_mute"),
             Ok(Action::ToggleSpaceMute)
+        );
+        assert_eq!(
+            Action::parse("toggle_space_pin"),
+            Ok(Action::ToggleSpacePin)
         );
         assert_eq!(Action::parse("draft_commit"), Ok(Action::DraftCommit));
         assert_eq!(
