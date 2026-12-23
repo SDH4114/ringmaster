@@ -177,6 +177,19 @@ fn chunks(text: &str, cols: usize) -> Vec<Range<usize>> {
     out
 }
 
+/// A line as it is shown: of a very long one only the start.
+fn shown(line: String) -> String {
+    /// Characters; minified files have a million of them in a line.
+    const LONG: usize = 3000;
+    match line.char_indices().nth(LONG) {
+        None => line,
+        Some((cut, _)) => {
+            let more = line[cut..].chars().count();
+            format!("{} … {more} more characters", &line[..cut])
+        }
+    }
+}
+
 fn tok_code(t: Tok) -> &'static str {
     match t {
         Tok::Plain => "",
@@ -616,7 +629,7 @@ impl View {
             }
             for (hi, h) in f.hunks.iter().enumerate() {
                 push(Item::Hunk(fi, hi), 1);
-                let height = |l: usize| chunks(&self.diff.text(&h.lines[l]), cols).len();
+                let height = |l: usize| chunks(&shown(self.diff.text(&h.lines[l])), cols).len();
                 if self.split && w >= SPLIT_MIN {
                     for (a, b) in diff::pairs(&h.lines) {
                         let n = a.map_or(1, &height).max(b.map_or(1, &height));
@@ -2182,14 +2195,14 @@ impl View {
     ) {
         let state = self.state(f, h, l);
         let lines = &self.diff.files[f].hunks[h].lines;
-        let text = self.diff.text(&lines[l]);
+        let text = shown(self.diff.text(&lines[l]));
         let Some(chunk) = chunks(&text, cols).get(part).cloned() else {
             return;
         };
         let words = self
             .partner(f, h, l)
             .map(|p| {
-                let other = self.diff.text(&lines[p]);
+                let other = shown(self.diff.text(&lines[p]));
                 if lines[l].kind == Kind::Removed {
                     diff::changed_words(&text, &other).0
                 } else {
@@ -3146,5 +3159,47 @@ mod tests {
         assert_eq!(rows("let abc = def;", 12), ["let abc = ", "def;"]);
         assert_eq!(rows("a bcdefghijklmnop", 10), ["a bcdefghi", "jklmnop"]);
         assert_eq!(rows("\tab", 4), ["\t", "ab"]);
+    }
+
+    /// Minified files: rows and rows of them say nothing, and each took as
+    /// long to draw as the whole line.
+    #[test]
+    fn a_very_long_line_is_cut() {
+        let line = "abc, ".repeat(20_000);
+        let diff = format!(
+            "diff --git a/x.json b/x.json\nindex 1..2 100644\n--- a/x.json\n+++ b/x.json\n\
+             @@ -1 +1 @@\n-{line}\n+{line}end\n"
+        );
+        let mut v = View::new("x".into(), Scope::All, None);
+        v.set_diff(Diff::parse(diff.into_bytes(), &[]));
+        let (rows, _) = v.draw(100, 200);
+        let rows: Vec<String> = rows.iter().map(|r| crate::tui::plain(r)).collect();
+        assert!(v.total < 100, "{} rows", v.total);
+        let more = rows
+            .iter()
+            .filter(|r| r.contains("more characters"))
+            .count();
+        assert_eq!(more, 2, "{rows:#?}");
+        // Copied whole.
+        v.key(&Key {
+            key: K::Down,
+            mods: 0,
+            text: None,
+        });
+        v.key(&Key {
+            key: K::Down,
+            mods: 0,
+            text: None,
+        });
+        v.key(&Key {
+            key: K::Char('y'),
+            mods: 0,
+            text: Some("y".into()),
+        });
+        let copied = v.cmds.iter().find_map(|c| match c {
+            Cmd::Copy(t) => Some(t.len()),
+            _ => None,
+        });
+        assert_eq!(copied, Some(line.len()));
     }
 }

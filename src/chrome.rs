@@ -1304,11 +1304,11 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
     drawn
 }
 
+pub const OPEN_HERE: &str = "Open a terminal here, or start an agent in this folder.";
+
 /// The screen of a window or space with nothing open, like an empty
 /// state in a macOS app: a large symbol, a title, a line of help, and
 /// capsule buttons (the first one the default, in the accent color).
-pub const OPEN_HERE: &str = "Open a terminal here, or start an agent in this folder.";
-
 pub fn empty_screen<H: Clone>(
     p: &mut Painter<'_, '_, H>,
     area: Rect,

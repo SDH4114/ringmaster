@@ -815,7 +815,8 @@ impl<'a> Page<'a> {
         let words = when.map_or(s.when.clone(), |w| w.words());
         let time = format!("{words} · {next}");
         let room = self.w.saturating_sub(ink.col + 2);
-        let wide = room > 60;
+        // A cron line can be long: then it gets a row of its own.
+        let wide = room > 60 && room > cells(&time) + 20;
         let name = if wide { room - cells(&time) - 2 } else { room };
         ink.put(&head(&s.name, name), "1", bg);
         if wide {
@@ -1354,6 +1355,18 @@ mod tests {
                 }
             }
             b.v.draw(b.w, 4 + next(40) as usize);
+        }
+    }
+
+    #[test]
+    fn a_long_time_leaves_room_for_the_name() {
+        let mut b = Bench::new();
+        let when = "cron: 0,5,10,15,20,25,30,35,40,45,50,55 8,9,10,11,12,13,14,15,16,17,18 * * 1-5";
+        b.v.set(vec![schedule("Often", when)], Vec::new(), Vec::new());
+        for w in [30, 66, 80, 100, 160] {
+            b.w = w;
+            let rows = b.rows().join("\n");
+            assert!(rows.contains("Often"), "{w}: {rows}");
         }
     }
 }
