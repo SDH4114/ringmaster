@@ -108,6 +108,10 @@ src/schedules/       `ring schedules`: agents that get a prompt at a time
   store.rs           schedules.toml (config folder; a change keeps the rest of the file as written) and schedule-runs.json (state folder)
   runner.rs          runs them, in the core: a thread with `Host` = what it needs of the core (tested with a stand-in core)
   view.rs mod.rs     the screen without I/O; the program around it and the CLI
+src/spending/        `ring spending`: what chats used
+  store.rs           `Used` (tokens, and a cost only where the agent says one), spending.jsonl in the state folder: a line a turn, a lock, days instead of turns after 90 days (tested)
+  look.rs            sums by day, project, agent, model (pure, tested)
+  view.rs mod.rs     the screen without I/O; the program around it, `list [--json]`, `Book` (the chat's host writes with it)
 src/helpers/         `ring helpers`: agents that other agents started, their answers, what becomes of their work
   look.rs            the tree from the core's list, what is in a helper's checkout (`Work`); tested with real Git
   start.rs           `ring agent start`: the plan, starting it in a worktree, waiting for a place (`ring agent queued`); tested with real Git, a stand-in core
@@ -205,6 +209,7 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 - Pull request: `ring pr [NUMBER]`; `ring pr status [NUMBER] [--json]`
 - Worktrees: `ring worktrees [--all]`; `ring worktrees list [--all] [--json]`
 - Schedules: `ring schedules`; `ring schedules list|runs [--json]`, `add|set|on|off|run|rm` (`--help`)
+- Spending: `ring spending`; `ring spending list [--days N] [--json]`
 - Resources and ports: `ring top [--ports]`; `ring top list [--json]`
 - The interface as a picture without a screen recording: `RING_RENDERER=cpu RING_FRAME_PNG=/tmp/x.png` writes every frame there
 - Core in tests: `RING_SOCKET=/tmp/x/core.sock` (keep the path short: Unix socket paths max ~104 bytes); `ring core stop` waits until it's gone.
@@ -353,6 +358,7 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 - Questions the agent doesn't wait for (`Ask::Questions.meanwhile`; Codex's `request_user_input_async` arrives as an agent message with `delivery: async`) belong to the host, not the adapter: the answer is a steered message quoting the question (`host::answer_meanwhile`, the form Codex's own clients send), and any other message, Stop or the agent's end takes the card back (`let_go`). While the turn runs the chat reports `blocked`/`question`; once it is over, how it ended. `Chat::held_up` = a question that really stops the agent. Tried with a stand-in Codex: the tool is off by default in 0.179.
 - Chats keep the usage bar fresh: Claude's `rate_limit_event` is saved like the status line's report (`usage::save_claude`).
 - At the plan's usage limit (`Chat.limit`; the adapters set `Out.limit`: Claude from `rate_limit_event` + a failed result, Codex from `usageLimitExceeded` + `account/rateLimits/updated`) the host holds the queue and goes on 30 s after the reset by the wall clock (`Session::tick`, looked at every minute: time asleep isn't counted), if `continue_after_limit`. Reported as `working` with `kind=limit`, shown as "paused" (`Report::shown`), so `ring wait` keeps waiting; without going on by itself it is `error` with the same kind. Tried live only with a stand-in agent.
+- Spending history (`src/spending`, `spending_history`): only chats, written by the host when a turn ends (`Out.used`). Adapters report the difference of the agent's running totals, because Claude's `modelUsage`/`total_cost_usd` and Codex's `tokenUsage.total` grow over a session: `Start.counted` is where a resumed session's total stood (`history::counted`: Claude's `cost-state` line in its transcript, seen in real files but not documented; Codex tells `total` and `last` together, so what came before is their difference). Not known = only the turn's own `usage`, no cost. A total that fell counts anew. Never a price table of our own; ACP costs only in USD, and its draft `token_usage` update isn't read. Checked with stand-ins, not with real accounts.
 - Review: comments are kept outside the repository (`reviews/` in the state folder), keyed by the line's text and its neighbours, so they follow the code. Sending them pastes one message into a running agent or starts a new one. Discarding asks, and keeps the patch in `reviews/discarded`.
 - Conflicts (`src/conflicts`): sides are called by their branches (`State.ours/theirs`; in a rebase Git's "ours" is the branch underneath). A side is taken byte by byte in the file as it was shown (`Text`), else refused. Every step keeps the file and its index entries (`ls-files -u` → `update-index --index-info`), so `z` brings the conflict back exactly. `Go` acts only on the stop that was looked at (`State.run`), with `GIT_EDITOR=true`. The open screen looks at file times every 2 s and runs Git only when one changed. Rows marked `U` in Changes are all of Git's unmerged states.
 - Pull requests (Haos's call: take over what Orca has): only through `gh`, no tokens of our own. Whatever changes GitHub asks first. Text from GitHub reaches agents quoted, as data. Tests never call GitHub: `gh::tests::fake` stands in.

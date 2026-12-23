@@ -47,7 +47,8 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Keep the computer awake while agents work.
 - [x] Chats go on by themselves when a usage limit resets.
 - [x] Agent profiles: program, arguments, environment (another account), model and permissions.
-- [ ] Switching accounts at a usage limit, persistent usage history.
+- [x] A history of what chats used, by project, agent and model.
+- [ ] Switching accounts at a usage limit.
 - [x] Task schedules with run history; a setup script needs a yes, agents can only write schedules that are off.
 - [ ] Event triggers.
 - [ ] GitHub, Linear, Jira and Slack integrations, with per-project permissions.

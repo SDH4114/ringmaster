@@ -20,6 +20,7 @@ use super::said::{self, Piece};
 use super::wire::{self, Decoder, Typed};
 use super::{Adapter, Answer, Out, Start, drafts, history, tools};
 use crate::profiles::{self, Profile};
+use crate::spending::{self, store::Used};
 
 const HELP: &str = "ring chat: talk to a coding agent in a chat Ringmaster draws
 
@@ -296,6 +297,8 @@ struct Session {
     usage: Option<crate::usage::Usage>,
     /// The turn just ended at the usage limit, which resets then.
     limited: Option<u64>,
+    /// What turns used that isn't written down yet.
+    spent: Vec<Vec<Used>>,
     files: Files,
 }
 
@@ -346,6 +349,7 @@ impl Session {
             wanted,
             usage: None,
             limited: None,
+            spent: Vec::new(),
             files: Files::default(),
         })
     }
@@ -394,6 +398,7 @@ impl Session {
         if out.limit.is_some() {
             self.limited = out.limit;
         }
+        self.spent.extend(out.used);
         if out.ready {
             self.ready = true;
             self.mark_copy();
@@ -1634,6 +1639,38 @@ fn read_typing(tx: Sender<Event>) {
     });
 }
 
+/// Where the agent's totals of a session stand before it goes on: Claude
+/// Code left them in its file, of the others this chat knows the `cost`.
+fn counted(args: &Args, resume: Option<&str>, cost: Option<f64>) -> Option<Vec<Used>> {
+    let (of, id) = (&args.profile, resume?);
+    if of.agent == "claude" {
+        return history::counted(of, &args.start.cwd, id);
+    }
+    let cost = Some(cost?);
+    Some(vec![Used {
+        cost,
+        ..Used::default()
+    }])
+}
+
+/// Adds what the turns used to the history on this computer.
+fn write_down(s: &mut Session, book: &mut Option<spending::Book>, args: &Args) {
+    let turns = std::mem::take(&mut s.spent);
+    if turns.is_empty() || !crate::config::UserLayer::load().config.spending_history {
+        return;
+    }
+    let open = || spending::Book::open(crate::session::state_dir(), &args.profile, &s.chat.cwd);
+    let book = book.get_or_insert_with(open);
+    let at = (now_ms() / 1000) as i64;
+    let mut wrote = Ok(());
+    for used in turns {
+        wrote = wrote.and(book.record(used, at));
+    }
+    if let Err(e) = wrote {
+        s.notice(format!("Not in the spending history: {e}"), true);
+    }
+}
+
 fn talk(args: Args) -> i32 {
     let (tx, rx) = channel();
     read_typing(tx.clone());
@@ -1651,6 +1688,7 @@ fn talk(args: Args) -> i32 {
     let mut wanted = args.start.settings.clone();
     let first = Start {
         run: 1,
+        counted: counted(&args, args.start.resume.as_deref(), None),
         ..args.start.clone()
     };
     let Some(mut s) = Session::of(&args.profile, first) else {
@@ -1690,6 +1728,7 @@ fn talk(args: Args) -> i32 {
         move |done| drop(say.send(Event::Files(done))),
     );
     s.files.jobs.insert(0, Job::Warm);
+    let mut book = None;
     let mut held: Option<Instant> = None;
     let mut rest_after = rest_setting();
     let mut agent = begin(&mut s, &mut run);
@@ -1721,6 +1760,7 @@ fn talk(args: Args) -> i32 {
             // The bar just stays older when this fails.
             let _ = crate::usage::save_claude(&crate::usage::cache_dir(), &u);
         }
+        write_down(&mut s, &mut book, &args);
         if let Some(resets) = s.limited.take() {
             let auto = crate::config::UserLayer::load().config.continue_after_limit;
             s.wait_for_reset(resets, auto, now_ms());
@@ -1766,18 +1806,23 @@ fn talk(args: Args) -> i32 {
                 Again::Copy(o) => (Some(o.session), Some(o.at)),
             };
             let goes_on = resume.is_some();
+            let same = resume.is_some() && copy.is_none();
+            let cost = Some(s.chat.cost).filter(|c| same && *c > 0.0);
+            let counted = counted(&args, resume.as_deref(), cost);
             let start = Start {
                 cwd: cwd.clone(),
                 resume,
                 copy,
                 shown: goes_on,
                 run: run + 1,
+                counted,
                 settings: wanted.clone(),
                 read_only: args.start.read_only,
             };
             let Some(mut next) = Session::of(&args.profile, start) else {
                 break;
             };
+            next.spent = std::mem::take(&mut s.spent);
             next.chat.queue = std::mem::take(&mut s.chat.queue);
             next.waiting = std::mem::take(&mut s.waiting);
             next.files = Files {
@@ -1910,6 +1955,12 @@ mod tests {
             out.ready = true;
         }
         fn line(&mut self, v: &Value, _now: u64, out: &mut Out) {
+            out.used = v["used"].as_u64().map(|output| {
+                vec![Used {
+                    output,
+                    ..Used::default()
+                }]
+            });
             if v == "over" || v["resets"].is_u64() {
                 out.set(Patch {
                     state: Some(State::Idle),
@@ -1974,6 +2025,16 @@ mod tests {
         s.send("now", vec![], true);
         assert_eq!(lines(&mut s), [json!({"send": "now", "steer": true})]);
         assert_eq!(s.chat.queue.len(), 1);
+    }
+
+    #[test]
+    fn what_turns_used_waits_to_be_written_down() {
+        let mut s = session();
+        s.with(|a, out| a.line(&json!({"used": 5}), 1, out));
+        s.with(|a, out| a.line(&json!("over"), 1, out));
+        s.with(|a, out| a.line(&json!({"used": 7}), 1, out));
+        let tokens: Vec<u64> = s.spent.iter().map(|u| u[0].output).collect();
+        assert_eq!(tokens, [5, 7], "each turn once, none lost");
     }
 
     /// What the loop does when a turn ended at a limit.

@@ -271,6 +271,8 @@ pub enum Action {
     Resources(bool),
     /// Agents that get a prompt at a time (`ring schedules`).
     Schedules,
+    /// What agents used, day by day (`ring spending`): `spending`.
+    Spending,
     /// Agents that other agents started (`ring helpers`): `helpers`, at one
     /// of them: `helpers:t5`.
     Helpers(Option<String>),
@@ -790,6 +792,7 @@ impl Action {
                     .to_string(),
             ),
             "schedules" => Action::Schedules,
+            "spending" => Action::Spending,
             "helpers" => {
                 let at = param.map(str::trim).filter(|p| !p.is_empty());
                 Action::Helpers(at.map(String::from))
@@ -1009,6 +1012,7 @@ mod tests {
         assert_eq!(Action::parse("clean_worktrees"), Ok(Action::CleanWorktrees));
         assert_eq!(Action::parse("resources"), Ok(Action::Resources(false)));
         assert_eq!(Action::parse("schedules"), Ok(Action::Schedules));
+        assert_eq!(Action::parse("spending"), Ok(Action::Spending));
         assert_eq!(Action::parse("helpers"), Ok(Action::Helpers(None)));
         assert_eq!(
             Action::parse("helpers:t5"),

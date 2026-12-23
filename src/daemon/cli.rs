@@ -45,6 +45,8 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
                          answers; write to them, merge or drop their work
   ring schedules         agents that get a prompt at a time, and what came of
                          it; list, add, run... (ring schedules --help)
+  ring spending          what agents used: tokens and reported costs by day,
+                         project, agent, model; ring spending list
   ring markdown PATH     preview Markdown in the terminal
   ring checkpoint [--dir DIR] [--note TEXT] [--status STATUS] [--json]
                          read or update the worktree note and status

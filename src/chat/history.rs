@@ -14,6 +14,7 @@ use super::claude::Claude;
 use super::model::{Chat, EARLIER, Item, Kind, MAX_OUTPUT};
 use super::{Out, Start, acp, s};
 use crate::profiles::{self, Profile};
+use crate::spending::store::Used;
 
 /// Items of a long session that are shown (the last ones).
 const MAX_ITEMS: usize = 600;
@@ -78,6 +79,24 @@ pub fn fill(of: &Profile, cwd: &str, id: &str, until: Option<&str>, chat: &mut C
         return;
     };
     fill_from(BufReader::new(file), cwd, until, chat);
+}
+
+/// What Claude Code counts from when it goes on with a session: the totals
+/// it left in the file when it ended the last time.
+pub fn counted(of: &Profile, cwd: &str, id: &str) -> Option<Vec<Used>> {
+    if of.agent != "claude" {
+        return None;
+    }
+    let file = std::fs::File::open(claude_file(of, cwd, id)?).ok()?;
+    counted_in(BufReader::new(file))
+}
+
+fn counted_in(file: impl BufRead) -> Option<Vec<Used>> {
+    const MARK: &[u8] = b"\"cost-state\"";
+    let lines = file.split(b'\n').map_while(Result::ok);
+    let near = |l: &Vec<u8>| l[..l.len().min(64)].windows(MARK.len()).any(|w| w == MARK);
+    let last = lines.filter(near).last()?;
+    super::claude::counted(&serde_json::from_slice(&last).ok()?)
 }
 
 /// What every line of a session file says about its place in the
@@ -521,6 +540,20 @@ mod tests {
         assert_eq!(t.ms, 2000);
         assert_eq!(t.diffs[0].lines[0], "@@ -4,1 +4,1 @@");
         assert_eq!(chat.last_text(), Some("Fixed."));
+    }
+
+    #[test]
+    fn finds_what_the_agent_counts_from() {
+        let state = |out: u64| {
+            format!(
+                r#"{{"type":"cost-state","sessionId":"s","modelUsage":{{"m":{{"outputTokens":{out},"costUSD":0.5}}}}}}"#
+            )
+        };
+        let said = r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"grep \"cost-state\" in the file"}}"#;
+        let text = [state(5).as_str(), said, &state(7), said, "{cut"].join("\n");
+        let found = counted_in(text.as_bytes()).unwrap();
+        assert_eq!((found[0].output, found[0].cost), (7, Some(0.5)));
+        assert_eq!(counted_in(said.as_bytes()), None);
     }
 
     /// Runs `lines` through a live adapter, as the host does.

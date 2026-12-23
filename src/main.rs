@@ -68,6 +68,7 @@ mod sidebar;
 mod snapshots;
 mod sound;
 mod spaceform;
+mod spending;
 #[cfg_attr(not(target_os = "macos"), path = "linux/symbols.rs")]
 mod symbols;
 mod tabstatus;
@@ -9100,6 +9101,7 @@ impl App {
                 | Action::GotoTerminal(_)
                 | Action::Resources(_)
                 | Action::Schedules
+                | Action::Spending
                 | Action::Helpers(_)
                 | Action::OpenPort(_)
                 | Action::OpenLink(_)
@@ -9288,6 +9290,10 @@ impl App {
             }
             Action::Schedules => {
                 self.schedules();
+                return true;
+            }
+            Action::Spending => {
+                self.spending();
                 return true;
             }
             Action::Helpers(at) => {
@@ -10630,6 +10636,7 @@ impl App {
             | Action::GotoTerminal(_)
             | Action::Resources(_)
             | Action::Schedules
+            | Action::Spending
             | Action::Helpers(_)
             | Action::OpenPort(_)
             | Action::OpenIn(_)
@@ -16616,6 +16623,7 @@ fn main() {
         Some("worktrees") => Some(trees::run),
         Some("top") => Some(top::run),
         Some("schedules") => Some(schedules::run),
+        Some("spending") => Some(spending::run),
         Some("helpers") => Some(helpers::run),
         Some("pr") => Some(pr::run),
         _ => None,

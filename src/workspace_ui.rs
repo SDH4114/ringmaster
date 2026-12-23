@@ -188,6 +188,14 @@ impl App {
         self.open_tool(argv, "Resources".into(), here);
     }
 
+    /// `ring spending`: what agents used, day by day.
+    fn spending(&mut self) {
+        let argv = vec!["ring".to_string(), "spending".to_string()];
+        let here = self.space_folder();
+        let here = here.unwrap_or_else(|| self.user.config.start_dir());
+        self.open_tool(argv, "Spending".into(), here);
+    }
+
     /// `ring schedules`: agents that get a prompt at a time.
     fn schedules(&mut self) {
         let argv = vec!["ring".to_string(), "schedules".to_string()];

@@ -29,6 +29,7 @@ pub mod wire;
 
 use serde_json::Value;
 
+use crate::spending::store::Used;
 use model::{Item, Op, Patch, Task};
 
 /// What an adapter wants done after a protocol line or an input.
@@ -51,6 +52,9 @@ pub struct Out {
     /// The turn ended at the plan's usage limit, which resets then (Unix
     /// milliseconds, 0 = it didn't say).
     pub limit: Option<u64>,
+    /// What the turn that is over used, a model each; empty: the agent
+    /// reported nothing. None: no turn, or one that asked no model.
+    pub used: Option<Vec<Used>>,
 }
 
 impl Out {
@@ -96,6 +100,9 @@ pub struct Start {
     pub run: u32,
     /// Settings by id ("model", "effort", "mode").
     pub settings: Vec<(String, String)>,
+    /// What the agent goes on counting from in a resumed session (its
+    /// totals grow with the session); None: nobody knows.
+    pub counted: Option<Vec<Used>>,
     /// It may look and run things, but edit nothing (`only_reads`).
     pub read_only: bool,
 }

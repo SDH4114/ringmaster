@@ -11,6 +11,7 @@ use super::model::{
     shorten,
 };
 use super::{Adapter, Answer, Out, Start, claude, s, tools};
+use crate::spending::store::Used;
 
 /// How to start an agent as an ACP server.
 const COMMANDS: &[(&str, &[&str])] = &[
@@ -59,6 +60,16 @@ pub fn env(agent: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
         .map(|(_, k, v)| (*k, *v))
 }
 
+/// The cost a session starts with here: none a new one, for others what
+/// the chat knows.
+fn counted(start: &Start) -> Option<f64> {
+    match (&start.counted, &start.resume) {
+        (Some(all), _) => Some(all.iter().filter_map(|u| u.cost).sum()),
+        (None, None) => Some(0.0),
+        (None, Some(_)) => None,
+    }
+}
+
 pub fn command(agent: &str) -> Option<Vec<String>> {
     COMMANDS
         .iter()
@@ -105,12 +116,16 @@ pub struct Acp {
     counter: u64,
     turn_at: u64,
     stopping: bool,
+    /// What the session cost, US dollars: as counted with the last turn
+    /// (None: not known) and as told since.
+    cost: (Option<f64>, Option<f64>),
 }
 
 impl Acp {
     pub fn new(argv: Vec<String>, start: Start) -> Acp {
         Acp {
             argv,
+            cost: (counted(&start), None),
             start,
             next: 0,
             sent: HashMap::new(),
@@ -309,6 +324,7 @@ impl Acp {
                 }
                 let ms = now.saturating_sub(self.turn_at);
                 self.end(status, ms, now, out);
+                out.used = Some(self.used(&r["usage"]));
             }
             (Sent::Other, Some(e)) => self.notice(e, true, out),
             (Sent::Other, None) => {
@@ -321,6 +337,36 @@ impl Acp {
                     });
                 }
             }
+        }
+    }
+
+    /// What the turn used. The protocol has the session's cost so far
+    /// (`usage_update`); tokens it leaves to the agent, and `usage` in the
+    /// answer to a prompt is the turn's, the session's or one call's,
+    /// whatever the agent means. Only OpenCode's is known: the turn's,
+    /// without the cache in the input and the reasoning in the output.
+    fn used(&mut self, usage: &Value) -> Vec<Used> {
+        let n = |k: &str| usage[k].as_u64().unwrap_or(0);
+        let mut turn = Used {
+            turns: 1,
+            ..Used::default()
+        };
+        if self.argv[0] == "opencode" {
+            turn.input = n("inputTokens");
+            turn.output = n("outputTokens") + n("thoughtTokens");
+            turn.read = n("cachedReadTokens");
+            turn.write = n("cachedWriteTokens");
+        }
+        if let Some(now) = self.cost.1.take() {
+            let before = self.cost.0.replace(now);
+            // Less than before: counted anew.
+            turn.cost = before.map(|b| if now < b { now } else { now - b });
+        }
+        let model = self.settings.iter().find(|x| x.id == "model");
+        turn.model = model.map(|x| x.value.clone()).unwrap_or_default();
+        match turn.tokens() > 0 || turn.cost.is_some() {
+            true => vec![turn],
+            false => Vec::new(),
         }
     }
 
@@ -559,12 +605,22 @@ impl Acp {
                     ..Patch::default()
                 });
             }
-            "usage_update" => out.set(Patch {
-                used: u["used"].as_u64(),
-                max: u["size"].as_u64(),
-                cost: u["cost"]["amount"].as_f64().filter(|c| *c > 0.0),
-                ..Patch::default()
-            }),
+            "usage_update" => {
+                let cost = u["cost"]["amount"].as_f64();
+                out.set(Patch {
+                    used: u["used"].as_u64(),
+                    max: u["size"].as_u64(),
+                    cost: cost.filter(|c| *c > 0.0),
+                    ..Patch::default()
+                });
+                // Other units (credits) would need a price.
+                let cost = cost.filter(|_| u["cost"]["currency"] == "USD");
+                match self.loading {
+                    // What the session cost before.
+                    true => self.cost.0 = cost.or(self.cost.0),
+                    false => self.cost.1 = cost.or(self.cost.1),
+                }
+            }
             "session_info_update" => out.set(Patch {
                 title: u["title"].as_str().map(String::from),
                 ..Patch::default()
@@ -874,6 +930,98 @@ mod tests {
         let sent = t.line(reply(2, r));
         assert!(t.last.ready);
         (t, sent)
+    }
+
+    fn cost(amount: f64, currency: &str) -> Value {
+        let cost = json!({"amount": amount, "currency": currency});
+        update("usage_update", json!({"used": 5, "size": 10, "cost": cost}))
+    }
+
+    /// A turn that ends with `usage` in the answer to request `n`.
+    fn turn(t: &mut Talk<Acp>, n: u32, news: &[Value], usage: Value) -> Vec<Used> {
+        t.send("go", false);
+        t.lines(news.iter().cloned());
+        t.line(reply(n, json!({"stopReason": "end_turn", "usage": usage})));
+        t.last.used.take().expect("a turn")
+    }
+
+    #[test]
+    fn a_turn_counts_what_the_agent_reports() {
+        let model = json!({"models": {"currentModelId": "m", "availableModels": []}});
+        let (mut t, _) = ready(model.clone(), &[]);
+        let usage = json!({"totalTokens": 136, "inputTokens": 10, "outputTokens": 20,
+            "thoughtTokens": 5, "cachedReadTokens": 100, "cachedWriteTokens": 1});
+        let one = turn(
+            &mut t,
+            3,
+            &[cost(0.25, "USD"), cost(0.5, "USD")],
+            usage.clone(),
+        );
+        let mut want = Used {
+            model: "m".into(),
+            input: 10,
+            output: 25,
+            read: 100,
+            write: 1,
+            cost: Some(0.5),
+            turns: 1,
+        };
+        assert_eq!(one, [want.clone()]);
+        // The cost is the session's so far.
+        want.cost = Some(0.25);
+        assert_eq!(
+            turn(&mut t, 4, &[cost(0.75, "USD")], usage.clone()),
+            [want.clone()]
+        );
+        // It said none this time.
+        want.cost = None;
+        assert_eq!(turn(&mut t, 5, &[], usage.clone()), [want.clone()]);
+        assert_eq!(
+            turn(&mut t, 6, &[cost(3.0, "credits")], usage.clone()),
+            [want]
+        );
+        // What other agents mean by `usage` nobody knows.
+        let (mut t, _) = ready(model, &[]);
+        t.a.argv = vec!["gemini".into()];
+        assert_eq!(turn(&mut t, 3, &[], usage), []);
+    }
+
+    #[test]
+    fn a_loaded_sessions_cost_isnt_this_turns() {
+        let loaded = |counted: Option<f64>, before: Option<f64>| {
+            let start = Start {
+                resume: Some("se".into()),
+                counted: counted.map(|c| {
+                    vec![Used {
+                        cost: Some(c),
+                        ..Used::default()
+                    }]
+                }),
+                ..Start::default()
+            };
+            let (mut t, _) = Talk::new(Acp::new(vec!["x".into()], start));
+            t.line(reply(
+                1,
+                json!({"agentCapabilities": {"loadSession": true}}),
+            ));
+            if let Some(c) = before {
+                t.line(cost(c, "USD"));
+            }
+            t.line(reply(2, json!({})));
+            t
+        };
+        let costs = |t: &mut Talk<Acp>, n, c| -> Vec<Option<f64>> {
+            let all = turn(t, n, &[cost(c, "USD")], json!(null));
+            all.iter().map(|u| u.cost).collect()
+        };
+        let mut t = loaded(None, Some(8.0));
+        assert_eq!(costs(&mut t, 3, 8.5), [Some(0.5)]);
+        let mut t = loaded(Some(8.0), None);
+        assert_eq!(costs(&mut t, 3, 8.5), [Some(0.5)]);
+        // Nobody knows what it was: not all of it on this turn.
+        let mut t = loaded(None, None);
+        assert_eq!(costs(&mut t, 3, 8.5), []);
+        assert_eq!(costs(&mut t, 4, 9.0), [Some(0.5)]);
     }
 
     #[test]

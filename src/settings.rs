@@ -301,6 +301,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "When each limit starts over",
                     Kind::Bool,
                 ),
+                item(
+                    "spending_history",
+                    "Spending history",
+                    "What each turn of a chat used, on this computer (Window > Spending…)",
+                    Kind::Bool,
+                ),
             ],
         },
         Section {
@@ -659,6 +665,7 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "usage_codex" => b(cfg.usage_codex),
         "usage_opencode" => b(cfg.usage_opencode),
         "usage_agy" => b(cfg.usage_agy),
+        "spending_history" => b(cfg.spending_history),
         k if k.starts_with("usage:") => b(crate::usage::picked(cfg, &k[6..])),
         "usage_style" => cfg.usage_style.clone(),
         "usage_resets" => b(cfg.usage_resets),
