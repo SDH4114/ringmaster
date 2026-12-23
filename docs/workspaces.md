@@ -264,6 +264,26 @@ Schedules run while Ringmaster's core runs, also when no window is open; they do
 
 For scripts: `ring schedules list|runs [--json]`, `add`, `set`, `on`, `off`, `run`, `rm` (`ring schedules --help`). An agent may write a schedule, but it is off until you turn it on; agents can't turn on, start or remove one. That keeps cooperating agents in order; it is not a sandbox.
 
+## MCP, skills and plugins
+
+**Window → MCP, Skills and Plugins…**, the button in **Settings → Agents**, `extensions` (`extensions:skills`, `extensions:plugins`) or `ring extensions` shows what your agents and Ringmaster are extended with. Everything is a button; **?** lists the keys. What changes a file asks first and names the file.
+
+**MCP Servers** are read from the configuration files of Claude Code, Codex and OpenCode, for all projects and for the project of the space. Nothing is started for the list. A server that several agents have is one row; unfold it and choose one.
+
+- Values of environment variables and headers are never shown, only their names. What looks like a key in a command or an address is hidden too, as far as it can be recognized.
+- **Add Server…** takes a name, a command or an `https://` address, variables or headers, and who gets it. The agents' own commands write it down (`claude mcp add-json`, `codex mcp add`, `opencode mcp add`). Codex and OpenCode take values only as arguments, which other programs could see for a moment; the question says so.
+- **Copy to Another Agent…** says when it can't be done: Codex's command takes no headers and knows only servers for all projects, and a server with a working folder or values the agent fills in itself (`${NAME}`) would be another one after the copy.
+- **Check** asks the agent's command: Claude Code starts the server and tells whether it answers (in a folder you trust there), Codex only tells whether it is on. OpenCode has no check for one server.
+- **Remove…** works for Claude Code and for Codex's servers for all projects. OpenCode has no command for it: **Open File** leads to the line.
+- A file that can't be read is named with the line of the mistake and never changed.
+- Not in the list: servers from Claude Code's own plugins, from claude.ai or from an organization, and those of agent profiles with a configuration folder of their own.
+
+**Skills** are the folders with a `SKILL.md` that the agents read, yours and the project's. A folder and the links to it are one skill. **Copy to Another Agent…** makes a copy of its own; **Move to Trash…** takes a link or the folder, and says which links would lead nowhere. Ringmaster's own are marked.
+
+**Plugins** are Ringmaster's. Each shows what it adds, every command it runs and what is wrong with it. One that is off adds nothing to the palette and runs no hooks. **New Plugin…** makes an example; **Add From Folder or Git…** shows what a plugin contains before anything is kept (a folder is linked, a repository cloned without its hooks and submodules). Both are off until you turn them on, and nothing of them runs before. Which ones are off stands in `~/.config/ringmaster/plugins-off.toml`; if that file can't be read, all are off. A plugin put into the folder by hand is on, as before.
+
+For scripts: `ring extensions list [mcp|skills|plugins] [--json]`; for plugins `add`, `on`, `off`, `remove` (`ring extensions --help`). An agent may only list, and a plugin it makes or links with `ring plugin` is off. That keeps cooperating agents in order; it is not a sandbox.
+
 ## Keep the computer awake
 
 **Settings → Agents → Keep the computer awake** (`keep_awake`, or *Keep Awake: …* in the palette) decides when the computer may not fall asleep by itself:

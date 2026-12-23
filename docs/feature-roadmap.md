@@ -51,7 +51,8 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Task schedules with run history; a setup script needs a yes, agents can only write schedules that are off.
 - [ ] Event triggers.
 - [ ] GitHub, Linear, Jira and Slack integrations, with per-project permissions.
-- [ ] Manage skills, tools, MCP servers, plugin catalogs and declarative plugin interfaces.
+- [x] One screen for MCP servers and skills of the agents and for plugins: look, add, copy, turn on and off, remove.
+- [ ] Plugin catalogs and declarative plugin interfaces.
 
 ## Remote work
 
