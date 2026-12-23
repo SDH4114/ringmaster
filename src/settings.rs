@@ -31,6 +31,8 @@ pub const GALLERY: &str = "Themes";
 pub const COMMANDS: &str = "Commands";
 /// The section about agents: its footer opens agents.toml.
 pub const AGENTS: &str = "Agents";
+/// The section about speaking instead of typing (macOS).
+pub const DICTATION: &str = "Dictation";
 /// The section for the right end of the tab row (`tab_bar_status`).
 pub const STATUS: &str = "Status Bar";
 
@@ -406,6 +408,24 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
             title: crate::shortcuts::SECTION,
             items: Vec::new(),
         },
+        #[cfg(target_os = "macos")]
+        Section {
+            title: DICTATION,
+            items: vec![
+                item(
+                    "dictation_language",
+                    "Language",
+                    "Speech becomes text on this Mac; nothing is recorded or sent",
+                    choice(&[crate::dictation::SYSTEM]),
+                ),
+                item(
+                    "dictation_silence",
+                    "Stop after a silence",
+                    "Seconds without a word until the microphone goes off (0 = never)",
+                    num(1.0, 0.0, 60.0),
+                ),
+            ],
+        },
         Section {
             title: "Cursor",
             items: vec![
@@ -675,6 +695,11 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "chat_idle_stop" => n(cfg.chat_idle_stop as f64),
         "chat_snapshots" => b(cfg.chat_snapshots),
         "worktree_teardown" => cfg.worktree_teardown.clone(),
+        "dictation_language" => match cfg.dictation_language.as_str() {
+            "" => crate::dictation::SYSTEM.to_string(),
+            l => l.to_string(),
+        },
+        "dictation_silence" => n(cfg.dictation_silence as f64),
         "keep_awake" => cfg.keep_awake.clone(),
         "agent_approvals" => cfg.agent_approvals.clone(),
         "agent_helpers_max" => n(cfg.agent_helpers_max as f64),

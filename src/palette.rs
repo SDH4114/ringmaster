@@ -435,6 +435,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Schedules…", "schedules"),
     ("Resources: CPU and Memory…", "resources"),
     ("Listening Ports…", "resources:ports"),
+    #[cfg(target_os = "macos")]
+    ("Start or Stop Dictation", "toggle_dictation"),
+    #[cfg(target_os = "macos")]
+    ("Dictation Language…", "dictation_language"),
     ("Keep Awake: While Agents Work", "keep_awake:agents"),
     ("Keep Awake: While Ringmaster Is Open", "keep_awake:on"),
     ("Keep Awake: Off", "keep_awake:off"),

@@ -17,6 +17,7 @@ mod config;
 mod conflicts;
 mod cut;
 mod daemon;
+mod dictation;
 mod dock;
 mod editor;
 mod engine;
@@ -108,6 +109,7 @@ include!("chat_ui.rs");
 include!("goto_ui.rs");
 include!("shortcuts_ui.rs");
 include!("send_ui.rs");
+include!("dictation_ui.rs");
 
 use backend::Backend;
 use std::time::{Duration, Instant};
@@ -239,6 +241,9 @@ enum UserEvent {
     SwitchToChat(PaneId, String),
     /// A file picked for the next message of this pane's chat.
     ChatFile(PaneId, PathBuf),
+    /// The microphone, the recognizer or macOS, for dictation number `0`.
+    Dictation(u64, dictation::News),
+    DictationLanguages(Vec<dictation::Language>),
     /// A core terminal changed size (in order with its output).
     CoreResize(PaneId, usize, usize),
     /// A menu item was chosen (menu bar or right-click menu).
@@ -2038,6 +2043,10 @@ struct App {
     /// work the core keeps the computer awake and says so.
     awake: Option<os::Awake>,
     core_awake: bool,
+    /// Somebody speaks instead of typing; how many times that was started.
+    dictation: Option<Dictation>,
+    dictations: u64,
+    spoken_here: std::cell::RefCell<SpokenHere>,
     /// Sub-pixel remainder of wheel reports in pixels (mode 7503), x and y.
     wheel_px: (f64, f64),
     resize_deadline: Option<Instant>,
@@ -2213,6 +2222,9 @@ impl App {
             naming: HashMap::new(),
             tearing: HashSet::new(),
             awake: None,
+            dictation: None,
+            dictations: 0,
+            spoken_here: Default::default(),
             core_awake: false,
             wheel_px: (0.0, 0.0),
             resize_deadline: None,
@@ -4859,6 +4871,7 @@ impl App {
                     glass: false,
                 };
                 let mut view = pane.chat_view.borrow_mut();
+                view.dock.speech.mic = mic_of(self.dictation.as_ref(), id);
                 let active = focused && w.has_focus;
                 let now = chat::host::now_ms();
                 view.draw(&mut p, rect, chat, theme, active, chat_local, now);
@@ -5618,6 +5631,7 @@ impl App {
                 }
                 p.frame.set_motion(255, (0, 0));
             }
+            dictation_bar(self.dictation.as_ref(), &mut p, wid, &rects);
             if w.has_focus && !toast_list.is_empty() {
                 let views: Vec<chrome::Toast> = toast_list
                     .iter()
@@ -8222,6 +8236,10 @@ impl App {
                 return;
             }
         };
+        // A program doesn't turn on the microphone.
+        if action == Action::ToggleDictation {
+            return self.error_toast("ring do", "Only you can start dictation");
+        }
         let pane = t.and_then(|t| {
             self.wins.iter().find_map(|(wid, w)| {
                 w.panes
@@ -8732,6 +8750,9 @@ impl App {
         {
             return;
         }
+        if self.dictation_key(event) {
+            return;
+        }
         if self.popup_key(event_loop, event) {
             return;
         }
@@ -9035,6 +9056,11 @@ impl App {
             self.on_menu(event_loop, &muda::MenuId::new(id.as_str()));
             return true;
         }
+        match action {
+            Action::ToggleDictation => return self.toggle_dictation(),
+            // Whatever else is done ends it first.
+            _ => self.settle_dictation(),
+        }
         if let Some(done) = self.chat_action(action) {
             return done;
         }
@@ -9308,6 +9334,10 @@ impl App {
             }
             Action::OpenPort(port) => {
                 self.open_port(*port);
+                return true;
+            }
+            Action::DictationLanguage(code) => {
+                self.dictation_language(code);
                 return true;
             }
             Action::KeepAwake(mode) => {
@@ -10572,6 +10602,8 @@ impl App {
             | Action::StartChat(_)
             | Action::AgentTerminal(_)
             | Action::ToggleChat
+            | Action::ToggleDictation
+            | Action::DictationLanguage(_)
             | Action::ChatHistory
             | Action::EditFile(_)
             | Action::ResetSettings
@@ -11645,6 +11677,9 @@ impl App {
     fn on_right_click(&mut self) {
         // A menu swallows mouse events; don't let an old drag continue.
         self.drag = None;
+        if self.mic_under_mouse().is_some() {
+            return self.dictation_menu();
+        }
         // On a space or a tab: show it, then its menu.
         match self.ui_hit().map(|h| h.1) {
             Some(Ui::PanelRow(kind, index)) => {
@@ -12902,6 +12937,10 @@ impl App {
         let fonts = settings::font_choices(system_fonts, &self.user.config.font_family);
         let mut sections = settings::sections(config::list_themes(&dir), fonts, sounds.clone());
         settings::sort_usage_rows(&mut sections, &self.user.config.usage_order);
+        let items = sections.iter_mut().flat_map(|s| &mut s.items);
+        if let Some(i) = items.into_iter().find(|i| i.key == "dictation_language") {
+            i.kind = settings::Kind::Choice(self.dictation_choices());
+        }
         sections
     }
 
@@ -13533,6 +13572,13 @@ impl App {
                 let chat = (shown || can).then_some(shown);
                 let floats = w.layout.is_floating(id);
                 let mut entries = popup::pane_menu(id, floats, agent.is_some(), chat);
+                if dictation::system::AVAILABLE {
+                    let dictate = popup::Entry::item("Dictate", Action::ToggleDictation);
+                    entries.push(popup::Entry {
+                        symbol: Some("mic"),
+                        ..dictate
+                    });
+                }
                 let ports = self.ports_in(&[id]);
                 if !ports.is_empty() {
                     entries.insert(0, popup::Entry::separator());
@@ -15916,6 +15962,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.chat_attach(pane, &path);
                 }
             }
+            UserEvent::Dictation(run, news) => self.on_dictation(run, news),
+            UserEvent::DictationLanguages(list) => self.on_dictation_languages(list),
             UserEvent::PeerNotice(action, id) => self.answer_peer(id, &action),
             UserEvent::StopTerminals(ids) => self.stop_terminals(&ids),
             UserEvent::Do(action, t) => self.do_action(event_loop, &action, t.as_deref()),
@@ -16190,6 +16238,7 @@ impl ApplicationHandler<UserEvent> for App {
                         .or(Some(w.focused))
                 });
                 if let Some(id) = target {
+                    self.settle_dictation();
                     self.insert_path(id, &path);
                 }
             }
@@ -16226,6 +16275,7 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    self.dictation_press();
                     let in_files = matches!(
                         self.ui_hit(),
                         Some((_, Ui::Files(_) | Ui::PanelRow(panels::Kind::Files, _)))
@@ -16362,6 +16412,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.flush_typed(now),
             self.flush_drafts(now),
             self.keep_drafts(now, false),
+            self.dictation_tick(now),
         ]
         .into_iter()
         .flatten()

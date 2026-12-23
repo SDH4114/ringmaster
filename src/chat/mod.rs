@@ -20,6 +20,7 @@ pub mod model;
 pub mod page;
 pub mod pulls;
 pub mod said;
+pub mod speech;
 #[cfg(test)]
 mod talk;
 pub mod text;

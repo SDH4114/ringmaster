@@ -31,6 +31,17 @@ Questions (permissions, plans, choices) show as cards above the message with the
 
 Codex can ask something and work on meanwhile; the card then says so. Your answer goes into the running turn as a message that quotes the question. Esc puts the card away without telling the agent, and your next message does the same. What you were already writing when the question came stays a message of its own.
 
+### Dictation (macOS)
+
+Speak instead of typing: the microphone in a chat's composer. In a terminal: *Dictate* in the pane's **…** menu or the right-click menu. *Start or Stop Dictation* in the palette does both (`toggle_dictation`; it has no key until you give it one in Settings → Shortcuts).
+
+- In a chat the words appear at the caret (or in place of the selection). Paler ones may still change. ⌘Z takes the whole dictation back.
+- In a terminal a bar at the bottom shows what is heard. Each phrase is pasted when it is final, without Enter. While an agent there asks for a permission, the text waits.
+- Nothing is sent by itself. Dictation ends with the button, any key, a click elsewhere, or when the window loses the focus, and after 5 seconds without a word (`dictation_silence`; 0 = never). Esc only ends it; it doesn't stop the agent.
+- The arrow beside the microphone (or a right-click on it) lists the languages that work on this Mac. *Add a Language…* opens System Settings → Keyboard, where macOS downloads them. Settings → Dictation has the same (`dictation_language`: `system`, or a code like `ru-RU`).
+- Speech becomes text on this Mac, by Apple's recognizer. Nothing is recorded, and nothing goes to a server: a language without a model on this Mac isn't dictated at all.
+- macOS asks for the microphone and for speech recognition the first time. It works only in Ringmaster.app opened from the Dock or the Finder, not with `cargo run`. An app you build yourself (`scripts/bundle.sh`) is asked again after each build, because it is signed without a certificate.
+
 ### Sending text to an agent
 
 ⌘L (Linux: Ctrl+Shift+L), *Send to Agent…* in a terminal's right-click and … menus, or `send_to_agent` takes what you most likely mean and asks who gets it:

@@ -755,6 +755,12 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
         &settings,
     ])
     .expect("menu items are valid");
+    // After Paste and Select All.
+    #[cfg(target_os = "macos")]
+    {
+        let dictate = b.action("Dictate", Action::ToggleDictation);
+        menu.insert(&dictate, 3).expect("menu items are valid");
+    }
     (menu, b.commands)
 }
 

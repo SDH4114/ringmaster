@@ -106,6 +106,15 @@ impl Field {
         self.replace(a, b, with);
     }
 
+    /// Text that is still being heard, in place of what was heard before:
+    /// all of it is one step (`first` begins it).
+    pub fn rewrite(&mut self, a: usize, b: usize, with: &str, first: bool) {
+        if first {
+            self.step(false);
+        }
+        self.replace(a, b, with);
+    }
+
     /// All of it (history, an edited queued message).
     pub fn set(&mut self, s: &str) {
         self.step(false);

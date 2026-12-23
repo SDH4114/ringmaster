@@ -3956,6 +3956,7 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if has("review conflicts") => CONFLICT_SYMBOL,
         _ if has("another app") => "arrow.up.forward.app",
         _ if has("to sleep") => "moon.zzz",
+        _ if has("dictation") => "mic",
         _ if has("keep awake") => "cup.and.saucer",
         _ if has("listening ports") => "network",
         _ if has("welcome") => "hand.wave",
@@ -4947,6 +4948,8 @@ fn command_list<H: Clone>(
     }
 }
 
+use crate::settings::DICTATION;
+
 fn section_icon(title: &str) -> (&'static str, u32) {
     match title {
         "Commands" => ("bolt.fill", 0xffd60a),
@@ -4958,6 +4961,7 @@ fn section_icon(title: &str) -> (&'static str, u32) {
         "Status Bar" => ("menubar.rectangle", 0x30d158),
         "Usage" => ("gauge.with.dots.needle.67percent", 0x64d2ff),
         "Agents" => ("sparkles", 0xff9f0a),
+        DICTATION => ("mic.fill", 0xff453a),
         "Cursor" => ("character.cursor.ibeam", 0x5e5ce6),
         "Terminal" => ("terminal.fill", 0x636366),
         _ => ("gearshape.fill", 0x8e8e93),
