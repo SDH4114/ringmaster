@@ -269,6 +269,8 @@ pub enum Action {
     /// What the terminals use (`ring top`): `resources`; their servers:
     /// `resources:ports`.
     Resources(bool),
+    /// Agents that get a prompt at a time (`ring schedules`).
+    Schedules,
     /// Open the space's folder in another app: `open_in:Zed`; without a
     /// name a menu of them, and of the space's pages on the web.
     OpenIn(String),
@@ -784,6 +786,7 @@ impl Action {
                     .ok_or_else(|| format!("`{s}` needs a terminal id"))?
                     .to_string(),
             ),
+            "schedules" => Action::Schedules,
             "resources" => match param.map(str::trim).unwrap_or_default() {
                 "" => Action::Resources(false),
                 "ports" => Action::Resources(true),
@@ -998,6 +1001,7 @@ mod tests {
         );
         assert_eq!(Action::parse("clean_worktrees"), Ok(Action::CleanWorktrees));
         assert_eq!(Action::parse("resources"), Ok(Action::Resources(false)));
+        assert_eq!(Action::parse("schedules"), Ok(Action::Schedules));
         assert_eq!(
             Action::parse("resources:ports"),
             Ok(Action::Resources(true))

@@ -41,6 +41,8 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
                          ring worktrees list (ring worktrees --help)
   ring top [--ports]     CPU and memory of every terminal, who listens on
                          which port; ring top list (ring top --help)
+  ring schedules         agents that get a prompt at a time, and what came of
+                         it; list, add, run... (ring schedules --help)
   ring markdown PATH     preview Markdown in the terminal
   ring checkpoint [--dir DIR] [--note TEXT] [--status STATUS] [--json]
                          read or update the worktree note and status
@@ -893,6 +895,7 @@ fn agent_cmd(rest: &[String]) -> Res {
                 let answer = c.call(Op::TrustProject {
                     dir: source.display().to_string(),
                     summary: config.trust_summary(),
+                    schedule: None,
                 })?;
                 if answer["allow"] != true {
                     return Err(bad(

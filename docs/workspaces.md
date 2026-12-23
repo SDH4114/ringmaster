@@ -240,6 +240,30 @@ ring inbox --working --json
 
 These commands query the core's live terminals. Screen-only notices detected in the GUI may appear only in the app.
 
+## Schedules
+
+**Window → Schedules…**, `schedules` or `ring schedules` gives an agent a prompt at a time. **n** makes a schedule: a name, when, which agent or profile, the folder and the prompt.
+
+| When | |
+|---|---|
+| `daily 09:00`, `weekdays 09:00` | every day, Monday to Friday |
+| `mon,thu 18:30`, `weekly fri 17:00` | on these days |
+| `hourly`, `hourly :15` | every hour, at that minute |
+| `0 9 * * 1-5` | the five fields of cron |
+
+The line below the field says what was understood and when it is next. At that time the agent starts like one you start yourself, as a chat or in its terminal, in a tab of the folder's space behind the one you look at. It has the same permissions as always: when it asks for something, it waits for you.
+
+- **Every run in a new worktree** keeps its work apart, on a branch named after the schedule and the time. **From** is what it starts at, say `origin/main` (fetched first). If the project's `ringmaster.toml` prepares worktrees, a sheet asks when you save; after a change of that file runs go without it until you turn the schedule off and on.
+- **Only if** is a command in the folder: when it doesn't end with 0, the run is skipped (`test -n "$(git log --since=1.day --oneline)"`).
+- **Late**: a run whose time passed while the computer slept or Ringmaster was closed still starts within that many minutes (60), else it is listed as missed. Several missed times make one run.
+- A run doesn't start while the one before is at work.
+
+Enter on a schedule shows its runs with how they ended and what the agent said last; Enter on a run opens its conversation, also when its terminal is closed (from the agent's saved session; agents without one say so). **r** runs it now, Space turns it on or off, **e** changes it, **d** deletes it. The terminals of the last three runs stay open, and older ones you went on in. Worktrees stay until you remove them (`ring worktrees`).
+
+Schedules run while Ringmaster's core runs, also when no window is open; they don't wake the computer. They are in `~/.config/ringmaster/schedules.toml`, which you can edit (**f** opens it); `ring schedules` or a reload takes the changes over. The runs are beside the session, at most 50 of each schedule.
+
+For scripts: `ring schedules list|runs [--json]`, `add`, `set`, `on`, `off`, `run`, `rm` (`ring schedules --help`). An agent may write a schedule, but it is off until you turn it on; agents can't turn on, start or remove one. That keeps cooperating agents in order; it is not a sandbox.
+
 ## Keep the computer awake
 
 **Settings → Agents → Keep the computer awake** (`keep_awake`, or *Keep Awake: …* in the palette) decides when the computer may not fall asleep by itself:

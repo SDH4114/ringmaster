@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -20,6 +20,7 @@ use crate::engine::parser::Parser;
 use crate::engine::pty::Pty;
 use crate::engine::shell::{self, ShellOptions, SpawnSpec};
 use crate::engine::status::Report;
+use crate::schedules::runner;
 
 /// Size of a terminal nobody looks at yet.
 const HEADLESS: (u16, u16) = (200, 50);
@@ -213,6 +214,8 @@ struct Core {
     next_peer: u64,
     /// The computer is being kept from sleeping (`keep_awake`).
     awake: bool,
+    /// The thread that runs schedules.
+    schedules: Option<Sender<runner::Msg>>,
 }
 
 struct Shared {
@@ -312,11 +315,21 @@ impl Core {
     }
 
     /// A lifecycle event for every subscriber (and the terminal's viewers).
+    fn tell_schedules(&self, m: runner::Msg) {
+        if let Some(to) = &self.schedules {
+            let _ = to.send(m);
+        }
+    }
+
     fn event(&self, id: u32, ev: Value) {
         if let Some(hooks) = &self.hooks
             && matches!(ev["ev"].as_str(), Some("created" | "exit" | "status"))
         {
             let _ = hooks.send(ev.clone());
+        }
+        // A run may be over.
+        if matches!(ev["ev"].as_str(), Some("exit" | "status" | "removed")) {
+            self.tell_schedules(runner::Msg::Look);
         }
         let line = ev.to_string();
         let mut sent = HashSet::new();
@@ -370,6 +383,7 @@ pub fn run() -> Result<(), String> {
             peer_asks: Vec::new(),
             next_peer: 1,
             awake: false,
+            schedules: None,
         }),
         changed: Condvar::new(),
     });
@@ -377,6 +391,10 @@ pub fn run() -> Result<(), String> {
     let _ = thread::Builder::new()
         .name("ring-core-awake".into())
         .spawn(move || keep_awake(&watched));
+    // The tests run a core too: it must not start the person's agents.
+    if !cfg!(test) {
+        start_schedules(&shared);
+    }
     let mut next_conn: ConnId = 1;
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -433,6 +451,48 @@ fn keep_awake(shared: &Shared) {
             woken.unwrap_or_else(|e| e.into_inner())
         };
     }
+}
+
+/// What the thread for schedules needs of the core.
+struct Hands(Arc<Shared>);
+
+impl runner::Host for Hands {
+    fn terminals(&self) -> Vec<(Info, bool)> {
+        let core = self.0.lock();
+        core.terms.values().map(|t| (t.info(), t.busy())).collect()
+    }
+
+    fn start(&self, run: Run) -> Result<String, String> {
+        match handle(&self.0, 0, 0, Op::Run(run)) {
+            Reply::Now(Ok(v)) => Ok(v["id"].as_str().unwrap_or_default().to_string()),
+            Reply::Now(Err(e)) => Err(e.message),
+            _ => Err("the core didn't start it".into()),
+        }
+    }
+
+    fn end(&self, terminal: &str) {
+        let t = terminal.to_string();
+        handle(&self.0, 0, 0, Op::Rm { t, from: None });
+    }
+
+    fn show(&self, terminal: &str, folder: &Path) {
+        let core = self.0.lock();
+        let ev = json!({"ev": "scheduled", "t": terminal, "folder": folder}).to_string();
+        for conn in core.apps.iter().copied() {
+            core.send_to(conn, ev.clone());
+        }
+    }
+}
+
+fn start_schedules(shared: &Arc<Shared>) {
+    let (tx, rx) = mpsc::channel();
+    shared.lock().schedules = Some(tx.clone());
+    let hands = Arc::new(Hands(shared.clone()));
+    let state = crate::session::state_dir();
+    let runner = runner::Runner::new(hands, tx, crate::schedules::store::path(), state);
+    let _ = thread::Builder::new()
+        .name("ring-core-schedules".into())
+        .spawn(move || runner.serve(&rx));
 }
 
 /// Runs plugins' startup hooks, then their event hooks as events come.
@@ -540,6 +600,7 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
         })),
         Op::Reload => {
             core.user = UserLayer::load();
+            core.tell_schedules(runner::Msg::Look);
             let clear = core.user.config.clear_to_scrollback;
             for t in core.terms.values_mut() {
                 t.term.clear_to_scrollback = clear;
@@ -709,6 +770,26 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             }
             Ok(json!(true))
         }),
+        Op::Schedules { run, renamed, from } => {
+            if let Some((old, new)) = renamed {
+                core.tell_schedules(runner::Msg::Renamed(old, new));
+            }
+            let by = core.caller(from.as_deref());
+            let agent = by.and_then(|id| core.terms.get(&id));
+            match run {
+                Some(_) if agent.is_some_and(Terminal::runs_agent) => {
+                    Err(err("not_allowed", "only a person starts a schedule"))
+                }
+                Some(name) => {
+                    core.tell_schedules(runner::Msg::Run(name));
+                    Ok(json!(true))
+                }
+                None => {
+                    core.tell_schedules(runner::Msg::Look);
+                    Ok(json!(true))
+                }
+            }
+        }
         Op::Link { a, b, on, from } => link(&mut core, &a, &b, on, from.as_deref()),
         Op::PeerAnswer {
             ask,
@@ -852,7 +933,11 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             }
             Ok(json!(true))
         }
-        Op::TrustProject { dir, summary } => {
+        Op::TrustProject {
+            dir,
+            summary,
+            schedule,
+        } => {
             if core.apps.is_empty() {
                 return Reply::Now(Err(err(
                     "not_found",
@@ -862,7 +947,8 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             let q = core.next_waiter;
             core.next_waiter += 1;
             core.trust_queries.insert(q, (conn, req_id));
-            let line = json!({"ev": "trust", "q": q, "dir": dir, "summary": summary}).to_string();
+            let ev = json!({"ev": "trust", "q": q, "dir": dir, "summary": summary, "schedule": schedule});
+            let line = ev.to_string();
             for app in core.apps.iter().copied() {
                 core.send_to(app, line.clone());
             }
@@ -2259,6 +2345,7 @@ mod live {
             .call(Op::TrustProject {
                 dir: "/project".into(),
                 summary: String::new(),
+                schedule: None,
             })
             .unwrap_err();
         assert_eq!(err.kind, "not_found", "project trust needs a window app");
@@ -2325,6 +2412,7 @@ mod live {
             c.call(Op::TrustProject {
                 dir: "/project".into(),
                 summary: "Setup: make".into(),
+                schedule: None,
             })
         };
         let (tx, rx) = std::sync::mpsc::channel();

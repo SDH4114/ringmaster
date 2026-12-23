@@ -71,6 +71,24 @@ pub fn resolve_shell(name: &str) -> PathBuf {
     from_env().unwrap_or_else(|| PathBuf::from("/bin/zsh"))
 }
 
+/// The shell `-lic` scripts run through: the person's, unless that doesn't
+/// take them (fish, nu, elvish); then zsh where it is (always on macOS),
+/// else sh.
+pub fn script_shell(name: &str) -> PathBuf {
+    let sh = resolve_shell(name);
+    if sh
+        .file_name()
+        .is_some_and(|n| matches!(n.to_str(), Some("zsh" | "bash" | "sh")))
+    {
+        return sh;
+    }
+    let zsh = PathBuf::from("/bin/zsh");
+    match zsh.exists() {
+        true => zsh,
+        false => PathBuf::from("/bin/sh"),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Zsh,

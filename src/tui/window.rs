@@ -4,7 +4,8 @@ use super::agents::core;
 use crate::daemon::proto::{Op, Run};
 use std::path::Path;
 
-fn caller() -> Option<String> {
+/// The terminal this runs in.
+pub fn caller() -> Option<String> {
     std::env::var("RING_TERMINAL_ID").ok()
 }
 

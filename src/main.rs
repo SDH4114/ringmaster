@@ -59,6 +59,7 @@ mod projectsetup;
 mod quickcmd;
 mod rename;
 mod review;
+mod schedules;
 mod session;
 mod settings;
 mod shortcuts;
@@ -223,7 +224,7 @@ enum UserEvent {
     WindowQuery(u64),
     /// `ring agent start` asks the person to trust a project's setup:
     /// (query id, project folder, what ringmaster.toml asks for).
-    TrustQuery(u64, String, String),
+    TrustQuery(u64, String, String, String),
     /// A commit subject an agent drafted for a space (or why not).
     CommitDraft(WindowId, workspace::SpaceId, Result<String, String>),
     PtyOutput(PaneId, Vec<u8>),
@@ -2481,10 +2482,17 @@ impl App {
                 && let Some(q) = ev["q"].as_u64()
             {
                 let text = |k: &str| ev[k].as_str().unwrap_or_default().to_string();
-                let _ = proxy.send_event(UserEvent::TrustQuery(q, text("dir"), text("summary")));
+                let _ = proxy.send_event(UserEvent::TrustQuery(
+                    q,
+                    text("dir"),
+                    text("summary"),
+                    text("schedule"),
+                ));
                 return;
             }
-            if ev["ev"] == "exit"
+            // "removed": by somebody else (`ring rm`); a pane that is closed
+            // here has no route any more.
+            if matches!(ev["ev"].as_str(), Some("exit" | "removed"))
                 && let Some(pane) = ev["t"].as_str().and_then(pane_of)
             {
                 let _ = proxy.send_event(UserEvent::PtyExited(pane));
@@ -6422,7 +6430,7 @@ impl App {
 
     /// An agent's `ring agent start` waits on this: the person trusts (or
     /// not) the project's ringmaster.toml setup for the helper's worktree.
-    fn ask_trust(&mut self, q: u64, dir: &str, summary: &str) {
+    fn ask_trust(&mut self, q: u64, dir: &str, summary: &str, schedule: &str) {
         let Some(core) = self.core.clone() else {
             return;
         };
@@ -6442,14 +6450,24 @@ impl App {
         let Some(w) = wid.and_then(|id| self.wins.get(&id)) else {
             return answer(false);
         };
-        os::notify("An agent asks to run project setup", dir);
+        let (whom, why, yes) = match schedule {
+            "" => {
+                os::notify("An agent asks to run project setup", dir);
+                let why = "An agent started a helper here.".to_string();
+                ("a helper agent".to_string(), why, "Trust and Start")
+            }
+            name => {
+                let why = format!("Every run of \u{201c}{name}\u{201d} gets a new worktree.");
+                ("a schedule".to_string(), why, "Trust")
+            }
+        };
         os::confirm_answer(
             &w.window,
-            &format!("Trust project settings in {dir} for a helper agent?"),
+            &format!("Trust project settings in {dir} for {whom}?"),
             &format!(
-                "An agent started a helper here. ringmaster.toml asks for:\n{summary}\nOnly continue if you trust this project."
+                "{why} ringmaster.toml asks for:\n{summary}\nOnly continue if you trust this project."
             ),
-            "Trust and Start",
+            yes,
             answer,
         );
     }
@@ -6720,6 +6738,10 @@ impl App {
     fn on_core_event(&mut self, ev: &serde_json::Value) {
         if ev["ev"] == "peer_ask" {
             self.on_peer_ask(ev);
+        }
+        if ev["ev"] == "scheduled" {
+            let text = |k: &str| ev[k].as_str().unwrap_or_default();
+            self.show_scheduled(text("t"), PathBuf::from(text("folder")));
         }
         if ev["ev"] == "awake" {
             self.core_awake = ev["on"] == true;
@@ -9062,6 +9084,7 @@ impl App {
                 | Action::OpenTerminal(_)
                 | Action::GotoTerminal(_)
                 | Action::Resources(_)
+                | Action::Schedules
                 | Action::OpenPort(_)
                 | Action::OpenLink(_)
                 | Action::KeepAwake(_)
@@ -9245,6 +9268,10 @@ impl App {
             }
             Action::GotoTerminal(t) => {
                 self.goto_terminal(event_loop, t);
+                return true;
+            }
+            Action::Schedules => {
+                self.schedules();
                 return true;
             }
             Action::Resources(ports) => {
@@ -10582,6 +10609,7 @@ impl App {
             | Action::CleanWorktrees
             | Action::GotoTerminal(_)
             | Action::Resources(_)
+            | Action::Schedules
             | Action::OpenPort(_)
             | Action::OpenIn(_)
             | Action::OpenLink(_)
@@ -15874,7 +15902,9 @@ impl ApplicationHandler<UserEvent> for App {
                     drop(c.request(daemon::proto::Op::WindowState { q, state }));
                 }
             }
-            UserEvent::TrustQuery(q, dir, summary) => self.ask_trust(q, &dir, &summary),
+            UserEvent::TrustQuery(q, dir, summary, schedule) => {
+                self.ask_trust(q, &dir, &summary, &schedule)
+            }
             UserEvent::CommitDraft(wid, sid, result) => self.commit_drafted(wid, sid, result),
             UserEvent::Menu(id) => {
                 // Menu commands go to the window the user was typing in.
@@ -16562,6 +16592,7 @@ fn main() {
         Some("conflicts") => Some(conflicts::run),
         Some("worktrees") => Some(trees::run),
         Some("top") => Some(top::run),
+        Some("schedules") => Some(schedules::run),
         Some("pr") => Some(pr::run),
         _ => None,
     };

@@ -48,7 +48,8 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Chats go on by themselves when a usage limit resets.
 - [x] Agent profiles: program, arguments, environment (another account), model and permissions.
 - [ ] Switching accounts at a usage limit, persistent usage history.
-- [ ] Task schedules, event triggers, run history and approval controls.
+- [x] Task schedules with run history; a setup script needs a yes, agents can only write schedules that are off.
+- [ ] Event triggers.
 - [ ] GitHub, Linear, Jira and Slack integrations, with per-project permissions.
 - [ ] Manage skills, tools, MCP servers, plugin catalogs and declarative plugin interfaces.
 

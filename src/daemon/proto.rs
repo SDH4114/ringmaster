@@ -182,6 +182,9 @@ pub enum Op {
     TrustProject {
         dir: String,
         summary: String,
+        /// The schedule it is for; none: a helper agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<String>,
     },
     /// A window app's answer to a `trust` query (`q` from the event).
     TrustAnswer {
@@ -206,6 +209,17 @@ pub enum Op {
         allow: bool,
         #[serde(default)]
         always: bool,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// schedules.toml changed; with `run`, that schedule starts now (only a
+    /// person starts one: refused when `from` is an agent).
+    Schedules {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<String>,
+        /// The old and the new name of one: its history goes along.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed: Option<(String, String)>,
         #[serde(default)]
         from: Option<String>,
     },

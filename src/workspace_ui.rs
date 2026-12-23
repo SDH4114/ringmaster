@@ -188,6 +188,58 @@ impl App {
         self.open_tool(argv, "Resources".into(), here);
     }
 
+    /// `ring schedules`: agents that get a prompt at a time.
+    fn schedules(&mut self) {
+        let argv = vec!["ring".to_string(), "schedules".to_string()];
+        let here = self.space_folder();
+        let here = here.unwrap_or_else(|| self.user.config.start_dir());
+        self.open_tool(argv, "Schedules".into(), here);
+    }
+
+    /// A schedule started an agent: it gets a tab in the space of `folder`,
+    /// behind the tab the person looks at. Without a window it goes on in
+    /// the core and is in the sidebar later.
+    fn show_scheduled(&mut self, t: &str, folder: PathBuf) {
+        if self.pane_of_terminal(t).is_some() {
+            return;
+        }
+        let holds = |w: &Win| {
+            let spaces = w.book.spaces.iter().filter(|s| s.asleep.is_none() && s.machine.is_none());
+            let spaces = spaces.filter_map(|s| Some((w.space_cwd(s.id)?, s.id)));
+            let ours = spaces.filter(|(d, _)| !w.empty && folder.starts_with(d));
+            ours.max_by_key(|(d, _)| d.components().count())
+        };
+        let open = || self.regular_windows().filter(|(_, w)| !w.retired);
+        let place = open()
+            .filter_map(|(id, w)| holds(w).map(|(d, sid)| (d.components().count(), *id, sid)))
+            .max_by_key(|p| p.0);
+        let (wid, sid) = match place {
+            Some((_, wid, sid)) => (wid, Some(sid)),
+            None => {
+                let front = open().find(|(id, _)| self.active == Some(**id));
+                let Some((wid, _)) = front.or_else(|| open().next()) else {
+                    return;
+                };
+                (*wid, None)
+            }
+        };
+        let back = self.active.replace(wid);
+        let looked_at = win_ref!(self).map(|w| w.book.current);
+        if let Some(w) = win!(self)
+            && let Some(tab) = sid.and_then(|sid| w.book.space_tab(sid))
+        {
+            w.show_tab(tab);
+        }
+        if let Err(e) = self.new_tab(folder, Some(t.to_string()), sid.is_none()) {
+            self.error_toast("Couldn't show the agent of a schedule", &e);
+        }
+        if let (Some(tab), Some(w)) = (looked_at, win!(self)) {
+            w.show_tab(tab);
+        }
+        self.active = back;
+        self.redraw_all();
+    }
+
     /// Shows core terminal `t`: where it is open, else in the space of its
     /// folder.
     fn goto_terminal(&mut self, event_loop: &ActiveEventLoop, t: &str) {

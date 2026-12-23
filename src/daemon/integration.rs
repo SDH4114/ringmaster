@@ -912,7 +912,10 @@ mod tests {
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            // It doesn't read what it doesn't need, and may be done already.
+            if let Err(e) = c.stdin.take().unwrap().write_all(input.as_bytes()) {
+                assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+            }
             let out = c.wait_with_output().unwrap();
             assert!(out.status.success());
             assert!(

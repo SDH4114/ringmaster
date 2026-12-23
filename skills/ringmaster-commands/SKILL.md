@@ -45,7 +45,8 @@ output, unsent), `add_machine`,
 `goto_terminal:<t>` (shows it), `stop_background`,
 `open_in` (a menu of apps for the space's folder, and its pages on the web;
 `open_in:Zed` for one), `resources` (CPU and memory of the terminals), `resources:ports` (their
-servers), `open_port:<number>` (in the browser),
+servers), `open_port:<number>` (in the browser), `schedules` (agents that
+get a prompt at a time),
 `keep_awake:off|agents|on` (when the computer may not sleep), `import_settings:ghostty|kitty` (takes over their settings, asks first), `open_agents` (agents.toml: agent profiles, `start_agent:<profile>` starts one), `toggle_space_sleep` (ends what runs in the space and keeps its tabs, or opens them again), `new_menu` (the "+" menu), `space_menu` (the SPACES "+" menu: new space, open or delete a saved one), `new_space_dialog`,
 `connect_agent:claude`,
 `toggle_sidebar`, `goto_picker`, `toggle_command_palette`,
@@ -82,7 +83,14 @@ These print and change nothing:
 - `ring top list [--json]`: CPU and memory of every terminal and its
   programs, who listens on which port. Look there before starting a dev
   server: it may already run.
+- `ring schedules list [--json]`, `ring schedules runs [NAME] [--json]`:
+  agents that get a prompt at a time, and what came of it.
 - `ring window`: open windows, spaces, tabs and panes.
+
+If the user wants something done regularly, write a schedule:
+`ring schedules add NAME --when "weekdays 09:00" --agent claude --prompt "…"`
+(`--worktree`, `--from REF`, `--check COMMAND`; `ring schedules --help`). From
+an agent it is added off: tell the user to turn it on in `ring schedules`.
 
 ## A palette command that runs a script
 

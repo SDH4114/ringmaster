@@ -431,6 +431,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Open Worktree…", "open_worktree"),
     ("Delete Worktree Checkout…", "delete_worktree"),
     ("Clean Up Worktrees…", "clean_worktrees"),
+    ("Schedules…", "schedules"),
     ("Resources: CPU and Memory…", "resources"),
     ("Listening Ports…", "resources:ports"),
     ("Keep Awake: While Agents Work", "keep_awake:agents"),

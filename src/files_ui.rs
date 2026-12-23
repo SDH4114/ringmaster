@@ -781,22 +781,7 @@ impl App {
     /// The shell agents are found and run through (interactive login, so
     /// PATH from rc files counts even when launched from the Dock).
     fn login_shell(&self) -> PathBuf {
-        let sh = shell::resolve_shell(&self.user.config.shell);
-        if sh
-            .file_name()
-            .is_some_and(|n| matches!(n.to_str(), Some("zsh" | "bash" | "sh")))
-        {
-            sh
-        } else {
-            // fish/nu/elvish don't take `-lic` scripts: zsh where it is
-            // (always on macOS), else sh.
-            let zsh = PathBuf::from("/bin/zsh");
-            if zsh.exists() {
-                zsh
-            } else {
-                PathBuf::from("/bin/sh")
-            }
-        }
+        shell::script_shell(&self.user.config.shell)
     }
 
     /// Agents that can be started, in the "+" menu's order, profiles of

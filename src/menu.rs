@@ -615,6 +615,7 @@ impl MenuBar {
             b.action("Next Agent", Action::GotoAgent(1)),
         ];
         let float = b.action("Float on Top", Action::ToggleWindowFloatOnTop);
+        let schedules = b.action("Schedules…", Action::Schedules);
         let resources = b.action("Resources…", Action::Resources(false));
         let window = submenu(
             "Window",
@@ -622,6 +623,7 @@ impl MenuBar {
                 &PredefinedMenuItem::minimize(None),
                 &PredefinedMenuItem::maximize(Some("Zoom")),
                 &float,
+                &schedules,
                 &resources,
                 &sep(),
                 &tab_items[0],
