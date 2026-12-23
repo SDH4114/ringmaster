@@ -688,7 +688,8 @@ impl<T> Button<T> {
         self
     }
 
-    fn width(&self, keys: bool) -> usize {
+    /// Its cells, with or without the key.
+    pub fn width(&self, keys: bool) -> usize {
         match keys && !self.key.is_empty() {
             true => cells(&self.label) + cells(self.key) + 4,
             false => cells(&self.label) + 2,
