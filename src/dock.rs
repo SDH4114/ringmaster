@@ -294,6 +294,9 @@ pub struct Saved {
     /// Terminal mode (just the terminal, like Ghostty) is on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_mode: bool,
+    /// The sidebar's Tools are folded away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tools_folded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -650,6 +653,19 @@ mod tests {
         assert!(text.contains("terminal_mode = true"), "{text}");
         let back: Saved = toml::from_str(&text).unwrap();
         assert!(back.terminal_mode);
+    }
+
+    #[test]
+    fn folded_tools_are_kept_and_open_by_default() {
+        let old: Saved = toml::from_str("pinned = [\"t1\"]\n").unwrap();
+        assert!(!old.tools_folded);
+        let folded = Saved {
+            tools_folded: true,
+            ..old.clone()
+        };
+        let text = toml::to_string(&folded).unwrap();
+        assert_eq!(toml::from_str::<Saved>(&text).unwrap(), folded);
+        assert!(!toml::to_string(&old).unwrap().contains("tools"));
     }
 
     #[test]

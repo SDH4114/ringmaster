@@ -946,6 +946,30 @@ pub fn space_menu(keybinds: &Keybinds, space: &SpaceFacts) -> (Menu, HashMap<Men
     (menu, b.commands)
 }
 
+/// Right-click menu of the sidebar's Tools: of one of them, or (None) of
+/// their heading. `setting` is `sidebar_tools` as it is now.
+pub fn tools_menu(
+    keybinds: &Keybinds,
+    setting: &str,
+    tool: Option<&crate::tools::Tool>,
+) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 4000,
+    };
+    let (label, rest) = match tool {
+        Some(t) => ("Hide This Tool", crate::tools::toggle(setting, t.word)),
+        None => ("Hide Tools", String::new()),
+    };
+    let rest = toml::Value::String(rest).to_string();
+    let hide = b.command(label, Command::Setting("sidebar_tools".into(), rest));
+    let settings = Action::Settings(crate::tools::SETTINGS.into());
+    let customize = b.action("Customize…", settings);
+    let menu = Menu::with_items(&[&hide, &sep(), &customize]).expect("menu items are valid");
+    (menu, b.commands)
+}
+
 /// Right-click menu of an SSH machine in the sidebar.
 pub fn machine_menu(keybinds: &Keybinds, target: &str) -> (Menu, HashMap<MenuId, Command>) {
     let mut b = Builder {

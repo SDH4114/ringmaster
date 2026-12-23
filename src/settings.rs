@@ -209,7 +209,10 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "Space around the terminal text, points",
                     num(2.0, 0.0, 40.0),
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(tool_rows())
+            .collect(),
         },
         Section {
             title: STATUS,
@@ -415,7 +418,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "branch_prefix",
                     "Branch prefix",
-                    "Before the names of branches Ringmaster makes, haos/ for example",
+                    "Before the names of branches Ringmaster makes, me/ for example",
                     Kind::Text("None"),
                 ),
                 item(
@@ -568,15 +571,55 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
     ]
 }
 
+/// A switch for each row of the sidebar's Tools.
+fn tool_rows() -> impl Iterator<Item = Item> {
+    let here = crate::tools::TOOLS.iter().filter(|t| t.here());
+    here.map(|t| item(t.key, t.title, t.help, Kind::Bool))
+}
+
+/// Settings at the Tools switches: the section and the first of them.
+pub fn tools_at(sections: &[Section]) -> Option<(usize, usize)> {
+    let tool = |i: &Item| i.key.starts_with("tool:");
+    let mut all = sections.iter().enumerate();
+    all.find_map(|(n, s)| Some((n, s.items.iter().position(tool)?)))
+}
+
+/// The first row shown of a list with room for `fit` rows, so that the
+/// selected one is in view.
+pub fn top_row(top: usize, selected: usize, fit: usize) -> usize {
+    let least = (selected + 1).saturating_sub(fit.max(1));
+    top.clamp(least, selected.max(least))
+}
+
+/// The wheel went `lines` down: the first row shown and the selected one,
+/// which stays in view.
+pub fn wheel(
+    (top, selected): (usize, usize),
+    fit: usize,
+    total: usize,
+    lines: isize,
+) -> (usize, usize) {
+    let fit = fit.max(1);
+    let most = total.saturating_sub(fit);
+    let top = top_row(top, selected, fit);
+    let top = top.saturating_add_signed(lines).min(most);
+    (top, selected.clamp(top, top + fit - 1))
+}
+
 /// Every config key Settings changes, for Reset to Defaults: options
 /// only (quick commands, machines, keybinds and spaces stay).
 pub fn reset_keys() -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = sections(Vec::new(), Vec::new(), Vec::new())
         .iter()
         .flat_map(|s| s.items.iter().map(|i| i.key))
-        .filter(|k| !k.starts_with("status:") && !k.starts_with("usage:"))
+        .filter(|k| {
+            !["status:", "usage:", "tool:"]
+                .iter()
+                .any(|p| k.starts_with(p))
+        })
         .collect();
     keys.extend(["tab_bar_status", "tab_bar_command_interval", "usage_order"]);
+    keys.push("sidebar_tools");
     keys.extend(crate::usage::AGENTS.iter().map(|(id, _)| usage_key(id)));
     keys
 }
@@ -636,14 +679,19 @@ fn status_has(status: &str, word: &str) -> bool {
 /// `status` with `word` on or off, in the usual order (other words kept
 /// where they are, a `time:<format>` kept as it is).
 fn status_toggle(status: &str, word: &str) -> String {
-    let mut words: Vec<String> = status.split_whitespace().map(str::to_string).collect();
-    if status_has(status, word) {
+    toggle_word(status, word, &STATUS_WORDS)
+}
+
+/// A list of words with `word` on or off, `known` being their usual order.
+pub fn toggle_word(list: &str, word: &str, known: &[&str]) -> String {
+    let mut words: Vec<String> = list.split_whitespace().map(str::to_string).collect();
+    if status_has(list, word) {
         words.retain(|w| w != word && !w.starts_with(&format!("{word}:")));
     } else {
         // Before the first known word that comes after it, else at the end.
         let rank = |w: &str| {
             let k = w.split_once(':').map_or(w, |(k, _)| k);
-            STATUS_WORDS.iter().position(|s| *s == k)
+            known.iter().position(|s| *s == k)
         };
         let mine = rank(word);
         let at = words
@@ -663,6 +711,10 @@ pub fn change(cfg: &Config, item: &Item, delta: i32) -> (&'static str, String) {
             "tab_bar_status",
             toml_string(&status_toggle(&cfg.tab_bar_status, word)),
         );
+    }
+    if let Some(word) = item.key.strip_prefix("tool:") {
+        let words = crate::tools::toggle(&cfg.sidebar_tools, word);
+        return ("sidebar_tools", toml_string(&words));
     }
     if let Some(id) = item.key.strip_prefix("usage:") {
         let on = crate::usage::picked(cfg, id);
@@ -741,6 +793,7 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "usage_opencode" => b(cfg.usage_opencode),
         "usage_agy" => b(cfg.usage_agy),
         "spending_history" => b(cfg.spending_history),
+        k if k.starts_with("tool:") => b(status_has(&cfg.sidebar_tools, &k[5..])),
         k if k.starts_with("usage:") => b(crate::usage::picked(cfg, &k[6..])),
         "usage_style" => cfg.usage_style.clone(),
         "usage_resets" => b(cfg.usage_resets),
@@ -1031,6 +1084,41 @@ mod tests {
         assert_eq!(typed("branch_prefix", "").unwrap(), "\"\"");
         let e = typed("branch_prefix", "my work/").unwrap_err();
         assert!(e.ends_with("it has a space in it"), "{e}");
+    }
+
+    #[test]
+    fn tool_rows_toggle_words_of_sidebar_tools() {
+        let mut cfg = Config::default();
+        let it = item("tool:spending", "", "", Kind::Bool);
+        assert_eq!(current(&cfg, it.key), "on");
+        cfg.sidebar_tools = "helpers extensions".into();
+        assert_eq!(current(&cfg, it.key), "off");
+        let want = "\"helpers spending extensions\"".to_string();
+        assert_eq!(change(&cfg, &it, 1), ("sidebar_tools", want));
+        assert!(reset_keys().contains(&"sidebar_tools"));
+        assert!(reset_keys().iter().all(|k| !k.contains(':')));
+        let all = sections(Vec::new(), Vec::new(), Vec::new());
+        let (section, first) = tools_at(&all).unwrap();
+        assert_eq!(all[section].title, "Layout");
+        assert_eq!(all[section].items[first].key, "tool:schedules");
+        let last = all[section].items.last().map(|i| i.key);
+        assert_eq!(last, Some("tool:extensions"));
+    }
+
+    #[test]
+    fn the_wheel_moves_a_long_list() {
+        // Room for 5 of 12 rows.
+        assert_eq!(wheel((0, 0), 5, 12, 1), (1, 1));
+        assert_eq!(wheel((1, 3), 5, 12, 1), (2, 3), "selected and in view");
+        assert_eq!(wheel((2, 3), 5, 12, 99), (7, 7));
+        assert_eq!(wheel((7, 11), 5, 12, -99), (0, 4));
+        assert_eq!(wheel((0, 2), 5, 3, 1), (0, 2), "all of it shows");
+        assert_eq!(wheel((0, 0), 0, 0, 1), (0, 0));
+        // Keys and clicks move the list only as far as they must.
+        assert_eq!(top_row(3, 5, 5), 3);
+        assert_eq!(top_row(3, 8, 5), 4);
+        assert_eq!(top_row(3, 1, 5), 1);
+        assert_eq!(top_row(9, 0, 5), 0);
     }
 
     #[test]

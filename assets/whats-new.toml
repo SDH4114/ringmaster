@@ -4,13 +4,16 @@
 [[release]]
 version = "1.7.0"
 items = [
-  { symbol = "bubble.left.and.bubble.right", title = "Agents as chats", text = "Cards for questions, plans and changed files, with Undo. The … menu goes back to the terminal." },
+  { symbol = "sidebar.left", title = "Tools in the sidebar", text = "Every screen is a click away now, and each has buttons for all it does." },
+  { symbol = "bubble.left.and.bubble.right", title = "Agents as chats", text = "Cards for questions, plans and changed files, with Undo. Diagrams and charts are drawn." },
   { symbol = "text.magnifyingglass", title = "Review and conflicts", text = "⌘⌥V: comment on lines and send it all to an agent. Conflicts of a merge open in a pane too." },
-  { symbol = "arrow.triangle.pull", title = "Pull requests", text = "⌘⌥P shows the branch's, with its checks. ⌘⌥B starts a worktree from an issue or a pull request." },
+  { symbol = "arrow.triangle.pull", title = "Pull requests", text = "⌘⌥P shows the branch's, on GitHub or GitLab. ⌘⌥B starts a worktree from an issue." },
+  { symbol = "globe", title = "Browser in a pane", text = "Point at something on a page, write a note, and an agent gets both." },
   { symbol = "paperplane", title = "Send to Agent", text = "⌘L hands over a selection or a command's output. You press Enter." },
-  { symbol = "person.3", title = "Helpers of agents", text = "Their answers come back to the agent, another one can review them. In the palette: Helpers of Agents…" },
-  { symbol = "calendar", title = "Schedules", text = "An agent gets a prompt at a time you set." },
-  { symbol = "gauge.with.dots.needle.67percent", title = "Resources", text = "⌘⌥E: CPU, memory, ports. Spaces can sleep to free memory." },
+  { symbol = "person.3", title = "Helpers and schedules", text = "Agents start others and get their answers. Or a prompt runs at a time you set." },
+  { symbol = "chart.bar", title = "Spending, resources, extensions", text = "What chats used, what terminals use, and your MCP servers and skills." },
+  { symbol = "arrow.triangle.branch", title = "Worktrees that tidy up", text = "Pin spaces, prefix branches. Settings → Worktrees removes finished ones, if you like." },
+  { symbol = "mic", title = "Dictation", text = "The microphone in a chat, or right-click → Dictate. Your voice stays on this Mac." },
   { symbol = "keyboard", title = "Shortcuts", text = "Settings → Shortcuts finds and changes every key." },
 ]
 

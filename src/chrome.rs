@@ -7,7 +7,7 @@ use crate::config::Theme;
 use crate::engine::layout::Rect;
 use crate::engine::render::{self, Frame, Renderer, mix};
 use crate::engine::scene::Mask;
-use crate::sidebar::{Click, Kind, Row, Tone};
+use crate::sidebar::{Click, Kind, Row, Scroll, Tone};
 use crate::uifont;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -540,7 +540,8 @@ impl<H: Clone> Painter<'_, '_, H> {
     /// A program's logo, `size` px square at (x, y); mono marks in `tint`.
     pub fn icon(&mut self, x: usize, y: usize, size: usize, icon: &crate::icons::Icon, tint: u32) {
         let w = self.frame.width;
-        if let Some(buf) = self.frame.buf_mut() {
+        let plain = self.clip.is_none() && self.frame.shift() == (0, 0);
+        if let Some(buf) = self.frame.buf_mut().filter(|_| plain) {
             crate::icons::draw(buf, w, x, y, size, icon, tint);
         } else if let Some(pic) = crate::icons::pic(icon, size, tint) {
             let clip = self.whole();
@@ -557,14 +558,17 @@ impl<H: Clone> Painter<'_, '_, H> {
 
     pub fn hit(&mut self, r: Rect, h: H) {
         // A panel that is still moving in: its parts are where they show.
+        // What went past the left or upper edge is cut off.
         let (dx, dy) = self.frame.shift();
-        let mv = |v: usize, d: isize| (v as isize + d).max(0) as usize;
-        let r = Rect {
-            x: mv(r.x, dx),
-            y: mv(r.y, dy),
-            ..r
+        let mv = |v: usize, len: usize, d: isize| {
+            let from = v as isize + d;
+            let to = (from + len as isize).max(0) as usize;
+            let from = from.max(0) as usize;
+            (from, to - from)
         };
-        self.hits.push((r, h));
+        let (x, w) = mv(r.x, r.w, dx);
+        let (y, h_) = mv(r.y, r.h, dy);
+        self.hits.push((Rect { x, y, w, h: h_ }, h));
     }
 
     /// A small text button at (x, y): the label with a cell of room on
@@ -738,6 +742,8 @@ fn row_buttons<W, P>(row: &Row<W, P>) -> Vec<(&'static str, &'static str, &Click
 /// The sidebar: spaces, agent cards, background terminals, and a footer
 /// of buttons. `to_hit` turns a row's click into the caller's hit; `none`
 /// marks the sidebar itself (clicks there do nothing, but stay there).
+/// Rows that don't fit scroll. Returns where every row shows: one that is
+/// scrolled away has no height, at the edge it is behind.
 pub fn sidebar<W: Clone, P: Clone, H: Clone>(
     p: &mut Painter<H>,
     area: Rect,
@@ -745,6 +751,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
     footer: &[(&str, H)],
     to_hit: &dyn Fn(&Click<W, P>) -> H,
     none: H,
+    scroll: &mut Scroll,
 ) -> Vec<(usize, Rect)> {
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
@@ -775,29 +782,58 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
     };
     let cells = inner.w / cw;
     let foot_h = if footer.is_empty() { 0 } else { ch * 2 };
-    let bottom = (area.y + area.h).saturating_sub(foot_h);
-    let mut y = area.y + ch / 2;
+    // The rows move under this part; the footer stays.
+    let view = Rect {
+        x: area.x,
+        y: inner.y,
+        w: area.w,
+        h: inner.h.saturating_sub(foot_h),
+    };
+    let head = (area.y + ch / 2).saturating_sub(view.y);
+    let (places, all) = crate::sidebar::places(rows, ch);
+    // A row that comes into view brings a little room with it.
+    let to = scroll.to.and_then(|i| places.get(i));
+    let to = to.map(|(y, h)| (y + head - (ch / 2).min(head), h + ch));
+    scroll.fit(head + all + px * 4, view.h, to);
+    let up = scroll.top.round() as usize;
+    // Drawn where they would be unscrolled, moved up as a whole.
+    let (was_clip, was_hover, was_shift) = (p.clip, p.hover, p.frame.shift());
+    let shown = Rect {
+        y: view.y + up,
+        ..view
+    };
+    let inner_all = inner;
+    let inner = Rect {
+        y: shown.y,
+        h: shown.h,
+        ..inner
+    };
+    p.clip = Some(shown);
+    p.hover = p.hover.filter(|(x, y)| view.contains(*x, *y));
+    p.hover = p.hover.map(|(x, y)| (x, y + up as f64));
+    let fade = p.frame.fade();
+    p.frame
+        .set_motion(fade, (was_shift.0, was_shift.1 - up as isize));
+    let first_hit = p.hits.len();
     // Where each row was drawn (for drags: rows move, tabs drop on spaces).
     let mut drawn = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let h = match row.kind {
-            Kind::Heading => ch + ch / 2,
-            Kind::Agent => ch * 2 + ch / 2,
-            _ => ch + ch / 2,
-        };
-        if row.kind == Kind::Heading && i > 0 {
-            y += ch / 2;
-        }
-        if y + h > bottom {
-            break;
-        }
+    for (i, (row, (at, h))) in rows.iter().zip(places).enumerate() {
+        let y = view.y + head + at;
         let r = Rect {
             x: inner.x,
             y,
             w: inner.w,
             h,
         };
-        drawn.push((i, r));
+        let seen = cut(r, shown);
+        let seen = Rect {
+            y: seen.y - up,
+            ..seen
+        };
+        drawn.push((i, seen));
+        if seen.h == 0 {
+            continue;
+        }
         let ty = y + (h.saturating_sub(ch)) / 2;
         // Where a row's chevron was drawn (its click).
         let mut fold_at: Option<Rect> = None;
@@ -821,6 +857,17 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                         Style::Badge,
                         (r.x + r.w).saturating_sub(x + cw * 3),
                     );
+                }
+                if let Some((open, _)) = &row.fold {
+                    // Its chevron where the others have their "+".
+                    let (size, s) = (ch + ch / 4, p.symbol_px() * 3 / 4);
+                    let cx = (r.x + r.w).saturating_sub((size + s) / 2);
+                    let (sym, mark) = chevron(*open);
+                    let color = if p.hovered(r) { c.fg } else { c.dim };
+                    let cy = y + h.saturating_sub(s) / 2;
+                    if !p.symbol(sym, cx, cy, s, color, crate::symbols::Weight::Semibold) {
+                        p.text(cx, ty, mark, color, false, 1);
+                    }
                 }
                 if let Some((label, click)) = &row.button {
                     if label == "+" {
@@ -940,7 +987,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     cells.saturating_sub(4),
                 );
             }
-            Kind::Space | Kind::Tab | Kind::Pane | Kind::Background => {
+            Kind::Space | Kind::Tab | Kind::Pane | Kind::Background | Kind::Tool => {
                 // Finder's sidebar: an SF Symbol, the name, a dim detail;
                 // the current row a rounded pill with its icon in the
                 // accent color.
@@ -1003,21 +1050,9 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                         ..r
                     });
                     let cy = y + h.saturating_sub(cs) / 2;
-                    let sym = if *open {
-                        "chevron.down"
-                    } else {
-                        "chevron.right"
-                    };
+                    let (sym, mark) = chevron(*open);
                     if !p.symbol(sym, cx, cy, cs, c.dim, crate::symbols::Weight::Semibold) {
-                        p.text_in(
-                            inner,
-                            cx,
-                            ty,
-                            if *open { "▾" } else { "▸" },
-                            c.dim,
-                            false,
-                            1,
-                        );
+                        p.text_in(inner, cx, ty, mark, c.dim, false, 1);
                     }
                 }
                 let mark = row.mark.trim();
@@ -1031,6 +1066,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                         Kind::Space if current || open => "folder.fill",
                         Kind::Space => "folder",
                         Kind::Tab if row.fold.is_some() => "rectangle.split.2x1",
+                        _ if row.symbol.is_some() => row.symbol.unwrap_or_default(),
                         Kind::Tab | Kind::Pane => "terminal",
                         _ => "play.rectangle",
                     };
@@ -1203,8 +1239,16 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
         if let (Some((_, click)), Some(at)) = (&row.fold, fold_at) {
             p.hit(at, to_hit(click));
         }
-        y += h;
     }
+    p.frame.set_motion(fade, was_shift);
+    (p.clip, p.hover) = (was_clip, was_hover);
+    // Only what shows of a row takes clicks.
+    let hits = p.hits.split_off(first_hit);
+    let hits = hits.into_iter().map(|(r, h)| (cut(r, view), h));
+    p.hits.extend(hits.filter(|(r, _)| r.w > 0 && r.h > 0));
+    let edge = if glass { float } else { area };
+    scroll_bar(p, edge, view, up, scroll.most);
+    let inner = inner_all;
     if !footer.is_empty() {
         let fy = (inner.y + inner.h).saturating_sub(foot_h);
         if !glass {
@@ -1313,6 +1357,88 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
         }
     }
     drawn
+}
+
+/// The part of `r` inside `view`; empty at the nearest edge if there is
+/// none.
+fn cut(r: Rect, view: Rect) -> Rect {
+    let part = |from: usize, len: usize, low: usize, room: usize| {
+        let to = (from + len).clamp(low, low + room);
+        let from = from.clamp(low, low + room);
+        (from, to - from)
+    };
+    let (x, w) = part(r.x, r.w, view.x, view.w);
+    let (y, h) = part(r.y, r.h, view.y, view.h);
+    Rect { x, y, w, h }
+}
+
+/// A chevron's symbol and its text mark.
+fn chevron(open: bool) -> (&'static str, &'static str) {
+    match open {
+        true => ("chevron.down", "▾"),
+        false => ("chevron.right", "▸"),
+    }
+}
+
+/// A thin bar at the right edge of `area` beside what `view` shows, `up`
+/// of `most` pixels scrolled. Nothing when all of it fits.
+fn scroll_bar<H: Clone>(p: &mut Painter<H>, area: Rect, view: Rect, up: usize, most: usize) {
+    let (px, w) = (p.px(), p.px() * 3);
+    let track = view.h.saturating_sub(px * 8);
+    if most == 0 || track == 0 || area.w < w * 8 {
+        return;
+    }
+    let h = (track * view.h / (view.h + most)).max(p.ch()).min(track);
+    let bar = Rect {
+        x: area.x + area.w - w - px * 2,
+        y: view.y + px * 4 + (track - h) * up.min(most) / most,
+        w,
+        h,
+    };
+    let color = p.c.fg;
+    p.round_alpha(bar, w / 2, color, 70);
+}
+
+/// Says what the button at `at` does, with its keys: a small card under it
+/// (`tips::place`), inside `within`. Takes no clicks.
+pub fn tooltip<H: Clone>(p: &mut Painter<H>, within: Rect, at: Rect, words: &str, keys: &str) {
+    let (px, h) = (p.px(), p.ch() * 3 / 2);
+    let pad = px * 8;
+    let words_w = p.label_w(words, Style::Caption);
+    let keys_w = match keys {
+        "" => 0,
+        _ => p.label_w(keys, Style::Caption) + pad,
+    };
+    let room = Painter::<H>::inset(within, px * 4);
+    let w = (words_w + keys_w + pad * 2 + px).min(room.w);
+    let Some(r) = crate::tips::place(room, at, w, h, px * 4) else {
+        return;
+    };
+    let c = p.c;
+    let (edge, fill) = (mix(c.bg, c.fg, 0.26), mix(c.bg, c.fg, 0.15));
+    p.shadow(r, px * 6);
+    p.ring(r, px * 6, px, edge, fill);
+    let text = r.w.saturating_sub(pad * 2);
+    let used = p.label(
+        r.x + pad,
+        r.y,
+        h,
+        words,
+        mix(c.bg, c.fg, 0.9),
+        Style::Caption,
+        text,
+    );
+    if keys_w > 0 && used + keys_w <= text {
+        p.label(
+            r.x + pad + used + pad,
+            r.y,
+            h,
+            keys,
+            c.dim,
+            Style::Caption,
+            text,
+        );
+    }
 }
 
 pub const OPEN_HERE: &str = "Open a terminal here, or start an agent in this folder.";
@@ -1569,6 +1695,8 @@ pub struct TabChip<'a> {
     pub agent: Option<(&'a str, Tone)>,
     /// The logo of what runs in it (an agent or a known program).
     pub icon: Option<&'static crate::icons::Icon>,
+    /// The symbol of one of Ringmaster's screens, when there is no logo.
+    pub symbol: Option<&'static str>,
     pub current: bool,
     /// Drawn this many px off its place (sliding into it).
     pub shift: isize,
@@ -3510,6 +3638,14 @@ pub fn tab_bar<H: Clone>(
             let tint = if tab.current { c.fg } else { c.dim };
             p.icon(x + col * cw, iy, s, icon, tint);
             col += 3;
+        } else if let Some(symbol) = tab.symbol {
+            let s = p.symbol_px();
+            let iy = r.y + r.h.saturating_sub(s) / 2;
+            let tint = if tab.current { c.tint } else { c.dim };
+            let weight = crate::symbols::Weight::Regular;
+            if p.symbol(symbol, x + col * cw, iy, s, tint, weight) {
+                col += 3;
+            }
         }
         let room = tab_w.saturating_sub(col + 3);
         let color = if tab.current { c.fg } else { c.dim };
@@ -4340,7 +4476,7 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if has("browser tab") => "globe",
         _ if has("reset settings") => "arrow.counterclockwise",
         _ if has("what's new") => "sparkles",
-        _ if has("schedules") => "calendar.badge.clock",
+        _ if has("schedule") => "calendar.badge.clock",
         _ if has("spending") => "chart.bar",
         _ if has("mcp, skills") => "puzzlepiece.extension",
         _ if has("helpers") => "person.2",
@@ -4679,6 +4815,7 @@ pub fn settings<H: Clone>(
     section: usize,
     body: &SetBody,
     selected: usize,
+    top: &mut usize,
     hit: &dyn Fn(SetHit) -> H,
     footer: &[(&str, H)],
     outside: H,
@@ -4800,8 +4937,12 @@ pub fn settings<H: Clone>(
     };
     let row_h = ch * 2 + ch / 2;
     let visible = (group_bottom.saturating_sub(group_top) / row_h).max(1);
-    let first = selected.saturating_sub(visible - 1);
+    let first = crate::settings::top_row(*top, selected, visible);
+    let first = first.min(rows.len().saturating_sub(visible));
     let shown = rows.len().saturating_sub(first).min(visible);
+    if !rows.is_empty() {
+        (*top, fitted) = (first, visible);
+    }
     let group = Rect {
         x: cx,
         y: group_top,
@@ -4968,6 +5109,14 @@ pub fn settings<H: Clone>(
             );
         }
         y += row_h;
+    }
+    if rows.len() > visible {
+        let edge = Rect {
+            w: group.w + px * 7,
+            ..group
+        };
+        let more = (rows.len() - visible) * row_h;
+        scroll_bar(p, edge, group, first * row_h, more);
     }
     // Footer: key hints, then buttons (the last one the default).
     let fy = (r.y + r.h).saturating_sub(foot_h);
@@ -5573,7 +5722,15 @@ pub mod tests {
             ("+ Space", T::Foot("space")),
             ("Settings", T::Foot("settings")),
         ];
-        sidebar(&mut p, area, &rows, &footer, &to_hit, T::None);
+        sidebar(
+            &mut p,
+            area,
+            &rows,
+            &footer,
+            &to_hit,
+            T::None,
+            &mut Scroll::default(),
+        );
         let hits = std::mem::take(&mut p.hits);
         assert_eq!(hits[0].1, T::None, "the whole sidebar first");
         let rows_hit: Vec<&T> = hits.iter().map(|h| &h.1).collect();
@@ -5634,9 +5791,246 @@ pub mod tests {
                     glass,
                 };
                 let area = Rect { x: 0, y: 0, w, h };
-                sidebar(&mut p, area, &rows, &footer, &to_hit, T::None);
+                sidebar(
+                    &mut p,
+                    area,
+                    &rows,
+                    &footer,
+                    &to_hit,
+                    T::None,
+                    &mut Scroll::default(),
+                );
             }
         }
+    }
+
+    /// A sidebar with the Tools (folded or not) over `rows()`, `up` pixels
+    /// scrolled, the mouse at `hover`: its hits, where the rows are, and
+    /// the picture.
+    #[allow(clippy::type_complexity)]
+    fn tools_sidebar(
+        name: &str,
+        folded: bool,
+        lines: usize,
+        up: f64,
+        hover: Option<(f64, f64)>,
+    ) -> (Vec<(Rect, T)>, Vec<(usize, Rect)>, Rect) {
+        use crate::engine::action::Action;
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.ui_w * 31, r.ui_h * lines);
+        let mut buf = vec![0u32; w * h];
+        let mut all = sidebar::tools(crate::tools::DEFAULT, folded, &|a| match a {
+            Action::ReviewChanges(_) => "⌥⌘V".into(),
+            Action::PullRequest(_) => "⌥⌘P".into(),
+            Action::Resources(_) => "⌥⌘E".into(),
+            _ => String::new(),
+        });
+        all.extend(rows());
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let mut p = Painter {
+            clip: None,
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme()),
+            hover,
+            tick: 3,
+            hits: Vec::new(),
+            glass: false,
+        };
+        let area = Rect { x: 0, y: 0, w, h };
+        let footer = [
+            ("Go To", T::Foot("goto")),
+            ("Settings", T::Foot("settings")),
+        ];
+        let to_hit = |c: &Click<u8, u8>| T::Row(format!("{c:?}"));
+        let mut scroll = Scroll {
+            top: up,
+            ..Scroll::default()
+        };
+        let drawn = super::sidebar(&mut p, area, &all, &footer, &to_hit, T::None, &mut scroll);
+        let hits = std::mem::take(&mut p.hits);
+        snapshot(name, &buf, w, h);
+        (hits, drawn, area)
+    }
+
+    #[test]
+    fn a_long_settings_list_stays_where_the_wheel_left_it() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (1500, 1100);
+        let mut buf = vec![0u32; w * h];
+        let cfg = crate::config::Config::default();
+        let all = crate::settings::sections(Vec::new(), Vec::new(), Vec::new());
+        let (section, first) = crate::settings::tools_at(&all).unwrap();
+        let values: Vec<String> = all[section]
+            .items
+            .iter()
+            .map(|i| crate::settings::current(&cfg, i.key))
+            .collect();
+        let rows: Vec<SettingRow> = all[section]
+            .items
+            .iter()
+            .zip(&values)
+            .map(|(i, value)| SettingRow {
+                title: i.title,
+                help: i.help,
+                value,
+                kind: &i.kind,
+            })
+            .collect();
+        let titles: Vec<&str> = all.iter().map(|s| s.title).collect();
+        let mut show = |selected: usize, top: &mut usize| {
+            let mut frame = Frame::pixels(&mut buf, w, h);
+            let mut p = Painter {
+                clip: None,
+                r: &mut r,
+                frame: &mut frame,
+                c: Colors::of(&theme()),
+                hover: None,
+                tick: 0,
+                hits: Vec::new(),
+                glass: false,
+            };
+            let area = Rect { x: 0, y: 0, w, h };
+            let hit = |s| match s {
+                SetHit::Row(i) => T::Tab(i, false),
+                _ => T::None,
+            };
+            let body = SetBody::Rows(&rows);
+            let done = [("Done", T::None)];
+            let fit = settings(
+                &mut p,
+                area,
+                &titles,
+                section,
+                &body,
+                selected,
+                top,
+                &hit,
+                &done,
+                T::None,
+                T::None,
+            );
+            let rows = p.hits.iter().filter_map(|(_, t)| match t {
+                T::Tab(i, _) => Some(*i),
+                _ => None,
+            });
+            (fit, rows.collect::<Vec<_>>())
+        };
+        // Customize…: from the first tool on.
+        let mut top = first;
+        let (fit, seen) = show(first, &mut top);
+        assert!(fit < rows.len() && seen.len() == fit);
+        assert_eq!(seen[0], first);
+        // A click on the last row in view doesn't move the list.
+        let was = top;
+        let (_, again) = show(seen[fit - 1], &mut top);
+        assert_eq!((top, again), (was, seen));
+        snapshot("settings-tools", &buf, w, h);
+    }
+
+    #[test]
+    fn the_tools_are_rows_over_the_spaces_and_fold() {
+        let (hits, drawn, _) = tools_sidebar("sidebar-tools", false, 50, 0.0, None);
+        let at = |s: &str| {
+            hits.iter()
+                .find(|(_, t)| *t == T::Row(s.into()))
+                .map(|h| h.0)
+        };
+        let (heading, tool) = (at("ToggleTools"), at("Act(Schedules)"));
+        let (heading, tool) = (heading.expect("heading"), tool.expect("a tool"));
+        assert_eq!(heading.y + heading.h, tool.y);
+        assert_eq!(tool.h, heading.h, "as compact as the others");
+        assert!(at("NewSpace").unwrap().y > tool.y);
+        assert!(drawn.iter().all(|(_, r)| r.h > 0), "all of it fits");
+        let (hits, ..) = tools_sidebar("sidebar-tools-folded", true, 34, 0.0, None);
+        let has = |s: &str| hits.iter().any(|(_, t)| *t == T::Row(s.into()));
+        assert!(has("ToggleTools") && !has("Act(Schedules)"));
+    }
+
+    #[test]
+    fn a_scrolled_sidebar_keeps_its_rows_and_hits_between_the_edges() {
+        let (still, before, area) = tools_sidebar("sidebar-top", false, 24, 0.0, None);
+        let foot = |hits: &[(Rect, T)]| {
+            let found = hits.iter().find(|(_, t)| *t == T::Foot("settings"));
+            found.expect("the footer").0
+        };
+        let up = 150;
+        // The mouse on a row that has moved there.
+        let (_, r) = before[8];
+        let hover = (r.x as f64 + 20.0, (r.y - up) as f64 + 5.0);
+        let (hits, after, _) = tools_sidebar("sidebar-scrolled", false, 24, up as f64, Some(hover));
+        assert_eq!(foot(&hits), foot(&still), "the footer stays");
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "rows out of sight keep their place"
+        );
+        assert_eq!((after[8].1.y, after[8].1.h), (r.y - up, r.h));
+        assert_eq!((after[0].1.y, after[0].1.h), (area.y, 0));
+        let bottom = foot(&hits).y;
+        let last = after.last().unwrap().1;
+        assert!(last.h == 0 && last.y <= bottom);
+        for (r, t) in hits.iter().filter(|(_, t)| matches!(t, T::Row(_))) {
+            assert!(r.h > 0 && r.y + r.h <= bottom, "{t:?} {r:?}");
+        }
+        // The top row under the mouse is the one that shows there.
+        let top = hits.iter().rev();
+        let mut top = top.filter(|(r, _)| r.contains(hover.0, hover.1));
+        let tool = crate::tools::shown(crate::tools::DEFAULT)[7].action();
+        let tool = T::Row(format!("{:?}", Click::<u8, u8>::Act(tool)));
+        assert_eq!(top.next().map(|h| &h.1), Some(&tool));
+        // Too far is as far as it goes: the last row whole.
+        let (_, end, _) = tools_sidebar("sidebar-end", false, 24, 1e9, None);
+        let last = end.last().unwrap().1;
+        assert_eq!(last.h, before[8].1.h);
+        assert!(last.y + last.h <= bottom);
+    }
+
+    #[test]
+    fn a_tooltip_stays_beside_its_button() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.ui_w * 60, r.ui_h * 8);
+        let mut buf = vec![0u32; w * h];
+        let c = Colors::of(&theme());
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let mut p: Painter<'_, '_, T> = Painter {
+            clip: None,
+            r: &mut r,
+            frame: &mut frame,
+            c,
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        let all = Rect { x: 0, y: 0, w, h };
+        p.fill(all, c.bg);
+        let size = p.ch() * 5 / 4;
+        for (x, y, symbol, words, keys) in [
+            (4, 8, "plus", "New Terminal, Agent or Space", ""),
+            (
+                w - size - 4,
+                8,
+                "sidebar.right",
+                "Show or Hide Files",
+                "⇧⌘E",
+            ),
+            (w / 2, h - size - 4, "gearshape", "Settings", "⌘,"),
+        ] {
+            p.icon_button(x, y, size, symbol, "?", c.dim, T::New);
+            p.hits.clear();
+            let at = Rect {
+                x,
+                y,
+                w: size,
+                h: size,
+            };
+            tooltip(&mut p, all, at, words, keys);
+            assert!(p.hits.is_empty(), "takes no clicks");
+        }
+        snapshot("tooltip", &buf, w, h);
+        let words = buf.iter().filter(|px| **px == mix(c.bg, c.fg, 0.15));
+        assert!(words.count() > size * size, "cards are drawn");
     }
 
     #[test]
@@ -5663,7 +6057,15 @@ pub mod tests {
                 hits: Vec::new(),
                 glass: false,
             };
-            sidebar(&mut p, area, &rows, &[], &to_hit, T::None);
+            sidebar(
+                &mut p,
+                area,
+                &rows,
+                &[],
+                &to_hit,
+                T::None,
+                &mut Scroll::default(),
+            );
             p.hits
                 .iter()
                 .find(|h| h.1 == T::Row("Terminal(\"t9\")".into()))
@@ -5680,7 +6082,15 @@ pub mod tests {
             hits: Vec::new(),
             glass: false,
         };
-        sidebar(&mut p, area, &rows, &[], &to_hit, T::None);
+        sidebar(
+            &mut p,
+            area,
+            &rows,
+            &[],
+            &to_hit,
+            T::None,
+            &mut Scroll::default(),
+        );
         let top = |x: usize, y: usize| {
             p.hits
                 .iter()
@@ -6328,6 +6738,48 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn a_tab_with_one_of_ringmasters_screens_shows_its_symbol() {
+        let draw = |symbol| {
+            let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+            let (w, h) = (r.ui_w * 70, r.ui_h * 2);
+            let mut buf = vec![0u32; w * h];
+            let mut frame = Frame::pixels(&mut buf, w, h);
+            let chip = |title, symbol, current| TabChip {
+                title,
+                agent: None,
+                icon: None,
+                symbol,
+                current,
+                shift: 0,
+                lifted: false,
+            };
+            let tabs = [
+                chip("Schedules", symbol, true),
+                chip("Resources", crate::tools::symbol("ring top"), false),
+                chip("zsh", None, false),
+            ];
+            let mut p = Painter {
+                clip: None,
+                r: &mut r,
+                frame: &mut frame,
+                c: Colors::of(&theme()),
+                hover: None,
+                tick: 0,
+                hits: Vec::new(),
+                glass: false,
+            };
+            let area = Rect { x: 0, y: 0, w, h };
+            let hit = |i, c| T::Tab(i, c);
+            tab_bar(&mut p, area, &tabs, &[], &hit, T::New, T::None, &[], None);
+            (buf, w, h)
+        };
+        let (with, w, h) = draw(crate::tools::symbol("ring schedules"));
+        assert!(with != draw(None).0);
+        snapshot("tab-bar-tools", &with, w, h);
+    }
+
+    #[test]
     fn tab_bar_hits_and_alert_tint() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
         let (w, h) = (r.ui_w * 80, r.ui_h * 2);
@@ -6339,6 +6791,7 @@ pub mod tests {
                 title: "zsh",
                 agent: None,
                 icon: None,
+                symbol: None,
                 current: true,
                 shift: 0,
                 lifted: false,
@@ -6347,6 +6800,7 @@ pub mod tests {
                 title: "claude",
                 agent: Some(("●", Tone::Alert)),
                 icon: crate::icons::find("claude"),
+                symbol: None,
                 current: false,
                 shift: 0,
                 lifted: false,
@@ -6874,6 +7328,7 @@ pub mod tests {
             0,
             &SetBody::Rows(&rows),
             1,
+            &mut 0,
             &|s| match s {
                 SetHit::Section(i) => T::Tab(i, true),
                 SetHit::Row(i) => T::Tab(i, false),
@@ -6929,6 +7384,7 @@ pub mod tests {
             1,
             &SetBody::Rows(&[]),
             0,
+            &mut 0,
             &|_| T::None,
             &footer,
             T::None,
@@ -6986,6 +7442,7 @@ pub mod tests {
             at,
             &SetBody::Rows(&rows),
             0,
+            &mut 0,
             &|s| match s {
                 SetHit::Step(i, _) => T::Tab(i, true),
                 _ => T::None,
@@ -7032,6 +7489,7 @@ pub mod tests {
             0,
             &SetBody::Rows(&[]),
             0,
+            &mut 0,
             &|s| match s {
                 SetHit::Section(i) => T::Tab(i, true),
                 _ => T::None,
@@ -7101,6 +7559,7 @@ pub mod tests {
             1,
             &SetBody::Commands(&list),
             1,
+            &mut 0,
             &|s| match s {
                 SetHit::Command(i, CmdAct::Select) => T::Row(format!("row{i}")),
                 SetHit::Command(i, CmdAct::Edit) => T::Row(format!("edit{i}")),
@@ -7160,6 +7619,7 @@ pub mod tests {
             1,
             &SetBody::Themes(&cards),
             last,
+            &mut 0,
             &|s| match s {
                 SetHit::Theme(i) => T::Tab(i, false),
                 _ => T::None,
@@ -7333,6 +7793,7 @@ pub mod tests {
             &footer,
             &to_hit,
             T::None,
+            &mut Scroll::default(),
         );
         let foot: Vec<&(Rect, T)> = p
             .hits
@@ -7384,6 +7845,7 @@ pub mod tests {
                 &footer,
                 &to_hit,
                 T::None,
+                &mut Scroll::default(),
             );
             let foot: Vec<Rect> = p
                 .hits
@@ -7463,6 +7925,7 @@ pub mod tests {
             &footer,
             &to_hit,
             T::None,
+            &mut Scroll::default(),
         );
         let at = |k: &'static str| {
             p.hits

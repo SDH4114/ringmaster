@@ -157,6 +157,11 @@ sidebar_width = 30
 # and $<key> for a terminal's label (`ring label t3 task="fix login"`).
 sidebar_space_row = "name | branch sync machine ports muted asleep"
 sidebar_agent_row = "agent | place"
+# The screens listed under Tools at the top of the sidebar, in this order;
+# "" hides the section: schedules, helpers, review, pull_request, worktrees,
+# resources, sessions, browser (macOS), spending, extensions. A click on the
+# heading folds it.
+sidebar_tools = "schedules helpers review pull_request worktrees resources sessions browser spending extensions"
 # The tab row above the panes: "always", "auto" (only when the space has
 # more than one tab) or "never".
 tab_bar = "always"
@@ -406,6 +411,7 @@ pub struct Config {
     pub sidebar_width: u16,
     pub sidebar_space_row: String,
     pub sidebar_agent_row: String,
+    pub sidebar_tools: String,
     pub tab_bar: String,
     pub pane_header: String,
     pub tab_bar_status: String,
@@ -517,6 +523,7 @@ impl Default for Config {
             sidebar_width: 30,
             sidebar_space_row: crate::sidebar::SPACE_ROW.into(),
             sidebar_agent_row: crate::sidebar::AGENT_ROW.into(),
+            sidebar_tools: crate::tools::DEFAULT.into(),
             tab_bar: "always".into(),
             pane_header: "auto".into(),
             tab_bar_status: "zoom space awake time".into(),

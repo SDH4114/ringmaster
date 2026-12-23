@@ -196,14 +196,6 @@ impl App {
         self.open_tool(argv, "Spending".into(), here);
     }
 
-    /// `ring schedules`: agents that get a prompt at a time.
-    fn schedules(&mut self) {
-        let argv = vec!["ring".to_string(), "schedules".to_string()];
-        let here = self.space_folder();
-        let here = here.unwrap_or_else(|| self.user.config.start_dir());
-        self.open_tool(argv, "Schedules".into(), here);
-    }
-
     /// `ring extensions`: MCP servers, skills and plugins.
     fn extensions(&mut self, tab: extensions::view::Tab) {
         let argv = ["ring", "extensions", tab.id()].map(String::from).to_vec();

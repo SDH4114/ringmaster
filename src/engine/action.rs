@@ -279,6 +279,8 @@ pub enum Action {
     Resources(bool),
     /// Agents that get a prompt at a time (`ring schedules`).
     Schedules,
+    /// The same at the form of a new one.
+    NewSchedule,
     /// What agents used, day by day (`ring spending`): `spending`.
     Spending,
     /// MCP servers, skills and plugins (`ring extensions`): `extensions`,
@@ -816,6 +818,7 @@ impl Action {
                     .to_string(),
             ),
             "schedules" => Action::Schedules,
+            "new_schedule" => Action::NewSchedule,
             "spending" => Action::Spending,
             "extensions" => match param.map(str::trim).unwrap_or_default() {
                 "" => Action::Extensions(Default::default()),
@@ -1061,6 +1064,7 @@ mod tests {
         assert!(Action::parse("clean_worktrees:all").is_err());
         assert_eq!(Action::parse("resources"), Ok(Action::Resources(false)));
         assert_eq!(Action::parse("schedules"), Ok(Action::Schedules));
+        assert_eq!(Action::parse("new_schedule"), Ok(Action::NewSchedule));
         assert_eq!(Action::parse("spending"), Ok(Action::Spending));
         use crate::extensions::view::Tab;
         assert_eq!(
