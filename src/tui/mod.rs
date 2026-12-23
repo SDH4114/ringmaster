@@ -882,17 +882,6 @@ impl Presses {
 
 const DOUBLE: Duration = Duration::from_millis(500);
 
-/// The keys a program names in its last row, as many as fit.
-pub fn put_keys(ink: &mut Ink, keys: &[(&str, &str)], bg: Option<Rgb>) {
-    for (k, what) in keys {
-        if ink.col + cells(k) + cells(what) + 4 > ink.w {
-            break;
-        }
-        ink.put(&format!(" {k} "), ACCENT, bg);
-        ink.put(&format!("{what} "), DIM, bg);
-    }
-}
-
 /// A line of a list over the screen.
 #[derive(Default)]
 pub struct Entry {
