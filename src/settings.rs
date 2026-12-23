@@ -473,6 +473,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Bool,
                 ),
                 item(
+                    "inline_images",
+                    "Inline images",
+                    "Pictures sent as SIXEL or by imgcat",
+                    Kind::Bool,
+                ),
+                item(
                     "scrollback_restore",
                     "Restore scrollback",
                     "after Quit and relaunch",
@@ -711,6 +717,7 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "copy_on_select" => b(cfg.copy_on_select),
         "cursor_click_to_move" => b(cfg.cursor_click_to_move),
         "clear_to_scrollback" => b(cfg.clear_to_scrollback),
+        "inline_images" => b(cfg.inline_images),
         "scrollback_restore" => b(cfg.scrollback_restore),
         "option_as_alt" => b(cfg.option_as_alt),
         "mouse_reporting" => b(cfg.mouse_reporting),

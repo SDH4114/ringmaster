@@ -105,6 +105,7 @@ struct Call {
 const ATLAS_PIC_MAX: usize = 512;
 const ATLAS_SIZE: usize = 2048;
 const BIG_KEEP_FRAMES: u64 = 240;
+const BIG_PIXELS: usize = 64 * 1024 * 1024;
 
 /// Shelf packing (as in `metal.rs`); slots keyed by mask/picture id.
 struct Shelves {
@@ -808,6 +809,10 @@ impl Renderer {
         let frame_no = self.frame_no;
         self.big
             .retain(|_, (_, _, used)| used.saturating_add(BIG_KEEP_FRAMES) >= frame_no);
+        let size = |t: &wgpu::Texture| t.width() as usize * t.height() as usize;
+        if self.big.values().map(|(t, _, _)| size(t)).sum::<usize>() > BIG_PIXELS {
+            self.big.retain(|_, (_, _, used)| *used + 8 >= frame_no);
+        }
         let max = self.device.limits().max_texture_dimension_2d;
         let (w, h) = ((width as u32).min(max), (height as u32).min(max));
         if !self.configure(t, w, h, job.opacity < 1.0) {

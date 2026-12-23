@@ -20,6 +20,10 @@ pub use super::scene::{Frame, blend};
 use super::search::{self, Span};
 use crate::config::Theme;
 
+/// Pixels of images kept ready to draw (256 MB); above it only those in
+/// use stay.
+const IMAGE_CACHE_PIXELS: usize = 64 * 1024 * 1024;
+
 /// Tried in order for characters the main font doesn't have; anything
 /// else comes from macOS's font cascade (`emoji::rasterize_fallback`).
 /// No Arial Unicode here: fontdue parses every outline of a font up front,
@@ -1029,10 +1033,15 @@ impl Renderer {
     /// no pane drew for a while (another pane's images are kept by use).
     fn forget_images(&mut self, g: &graphics::Graphics) {
         self.image_tick += 1;
+        let tick = self.image_tick;
+        // A film of sixels is a new picture each frame.
+        let pixels: usize = self.image_cache.values().map(|(p, _)| p.data.len()).sum();
+        if pixels > IMAGE_CACHE_PIXELS {
+            self.image_cache.retain(|_, (_, used)| tick - *used < 32);
+        }
         if self.image_cache.len() <= 16 {
             return;
         }
-        let tick = self.image_tick;
         self.image_cache.retain(|k, (_, used)| {
             let alive = g.images.get(&k.0).is_some_and(|i| i.serial == k.1);
             alive && tick - *used < 2000 || tick - *used < 200
@@ -1420,7 +1429,7 @@ fn resolve_colors(cell: &Cell, theme: &Theme, bold_is_bright: bool) -> (u32, u32
 /// Mix `top` over `under` with coverage `a` (0..=255).
 /// Resizes premultiplied pixels to `w`×`h`: box average when shrinking
 /// (smooth photos), nearest pixel when growing (crisp pixel art).
-fn scale_image(src: &[u32], sw: usize, sh: usize, w: usize, h: usize) -> Vec<u32> {
+pub(super) fn scale_image(src: &[u32], sw: usize, sh: usize, w: usize, h: usize) -> Vec<u32> {
     let mut out = vec![0u32; w * h];
     if sw == 0 || sh == 0 {
         return out;
@@ -1756,6 +1765,79 @@ mod tests {
         scene.reset(500, 200);
         r.draw(&mut Frame::scene(&mut scene), area, &t, &opts);
         assert!(r.terminal_cache.iter().all(|c| c.area != area));
+    }
+
+    /// A SIXEL and an iTerm2 image on screen, dot for dot, also after the
+    /// terminal was rebuilt from a snapshot; and a second pane that shares
+    /// the renderer has its own picture.
+    #[test]
+    fn inline_images_are_drawn_where_their_cells_are() {
+        use super::super::parser::Parser;
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 1.0).unwrap();
+        let (cw, ch) = (r.cell_w, r.cell_h);
+        let (w, h) = (cw * 8, ch * 4);
+        let theme = Theme::builtin("ringmaster").unwrap();
+        let mut shot = |t: &Term| {
+            let opts = DrawOptions {
+                theme: &theme,
+                cursor_shape: CursorShape::Block,
+                focused: false,
+                opacity: 1.0,
+                bold_is_bright: false,
+                matches: &[],
+                current_match: None,
+                link: None,
+                cursor_blink_off: true,
+                ligatures: false,
+            };
+            let mut px = vec![0u32; w * h];
+            let area = Rect { x: 0, y: 0, w, h };
+            r.draw(&mut Frame::pixels(&mut px, w, h), area, t, &opts);
+            px.iter().map(|p| p & 0xff_ffff).collect::<Vec<u32>>()
+        };
+        let term = |s: &str| {
+            let mut t = Term::new(8, 4, 100);
+            t.set_cell_px((cw, ch));
+            Parser::new().advance(&mut t, format!("\x1b[?25l{s}").as_bytes());
+            t
+        };
+        let red = "\x1b[2;3H\x1bPq#1;2;100;0;0!10~-!3~!4?!3~\x1b\\";
+        let t = term(red);
+        let got = shot(&t);
+        let empty = shot(&term(""));
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x.wrapping_sub(2 * cw), y.wrapping_sub(ch));
+                let hole = dy >= 6 && (3..7).contains(&dx);
+                let want = match dx < 10 && dy < 12 && !hole {
+                    true => 0xff0000,
+                    false => empty[y * w + x],
+                };
+                assert_eq!(got[y * w + x], want, "{x},{y}");
+            }
+        }
+        let mut back = term("");
+        Parser::new().advance(&mut back, &t.snapshot());
+        assert_eq!(shot(&back), got, "after a snapshot");
+        // Same number, same size, another pane, and one after a reset.
+        let blue = red.replace("100;0;0", "0;0;100");
+        let at = ch * w + 2 * cw;
+        assert_eq!(shot(&term(&blue))[at], 0x0000ff);
+        assert_eq!(shot(&term(&format!("{red}\x1bc{blue}")))[at], 0x0000ff);
+        // Stretched over two cells: half red, half blue on the theme.
+        let png = super::super::grid::base64_encode(&super::super::pictures::tests::png());
+        let args = "inline=1;width=2;height=1;preserveAspectRatio=0";
+        let got = shot(&term(&format!("\x1b]1337;File={args}:{png}\x07")));
+        let half = super::super::scene::over_premultiplied(theme.background, 0x80000080);
+        for y in 0..ch {
+            for x in 0..cw * 2 {
+                let want = if x < cw { 0xff0000 } else { half & 0xff_ffff };
+                assert_eq!(got[y * w + x], want, "{x},{y}");
+            }
+        }
+        // Text takes its cell back.
+        let got = shot(&term(&format!("{red}\x1b[2;3H ")));
+        assert_eq!((got[at], got[at + cw]), (empty[at], 0xff0000));
     }
 
     #[test]

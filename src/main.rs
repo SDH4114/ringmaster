@@ -114,6 +114,7 @@ include!("goto_ui.rs");
 include!("shortcuts_ui.rs");
 include!("send_ui.rs");
 include!("dictation_ui.rs");
+include!("picture_ui.rs");
 
 use backend::Backend;
 use std::time::{Duration, Instant};
@@ -1526,7 +1527,7 @@ impl Win {
             let (cols, rows) = self.renderer.grid_size(rect.w, rect.h);
             let cell = (self.renderer.cell_w, self.renderer.cell_h);
             if let Some(p) = self.panes.get_mut(&id) {
-                p.term.cell_px = cell;
+                p.term.set_cell_px(cell);
             }
             if let Some(p) = self.panes.get_mut(&id)
                 && (cols, rows) != (p.term.cols(), p.term.rows())
@@ -2397,6 +2398,7 @@ impl App {
         .map_err(|e| format!("pty reader: {e}"))?;
         let mut term = Term::new(cols, rows, cfg.scrollback_lines);
         term.clear_to_scrollback = cfg.clear_to_scrollback;
+        term.inline_images = cfg.inline_images;
         let mut parser = Parser::new();
         if let Some(h) = &history {
             parser.advance(&mut term, h);
@@ -2613,6 +2615,11 @@ impl App {
             self.user.config.scrollback_lines,
         );
         term.clear_to_scrollback = self.user.config.clear_to_scrollback;
+        term.inline_images = self.user.config.inline_images;
+        // The cells the core sized the images for.
+        if let (Some(w @ 1..), Some(h @ 1..)) = (v["cell"][0].as_u64(), v["cell"][1].as_u64()) {
+            term.set_cell_px((w as usize, h as usize));
+        }
         let mut parser = Parser::new();
         if let Some(snap) = v["snapshot"].as_str().and_then(engine::grid::base64_decode) {
             parser.advance(&mut term, &snap);
@@ -4787,7 +4794,7 @@ impl App {
             .collect();
         let cell = (w.renderer.cell_w, w.renderer.cell_h);
         for p in w.panes.values_mut() {
-            p.term.cell_px = cell;
+            p.term.set_cell_px(cell);
             if p.term.chat.is_some() {
                 let query = p.search.as_ref().map_or("", |s| &s.query);
                 p.chat_view.borrow_mut().find(query);
@@ -11858,6 +11865,7 @@ impl App {
                     read_only: p.read_only,
                     panes: w.layout.len(),
                     zoomed: w.zoomed,
+                    picture: None,
                 };
                 let (menu, commands) = menu::pane_menu(
                     &self.user.keybinds,
@@ -11893,12 +11901,15 @@ impl App {
             w.set_focus(id);
             w.window.request_redraw();
         }
+        let picture = self.picture_under_mouse();
+        let Some(w) = win!(self) else { return };
         let Some(p) = w.panes.get(&id) else { return };
         let state = menu::ContextState {
             has_selection: p.term.selection.is_some(),
             read_only: p.read_only,
             panes: w.layout.len(),
             zoomed: w.zoomed,
+            picture,
         };
         let (context, commands) = menu::context_menu(&self.user.keybinds, &state);
         self.context_commands = commands;
@@ -11930,6 +11941,7 @@ impl App {
                 self.perform(event_loop, &Action::ToggleReadonly);
             }
             menu::Command::File(target, op) => self.file_command(target, op),
+            menu::Command::Picture(op, pane, image) => self.picture_command(op, pane, image),
             menu::Command::OpenIn(app, path) => {
                 if let Err(e) = openin::open(&app, &path, &self.user.config.open_in) {
                     self.error_toast("Open In", &e);
@@ -12485,6 +12497,7 @@ impl App {
         for w in self.wins.values_mut() {
             for p in w.panes.values_mut() {
                 p.term.clear_to_scrollback = cfg.clear_to_scrollback;
+                p.term.inline_images = cfg.inline_images;
                 p.term.set_scrollback_limit(cfg.scrollback_lines);
             }
             set_window_look(

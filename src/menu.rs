@@ -147,9 +147,18 @@ pub fn file_menu(
     )
 }
 
+/// What to do with an image in a terminal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PictureOp {
+    Copy,
+    Save,
+}
+
 /// What a menu item does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// The image with this number in this pane.
+    Picture(PictureOp, u64, u32),
     File(FileTarget, FileOp),
     /// This path in the app with this name.
     OpenIn(String, std::path::PathBuf),
@@ -194,6 +203,8 @@ pub struct ContextState {
     pub read_only: bool,
     pub panes: usize,
     pub zoomed: bool,
+    /// The image under the mouse: its pane and its number there.
+    pub picture: Option<(u64, u32)>,
 }
 
 /// US-layout key code for a trigger key (menus match physical keys, so the
@@ -731,36 +742,47 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
     );
     let rename = b.command("Change Terminal Title…", Command::RenameTerminal);
     let settings = b.action("Settings…", Action::Settings(String::new()));
-    let menu = Menu::with_items(&[
-        &copy,
-        &paste,
-        &select_all,
-        &send,
-        &sep(),
+    let picture = state.picture.map(|(pane, image)| {
+        (
+            b.command("Copy Image", Command::Picture(PictureOp::Copy, pane, image)),
+            b.command(
+                "Save Image As…",
+                Command::Picture(PictureOp::Save, pane, image),
+            ),
+            sep(),
+        )
+    });
+    let mut items: Vec<&dyn IsMenuItem> = Vec::new();
+    if let Some((copy, save, line)) = &picture {
+        items.extend([copy as &dyn IsMenuItem, save, line]);
+    }
+    let lines: [_; 5] = std::array::from_fn(|_| sep());
+    items.extend([&copy as &dyn IsMenuItem, &paste, &select_all]);
+    #[cfg(target_os = "macos")]
+    let dictate = b.action("Dictate", Action::ToggleDictation);
+    #[cfg(target_os = "macos")]
+    items.push(&dictate);
+    items.extend([
+        &send as &dyn IsMenuItem,
+        &lines[0],
         &right,
         &left,
         &down,
         &up,
-        &sep(),
+        &lines[1],
         &zoom,
         &equalize,
         &close,
-        &sep(),
+        &lines[2],
         &clear,
         &reset,
         &read_only,
-        &sep(),
+        &lines[3],
         &rename,
-        &sep(),
+        &lines[4],
         &settings,
-    ])
-    .expect("menu items are valid");
-    // After Paste and Select All.
-    #[cfg(target_os = "macos")]
-    {
-        let dictate = b.action("Dictate", Action::ToggleDictation);
-        menu.insert(&dictate, 3).expect("menu items are valid");
-    }
+    ]);
+    let menu = Menu::with_items(&items).expect("menu items are valid");
     (menu, b.commands)
 }
 
