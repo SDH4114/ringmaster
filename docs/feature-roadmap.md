@@ -22,6 +22,7 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Shortcuts screen: search by name or key, taken keys, recording, built-in keys back.
 - [x] One picker over open tabs, files, sessions and agents (Go To).
 - [x] Open a folder or file in another app; links to the issue and the pull request of a space.
+- [x] Every screen reachable with the mouse: Tools in the sidebar, a sidebar that scrolls, tooltips on buttons that are only a symbol.
 - [x] SIXEL and iTerm2 images in the terminal, Copy Image and Save Image As… in their right-click menu.
 
 ## Git and review

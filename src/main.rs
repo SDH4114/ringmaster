@@ -76,6 +76,8 @@ mod spending;
 mod symbols;
 mod tabstatus;
 mod taskfolder;
+mod tips;
+mod tools;
 mod top;
 mod trees;
 mod tui;
@@ -118,6 +120,7 @@ include!("send_ui.rs");
 include!("dictation_ui.rs");
 include!("picture_ui.rs");
 include!("limit_ui.rs");
+include!("tools_ui.rs");
 
 use backend::Backend;
 use std::time::{Duration, Instant};
@@ -751,6 +754,14 @@ struct Win {
     /// Terminal mode: just the panes, like Ghostty (no sidebar, tab row,
     /// usage bar, pane headers or lists; they come back as they were).
     bare: bool,
+    /// How far the sidebar's rows are scrolled; the row in front in the
+    /// last picture (a new one comes into view), and an agent a key went to.
+    side_scroll: sidebar::Scroll,
+    side_current: Option<sidebar::Click<Spot, PaneId>>,
+    side_agent: Option<PaneId>,
+    /// The first settings row shown, and how many fit.
+    settings_top: usize,
+    settings_fit: usize,
     /// The sidebar folding to the left (false) or opening (true) since.
     side_slide: Option<(Instant, bool)>,
     /// The Files and Changes lists, when open (each its own block; both
@@ -1941,6 +1952,8 @@ struct App {
     /// sidebar does when clicked.
     /// What Ringmaster drew under the mouse (to redraw its hover once).
     hover_ui: Option<Rect>,
+    /// The button the mouse rests on, and its tooltip.
+    tip: tips::Rest<TipFor>,
     /// Dragging the sidebar's edge, or a split divider (its index).
     sidebar_drag: bool,
     /// The sidebar's width (columns) when its edge was grabbed: a drag
@@ -2173,6 +2186,7 @@ impl App {
             activity: Default::default(),
             core_refresh_at: None,
             hover_ui: None,
+            tip: Default::default(),
             sidebar_drag: false,
             side_drag_from: 0,
             split_drag: None,
@@ -2832,6 +2846,11 @@ impl App {
             output_next: None,
             occluded: false,
             bare: quick.is_none() && self.ui.terminal_mode,
+            side_scroll: Default::default(),
+            side_current: None,
+            side_agent: None,
+            settings_top: 0,
+            settings_fit: 0,
             side_slide: None,
             files: (quick.is_none() && self.ui.is_open(dock::Block::Files))
                 .then(PanelView::default),
@@ -3418,6 +3437,7 @@ impl App {
                 sidebar::Click::AddMachine => sidebar::Click::AddMachine,
                 sidebar::Click::StopTerminal(t) => sidebar::Click::StopTerminal(t),
                 sidebar::Click::StopBackground => sidebar::Click::StopBackground,
+                sidebar::Click::ToggleTools => sidebar::Click::ToggleTools,
                 sidebar::Click::AgentActivity => sidebar::Click::AgentActivity,
                 sidebar::Click::NewAgent => sidebar::Click::NewAgent,
                 sidebar::Click::Open(t) => sidebar::Click::Open(t),
@@ -4533,6 +4553,7 @@ impl App {
         self.focus_window(w);
         if let Some(win) = self.wins.get_mut(&w) {
             win.reveal(p);
+            win.side_agent = Some(p);
         }
         self.redraw_all();
         true
@@ -4580,6 +4601,15 @@ impl App {
         } else {
             Vec::new()
         };
+        self.side_row_to_show(wid, &side_rows);
+        let tip = self.tip_now(wid);
+        let pane_tools: HashMap<PaneId, &'static str> = self
+            .wins
+            .get(&wid)
+            .into_iter()
+            .flat_map(|w| &w.panes)
+            .filter_map(|(id, p)| Some((*id, tools::symbol(pane_tool(p, &self.core_infos)?)?)))
+            .collect();
         let mouse = (self.mouse.x, self.mouse.y);
         let tick = self.tick();
         let now = Instant::now();
@@ -4679,6 +4709,7 @@ impl App {
             String,
             Option<&'static str>,
             Option<&'static icons::Icon>,
+            Option<&'static str>,
         );
         let bar_tabs: Vec<BarTab> = if bar_rect.is_some() && !w.empty {
             w.book
@@ -4698,6 +4729,7 @@ impl App {
                         w.tab_title(t),
                         w.mark_of(&panes).map(|b| b.1),
                         urgent.or_else(|| panes.iter().find_map(|id| pane_icons.get(id).copied())),
+                        panes.iter().find_map(|id| pane_tools.get(id).copied()),
                     )
                 })
                 .collect()
@@ -5124,6 +5156,7 @@ impl App {
             }
         }
         let places = w.places;
+        let mut side_scroll = w.side_scroll;
         // Something still sliding into place: draw the next frame soon.
         let mut sliding = side_moving;
         // Everything from here (the interface) is drawn above the glass.
@@ -5217,7 +5250,7 @@ impl App {
                     &|i| names.get(i).map(|(id, _)| Ui::UsageItem(id)),
                 );
             };
-            let draw_side = |p: &mut chrome::Painter<'_, '_, Ui>, side: Rect| {
+            let mut draw_side = |p: &mut chrome::Painter<'_, '_, Ui>, side: Rect| {
                 let footer = [
                     ("Go To", Ui::Act(Action::GotoPicker)),
                     ("Settings", Ui::Act(Action::Settings(String::new()))),
@@ -5229,11 +5262,15 @@ impl App {
                     &footer,
                     &|c| Ui::Side(c.clone()),
                     Ui::Grip(dock::Block::Sidebar),
+                    &mut side_scroll,
                 )
                 .into_iter()
                 .filter_map(|(i, r)| {
                     let row = side_rows.get(i)?;
-                    if row.kind == sidebar::Kind::Agent && row.tone == sidebar::Tone::Working {
+                    if r.h > 0
+                        && row.kind == sidebar::Kind::Agent
+                        && row.tone == sidebar::Tone::Working
+                    {
                         spins.set(true);
                     }
                     Some((r, row.drag.clone()?))
@@ -5420,11 +5457,12 @@ impl App {
                 let chips: Vec<chrome::TabChip> = bar_tabs
                     .iter()
                     .zip(shifts)
-                    .map(|((t, title, mark, icon), shift)| chrome::TabChip {
+                    .map(|((t, title, mark, icon, symbol), shift)| chrome::TabChip {
                         title,
                         current: *t == current,
                         agent: mark.map(|m| (m, sidebar::mark_tone(m))),
                         icon: *icon,
+                        symbol: *symbol,
                         shift,
                         lifted: lifted == Some(*t),
                     })
@@ -5548,6 +5586,7 @@ impl App {
                     Ui::GripCorner(b),
                 );
             }
+            w.side_scroll = side_scroll;
             w.side_drags = side_drags
                 .into_iter()
                 .map(|(r, d)| {
@@ -6012,6 +6051,7 @@ impl App {
                 section,
                 &body,
                 selected,
+                &mut w.settings_top,
                 &Ui::Set,
                 if show_keys { &keys_footer } else { &footer },
                 Ui::SettingsClose,
@@ -6020,6 +6060,7 @@ impl App {
             if show_keys {
                 w.shortcuts.room = room;
             }
+            w.settings_fit = room;
             if let Some(m) = mark {
                 w.appear
                     .keep("settings", p.frame.drawn_since(m), (0, pt(16.0)));
@@ -6031,6 +6072,19 @@ impl App {
         // out over everything, taking no clicks.
         for (drawn, l) in w.appear.leaving(now, calm) {
             frame.replay(drawn, l.fade, l.shift);
+        }
+        if let Some(tip) = &tip {
+            let mut p = chrome::Painter {
+                clip: None,
+                r: &mut w.renderer,
+                frame: &mut frame,
+                c: chrome::Colors::of(theme),
+                hover: Some(mouse),
+                tick,
+                hits: Vec::new(),
+                glass: glass_on,
+            };
+            draw_tip(&mut p, &w.hits, tip);
         }
         let opacity = if self.opaque_override {
             1.0
@@ -6923,8 +6977,9 @@ impl App {
             .into_iter()
             .filter_map(|id| {
                 let p = w.panes.get(&id)?;
-                let icon = match &p.status {
-                    Some(s) if !s.app.is_empty() => s.app.clone(),
+                let icon = match (&p.status, pane_tool(p, &self.core_infos)) {
+                    (Some(s), _) if !s.app.is_empty() => s.app.clone(),
+                    (_, Some(tool)) => tool.into(),
                     _ => pane_program(p, &self.core_infos).unwrap_or_default(),
                 };
                 let detail = p
@@ -7016,7 +7071,9 @@ impl App {
                         let icon = pane
                             .and_then(|p| match &p.status {
                                 Some(s) if !s.app.is_empty() => Some(s.app.clone()),
-                                _ => pane_program(p, &self.core_infos),
+                                _ => pane_tool(p, &self.core_infos)
+                                    .map(String::from)
+                                    .or_else(|| pane_program(p, &self.core_infos)),
                             })
                             .unwrap_or_default();
                         let detail = pane
@@ -7283,7 +7340,14 @@ impl App {
             space: sidebar::RowLayout::parse(&self.user.config.sidebar_space_row),
             agent: sidebar::RowLayout::parse(&self.user.config.sidebar_agent_row),
         };
-        let mut rows = sidebar::build(&spaces, &agents, &background, &machines, &layouts);
+        let mut rows = self.tool_rows();
+        rows.extend(sidebar::build(
+            &spaces,
+            &agents,
+            &background,
+            &machines,
+            &layouts,
+        ));
         sidebar::show_archived(&mut rows, archived_count(false));
         rows
     }
@@ -7402,6 +7466,11 @@ impl App {
             }
             return;
         }
+        self.start_tool(argv, name, cwd);
+    }
+
+    /// The same in a new tab in any case.
+    fn start_tool(&mut self, argv: Vec<String>, name: String, cwd: PathBuf) {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ring"));
         // An error would close the tab at once.
         let mut held = argv.clone();
@@ -7706,6 +7775,7 @@ impl App {
             Click::AddMachine => {
                 self.perform(event_loop, &Action::AddMachine);
             }
+            Click::ToggleTools => self.toggle_tools(),
             Click::AgentActivity => self.show_feed(activity::View::History),
             Click::NewAgent => self.show_new_menu(true),
             Click::CloseSpace((w, tab)) => {
@@ -9183,6 +9253,11 @@ impl App {
                 | Action::GotoTerminal(_)
                 | Action::Resources(_)
                 | Action::Schedules
+                | Action::NewSchedule
+                | Action::ReviewChanges(_)
+                | Action::PullRequest(_)
+                | Action::CleanWorktrees
+                | Action::ChatHistory
                 | Action::Spending
                 | Action::Extensions(_)
                 | Action::Helpers(_)
@@ -9372,8 +9447,12 @@ impl App {
                 self.goto_terminal(event_loop, t);
                 return true;
             }
-            Action::Schedules => {
-                self.schedules();
+            Action::Schedules | Action::NewSchedule => {
+                self.schedules(*action == Action::NewSchedule);
+                return true;
+            }
+            Action::Settings(at) if at == tools::SETTINGS => {
+                self.customize_tools();
                 return true;
             }
             Action::Spending => {
@@ -10735,6 +10814,7 @@ impl App {
             | Action::GotoTerminal(_)
             | Action::Resources(_)
             | Action::Schedules
+            | Action::NewSchedule
             | Action::Spending
             | Action::Extensions(_)
             | Action::Helpers(_)
@@ -10881,6 +10961,10 @@ impl App {
         entries.push(Entry {
             symbol: Some("clock.arrow.circlepath"),
             ..item("Continue a Session…", Action::ChatHistory)
+        });
+        entries.push(Entry {
+            symbol: Some("calendar.badge.clock"),
+            ..item("Schedule a Prompt…", Action::NewSchedule)
         });
         // The user's agent templates (role + command).
         let templates: Vec<daemon::templates::Template> = daemon::templates::list()
@@ -11767,6 +11851,9 @@ impl App {
         self.drag = None;
         if self.mic_under_mouse().is_some() {
             return self.dictation_menu();
+        }
+        if self.tools_menu() {
+            return;
         }
         // On a space or a tab: show it, then its menu.
         match self.ui_hit().map(|h| h.1) {
@@ -14999,6 +15086,7 @@ impl App {
         if let Some(w) = win_ref!(self) {
             w.window.set_cursor_visible(true);
         }
+        self.tip_moved();
         if self.sidebar_drag {
             self.drag_sidebar();
             return;
@@ -15090,7 +15178,11 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
-        if self.shortcuts_wheel(delta) || self.palette_wheel(delta) {
+        if self.shortcuts_wheel(delta)
+            || self.palette_wheel(delta)
+            || self.settings_wheel(delta)
+            || self.sidebar_wheel(delta)
+        {
             return;
         }
         let Some(w) = win!(self) else { return };
@@ -16275,6 +16367,7 @@ impl ApplicationHandler<UserEvent> for App {
         if matches!(event, WindowEvent::MouseInput { state, .. } if state == pressed) {
             self.press_at = Some(Instant::now());
         }
+        self.tip_event(&event);
         match event {
             WindowEvent::CloseRequested => {
                 // The red button closes this tab (asking first if needed).
@@ -16610,6 +16703,7 @@ impl ApplicationHandler<UserEvent> for App {
         // while shown (folders change without events).
         let glance_wake = self.glance_at_programs(now);
         let pulls_wake = self.glance_at_pulls(now);
+        let tip_wake = self.tip_tick(now);
         self.glance_at_limits(now);
         let sidebar_shown = self.wins.values().any(|w| w.sidebar_cols > 0);
         if self.core.is_some() && sidebar_shown {
@@ -16712,6 +16806,7 @@ impl ApplicationHandler<UserEvent> for App {
             anim_wake,
             glance_wake,
             pulls_wake,
+            tip_wake,
         ]
         .into_iter()
         .flatten()

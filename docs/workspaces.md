@@ -134,6 +134,18 @@ What is removed, and how:
 
 For scripts and agents: `ring worktrees list [--all] [--json]`.
 
+## Tools in the sidebar
+
+The first section of the sidebar opens Ringmaster's own screens with a click: Schedules, Helpers, Review Changes, Pull Request, Worktrees, Resources, Sessions, Browser (macOS), Spending, MCP & Skills. A row shows its key when it has one. They open in a tab of the current space, for its project; one that is open already is shown.
+
+- A click on the heading **Tools** folds the section away. That is remembered.
+- *Settings → Layout* has a switch for each tool; right-click a tool → **Hide This Tool**, or **Customize…** for the switches.
+- `sidebar_tools` in `config.toml` lists them in the order you like: `sidebar_tools = "review pull_request schedules"`. The words are `schedules helpers review pull_request worktrees resources sessions browser spending extensions`; `""` hides the section.
+
+When the sidebar has more rows than room, the wheel or the trackpad scrolls it, and a thin bar at its edge says that there is more. What you go to by key comes into view.
+
+A button that is only a symbol says what it does, and its key, when the mouse rests on it for half a second.
+
 ## Resources and ports
 
 **Window → Resources…**, ⌘⌥E (Linux: Ctrl+Shift+Alt+E), `resources` or `ring top` lists every terminal by space with the CPU and memory its programs take. CPU is in percent of one core, so a build on eight cores shows up to 800 %; memory on macOS is the footprint Activity Monitor shows. Space unfolds a terminal's programs, Enter goes to the terminal, **s** or a click on a column sorts, **x** stops the terminal or the program under the cursor after a question. A program that doesn't end can be forced the second time.
@@ -243,7 +255,7 @@ These commands query the core's live terminals. Screen-only notices detected in 
 
 ## Schedules
 
-**Window → Schedules…**, `schedules` or `ring schedules` gives an agent a prompt at a time. **n** makes a schedule: a name, when, which agent or profile, the folder and the prompt.
+**Schedules** under Tools in the sidebar, **Window → Schedules…**, `schedules` or `ring schedules` gives an agent a prompt at a time. **n** (or **+ → Schedule a Prompt…**, `ring schedules --new`) makes a schedule: a name, when, which agent or profile, the folder and the prompt.
 
 | When | |
 |---|---|

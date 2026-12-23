@@ -23,6 +23,7 @@ use when::{When, Zone};
 pub const HELP: &str = "ring schedules: agents that get a prompt at a time
 
 Usage: ring schedules                      the list, with what came of each run
+       ring schedules --new                the same, at the form of a new one
        ring schedules list [--json]        the same for scripts and agents
        ring schedules runs [NAME] [--json] what became of the runs
        ring schedules add NAME OPTIONS     a new one
@@ -45,10 +46,19 @@ They run while Ringmaster's core runs, also without a window. An agent may
 write a schedule that is off; only a person turns it on, runs or removes it.
 ";
 
+/// Opens the screen at the form of a new schedule.
+pub const NEW: &str = "--new";
+
 enum Todo {
-    Screen,
-    List { json: bool },
-    Runs { name: Option<String>, json: bool },
+    /// At the form of a new one?
+    Screen(bool),
+    List {
+        json: bool,
+    },
+    Runs {
+        name: Option<String>,
+        json: bool,
+    },
     Add(Schedule),
     Set(String, Vec<Change>),
     Turn(String, bool),
@@ -60,8 +70,11 @@ type Change = Box<dyn FnOnce(&mut Schedule)>;
 
 fn parse(args: &[String], here: &Path) -> Result<Todo, String> {
     let Some(what) = args.first() else {
-        return Ok(Todo::Screen);
+        return Ok(Todo::Screen(false));
     };
+    if args == [NEW] {
+        return Ok(Todo::Screen(true));
+    }
     let (mut name, mut json) = (None, false);
     let mut changes: Vec<Change> = Vec::new();
     let mut it = args[1..].iter();
@@ -149,9 +162,13 @@ pub fn run(args: &[String]) -> i32 {
         let here = std::env::current_dir().unwrap_or_default();
         let file = Files::real();
         let said = match parse(args, &here).map_err(|e| format!("{e} (ring schedules --help)"))? {
-            Todo::Screen => {
+            Todo::Screen(new) => {
                 let mut screen = Screen::open("Schedules", TEXT_KEYS)?;
-                return Ok(Program::new(file, here).run(&mut screen));
+                let mut program = Program::new(file, here);
+                if new {
+                    program.view.edit(None);
+                }
+                return Ok(program.run(&mut screen));
             }
             Todo::List { json } => {
                 print!("{}", file.list(json));
@@ -632,7 +649,9 @@ mod tests {
 
     #[test]
     fn arguments() {
-        assert!(matches!(todo(&[]), Ok(Todo::Screen)));
+        assert!(matches!(todo(&[]), Ok(Todo::Screen(false))));
+        assert!(matches!(todo(&["--new"]), Ok(Todo::Screen(true))));
+        assert!(todo(&["--new", "a"]).is_err());
         assert!(matches!(
             todo(&["list", "--json"]),
             Ok(Todo::List { json: true })

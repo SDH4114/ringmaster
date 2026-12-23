@@ -434,6 +434,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Clean Up Worktrees…", "clean_worktrees"),
     ("Helpers of Agents…", "helpers"),
     ("Schedules…", "schedules"),
+    ("Schedule a Prompt…", "new_schedule"),
     ("Spending…", "spending"),
     ("MCP, Skills and Plugins…", "extensions"),
     ("Resources: CPU and Memory…", "resources"),

@@ -1297,7 +1297,7 @@ impl View {
         p.clip = Some(area);
         self.dock.paint(p, chat, s, focused, now);
         self.alive |= self.dock.alive;
-        self.show_hint(p, s, area, now);
+        self.show_hint(p, area, now);
         p.clip = was;
         // Forgotten items keep nothing.
         if self.cache.len() > 2 * rows.len() + 50 {
@@ -1384,7 +1384,7 @@ impl View {
     }
 
     /// Says what the button under the mouse does, once it rests there.
-    fn show_hint<H: Clone>(&mut self, p: &mut Painter<H>, s: Style, area: Rect, now: u64) {
+    fn show_hint<H: Clone>(&mut self, p: &mut Painter<H>, area: Rect, now: u64) {
         let found = p.hover.and_then(|(x, y)| self.words(x, y));
         let Some((r, words)) = found else {
             self.hint = None;
@@ -1399,19 +1399,7 @@ impl View {
             self.alive = true;
             return;
         }
-        let look = s.look(11.5, mix(s.c.bg, s.c.fg, 0.9));
-        let (w, h) = (text::width(&words, &look) + s.pt(16.0), s.pt(22.0));
-        let (left, right) = (area.x as f32, (area.x + area.w) as f32);
-        let x = r.x as f32 + (r.w as f32 - w) / 2.0;
-        let x = x.min(right - w - s.pt(6.0)).max(left + s.pt(6.0));
-        let mut y = (r.y + r.h) as f32 + s.pt(4.0);
-        if y + h > (area.y + area.h) as f32 - s.pt(4.0) {
-            y = r.y as f32 - h - s.pt(4.0);
-        }
-        let a = Area::new(x, y, w, h);
-        let edge = mix(s.c.bg, s.c.fg, 0.26);
-        card(p, a, s.pt(6.0), mix(s.c.bg, s.c.fg, 0.15), Some(edge));
-        put(p, x + s.pt(8.0), y, h, &words, &look, w);
+        crate::chrome::tooltip(p, area, r, &words, "");
     }
 
     /// What the button at a point does, for one without words of its own.

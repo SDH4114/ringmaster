@@ -69,6 +69,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Agent profiles (`agents.toml`): the same agent with another account, model, program or arguments, as an agent of its own in every menu ([docs](docs/chat-and-review.md#agent-profiles))
 - Put a space to sleep to free its memory; a click wakes it, with its tabs and its agents' conversations. Agents of chats nobody writes to end after a while and come back with the next message
 - Open In: a space's folder, or a file, in the editors and Git tools you have; the space's menu also has its issue, its pull request and the links in its note
+- Tools at the top of the sidebar open all of Ringmaster's screens with a click; pick and order them in Settings > Layout or with `sidebar_tools` ([docs](docs/workspaces.md#tools-in-the-sidebar)). Buttons that are only a symbol say what they do when the mouse rests on them
 - Resources (Cmd+Option+E, `ring top`): CPU, memory and ports of every terminal; the sidebar shows the servers of a space, a click opens them. Keep Awake holds the computer while agents work (`keep_awake`)
 - Spending (`ring spending`): what your chats used, by day, project, agent and model, with the costs the agents report themselves ([docs](docs/chat-and-review.md#what-agents-used))
 - Schedules (`ring schedules`): an agent gets a prompt at a time, say every weekday at nine, if you like in a new worktree or only when a command says so. What came of each run stays in a list, its conversation opens with a click ([docs](docs/workspaces.md#schedules))
