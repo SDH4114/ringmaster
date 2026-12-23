@@ -1875,6 +1875,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("unique", "Remove Duplicate Lines", ""),
     ("trim", "Trim Trailing Whitespace", "⌘K ⌘X"),
     ("copy_context", "Copy with File and Lines", "⌘K ⌘C"),
+    ("to_agent", "Send to Agent…", "⌘>"),
     ("undo", "Undo", "⌘Z"),
     ("redo", "Redo", "⌘⇧Z"),
     ("next_file", "Next File", "Ctrl+PageDown"),
@@ -1888,6 +1889,8 @@ pub struct Editor {
     pub cur: usize,
     pub prompt: Option<Prompt>,
     pub message: Option<(String, Instant)>,
+    /// Something for the window to do (an action).
+    pub ask: Option<String>,
     pub quit: bool,
     /// Ctrl+Q once with unsaved changes arms it; again quits.
     quit_armed: bool,
@@ -1932,6 +1935,7 @@ impl Editor {
             cur: 0,
             prompt: None,
             message: None,
+            ask: None,
             quit: false,
             quit_armed: false,
             close_armed: false,
@@ -2027,6 +2031,16 @@ impl Editor {
         }
     }
 
+    /// Shows a file, at a line and column (from 1) when there are some.
+    pub fn show(&mut self, path: &Path, at: Option<(usize, usize)>) {
+        self.prompt = None;
+        if self.open(path)
+            && let Some((line, col)) = at
+        {
+            self.jump(Pos::new(line.saturating_sub(1), col.saturating_sub(1)));
+        }
+    }
+
     fn save(&mut self) {
         if self.doc_ref().path.is_none() {
             self.prompt = Some(Prompt::SaveAs(Field::default()));
@@ -2053,10 +2067,7 @@ impl Editor {
     /// Files under the root for the finder (found once).
     fn files(&mut self) -> &Vec<String> {
         if self.files.is_none() {
-            let mut out = Vec::new();
-            walk(&self.root, &self.root, &mut out, 0);
-            out.sort();
-            self.files = Some(out);
+            self.files = Some(project_files(&self.root));
         }
         self.files.as_ref().unwrap_or_else(|| unreachable!())
     }
@@ -2231,8 +2242,8 @@ impl Editor {
         d.scroll_into_view(rows, cols);
     }
 
-    /// ⌘K ⌘C: the selection (or the cursor's line) with its file and lines.
-    fn copy_context(&mut self) {
+    /// The selection (or the cursor's line): its file, first and last line.
+    fn context(&self) -> (String, usize, usize, String) {
         let d = &self.docs[self.cur];
         let rel = match &d.path {
             Some(p) => p
@@ -2255,15 +2266,34 @@ impl Editor {
         } else {
             d.buf.slice(start, end)
         };
-        let copied = context_copy(&rel, start.line + 1, last + 1, &text, d.lang.name);
+        (rel, start.line + 1, last + 1, text)
+    }
+
+    /// ⌘K ⌘C: for an agent somewhere else.
+    fn copy_context(&mut self) {
+        let (path, first, last, text) = self.context();
+        let lang = self.docs[self.cur].lang.name;
+        let copied = context_copy(&path, first, last, &text, lang);
         self.clipboard.set(&copied);
         self.say("Copied with file and lines");
     }
 
+    /// ⌘>: the window asks which agent gets it.
+    fn offer(&mut self) {
+        let (path, first, last, text) = self.context();
+        let lines = match first == last {
+            true => first.to_string(),
+            false => format!("{first}-{last}"),
+        };
+        self.ask = Some(format!("offer_to_agent:{path}:{lines}\n{text}"));
+    }
+
     /// Runs a palette command.
     pub fn run_command(&mut self, id: &str) {
-        if id == "copy_context" {
-            return self.copy_context();
+        match id {
+            "copy_context" => return self.copy_context(),
+            "to_agent" => return self.offer(),
+            _ => {}
         }
         let d = self.doc();
         match id {
@@ -2609,6 +2639,7 @@ impl Editor {
             }
             (Char('a'), S) => d.select_all(),
             (Char('l'), S) => d.select_lines(),
+            (Char('.' | '>'), x) if x == S | SH => self.offer(),
             (Char('d'), S) => {
                 if !d.select_next() {
                     self.say("No more matches");
@@ -3120,8 +3151,21 @@ const SKIP: &[&str] = &[
     "Pods",
 ];
 
+/// The files of a project, sorted. Of the home folder only what lies in
+/// it: a walk would read everything there is and make macOS ask about
+/// Documents, Desktop and the rest.
+pub(crate) fn project_files(root: &Path) -> Vec<String> {
+    let above_home = dirs::home_dir().is_some_and(|h| h.starts_with(root));
+    let mut out = Vec::new();
+    walk(root, root, &mut out, if above_home { DEEPEST } else { 0 });
+    out.sort();
+    out
+}
+
+const DEEPEST: usize = 12;
+
 fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
-    if depth > 12 || out.len() >= 30_000 {
+    if depth > DEEPEST || out.len() >= 30_000 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -3872,6 +3916,20 @@ mod tests {
         assert_eq!(
             e.clipboard.get(),
             "File: src/main.rs\nLine: 2\n```rust\nfn b() {}\n```\n"
+        );
+        // ⌘> hands it to the window, which asks for whom.
+        press(&mut e, K::Char('.'), m::SUPER | m::SHIFT);
+        let asked = e.ask.take().unwrap();
+        assert_eq!(asked, "offer_to_agent:src/main.rs:2\nfn b() {}\n");
+        press(&mut e, K::Up, 0);
+        press(&mut e, K::Up, 0);
+        press(&mut e, K::Down, m::SHIFT);
+        press(&mut e, K::Down, m::SHIFT);
+        press(&mut e, K::Char('.'), m::SUPER | m::SHIFT);
+        let asked = e.ask.take().unwrap();
+        assert_eq!(
+            asked,
+            "offer_to_agent:src/main.rs:1-2\nfn a() {}\nfn b() {}\n"
         );
     }
 

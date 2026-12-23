@@ -394,6 +394,21 @@ impl Layout {
         true
     }
 
+    /// Puts `new` in the place of `old` (a tile or a floating pane).
+    pub fn replace(&mut self, old: PaneId, new: PaneId) -> bool {
+        if let Some(Node::Leaf(id)) = find_leaf_mut(&mut self.root, old) {
+            *id = new;
+            return true;
+        }
+        match self.floating.iter_mut().find(|f| f.pane == old) {
+            Some(f) => {
+                f.pane = new;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The divider under (x, y), within `grab` pixels: its index (splits
     /// in pre-order) and whether it's vertical (moves left/right).
     pub fn divider_at(&self, area: Rect, x: f64, y: f64, grab: f64) -> Option<(usize, bool)> {
@@ -1045,5 +1060,10 @@ mod tests {
         assert_eq!(before, after, "the places keep their sizes");
         assert!(!l.swap(1, 9));
         assert!(!l.swap(2, 2));
+        assert!(l.replace(2, 7));
+        assert!(!l.replace(2, 8), "it is gone");
+        assert_eq!(l.panes(), vec![3, 7, 1]);
+        l.float(7);
+        assert!(l.replace(7, 9) && l.is_floating(9));
     }
 }

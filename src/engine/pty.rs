@@ -244,7 +244,7 @@ impl Pty {
 
 /// Short name of process `pid` ("vim", "cargo"), "" if unknown.
 #[cfg(target_os = "macos")]
-fn name_of(pid: libc::pid_t) -> String {
+pub fn name_of(pid: libc::pid_t) -> String {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer and its length.
     let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -253,7 +253,7 @@ fn name_of(pid: libc::pid_t) -> String {
 
 /// Short name of process `pid` (`/proc/<pid>/comm`), "" if unknown.
 #[cfg(not(target_os = "macos"))]
-fn name_of(pid: libc::pid_t) -> String {
+pub fn name_of(pid: libc::pid_t) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .map(|s| s.trim_end().to_string())
         .unwrap_or_default()

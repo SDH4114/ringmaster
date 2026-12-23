@@ -213,19 +213,6 @@ fn natural_name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     x.len().cmp(&y.len()).then_with(|| a.cmp(&b))
 }
 
-/// The shell command that shows a row: a change as its diff (a new file
-/// as itself), a file in `less`.
-pub fn preview_command(kind: Kind, row: &Row) -> String {
-    let q = shell_quote(&row.path.to_string_lossy());
-    if let Some(line) = row.line {
-        return format!("less -R +{line} -- {q}");
-    }
-    match (kind, row.mark.as_str()) {
-        (Kind::Changes, "??") | (Kind::Files, _) => format!("less -R -- {q}"),
-        (Kind::Changes, _) => format!("git -c color.ui=always diff HEAD -- {q} | less -R"),
-    }
-}
-
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -383,26 +370,6 @@ mod tests {
         assert_eq!(rows[0].mark, "▾");
         assert_eq!(tree(&dir, &open, 2).len(), 2, "limit");
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn previews_quote_paths() {
-        let row = Row {
-            mark: "M".into(),
-            text: "it's.rs".into(),
-            depth: 0,
-            path: PathBuf::from("/r/it's.rs"),
-            dir: false,
-            line: None,
-        };
-        assert_eq!(
-            preview_command(Kind::Changes, &row),
-            "git -c color.ui=always diff HEAD -- '/r/it'\\''s.rs' | less -R"
-        );
-        assert_eq!(
-            preview_command(Kind::Files, &row),
-            "less -R -- '/r/it'\\''s.rs'"
-        );
     }
 }
 
@@ -646,7 +613,6 @@ mod file_operations_tests {
         assert!(rows[0].text.starts_with("src/file:2"));
         assert!(rows[0].text.ends_with("A.C!"));
         assert_eq!(search_text(&root, "  a.c", false, || false).unwrap(), rows);
-        assert!(preview_command(Kind::Files, &rows[0]).starts_with("less -R +2 -- "));
         assert_eq!(search_text(&root, "a.c", true, || false).unwrap().len(), 2);
         assert!(search_text(&root, "", true, || false).unwrap().is_empty());
         std::fs::write(root.join("many"), "a.c\n".repeat(3001)).unwrap();

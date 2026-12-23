@@ -41,6 +41,10 @@ pub fn prepare_dir(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn whole(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or(path.into())
+}
+
 /// Starts `ring core` in the background (its own session, so it outlives
 /// whoever started it), logging to `core.log` beside the socket.
 fn start_core(socket: &Path) -> Result<(), String> {
@@ -53,23 +57,24 @@ fn start_core(socket: &Path) -> Result<(), String> {
         .open(&log)
         .map_err(|e| format!("{}: {e}", log.display()))?;
     let mut cmd = std::process::Command::new(exe);
+    // Not in the project it happened to be started from: it would keep that
+    // folder in use as long as it runs. Paths from there become whole ones.
+    cmd.current_dir("/").env("RING_SOCKET", whole(socket));
+    for key in ["RING_CONFIG_DIR", "RING_STATE_DIR"] {
+        if let Some(dir) = std::env::var_os(key).filter(|d| !d.is_empty()) {
+            cmd.env(key, whole(Path::new(&dir)));
+        }
+    }
     cmd.arg("core")
         .arg("serve")
-        .env("RING_SOCKET", socket)
         // Terminals started by the core shouldn't think they're nested.
         .env_remove("RING_TERMINAL_ID")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(log);
-    use std::os::unix::process::CommandExt;
-    // SAFETY: setsid is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("starting the core: {e}"))?;
+    let mut child = crate::procs::own_session(&mut cmd)
+        .spawn()
+        .map_err(|e| format!("starting the core: {e}"))?;
     // Reap it if it dies early, so it doesn't linger as a zombie.
     std::thread::spawn(move || {
         let _ = child.wait();

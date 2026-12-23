@@ -10,19 +10,28 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Search file contents, open results at a line, rank recently opened files and switch across worktrees.
 - [x] File moves and copies, Finder drops into folders and Git indicators with Changes open.
 - [x] Move to Trash with confirmation.
+- [x] Safe worktree cleanup: what is merged, what would be lost, the Trash for files that are nowhere else.
+- [x] CPU, memory and ports of every terminal; servers in the sidebar, opened from there; leftovers of closed terminals.
 - [ ] Sparse checkout controls.
 - [x] Workspace status and notes, nested repository discovery and opening folders as child spaces.
 - [ ] Coordinated multi-repository worktrees, unified Changes and project import.
 
+## Interface
+
+- [x] Shortcuts screen: search by name or key, taken keys, recording, built-in keys back.
+- [x] One picker over open tabs, files, sessions and agents (Go To).
+- [ ] Open a folder or file in another app; links to the issue and the pull request of a space.
+
 ## Git and review
 
 - [x] Separate staged and working diffs, file history, blame, branch and stash views.
-- [ ] Side-by-side review, comments on lines and staging selected hunks.
+- [x] Side-by-side review, comments on lines and staging selected hunks.
 - [x] Commit message prompt, history graph, fetch, fast-forward pull and push.
 - [x] Hand a paused merge, rebase or cherry-pick to an agent; draft commit subjects with an agent; ahead/behind in the sidebar.
 - [x] Move tabs, panes and spaces between spaces and windows from menus; shells follow the space's folder; fork an agent into a new worktree; hand off to another agent; copy the last command output.
-- [ ] Conflict review view and PR actions.
-- [ ] Review agent changes by task, with a baseline and selective restore.
+- [x] Pull requests: opening, checks with logs, comments and failed checks handed to an agent, merging; worktrees from issues, pull requests and branches.
+- [ ] Conflict review view.
+- [x] Review agent changes by task, with a baseline and selective restore (chats: every turn).
 
 ## Editor and browser
 
@@ -32,8 +41,10 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 
 ## Agents and automation
 
-- [ ] Native chat, searchable session history, switching between chat and terminal with session continuity.
+- [x] Native chat, searchable session history, switching between chat and terminal with session continuity.
 - [x] Searchable activity for open panes, unread events, attention queue and live CLI filters.
+- [x] Keep the computer awake while agents work.
+- [x] Chats go on by themselves when a usage limit resets.
 - [ ] Agent profiles, account switching, persistent session and usage history.
 - [ ] Task schedules, event triggers, run history and approval controls.
 - [ ] GitHub, Linear, Jira and Slack integrations, with per-project permissions.

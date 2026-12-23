@@ -114,6 +114,7 @@ pub fn file_menu(
         actions.extend([
             ("Stage File", Stage),
             ("Unstage File", Unstage),
+            ("Review Changes", Review(R::File)),
             ("Staged Diff", Review(R::FileStaged)),
             ("Unstaged Diff", Review(R::FileUnstaged)),
             ("File History", Review(R::FileHistory)),
@@ -296,6 +297,7 @@ pub fn trigger_label(t: &Trigger) -> String {
         }
     }
     match &t.key {
+        KeyName::Char(' ') => out.push_str("Space"),
         KeyName::Char(c) => out.extend(c.to_uppercase()),
         KeyName::Named(n) => out.push_str(match n.as_str() {
             "arrow_up" => "↑",
@@ -393,7 +395,7 @@ impl MenuBar {
             }),
         );
         let updates = b.action("Check for Updates…", Action::CheckForUpdates);
-        let settings = b.action("Settings…", Action::Settings);
+        let settings = b.action("Settings…", Action::Settings(String::new()));
         let reload = b.action("Reload Configuration", Action::ReloadConfig);
         let open_file = b.action("Open Config File", Action::OpenConfig);
         let folder = b.command("Open Config Folder", Command::OpenConfigFolder);
@@ -595,12 +597,14 @@ impl MenuBar {
             b.action("Next Agent", Action::GotoAgent(1)),
         ];
         let float = b.action("Float on Top", Action::ToggleWindowFloatOnTop);
+        let resources = b.action("Resources…", Action::Resources(false));
         let window = submenu(
             "Window",
             &[
                 &PredefinedMenuItem::minimize(None),
                 &PredefinedMenuItem::maximize(Some("Zoom")),
                 &float,
+                &resources,
                 &sep(),
                 &tab_items[0],
                 &tab_items[1],
@@ -679,6 +683,12 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
     let copy = b.action_enabled("Copy", Action::CopyToClipboard, state.has_selection);
     let paste = b.action("Paste", Action::PasteFromClipboard);
     let select_all = b.action("Select All", Action::SelectAll);
+    let send = if state.has_selection {
+        "Send Selection to Agent…"
+    } else {
+        "Send Last Output to Agent…"
+    };
+    let send = b.action(send, Action::SendToAgent(None, None));
     let [right, left, down, up] = split_items(&mut b);
     let several = state.panes > 1;
     let zoom = b.check(
@@ -700,11 +710,12 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
         state.read_only,
     );
     let rename = b.command("Change Terminal Title…", Command::RenameTerminal);
-    let settings = b.action("Settings…", Action::Settings);
+    let settings = b.action("Settings…", Action::Settings(String::new()));
     let menu = Menu::with_items(&[
         &copy,
         &paste,
         &select_all,
+        &send,
         &sep(),
         &right,
         &left,
@@ -728,13 +739,15 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
 }
 
 /// Right-click menu of a space in the sidebar. `repo`: its folder is in
-/// a git repo; `worktree`: it is a worktree checkout (can be deleted).
+/// a git repo; `worktree`: it is a worktree checkout (can be deleted);
+/// `ports`: servers running in its terminals.
 pub fn space_menu(
     keybinds: &Keybinds,
     repo: bool,
     worktree: bool,
     preset: Option<(&str, bool)>,
     muted: bool,
+    ports: &[u16],
 ) -> (Menu, HashMap<MenuId, Command>) {
     let mut b = Builder {
         keybinds,
@@ -748,12 +761,18 @@ pub fn space_menu(
     let rename = b.action("Rename Space…", Action::RenameSpace);
     let new_tab = b.action("New Tab", Action::NewTab);
     let new_wt = b.action_enabled("New Worktree…", Action::NewWorktree, repo);
+    let from = b.action_enabled(
+        "New Worktree From…",
+        Action::WorkspaceFrom(String::new()),
+        repo,
+    );
     let open_wt = b.action_enabled("Open Worktree…", Action::OpenWorktree, repo);
     let del_wt = b.action_enabled(
         "Delete Worktree Checkout…",
         Action::DeleteWorktree,
         worktree,
     );
+    let clean = b.action_enabled("Clean Up Worktrees…", Action::CleanWorktrees, repo);
     let up = b.action("Move Space Up", Action::MoveSpace(-1));
     let down = b.action("Move Space Down", Action::MoveSpace(1));
     let new_space = b.action("New Space", Action::NewSpace);
@@ -784,8 +803,25 @@ pub fn space_menu(
     let note = b.action("Workspace Note…", Action::WorkspaceNote);
     let status = b.action("Workspace Status…", Action::WorkspaceStatus);
     let nested = b.action("Find Nested Repositories…", Action::FindRepositories);
-    let mut items: Vec<&dyn IsMenuItem> =
-        vec![&rename, &new_tab, &note, &status, &mute, &nested, &save];
+    let open: Vec<MenuItem> = ports
+        .iter()
+        .take(5)
+        .map(|p| b.action(&format!("Open localhost:{p}"), Action::OpenPort(*p)))
+        .collect();
+    let s0 = sep();
+    let mut items: Vec<&dyn IsMenuItem> = open.iter().map(|i| i as _).collect();
+    if !open.is_empty() {
+        items.push(&s0);
+    }
+    items.extend([
+        &rename as &dyn IsMenuItem,
+        &new_tab,
+        &note,
+        &status,
+        &mute,
+        &nested,
+        &save,
+    ]);
     if let Some(l) = &launch {
         items.push(l);
     }
@@ -793,7 +829,15 @@ pub fn space_menu(
         items.push(d);
     }
     let (s1, s2) = (sep(), sep());
-    items.extend([&s1 as &dyn IsMenuItem, &new_wt, &open_wt, &del_wt, &s2]);
+    items.extend([
+        &s1 as &dyn IsMenuItem,
+        &new_wt,
+        &from,
+        &open_wt,
+        &del_wt,
+        &clean,
+        &s2,
+    ]);
     let s3 = sep();
     items.extend([
         &up as &dyn IsMenuItem,
@@ -950,7 +994,7 @@ pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId
     // Reordering is a drag in the bar itself; the menu only says so.
     let how = b.command(
         "Drag an Agent in the Bar to Move It",
-        Command::Action(Action::Settings),
+        Command::Action(Action::Settings(String::new())),
     );
     how.set_enabled(false);
     let five = b.check(
@@ -978,7 +1022,7 @@ pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId
     );
     let docks = dock_items(&mut b, crate::dock::Block::Usage, st.at);
     let hide = b.command("Hide Usage Bar", set("usage_bar", "false".into()));
-    let settings = b.action("Settings…", Action::Settings);
+    let settings = b.action("Settings…", Action::Settings(String::new()));
     let (s1, s2, s3, s4) = (sep(), sep(), sep(), sep());
     let mut items: Vec<&dyn IsMenuItem> = agents.iter().map(|i| i as &dyn IsMenuItem).collect();
     items.extend([
@@ -1028,6 +1072,7 @@ pub fn pane_menu(
     let to_space = b.action("Move to Space…", Action::MoveToSpace(Some(pane)));
     let to_new_space = b.action("Move to New Space", Action::MoveToNewSpace(Some(pane)));
     let last_output = b.action("Copy Last Command Output", Action::CopyLastOutput);
+    let send = b.action("Send to Agent…", Action::SendToAgent(None, None));
     let fork = b.action(
         "Fork Agent into New Worktree",
         Action::ForkAgent(Some(pane)),
@@ -1036,6 +1081,7 @@ pub fn pane_menu(
         "Hand Off to Another Agent…",
         Action::HandOff(Some(pane), None),
     );
+    let view = b.action("Switch Between Chat and Terminal", Action::ToggleChat);
     let rename = b.command("Change Terminal Title…", Command::RenameTerminal);
     let read_only = b.check(
         "Terminal Read-only",
@@ -1060,10 +1106,12 @@ pub fn pane_menu(
         &to_space,
         &to_new_space,
         &sep(),
+        &view,
         &fork,
         &hand_off,
         &sep(),
         &last_output,
+        &send,
         &rename,
         &read_only,
         &sep(),

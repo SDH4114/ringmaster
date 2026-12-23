@@ -156,6 +156,8 @@ pub struct Painter<'a, 'b, H> {
     /// Panels are Liquid Glass (GPU on macOS 26+): no solid backgrounds,
     /// highlights see-through.
     pub glass: bool,
+    /// Drawing stays inside this part of the frame (None = all of it).
+    pub clip: Option<Rect>,
 }
 
 impl<H: Clone> Painter<'_, '_, H> {
@@ -174,13 +176,13 @@ impl<H: Clone> Painter<'_, '_, H> {
         self.r.scale().round().max(1.0) as usize
     }
 
-    fn whole(&self) -> Rect {
-        Rect {
+    pub fn whole(&self) -> Rect {
+        self.clip.unwrap_or(Rect {
             x: 0,
             y: 0,
             w: self.frame.width,
             h: self.frame.height,
-        }
+        })
     }
 
     pub fn hovered(&self, r: Rect) -> bool {
@@ -661,7 +663,7 @@ impl<H: Clone> Painter<'_, '_, H> {
     }
 }
 
-type Corners = Rc<[Arc<Mask>; 4]>;
+pub(crate) type Corners = Rc<[Arc<Mask>; 4]>;
 
 thread_local! {
     static CORNERS: std::cell::RefCell<std::collections::HashMap<(usize, u8), Corners>> =
@@ -670,7 +672,7 @@ thread_local! {
 
 /// Antialiased quarter circles of radius `rad` (4×4 samples a pixel):
 /// top-left, top-right, bottom-left, bottom-right; coverage × `alpha`.
-fn corner_masks(rad: usize, alpha: u8) -> Corners {
+pub(crate) fn corner_masks(rad: usize, alpha: u8) -> Corners {
     if let Some(hit) = CORNERS.with(|c| c.borrow().get(&(rad, alpha)).cloned()) {
         return hit;
     }
@@ -845,7 +847,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 if shift > 0 {
                     p.fill(
                         Rect {
-                            x: r.x + shift - cw,
+                            x: (r.x + shift).saturating_sub(cw),
                             y,
                             w: px,
                             h,
@@ -1099,7 +1101,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                     _ if row.tone == Tone::Dim => c.dim,
                     _ => c.fg,
                 };
-                let right = r.x + r.w - px * 8;
+                let right = (r.x + r.w).saturating_sub(px * 8);
                 // A row's own buttons (+ a terminal in a space, × close it,
                 // stop a background terminal) show under the mouse, in
                 // place of the detail. Their hits are added below, after
@@ -1845,7 +1847,8 @@ pub fn popup<H: Clone>(
             }
             Kind::Hint => {
                 let faint = mix(bg, c.dim, 0.8);
-                p.label(tx, ry, eh, &e.label, faint, Style::Caption, row.w);
+                let room = text_right - tx;
+                p.label(tx, ry, eh, &e.label, faint, Style::Caption, room);
             }
             Kind::Item => {
                 let pickable = e.enabled && e.action.is_some();
@@ -1912,10 +1915,12 @@ pub fn popup<H: Clone>(
                     );
                     right = right.saturating_sub(kw + cw * 2);
                 }
-                if !e.detail.is_empty() {
-                    let dw = p
-                        .label_w(&e.detail, Style::Caption)
-                        .min(right.saturating_sub(x) / 2);
+                // The name first; a detail that gets a few letters says
+                // nothing.
+                let name_w = p.label_w(&e.label, Style::Body) + cw * 2;
+                let want = p.label_w(&e.detail, Style::Caption);
+                let dw = want.min(right.saturating_sub(x + name_w));
+                if dw > 0 && dw >= want.min(cw * 6) {
                     p.label(
                         right.saturating_sub(dw),
                         ry,
@@ -1982,7 +1987,7 @@ pub fn popup<H: Clone>(
                     }
                     let s = p.symbol_px() * 4 / 5;
                     if !p.symbol(
-                        "pencil",
+                        e.edit_symbol,
                         bx.x + (bx.w - s) / 2,
                         bx.y + (bx.h - s) / 2,
                         s,
@@ -2157,10 +2162,11 @@ pub fn space_form<H: Clone>(
     .into_iter()
     .filter(|r| f.shows(*r))
     .collect();
-    let row_h = (area.h.saturating_sub(ch * 10) / rows.len().max(1)).clamp(ch + ch / 2, ch * 2);
+    let n = rows.len() + usize::from(f.work.is_some());
+    let row_h = (area.h.saturating_sub(ch * 10) / n).clamp(ch + ch / 2, ch * 2);
     let cells = 64.min(area.w / cw.max(1)).max(30);
     let w = cells * cw;
-    let h = ch * 3 + rows.len() * row_h + ch * 2 + ch * 3 + ch;
+    let h = ch * 3 + n * row_h + ch * 2 + ch * 3 + ch;
     let r = Rect {
         x: area.x + area.w.saturating_sub(w) / 2,
         y: area.y + area.h.saturating_sub(h) / 3,
@@ -2235,6 +2241,11 @@ pub fn space_form<H: Clone>(
         );
         x + 2 * cw
     };
+    if let Some(work) = &f.work {
+        p.text(r.x + 2 * cw, y + (row_h - ch) / 2, "For", c.dim, false, 15);
+        p.label(cx, y, row_h, &work.label, c.fg, Style::Emphasis, cwide);
+        y += row_h;
+    }
     for row in &rows {
         let focused = f.focus == *row;
         let ty = y + (row_h - ch) / 2;
@@ -2298,11 +2309,11 @@ pub fn space_form<H: Clone>(
                     focused,
                     "HEAD, main, origin/main or commit",
                 );
-                for (offset, label, delta) in [(0, "‹", -1), (3 * cw, "›", 1)] {
+                for (offset, label, delta) in [(cw, "‹", -1), (4 * cw, "›", 1)] {
                     let b = Rect {
                         x: cx + cwide.saturating_sub(buttons) + offset,
                         y,
-                        w: 3 * cw,
+                        w: 2 * cw,
                         h: row_h,
                     };
                     p.label(b.x, b.y, b.h, label, c.fg, Style::Body, b.w);
@@ -2424,7 +2435,8 @@ pub fn space_form<H: Clone>(
                 } else {
                     ""
                 };
-                p.text(sw.x + sw.w + cw, ty, note, c.dim, false, cwide / cw);
+                let room = cwide.saturating_sub(sw.w + cw) / cw;
+                p.text(sw.x + sw.w + cw, ty, note, c.dim, false, room);
             }
             Field::Save => {
                 let sw = Rect {
@@ -2956,7 +2968,8 @@ pub fn tab_cells(n: usize, cells: usize) -> usize {
 
 /// The tab row: a chip per tab (agent mark, tinted when an agent needs
 /// you), a close "×" on the current or hovered one, "+", and `right`
-/// (status items) at the right end. `tab_hit(i, close)`.
+/// (status items) at the right end, which `status` makes a button.
+/// `tab_hit(i, close)`.
 #[allow(clippy::too_many_arguments)]
 pub fn tab_bar<H: Clone>(
     p: &mut Painter<H>,
@@ -2967,6 +2980,7 @@ pub fn tab_bar<H: Clone>(
     new: H,
     none: H,
     buttons: &[(&str, bool, H)],
+    status: Option<H>,
 ) {
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
@@ -3147,13 +3161,77 @@ pub fn tab_bar<H: Clone>(
         p.hit(b, h.clone());
     }
     if right_cells > 0 && x + 4 * cw + (right_cells + 1) * cw < right_edge {
-        p.text_right(right_edge - cw, ty, &right_text, c.dim, right_cells);
+        let w = p.text_w(&right_text, false);
+        let r = Rect {
+            x: right_edge.saturating_sub(w + 2 * cw),
+            y: by,
+            w: w + 2 * cw,
+            h: bh,
+        };
+        let over = status.is_some() && p.hovered(r);
+        if over {
+            let rad = p.radius();
+            p.round(r, rad, c.hover);
+        }
+        let color = if over { c.fg } else { c.dim };
+        p.text_right(right_edge - cw, ty, &right_text, color, right_cells);
+        if let Some(h) = status {
+            p.hit(r, h);
+        }
     }
 }
 
 /// SF Symbols of the Files and Changes lists (toolbar buttons, titles).
 pub const FILES_SYMBOL: &str = "sidebar.right";
 pub const CHANGES_SYMBOL: &str = "arrow.triangle.branch";
+
+/// The branch's pull request above the changes: what it is about, how it
+/// stands (`word`, in `color`). A click opens it.
+pub fn pull_request_row<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    text: &str,
+    word: &str,
+    color: u32,
+    hit: H,
+) -> Rect {
+    let (cw, ch) = (p.cw(), p.ch());
+    let height = ch * 3 / 2;
+    if area.h < height * 2 {
+        return area;
+    }
+    let r = Rect { h: height, ..area };
+    p.fill(r, p.c.chrome);
+    if p.hovered(r) {
+        let (c, rad) = (p.c.hover, p.radius());
+        p.round(r, rad, c);
+    }
+    let y = area.y + (height - ch) / 2;
+    let size = p.symbol_px().min(ch);
+    let mut x = area.x + cw;
+    if p.symbol(
+        "arrow.triangle.pull",
+        x,
+        area.y + (height - size) / 2,
+        size,
+        color,
+        crate::symbols::Weight::Medium,
+    ) {
+        x += size + cw / 2;
+    }
+    let right = area.x + area.w.saturating_sub(cw);
+    let left = match word.is_empty() {
+        true => right,
+        false => p.text_right(right, y, word, color, area.w / cw / 2),
+    };
+    p.text(x, y, text, p.c.fg, false, left.saturating_sub(x + cw) / cw);
+    p.hit(r, hit);
+    Rect {
+        y: area.y + height,
+        h: area.h - height,
+        ..area
+    }
+}
 
 /// A row of a side list (Changes, Files).
 pub struct ListRow<'a> {
@@ -3259,13 +3337,14 @@ pub fn files_toolbar<H: Clone>(
 /// The Changes list's buttons (commit, draft with an agent, pull, push):
 /// labels when they fit, icons otherwise. Returns the list's area under
 /// them (the whole area when it's too short for both).
-pub fn changes_toolbar<H: Clone>(p: &mut Painter<H>, area: Rect, actions: [H; 4]) -> Rect {
+pub fn changes_toolbar<H: Clone>(p: &mut Painter<H>, area: Rect, actions: [H; 5]) -> Rect {
     let height = p.ch() * 3 / 2;
     if area.h < height * 2 {
         return area;
     }
     p.fill(Rect { h: height, ..area }, p.c.chrome);
     let buttons = [
+        ("Review", "text.magnifyingglass", "R"),
         ("Commit…", "checkmark.circle", "✓"),
         ("Draft", "pencil", "D"),
         ("Pull", "arrow.down", "↓"),
@@ -3727,6 +3806,22 @@ pub enum PaletteMode {
     Places,
     Keys,
     Ask,
+    /// Saved sessions of agents.
+    Sessions,
+    /// Issues, pull requests and branches.
+    Sources,
+    /// Go To: whatever there is, in groups.
+    Anything,
+}
+
+/// An SF Symbol for a source of new work, by its detail's first words.
+fn source_symbol(detail: &str) -> &'static str {
+    match detail.split([' ', ',']).next() {
+        Some("issue") => "smallcircle.filled.circle",
+        Some("PR") => "arrow.triangle.pull",
+        Some("branch") => "arrow.triangle.branch",
+        _ => "magnifyingglass",
+    }
 }
 
 /// An SF Symbol for a command palette title (by its words).
@@ -3741,6 +3836,9 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if has("in editor") => "doc.text",
         _ if has("reset settings") => "arrow.counterclockwise",
         _ if has("what's new") => "sparkles",
+        _ if has("resources") => "cpu",
+        _ if has("keep awake") => "cup.and.saucer",
+        _ if has("listening ports") => "network",
         _ if has("welcome") => "hand.wave",
         _ if has("split right") || has("split left") => "rectangle.split.2x1",
         _ if has("split") => "rectangle.split.1x2",
@@ -3750,10 +3848,13 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if has("space") && has("new") => "plus.rectangle.on.folder",
         _ if has("space") => "square.stack",
         _ if has("worktree") => "arrow.triangle.branch",
+        _ if has("chat") => "bubble.left",
+        _ if has("session") => "clock.arrow.circlepath",
         _ if has("undo") => "arrow.uturn.backward",
         _ if has("redo") => "arrow.uturn.forward",
         _ if has("close") || has("quit") => "xmark.square",
         _ if has("copy") => "doc.on.doc",
+        _ if has("send") => "paperplane",
         _ if has("paste") => "doc.on.clipboard",
         _ if has("search") || has("find") || has("go to") => "magnifyingglass",
         _ if has("setting") || has("config") => "gearshape",
@@ -3776,6 +3877,19 @@ pub fn command_symbol(title: &str) -> &'static str {
     }
 }
 
+/// A row of the palette.
+#[derive(Clone, Default)]
+pub struct PaletteRow {
+    /// The heading over it, when it starts a group.
+    pub head: Option<String>,
+    pub title: String,
+    /// Keys, or where it is: at the right.
+    pub detail: String,
+    pub icon: Option<&'static crate::icons::Icon>,
+    /// An SF Symbol for a row without an icon; None = the list's own.
+    pub symbol: Option<&'static str>,
+}
+
 /// The command palette, like Spotlight: a large field with a magnifying
 /// glass, then rows with an icon, the title and keys at the right; the
 /// chosen row in the accent color.
@@ -3786,7 +3900,7 @@ pub fn palette<H: Clone>(
     query: &str,
     cursor: usize,
     label: Option<&str>,
-    rows: &[(String, String, Option<&'static crate::icons::Icon>)],
+    rows: &[PaletteRow],
     selected: usize,
     mode: PaletteMode,
     row_hit: &dyn Fn(usize) -> H,
@@ -3796,7 +3910,15 @@ pub fn palette<H: Clone>(
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
     p.hit(area, outside);
-    let visible = rows.len().min(10);
+    // Headings are lines of the list like the rows.
+    let mut lines: Vec<(usize, bool)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        lines.extend(row.head.is_some().then_some((i, true)));
+        lines.push((i, false));
+    }
+    let visible = lines
+        .len()
+        .min(if lines.len() > rows.len() { 13 } else { 10 });
     let field_h = ch * 2 + ch / 2;
     let row_h = ch + ch * 2 / 3;
     let pad = px * 8;
@@ -3844,7 +3966,10 @@ pub fn palette<H: Clone>(
         let hint = match mode {
             PaletteMode::Commands => "Search commands",
             PaletteMode::Places => "Go to a space, tab or agent",
-            PaletteMode::Keys => "Search keyboard shortcuts",
+            PaletteMode::Anything => "Go to a tab, file, session or agent",
+            PaletteMode::Sessions => "Search sessions",
+            PaletteMode::Sources => "Search, or type a number or an address",
+            PaletteMode::Keys => "Search keyboard shortcuts (⌥↩ changes one)",
             PaletteMode::Ask => "",
         };
         p.label(
@@ -3885,13 +4010,28 @@ pub fn palette<H: Clone>(
         );
     }
     if let Some(label) = label {
-        p.label(r.x + px * 18, y, row_h, label, c.dim, Style::Caption, r.w);
+        let room = r.w.saturating_sub(px * 36);
+        p.label(r.x + px * 18, y, row_h, label, c.dim, Style::Caption, room);
         y += row_h;
     }
     y += pad;
-    let first = selected.saturating_sub(visible.saturating_sub(1));
+    let chosen = lines.iter().position(|l| *l == (selected, false));
+    let first = (chosen.unwrap_or(0) + 1).saturating_sub(visible);
     let icon_s = p.icon_px();
-    for (i, (title, keys, icon)) in rows.iter().enumerate().skip(first).take(visible) {
+    for &(i, heading) in lines.iter().skip(first).take(visible) {
+        let PaletteRow {
+            head,
+            title,
+            detail: keys,
+            icon,
+            symbol,
+        } = &rows[i];
+        if let Some(head) = head.as_ref().filter(|_| heading) {
+            let (x, room) = (r.x + px * 18, r.w.saturating_sub(px * 36));
+            p.label(x, y + px * 2, row_h, head, c.dim, Style::Caption, room);
+            y += row_h;
+            continue;
+        }
         let row = Rect {
             x: r.x + pad,
             y,
@@ -3915,8 +4055,11 @@ pub fn palette<H: Clone>(
             p.icon(ix, y + row_h.saturating_sub(icon_s) / 2, icon_s, icon, fg);
         } else {
             let sym = match mode {
+                _ if symbol.is_some() => symbol.unwrap_or_default(),
                 PaletteMode::Commands => command_symbol(title),
-                PaletteMode::Places => "square.stack",
+                PaletteMode::Places | PaletteMode::Anything => "square.stack",
+                PaletteMode::Sessions => "bubble.left",
+                PaletteMode::Sources => source_symbol(keys),
                 PaletteMode::Keys => "keyboard",
                 PaletteMode::Ask => "text.cursor",
             };
@@ -3933,7 +4076,10 @@ pub fn palette<H: Clone>(
         let lx = ix + icon_s + px * 10;
         let mut right = row.x + row.w - px * 10;
         if !keys.is_empty() {
-            let kw = p.label_w(keys, Style::Body).min(row.w / 3);
+            // What the title leaves, but at least a third.
+            let end = lx + p.label_w(title, Style::Emphasis) + cw * 2;
+            let room = right.saturating_sub(end).max(row.w / 3);
+            let kw = p.label_w(keys, Style::Body).min(room);
             p.label(right - kw, y, row_h, keys, second, Style::Body, kw + 1);
             right = right.saturating_sub(kw + cw * 2);
         }
@@ -3966,6 +4112,8 @@ pub enum SetHit {
     Command(usize, CmdAct),
     /// The Commands section's New Command… button.
     NewCommand,
+    /// Something in the Shortcuts section.
+    Keys(crate::shortcuts::view::Hit),
 }
 
 /// What a quick command's row in Settings was clicked for.
@@ -3997,24 +4145,33 @@ pub struct ThemeCard<'a> {
 /// Columns of the theme gallery (keys move by a row of this many).
 pub const THEME_COLUMNS: usize = 3;
 
+/// What the section of the settings screen shows.
+pub enum SetBody<'a> {
+    Rows(&'a [SettingRow<'a>]),
+    /// The Themes section: a gallery of cards.
+    Themes(&'a [ThemeCard<'a>]),
+    /// The Commands section: the quick commands, each editable.
+    Commands(&'a [CommandCard<'a>]),
+    /// The Shortcuts section: every command with its keys.
+    Keys(&'a crate::shortcuts::view::List<'a>),
+}
+
 /// The settings screen: sections on the left, options with their
 /// controls (switch, ‹ choice ›, − number +) on the right, and buttons
-/// at the bottom.
+/// at the bottom. Returns how many lines of the Shortcuts list fit.
 #[allow(clippy::too_many_arguments)]
 pub fn settings<H: Clone>(
     p: &mut Painter<H>,
     area: Rect,
     sections: &[&str],
     section: usize,
-    rows: &[SettingRow],
-    cards: &[ThemeCard],
-    commands: Option<&[CommandCard]>,
+    body: &SetBody,
     selected: usize,
     hit: &dyn Fn(SetHit) -> H,
     footer: &[(&str, H)],
     outside: H,
     inside: H,
-) {
+) -> usize {
     use crate::settings::Kind as K;
     let c = p.c;
     let (cw, ch, px) = (p.cw(), p.ch(), p.px());
@@ -4106,32 +4263,28 @@ pub fn settings<H: Clone>(
     );
     let group_top = r.y + px * 8 + title_h;
     let group_bottom = (r.y + r.h).saturating_sub(foot_h);
-    // The Themes section: a gallery of cards instead of option rows.
-    let rows = if cards.is_empty() {
-        rows
-    } else {
-        let area = Rect {
-            x: cx,
-            y: group_top,
-            w: right.saturating_sub(cx),
-            h: group_bottom.saturating_sub(group_top),
-        };
-        theme_gallery(p, area, cards, selected, hit);
-        &[]
+    let content = Rect {
+        x: cx,
+        y: group_top,
+        w: right.saturating_sub(cx),
+        h: group_bottom.saturating_sub(group_top),
     };
-    // The Commands section: the quick commands, each editable.
-    let rows = match commands {
-        Some(list) => {
-            let area = Rect {
-                x: cx,
-                y: group_top,
-                w: right.saturating_sub(cx),
-                h: group_bottom.saturating_sub(group_top),
-            };
-            command_list(p, area, list, selected, hit);
+    let mut fitted = 0;
+    let rows: &[SettingRow] = match body {
+        SetBody::Rows(rows) => rows,
+        SetBody::Themes(cards) => {
+            theme_gallery(p, content, cards, selected, hit);
             &[]
         }
-        None => rows,
+        SetBody::Commands(list) => {
+            command_list(p, content, list, selected, hit);
+            &[]
+        }
+        SetBody::Keys(list) => {
+            let hit = |h| hit(SetHit::Keys(h));
+            fitted = crate::shortcuts::view::draw(p, content, list, selected, &hit);
+            &[]
+        }
     };
     let row_h = ch * 2 + ch / 2;
     let visible = (group_bottom.saturating_sub(group_top) / row_h).max(1);
@@ -4353,10 +4506,10 @@ pub fn settings<H: Clone>(
         x = x.saturating_sub(gap);
     }
     // Key hints only when they fit whole (a cut hint helps nobody).
-    let hints = if cards.is_empty() {
-        "↑↓ choose\u{2003} ←→ change\u{2003} ⇥ section\u{2003} esc close"
-    } else {
-        "arrows choose\u{2003} ↩ use\u{2003} ⇥ section\u{2003} esc close"
+    let hints = match body {
+        SetBody::Rows(_) => "↑↓ choose\u{2003} ←→ change\u{2003} ⇥ section\u{2003} esc close",
+        SetBody::Themes(_) => "arrows choose\u{2003} ↩ use\u{2003} ⇥ section\u{2003} esc close",
+        SetBody::Commands(_) | SetBody::Keys(_) => "↑↓ choose\u{2003} ⇥ section\u{2003} esc close",
     };
     let room = x.saturating_sub(cx + cw);
     if p.label_w(hints, Style::Caption) <= room {
@@ -4370,6 +4523,7 @@ pub fn settings<H: Clone>(
             room,
         );
     }
+    fitted
 }
 
 /// The colored icon tile of a settings section (System Settings style).
@@ -4677,6 +4831,7 @@ fn command_list<H: Clone>(
 fn section_icon(title: &str) -> (&'static str, u32) {
     match title {
         "Commands" => ("bolt.fill", 0xffd60a),
+        "Shortcuts" => ("keyboard.fill", 0x32ade6),
         "General" => ("gearshape.fill", 0x8e8e93),
         "Appearance" | "Look" => ("paintbrush.fill", 0xbf5af2),
         "Themes" => ("swatchpalette.fill", 0xff375f),
@@ -4853,6 +5008,7 @@ pub mod tests {
         let mut rows = rows();
         crate::sidebar::show_archived(&mut rows, 1);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c,
@@ -4902,6 +5058,38 @@ pub mod tests {
     }
 
     #[test]
+    fn a_sidebar_of_any_width_draws() {
+        // Folding slides it shut through every width, down to nothing.
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (full, h) = (r.ui_w * 32, r.ui_h * 34);
+        let mut rows = rows();
+        crate::sidebar::show_archived(&mut rows, 1);
+        let to_hit = |c: &Click<u8, u8>| T::Row(format!("{c:?}"));
+        let footer = [
+            ("Go To", T::Foot("goto")),
+            ("Settings", T::Foot("settings")),
+        ];
+        let mut buf = vec![0u32; full * h];
+        for w in (0..full).step_by(9) {
+            for glass in [false, true] {
+                let mut frame = Frame::pixels(&mut buf, full, h);
+                let mut p = Painter {
+                    clip: None,
+                    r: &mut r,
+                    frame: &mut frame,
+                    c: Colors::of(&theme()),
+                    hover: Some((w as f64 / 2.0, h as f64 / 2.0)),
+                    tick: 0,
+                    hits: Vec::new(),
+                    glass,
+                };
+                let area = Rect { x: 0, y: 0, w, h };
+                sidebar(&mut p, area, &rows, &footer, &to_hit, T::None);
+            }
+        }
+    }
+
+    #[test]
     fn hovered_background_row_stays_clickable() {
         // The × shows under the mouse; the rest of the row must still
         // open the terminal (a press is always over a hovered row).
@@ -4916,6 +5104,7 @@ pub mod tests {
         // Where the row is: a first pass without hover.
         let row = {
             let mut p = Painter {
+                clip: None,
                 r: &mut r,
                 frame: &mut frame,
                 c,
@@ -4932,6 +5121,7 @@ pub mod tests {
                 .0
         };
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c,
@@ -5003,6 +5193,7 @@ pub mod tests {
             let mut frame = Frame::pixels(&mut buf, w, h);
             let c = Colors::of(&theme());
             let mut p = Painter {
+                clip: None,
                 r: &mut r,
                 frame: &mut frame,
                 c,
@@ -5048,6 +5239,7 @@ pub mod tests {
         let mut buf = vec![0u32; w * h];
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme()),
@@ -5125,6 +5317,37 @@ pub mod tests {
             .any(|px| (px & 0xff) > 0xc0 && (px >> 16) & 0xff < 0x90);
         assert!(blue, "codex logo drawn");
         snapshot("popup", &buf, w, h);
+    }
+
+    #[test]
+    fn a_menu_cuts_the_detail_before_the_name() {
+        use crate::engine::action::Action;
+        use crate::popup::Entry;
+        let name = "New Worktree From an Issue";
+        let draw = |detail: &str| {
+            let entries = [Entry {
+                detail: detail.into(),
+                keys: "\u{2325}\u{2318}B".into(),
+                ..Entry::item(name, Action::NewTab)
+            }];
+            let mut part = Rect::default();
+            let (px, w, _) = painter_test(80, 8, |p, area| {
+                let row = |i| T::Tab(i, false);
+                let at = (area.w - 10, 20);
+                let (out, inside) = (T::None, T::None);
+                popup(
+                    p, area, &entries, at, false, None, &row, &row, &row, out, inside,
+                );
+                part = p.hits.iter().find(|h| h.1 == T::Tab(0, false)).unwrap().0;
+                part.w = p.px() * 10 + p.label_w(name, Style::Body);
+            });
+            let rows = px.chunks(w).skip(part.y).take(part.h);
+            rows.map(|r| r[part.x..][..part.w].to_vec())
+                .collect::<Vec<_>>()
+        };
+        let whole = draw("");
+        assert!(whole == draw("issue, pull request, branch"));
+        assert!(whole == draw(&"a long command ".repeat(9)));
     }
 
     #[test]
@@ -5216,6 +5439,33 @@ pub mod tests {
             );
         });
         snapshot("new_worktree", &buf, w, h);
+        let work = crate::pr::source::Work {
+            label: "Issue #12  Fold the sidebar when a window gets narrow, please".into(),
+            name: "#12 Fold the sidebar when a window gets".into(),
+            branch: "12-fold-the-sidebar-when-a-window-gets".into(),
+            start: "origin/main".into(),
+            issue: Some(12),
+            pull: None,
+        };
+        let f = SpaceForm::new("/tmp", vec![("Claude Code".into(), "claude".into())])
+            .for_work("/tmp", work);
+        for (cols, name) in [(90, "work_on_an_issue"), (36, "work_on_an_issue_narrow")] {
+            let mut hits = Vec::new();
+            let (buf, w, h) = painter_test(cols, 30, |p, area| {
+                space_form(
+                    p,
+                    area,
+                    &f,
+                    &|h| T::Row(format!("{h:?}")),
+                    T::None,
+                    T::Foot("in"),
+                );
+                hits = std::mem::take(&mut p.hits);
+            });
+            let bottom = hits.iter().map(|(r, _)| r.y + r.h).max().unwrap();
+            assert!(bottom <= h, "{name}: {bottom} of {h}");
+            snapshot(name, &buf, w, h);
+        }
     }
 
     #[test]
@@ -5375,6 +5625,53 @@ pub mod tests {
     }
 
     #[test]
+    fn the_status_can_be_a_button() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.ui_w * 100, r.ui_h * 2);
+        let theme = theme();
+        let mut row = |hover, status: Option<T>| {
+            let mut buf = vec![0u32; w * h];
+            let mut frame = Frame::pixels(&mut buf, w, h);
+            let mut p = Painter {
+                clip: None,
+                r: &mut r,
+                frame: &mut frame,
+                c: Colors::of(&theme),
+                hover,
+                tick: 0,
+                hits: Vec::new(),
+                glass: false,
+            };
+            let area = Rect { x: 0, y: 0, w, h };
+            let right = ["CPU 12 %  1.4 GB".to_string(), "12:30".to_string()];
+            let tab = |i, c| T::Tab(i, c);
+            tab_bar(
+                &mut p,
+                area,
+                &[],
+                &right,
+                &tab,
+                T::New,
+                T::None,
+                &[],
+                status,
+            );
+            let hits = std::mem::take(&mut p.hits);
+            let hit = hits.into_iter().find(|h| h.1 == T::Foot("status"));
+            (hit.map(|h| h.0), buf)
+        };
+        let (none, _) = row(None, None);
+        assert_eq!(none, None);
+        let (hit, plain) = row(None, Some(T::Foot("status")));
+        let r = hit.expect("a button");
+        assert!(r.x > w / 2 && r.x + r.w <= w && r.h <= h);
+        let middle = Some(((r.x + r.w / 2) as f64, (r.y + r.h / 2) as f64));
+        let (_, lit) = row(middle, Some(T::Foot("status")));
+        let corner = (r.y + r.h / 2) * w + r.x + r.h / 4;
+        assert_ne!(plain[corner], lit[corner], "lit under the mouse");
+    }
+
+    #[test]
     fn tab_bar_hits_and_alert_tint() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
         let (w, h) = (r.ui_w * 80, r.ui_h * 2);
@@ -5400,6 +5697,7 @@ pub mod tests {
             },
         ];
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -5419,6 +5717,7 @@ pub mod tests {
             T::New,
             T::None,
             &[("Files", true, T::Foot("files"))],
+            None,
         );
         let hits = std::mem::take(&mut p.hits);
         let kinds: Vec<&T> = hits.iter().map(|h| &h.1).collect();
@@ -5478,7 +5777,7 @@ pub mod tests {
     fn panel_buttons_have_separate_hits_above_list() {
         for cells in [20, 40] {
             painter_test(cells, 12, |p, area| {
-                let actions = ["commit", "draft", "pull", "push"].map(T::Foot);
+                let actions = ["review", "commit", "draft", "pull", "push"].map(T::Foot);
                 let list = changes_toolbar(p, area, actions.clone());
                 assert_eq!(p.hits.len(), actions.len());
                 for ((r, hit), expected) in p.hits.iter().zip(actions) {
@@ -5509,6 +5808,38 @@ pub mod tests {
     }
 
     #[test]
+    fn the_pull_request_sits_between_the_buttons_and_the_list() {
+        let row = |cells, text: &str, word: &str| {
+            painter_test(cells, 10, |p, area| {
+                let actions = ["review", "commit", "draft", "pull", "push"].map(T::Foot);
+                let list = changes_toolbar(p, area, actions);
+                p.hits.clear();
+                let color = p.c.tint;
+                let rest = pull_request_row(p, list, text, word, color, T::New);
+                let (r, hit) = &p.hits[0];
+                assert_eq!((hit, p.hits.len()), (&T::New, 1));
+                assert_eq!((r.y, r.w, rest.y), (list.y, area.w, r.y + r.h));
+                assert_eq!(rest.y + rest.h, area.y + area.h);
+                // No room for a list below it: no row.
+                p.hits.clear();
+                let low = Rect {
+                    h: r_low(p),
+                    ..list
+                };
+                assert_eq!(pull_request_row(p, low, text, word, color, T::New), low);
+                assert!(p.hits.is_empty());
+            })
+        };
+        fn r_low<H: Clone>(p: &Painter<H>) -> usize {
+            p.ch() * 2
+        }
+        let (buf, w, h) = row(40, "#12  Fold the sidebar like a drawer", "1 failed");
+        snapshot("pull_request_row", &buf, w, h);
+        row(12, "#12  Fold the sidebar like a drawer", "changes asked");
+        row(40, "Create Pull Request…", "");
+    }
+
+    #[test]
     fn header_and_toasts() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
         let (w, h) = (r.ui_w * 70, r.ui_h * 12);
@@ -5516,6 +5847,7 @@ pub mod tests {
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -5584,6 +5916,120 @@ pub mod tests {
         snapshot("header_toast", &buf, w, h);
     }
 
+    /// A short title leaves its room to the text at the right.
+    #[test]
+    fn palette_details_use_the_room_there_is() {
+        let ink = |title: &str, detail: &str| {
+            let rows = [PaletteRow {
+                title: title.into(),
+                detail: detail.into(),
+                ..Default::default()
+            }];
+            let (px, w, h) = painter_test(100, 14, |p, area| {
+                let mode = PaletteMode::Sources;
+                let (hit, none) = (|_| T::None, T::None);
+                palette(p, area, "", 0, None, &rows, 0, mode, &hit, none, T::New);
+            });
+            snapshot("palette_details", &px, w, h);
+            px
+        };
+        let long = "branch, checked out · 3148 d ago · The octocat";
+        assert!(ink("test", long) != ink("test", long.trim_end_matches("ctocat")));
+        // A long title keeps two thirds.
+        let title = "a branch with a name that takes more than its two thirds of the row";
+        assert!(ink(title, long) == ink(title, &format!("{long} and more")));
+    }
+
+    /// Headings are no rows: they take no click, and the chosen row is
+    /// always in view.
+    #[test]
+    fn palette_groups_have_headings() {
+        let rows: Vec<PaletteRow> = (0..24)
+            .map(|i| PaletteRow {
+                head: (i % 8 == 0).then(|| format!("Group {}", i / 8)),
+                title: format!("Row {i}"),
+                ..Default::default()
+            })
+            .collect();
+        for selected in [0, 7, 8, 23] {
+            let mut shown = Vec::new();
+            let (buf, w, h) = painter_test(80, 30, |p, area| {
+                let mode = PaletteMode::Anything;
+                let (hit, none) = (|i| T::Tab(i, false), T::None);
+                palette(
+                    p,
+                    area,
+                    "",
+                    0,
+                    None,
+                    &rows,
+                    selected,
+                    mode,
+                    &hit,
+                    none,
+                    T::New,
+                );
+                shown = p
+                    .hits
+                    .iter()
+                    .filter_map(|h| match h.1 {
+                        T::Tab(i, _) => Some((i, h.0.y)),
+                        _ => None,
+                    })
+                    .collect();
+            });
+            assert!(
+                shown.iter().any(|s| s.0 == selected),
+                "{selected}: {shown:?}"
+            );
+            // 13 lines, with the headings among them.
+            let heads = shown.iter().filter(|s| s.0 % 8 == 0).count();
+            assert!((13 - 2..=13).contains(&(shown.len() + heads)), "{shown:?}");
+            // A heading keeps its own line.
+            for s in shown.windows(2) {
+                let step = s[1].1 - s[0].1;
+                let one = shown[1].1 - shown[0].1;
+                let lines = if s[1].0 % 8 == 0 { 2 } else { 1 };
+                assert_eq!(step, one * lines, "{shown:?}");
+            }
+            if selected == 8 {
+                snapshot("palette_groups", &buf, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_caption_stays_inside_the_palette() {
+        let mut edge = 0;
+        let mut draw = |caption: &str| {
+            painter_test(60, 12, |p, area| {
+                let mode = PaletteMode::Sources;
+                let (hit, none) = (|_| T::None, T::None);
+                palette(
+                    p,
+                    area,
+                    "",
+                    0,
+                    Some(caption),
+                    &[],
+                    0,
+                    mode,
+                    &hit,
+                    none,
+                    T::New,
+                );
+                let shell = p.hits.iter().find(|h| h.1 == T::New).unwrap().0;
+                edge = shell.x + shell.w;
+            })
+        };
+        let (short, w, _) = draw("No.");
+        let (long, ..) = draw(&"The answer was a long one. ".repeat(9));
+        assert_ne!(short, long);
+        for (a, b) in short.chunks(w).zip(long.chunks(w)) {
+            assert_eq!(a[edge..], b[edge..]);
+        }
+    }
+
     #[test]
     fn palette_rows_are_clickable_and_scroll_to_selection() {
         let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
@@ -5592,6 +6038,7 @@ pub mod tests {
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -5600,11 +6047,13 @@ pub mod tests {
             hits: Vec::new(),
             glass: false,
         };
-        let rows: Vec<(String, String, Option<&'static crate::icons::Icon>)> = (0..20)
-            .map(|i| {
+        let rows: Vec<PaletteRow> = (0..20)
+            .map(|i| PaletteRow {
+                title: format!("Command {i}"),
+                detail: "cmd+k".into(),
                 // One row with a logo.
-                let icon = (i == 16).then(|| crate::icons::find("codex")).flatten();
-                (format!("Command {i}"), "cmd+k".to_string(), icon)
+                icon: (i == 16).then(|| crate::icons::find("codex")).flatten(),
+                ..Default::default()
             })
             .collect();
         let area = Rect { x: 0, y: 0, w, h };
@@ -5635,17 +6084,15 @@ pub mod tests {
         assert_eq!(*shown.last().unwrap(), 17, "the selection is in view");
         snapshot("palette", &buf, w, h);
         let (buf, w, h) = painter_test(80, 16, |p, area| {
+            let row = |title: &str, detail: &str, agent| PaletteRow {
+                title: title.into(),
+                detail: detail.into(),
+                icon: crate::icons::find(agent),
+                ..Default::default()
+            };
             let rows = vec![
-                (
-                    "● 14:08  codex · needs you  Review edits".into(),
-                    "web".into(),
-                    crate::icons::find("codex"),
-                ),
-                (
-                    "14:04  claude · done  Tests passed".into(),
-                    "api".into(),
-                    crate::icons::find("claude"),
-                ),
+                row("● 14:08  codex · needs you  Review edits", "web", "codex"),
+                row("14:04  claude · done  Tests passed", "api", "claude"),
             ];
             palette(
                 p,
@@ -5680,6 +6127,7 @@ pub mod tests {
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -5720,9 +6168,7 @@ pub mod tests {
             Rect { x: 0, y: 0, w, h },
             &["Look", "Window"],
             0,
-            &rows,
-            &[],
-            None,
+            &SetBody::Rows(&rows),
             1,
             &|s| match s {
                 SetHit::Section(i) => T::Tab(i, true),
@@ -5734,7 +6180,7 @@ pub mod tests {
                     (_, -1) => "minus",
                     _ => "plus",
                 }),
-                SetHit::Theme(_) | SetHit::Command(..) | SetHit::NewCommand => T::None,
+                _ => T::None,
             },
             &[("Close", T::New)],
             T::None,
@@ -5758,6 +6204,7 @@ pub mod tests {
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -5777,9 +6224,7 @@ pub mod tests {
             Rect { x: 0, y: 0, w, h },
             &["General", "Appearance"],
             0,
-            &[],
-            &[],
-            None,
+            &SetBody::Rows(&[]),
             0,
             &|s| match s {
                 SetHit::Section(i) => T::Tab(i, true),
@@ -5834,6 +6279,7 @@ pub mod tests {
             },
         ];
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -5847,9 +6293,7 @@ pub mod tests {
             Rect { x: 0, y: 0, w, h },
             &["Look", "Commands"],
             1,
-            &[],
-            &[],
-            Some(&list),
+            &SetBody::Commands(&list),
             1,
             &|s| match s {
                 SetHit::Command(i, CmdAct::Select) => T::Row(format!("row{i}")),
@@ -5892,6 +6336,7 @@ pub mod tests {
             })
             .collect();
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -5907,9 +6352,7 @@ pub mod tests {
             Rect { x: 0, y: 0, w, h },
             &["Look", "Themes"],
             1,
-            &[],
-            &cards,
-            None,
+            &SetBody::Themes(&cards),
             last,
             &|s| match s {
                 SetHit::Theme(i) => T::Tab(i, false),
@@ -5941,6 +6384,7 @@ pub mod tests {
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -6060,6 +6504,7 @@ pub mod tests {
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -6115,6 +6560,7 @@ pub mod tests {
             let mut buf = vec![0u32; w * h];
             let mut frame = Frame::pixels(&mut buf, w, h);
             let mut p = Painter {
+                clip: None,
                 r: &mut r,
                 frame: &mut frame,
                 c: Colors::of(&theme),
@@ -6187,6 +6633,7 @@ pub mod tests {
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),
@@ -6234,6 +6681,7 @@ pub mod tests {
         let theme = theme();
         let mut frame = Frame::pixels(&mut buf, w, h);
         let mut p = Painter {
+            clip: None,
             r: &mut r,
             frame: &mut frame,
             c: Colors::of(&theme),

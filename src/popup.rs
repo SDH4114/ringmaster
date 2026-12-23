@@ -31,6 +31,8 @@ pub struct Entry {
     pub remove: Option<Action>,
     /// A pencil on the row runs this (a quick command's Edit…).
     pub edit: Option<Action>,
+    /// What that button shows instead of the pencil.
+    pub edit_symbol: &'static str,
     /// An SF Symbol before the label (when there is no logo).
     pub symbol: Option<&'static str>,
 }
@@ -48,6 +50,7 @@ impl Entry {
             detail: String::new(),
             remove: None,
             edit: None,
+            edit_symbol: "pencil",
             symbol: None,
         }
     }
@@ -174,9 +177,11 @@ impl Popup {
 
 /// A pane header's "…" menu; the agent entries only for a pane running a
 /// coding agent.
-pub fn pane_menu(id: u64, floating: bool, agent: bool) -> Vec<Entry> {
+/// `chat`: whether it shows as a chat (None: it can't be one).
+pub fn pane_menu(id: u64, floating: bool, agent: bool, chat: Option<bool>) -> Vec<Entry> {
     let mut entries = vec![
         Entry::item("Copy Last Command Output", Action::CopyLastOutput),
+        Entry::item("Send to Agent…", Action::SendToAgent(None, None)),
         Entry::item("Move to Space…", Action::MoveToSpace(Some(id))),
         Entry::item("Move to New Space", Action::MoveToNewSpace(Some(id))),
         Entry::item(
@@ -184,6 +189,21 @@ pub fn pane_menu(id: u64, floating: bool, agent: bool) -> Vec<Entry> {
             Action::ToggleFloatingPane,
         ),
     ];
+    if let Some(shown) = chat {
+        let label = if shown {
+            "Show as Terminal"
+        } else {
+            "Show as Chat"
+        };
+        entries.insert(
+            0,
+            Entry {
+                symbol: Some(if shown { "terminal" } else { "bubble.left" }),
+                ..Entry::item(label, Action::ToggleChat)
+            },
+        );
+        entries.insert(1, Entry::separator());
+    }
     if agent {
         entries.push(Entry::item(
             "Fork Agent into New Worktree",
@@ -203,17 +223,22 @@ mod tests {
 
     #[test]
     fn pane_menu_targets_clicked_pane_and_limits_agent_actions() {
-        let shell = pane_menu(7, false, false);
-        assert_eq!(shell.len(), 4);
+        let shell = pane_menu(7, false, false, None);
+        assert_eq!(shell.len(), 5);
         assert_eq!(shell[0].action, Some(Action::CopyLastOutput));
-        assert_eq!(shell[1].action, Some(Action::MoveToSpace(Some(7))));
-        assert_eq!(shell[2].action, Some(Action::MoveToNewSpace(Some(7))));
-        assert_eq!(shell[3].label, "Float Pane");
-        let agent = pane_menu(8, true, true);
-        assert_eq!(agent[3].label, "Dock Pane");
-        assert_eq!(agent[3].action, Some(Action::ToggleFloatingPane));
-        assert_eq!(agent[4].action, Some(Action::ForkAgent(Some(8))));
-        assert_eq!(agent[5].action, Some(Action::HandOff(Some(8), None)));
+        assert_eq!(shell[1].action, Some(Action::SendToAgent(None, None)));
+        assert_eq!(shell[2].action, Some(Action::MoveToSpace(Some(7))));
+        assert_eq!(shell[3].action, Some(Action::MoveToNewSpace(Some(7))));
+        assert_eq!(shell[4].label, "Float Pane");
+        let agent = pane_menu(8, true, true, None);
+        assert_eq!(agent[4].label, "Dock Pane");
+        assert_eq!(agent[4].action, Some(Action::ToggleFloatingPane));
+        assert_eq!(agent[5].action, Some(Action::ForkAgent(Some(8))));
+        assert_eq!(agent[6].action, Some(Action::HandOff(Some(8), None)));
+        let chat = pane_menu(8, false, true, Some(true));
+        assert_eq!(chat[0].label, "Show as Terminal");
+        assert_eq!(chat[0].action, Some(Action::ToggleChat));
+        assert_eq!(chat[2].action, Some(Action::CopyLastOutput));
     }
 
     fn menu() -> Popup {

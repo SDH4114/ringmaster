@@ -28,13 +28,14 @@ if [ "$state" = notification ]; then
     *permission*|*Permission*|*approve*|*question*|*elicitation*) state=blocked ;;
     *) exit 0 ;;
   esac
-elif [ "$state" = blocked ]; then
+elif [ "$state" = blocked ] || [ "$state" = idle ]; then
   input=$(cat)
 fi
-if [ "$state" = blocked ]; then
-  # What is asked (a permission and for what), for the Allow button;
-  # an older ring without --hook-input reports plain blocked below.
-  printf '%s' "$input" | "$RING_BIN_PATH" status blocked --app claude --hook-input >/dev/null 2>&1 && exit 0
+if [ "$state" = blocked ] || [ "$state" = idle ]; then
+  # What is asked (a permission and for what), for the Allow button, and
+  # which session this is; an older ring without --hook-input gets the
+  # plain report below.
+  printf '%s' "$input" | "$RING_BIN_PATH" status "$state" --app claude --hook-input >/dev/null 2>&1 && exit 0
 fi
 "$RING_BIN_PATH" status "$state" --app claude >/dev/null 2>&1
 exit 0
@@ -234,6 +235,18 @@ fn agent_id(agent: &str) -> Option<&'static str> {
         "antigravity" | "agy" => Some("antigravity"),
         _ => None,
     }
+}
+
+/// The session a hook's input names (it goes into a command line: only
+/// plain ids).
+pub fn hook_session(input: &str) -> String {
+    let v = serde_json::from_str::<Value>(input).unwrap_or_default();
+    let id = v["session_id"].as_str().unwrap_or("");
+    let plain = id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if plain { id.to_string() } else { String::new() }
 }
 
 /// What a Claude Code hook's input (JSON on stdin) asks of the person:
@@ -915,6 +928,13 @@ mod tests {
             format!("status blocked --app claude --hook-input\n{req}\n")
         );
         assert_eq!(run("working", "{}"), "status working --app claude\n");
+        let start = r#"{"session_id":"ab-1"}"#;
+        assert_eq!(
+            run("idle", start),
+            format!("status idle --app claude --hook-input\n{start}\n")
+        );
+        assert_eq!(hook_session(start), "ab-1");
+        assert_eq!(hook_session(r#"{"session_id":"x; rm -rf ~"}"#), "");
         let idle = r#"{"notification_type":"idle_prompt"}"#;
         assert_eq!(
             run("notification", idle),
@@ -935,7 +955,7 @@ mod tests {
 
     #[test]
     fn codex_hooks_install_and_remove_only_ours() {
-        let dir = std::env::temp_dir().join(format!("ring-codex-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ring-codex-hooks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(install_codex(&dir).is_err(), "codex never ran");
         std::fs::create_dir_all(&dir).unwrap();

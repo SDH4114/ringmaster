@@ -17,7 +17,569 @@ fn archived_count(fresh: bool) -> usize {
     }
 }
 
+/// How long an agent's terminal must be quiet before a first message is put
+/// in: it draws its screen first.
+const DRAFT_QUIET: Duration = Duration::from_millis(1200);
+
+/// After this long nobody expects a first message to appear any more.
+const DRAFT_LIFE: Duration = Duration::from_secs(600);
+
+struct Draft {
+    text: String,
+    /// When to look at the terminal; None: after its next output.
+    look: Option<Instant>,
+    until: Instant,
+}
+
+/// After output the ports are looked at this much later: a server says
+/// that it is up about when it is.
+const PORTS_SOON: Duration = Duration::from_millis(700);
+/// Not more often than this, however much is printed.
+const PORTS_EVERY: Duration = Duration::from_secs(4);
+/// While there are servers: one may end without a word.
+const PORTS_AGAIN: Duration = Duration::from_secs(30);
+const TOTAL_EVERY: Duration = Duration::from_secs(3);
+
+/// What the programs in the terminals use and listen on (`top`), as last
+/// seen.
+#[derive(Default)]
+struct Glance {
+    ports: Vec<(PaneId, procs::Port)>,
+    /// When to look for ports again, and when that was done.
+    ports_due: Option<Instant>,
+    ports_seen: Option<Instant>,
+    /// The `resources` word of the tab row.
+    total: String,
+    total_due: Option<Instant>,
+    meter: std::sync::Arc<std::sync::Mutex<procs::Meter>>,
+}
+
+impl Glance {
+    /// A terminal printed something: a server may have started or ended.
+    fn printed(&mut self, now: Instant) {
+        let soon = now + PORTS_SOON;
+        let next = self
+            .ports_seen
+            .map_or(soon, |t| soon.max(t + PORTS_EVERY));
+        self.ports_due = Some(self.ports_due.map_or(next, |t| t.min(next)));
+    }
+
+    /// Whether these ports are news.
+    fn found(&mut self, ports: Vec<(PaneId, procs::Port)>, now: Instant) -> bool {
+        if !ports.is_empty() {
+            self.ports_due.get_or_insert(now + PORTS_AGAIN);
+        }
+        let new = self.ports != ports;
+        self.ports = ports;
+        new
+    }
+}
+
+/// The checkout of a new workspace.
+fn check_out(
+    source: &std::path::Path,
+    branch: &str,
+    root: &std::path::Path,
+    start: &Option<String>,
+    why: &Why,
+) -> Result<PathBuf, String> {
+    if let Why::Work(w) = why {
+        if let Some(n) = w.pull {
+            let gh = pr::gh::Gh::new(source);
+            return pr::source::check_out(&gh, source, n, branch, root);
+        }
+        pr::source::refresh(source, start.as_deref().unwrap_or_default());
+    }
+    worktree::add_from(source, branch, root, start.as_deref())
+}
+
 impl App {
+    // ---- what the terminals use and serve ----
+
+    /// `ring top`: CPU and memory of every terminal, or their ports.
+    fn resources(&mut self, ports: bool) {
+        let mut argv = vec!["ring".to_string(), "top".to_string()];
+        if ports {
+            argv.push("--ports".into());
+        }
+        let here = self.space_folder();
+        let here = here.unwrap_or_else(|| self.user.config.start_dir());
+        self.open_tool(argv, "Resources".into(), here);
+    }
+
+    /// Shows core terminal `t`: where it is open, else in the space of its
+    /// folder.
+    fn goto_terminal(&mut self, event_loop: &ActiveEventLoop, t: &str) {
+        if let Some(id) = self.pane_of_terminal(t) {
+            return self.show_pane(id);
+        }
+        self.refresh_core_infos();
+        let shown = match self.undoable_terminals().contains(t) {
+            true => Err("It was closed; Undo brings it back.".to_string()),
+            false => self.open_terminal_in_space(event_loop, t),
+        };
+        if let Err(e) = shown {
+            self.error_toast("Couldn't show the terminal", &e);
+        }
+    }
+
+    /// The pane of an open window that shows this terminal of the core.
+    fn pane_of_terminal(&self, t: &str) -> Option<PaneId> {
+        let mut open = self.open_windows().flat_map(|(_, w)| &w.panes);
+        let pane = open.find(|(_, p)| p.pty.core_id() == Some(t));
+        pane.map(|(id, _)| *id)
+    }
+
+    /// The panes of the space in front.
+    fn space_panes(&self) -> Vec<PaneId> {
+        let Some(w) = win_ref!(self) else {
+            return Vec::new();
+        };
+        let tabs = w.book.tabs_of(w.book.current_space());
+        tabs.into_iter().flat_map(|t| w.panes_of_tab(t)).collect()
+    }
+
+    /// The pane of this space that runs the program `argv` asks for.
+    fn open_already(&self, argv: &[String], cwd: &std::path::Path) -> Option<PaneId> {
+        let w = win_ref!(self)?;
+        self.space_panes().into_iter().find(|id| {
+            let t = w.panes.get(id).and_then(|p| p.pty.core_id());
+            t.and_then(|t| self.core_infos.iter().find(|i| i.id == t))
+                .is_some_and(|i| {
+                    std::path::Path::new(&i.cwd) == cwd
+                        && i.state == "live"
+                        && tui::tool::is_open(&i.command, argv)
+                })
+        })
+    }
+
+    /// Every pane with the first program of its terminal.
+    fn first_programs(&self) -> Vec<(PaneId, i32)> {
+        let panes = self.wins.values().flat_map(|w| &w.panes);
+        panes.map(|(id, p)| (*id, p.pty.pid())).collect()
+    }
+
+    /// The servers running in these panes now (it takes a few ms).
+    fn ports_in(&self, panes: &[PaneId]) -> Vec<u16> {
+        let mut terminals = self.first_programs();
+        terminals.retain(|(id, _)| panes.contains(id));
+        let found = top::ports_of(&terminals).into_iter();
+        let mut ports: Vec<u16> = found.map(|(_, p)| p.number).collect();
+        ports.dedup();
+        ports
+    }
+
+    /// Opens a local server in the browser, at the address its terminal
+    /// shows.
+    fn open_port(&mut self, port: u16) {
+        let here = self.space_panes();
+        let mut found = top::ports_of(&self.first_programs());
+        found.retain(|(_, p)| p.number == port);
+        found.sort_by_key(|(id, _)| !here.contains(id));
+        let pane = found.first().map(|(id, _)| *id);
+        let pane = pane.and_then(|id| self.wins.values().find_map(|w| w.panes.get(&id)));
+        let printed = pane.map(|p| p.term.recent_text(2000)).unwrap_or_default();
+        let address = procs::address(port, &printed);
+        if let Err(e) = os::open_command().arg(&address).spawn() {
+            self.error_toast("Couldn't open the browser", &e.to_string());
+        }
+    }
+
+    /// Looks at the programs in the terminals on a thread, when something
+    /// that is shown needs it; when to look next.
+    fn glance_at_programs(&mut self, now: Instant) -> Option<Instant> {
+        let seen = |w: &&Win| !w.occluded && !w.retired && w.closed_until.is_none();
+        let cfg = &self.user.config;
+        let ports = cfg.sidebar_space_row.contains("ports")
+            && self.wins.values().filter(seen).any(|w| w.sidebar_cols > 0);
+        let total = cfg.tab_bar_status.contains("resources")
+            && self.wins.values().filter(seen).any(|w| w.tab_bar_shown());
+        if ports && self.glance.ports_due.is_some_and(|t| now >= t) {
+            self.glance.ports_seen = Some(now);
+            self.glance.ports_due = None;
+            let (terminals, proxy) = (self.first_programs(), self.proxy.clone());
+            std::thread::spawn(move || {
+                let _ = proxy.send_event(UserEvent::Ports(top::ports_of(&terminals)));
+            });
+        }
+        if total && self.glance.total_due.is_none_or(|t| now >= t) {
+            self.glance.total_due = Some(now + TOTAL_EVERY);
+            let (terminals, proxy) = (self.first_programs(), self.proxy.clone());
+            let meter = self.glance.meter.clone();
+            std::thread::spawn(move || {
+                let mut meter = meter.lock().unwrap_or_else(|e| e.into_inner());
+                let text = top::total(&mut meter, &terminals);
+                let _ = proxy.send_event(UserEvent::Resources(text));
+            });
+        }
+        let ports_due = self.glance.ports_due.filter(|_| ports);
+        let total_due = self.glance.total_due.filter(|_| total);
+        ports_due.into_iter().chain(total_due).min()
+    }
+
+    // ---- keeping the computer awake ----
+
+    /// Begins or ends keeping the computer awake while Ringmaster is open.
+    fn hold_awake(&mut self) {
+        let want = self.user.config.keep_awake == "on";
+        if want != self.awake.is_some() {
+            self.awake = match want {
+                true => os::Awake::hold("Ringmaster is open"),
+                false => None,
+            };
+        }
+    }
+
+    /// Sets when the computer may not fall asleep.
+    fn keep_awake(&mut self, mode: &str) {
+        if !self.on_command_setting("keep_awake", &format!("\"{mode}\"")) {
+            return;
+        }
+        let (title, text) = match mode {
+            "agents" => (
+                "Awake while agents work",
+                "The computer doesn't fall asleep while an agent works. Closing the lid still puts it to sleep.",
+            ),
+            "on" => (
+                "Awake while Ringmaster is open",
+                "The computer doesn't fall asleep. Closing the lid still puts it to sleep.",
+            ),
+            _ => ("May fall asleep", "The computer sleeps when it is set to."),
+        };
+        self.push_toast(title.into(), text.into(), "idle", None);
+    }
+
+    // ---- worktrees that are done with ----
+
+    /// `ring worktrees`: what is in each checkout and which can go. Without
+    /// a repository here it shows every project's.
+    fn clean_worktrees(&mut self) {
+        let argv = vec!["ring".to_string(), "worktrees".to_string()];
+        let here = self.git_root(None).ok().or_else(|| self.space_folder());
+        let here = here.unwrap_or_else(|| self.user.config.start_dir());
+        self.open_tool(argv, "Worktrees".into(), here);
+    }
+
+    /// Looks through the current space's checkout, then asks whether it
+    /// goes, saying what goes with it.
+    fn ask_delete_worktree(&mut self) -> bool {
+        let Some(w) = win_ref!(self) else { return false };
+        let wid = w.window.id();
+        if w.book
+            .space(w.book.current_space())
+            .is_some_and(|s| s.machine.is_some())
+        {
+            self.error_toast(
+                "Worktrees",
+                "Worktree management over SSH is not supported yet.",
+            );
+            return false;
+        }
+        let Some(dir) = self.space_folder() else {
+            return false;
+        };
+        let terminals = self.terminals_by_folder();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let seen = trees::deletion(&dir, &terminals).map(Box::new);
+            let _ = proxy.send_event(UserEvent::WorktreeSeen(wid, seen));
+        });
+        true
+    }
+
+    /// The process of every terminal the windows show, with the folder of
+    /// its space.
+    fn terminals_by_folder(&self) -> Vec<(PathBuf, i32)> {
+        let mut out = Vec::new();
+        for w in self.wins.values() {
+            for s in w.book.spaces.iter().filter(|s| s.machine.is_none()) {
+                let Some(dir) = w.space_cwd(s.id) else {
+                    continue;
+                };
+                let dir = dir.canonicalize().unwrap_or(dir);
+                let panes = w.book.tabs_of(s.id);
+                let panes = panes.into_iter().flat_map(|t| w.panes_of_tab(t));
+                let pids = panes.filter_map(|p| Some(w.panes.get(&p)?.pty.pid()));
+                out.extend(pids.map(|pid| (dir.clone(), pid)));
+            }
+        }
+        out
+    }
+
+    fn confirm_delete_worktree(
+        &mut self,
+        wid: WindowId,
+        seen: Result<Box<trees::Deletion>, String>,
+    ) {
+        let d = match seen {
+            Ok(d) => d,
+            Err(e) => return self.error_toast("This worktree stays", &e),
+        };
+        let Some(w) = self.wins.get(&wid) else { return };
+        let proxy = self.proxy.clone();
+        let doomed = d.doomed;
+        os::confirm_required(&w.window, &d.title, &d.info, d.ok, move || {
+            let yes = UserEvent::DeleteWorktree(wid, Box::new(doomed.clone()));
+            let _ = proxy.send_event(yes);
+        });
+    }
+
+    fn delete_worktree(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        wid: WindowId,
+        doomed: Box<trees::look::Doomed>,
+    ) {
+        // Its terminals end first: what runs in them holds the folder.
+        self.close_folder(event_loop, &doomed.tree.path);
+        self.active = Some(wid).filter(|w| self.wins.contains_key(w)).or(self.active);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let r = trees::delete(&doomed);
+            let _ = proxy.send_event(UserEvent::WorktreeDeleted(r));
+        });
+    }
+
+    /// Closes the spaces of a folder, in every window, with their terminals.
+    fn close_folder(&mut self, event_loop: &ActiveEventLoop, path: &std::path::Path) {
+        let doomed: Vec<(WindowId, workspace::SpaceId)> = self
+            .wins
+            .iter()
+            .flat_map(|(wid, w)| {
+                let local = w.book.spaces.iter().filter(|s| s.machine.is_none());
+                local
+                    .filter(|s| w.space_cwd(s.id).is_some_and(|c| c.starts_with(path)))
+                    .map(|s| (*wid, s.id))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (wid, sid) in doomed {
+            self.close_space(event_loop, wid, sid, false);
+        }
+    }
+
+    // ---- new work from an issue, a pull request or a branch ----
+
+    /// `what`: nothing opens the list; `issue/12`, `pull/3`, `branch/x`, a
+    /// number or an address goes on with that one, at once when an agent
+    /// follows it.
+    fn workspace_from(&mut self, what: &str) -> bool {
+        let (what, agent) = match what.trim().split_once(' ') {
+            Some((w, a)) => (w, Some(a.trim().to_string())),
+            None => (what.trim(), None),
+        };
+        let root = match self.git_root(None) {
+            Ok(r) => r,
+            Err(e) => {
+                self.error_toast("New worktree", &e);
+                return false;
+            }
+        };
+        let Some(wid) = self.active else { return false };
+        if what.is_empty() {
+            self.show_sources(wid, root);
+            return true;
+        }
+        // Picked in the list: no need to ask again.
+        let listed = self.sources.take().filter(|s| s.root == root);
+        let picked = listed.and_then(|s| self.in_list(&s).into_iter().find(|i| i.what() == what));
+        if let Some(item) = picked {
+            self.work_on(&root, &item, agent.as_deref());
+            return true;
+        }
+        let (what, proxy) = (what.to_string(), self.proxy.clone());
+        std::thread::spawn(move || {
+            let gh = pr::gh::Gh::new(&root);
+            let found = pr::source::find(&gh, &root, &what, unix_now());
+            let _ = proxy.send_event(UserEvent::WorkFound(wid, root, found, agent));
+        });
+        true
+    }
+
+    /// The chosen row's worktree with the first agent there is, without
+    /// the window.
+    fn source_at_once(&mut self) {
+        let agent = self.installed_agents().into_iter().next();
+        let Some(p) = win!(self).and_then(|w| w.palette.take()) else {
+            return;
+        };
+        let to = p.place_hits().get(p.selected).map(|&i| p.places.as_ref().map(|l| l[i].to.clone()));
+        if let Some(Some(sidebar::Click::From(what))) = to {
+            self.workspace_from(&format!("{what} {}", agent.as_deref().unwrap_or("none")));
+        }
+        self.redraw_all();
+    }
+
+    fn show_sources(&mut self, wid: WindowId, root: PathBuf) {
+        let Some(w) = self.wins.get_mut(&wid) else { return };
+        let mut list = palette::Palette::goto(Vec::new());
+        list.list = palette::List::Sources;
+        w.popup = None;
+        w.palette = Some(list);
+        self.sources = Some(Sources {
+            wid,
+            root: root.clone(),
+            branches: Vec::new(),
+            online: None,
+        });
+        self.fill_sources();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let branches = pr::source::branches(&root, unix_now());
+            let _ = proxy.send_event(UserEvent::WorkBranches(root.clone(), branches));
+            let found = pr::source::online(&pr::gh::Gh::new(&root), unix_now());
+            let _ = proxy.send_event(UserEvent::WorkOnline(root, found));
+        });
+    }
+
+    fn in_list(&self, s: &Sources) -> Vec<pr::source::Item> {
+        let online = self.online.get(&s.root).cloned().unwrap_or_default();
+        pr::source::together(online, s.branches.clone())
+    }
+
+    /// Puts what is known by now into the open list. The chosen row stays
+    /// chosen when others come in above it.
+    fn fill_sources(&mut self) {
+        let Some(s) = &self.sources else { return };
+        let list = self.wins.get(&s.wid).and_then(|w| w.palette.as_ref());
+        if list.is_none_or(|p| p.list != palette::List::Sources) {
+            return;
+        }
+        let items = self.in_list(s);
+        let caption = match &s.online {
+            None => "New worktree from…   asking GitHub".to_string(),
+            Some(Ok(())) => {
+                "New worktree from an issue, a pull request or a branch   ⌘↵ at once".into()
+            }
+            Some(Err(e)) => format!("New worktree from a branch.   {e}"),
+        };
+        let Some(w) = self.wins.get_mut(&s.wid) else { return };
+        let Some(p) = &mut w.palette else { return };
+        let place = |title: String, detail: String, what: String| palette::Place {
+            tab: None,
+            title,
+            detail,
+            to: sidebar::Click::From(what),
+            icon: None,
+        };
+        let mut places: Vec<palette::Place> = items
+            .iter()
+            .map(|i| place(i.title(), i.detail(), i.what()))
+            .collect();
+        if let Some(what) = pr::source::asks(&p.query) {
+            let known = [format!("issue/{what}"), format!("pull/{what}")];
+            if !items.iter().any(|i| known.contains(&i.what())) {
+                let title = match what.contains('/') {
+                    true => what.clone(),
+                    false => format!("#{what}"),
+                };
+                places.push(place(title, "look it up on GitHub".into(), what));
+            }
+        }
+        let chosen = match (p.selected, &p.places) {
+            (1.., Some(old)) => p.place_hits().get(p.selected).map(|&i| old[i].to.clone()),
+            _ => None,
+        };
+        p.places = Some(places);
+        p.caption = Some(caption);
+        let hits = p.place_hits();
+        p.selected = match (chosen, &p.places) {
+            (Some(to), Some(new)) => hits.iter().position(|&i| new[i].to == to),
+            _ => None,
+        }
+        .unwrap_or(p.selected.min(hits.len().saturating_sub(1)));
+        w.window.request_redraw();
+    }
+
+    /// Shows its checkout, or the New Worktree window filled in for it;
+    /// with an agent, makes the worktree right away.
+    fn work_on(&mut self, root: &std::path::Path, item: &pr::source::Item, agent: Option<&str>) {
+        let work = match pr::source::plan(root, item) {
+            pr::source::Plan::Open(path) => return self.show_folder_space(path),
+            pr::source::Plan::New(work) => work,
+        };
+        self.open_space_form();
+        let home = dirs::home_dir().unwrap_or_default();
+        if let Some(w) = win!(self)
+            && let Some(f) = w.space_form.take()
+        {
+            let f = f.for_work(&spaceform::tilde(root, &home), work);
+            w.space_form = Some(match agent {
+                Some(a) => f.with_agent(a),
+                None => f,
+            });
+            w.window.request_redraw();
+        }
+        if agent.is_some() {
+            self.create_from_form();
+        }
+    }
+
+    /// A first message where the new space's agent takes its messages, for
+    /// the person to finish and send.
+    fn put_draft(&mut self, text: String) {
+        let Some(w) = win!(self) else { return };
+        let id = w.focused;
+        let Some(p) = w.panes.get(&id) else { return };
+        if p.launch.command.starts_with(CHAT_COMMAND) {
+            p.chat_view.borrow_mut().dock.type_text(&text);
+            w.window.request_redraw();
+        } else if !p.launch.command.is_empty() {
+            self.add_draft(id, &text);
+        }
+    }
+
+    /// Text to paste into the agent in a terminal once it takes some.
+    fn add_draft(&mut self, id: PaneId, text: &str) {
+        let now = Instant::now();
+        let d = self.drafts.entry(id).or_insert_with(|| Draft {
+            text: String::new(),
+            look: Some(now),
+            until: now + DRAFT_LIFE,
+        });
+        d.text.push_str(text);
+        d.until = now + DRAFT_LIFE;
+    }
+
+    /// Pastes first messages into agents that are ready for them; when to
+    /// look again.
+    fn flush_drafts(&mut self, now: Instant) -> Option<Instant> {
+        let due: Vec<PaneId> = self
+            .drafts
+            .iter()
+            .filter(|(_, d)| d.look.is_some_and(|t| t <= now))
+            .map(|(id, _)| *id)
+            .collect();
+        if !due.is_empty() {
+            self.refresh_core_infos();
+        }
+        for id in due {
+            let pane = self.wins.values_mut().find_map(|w| w.panes.get_mut(&id));
+            let (Some(p), Some(mut d)) = (pane, self.drafts.remove(&id)) else {
+                continue;
+            };
+            let typed = !self.pending_type.contains_key(&id);
+            let runs = pane_program(p, &self.core_infos).is_some();
+            // Back at the shell's prompt: the agent has quit or isn't there.
+            if d.until <= now || typed && !runs && p.term.at_input {
+                continue;
+            }
+            // The shell's own prompt takes pastes too, and a question (does
+            // it trust this folder?) would take the text for an answer.
+            if typed
+                && runs
+                && p.term.bracketed_paste
+                && agents::find_dialog(&p.term.screen_text()).is_none()
+            {
+                paste(p, &d.text);
+                continue;
+            }
+            d.look = None;
+            self.drafts.insert(id, d);
+        }
+        self.drafts.values().filter_map(|d| d.look).min()
+    }
+
     fn ask_archive_space(&mut self) {
         let Some(wid) = self.active else { return };
         let Some(w) = self.wins.get(&wid).filter(|w| !w.empty) else {
@@ -26,7 +588,7 @@ impl App {
         let sid = w.book.current_space();
         let name = w.space_label(sid);
         let empty = w.book.tabs_of(sid).iter().all(|t| w.is_ghost(*t));
-        let preset = match self.capture_space_preset(&name) {
+        let preset = match self.capture_space_preset(&name, true) {
             Ok(preset) => Box::new(preset),
             Err(e) => {
                 self.error_toast("Couldn't archive space", &e);
@@ -227,7 +789,7 @@ impl App {
         } else if let Some(w) = win!(self) {
             w.popup = None;
             let mut picker = palette::Palette::goto(places);
-            picker.caption = Some(view.label());
+            picker.caption = Some(view.label().into());
             w.palette = Some(picker);
             w.window.request_redraw();
         }

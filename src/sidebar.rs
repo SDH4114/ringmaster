@@ -21,6 +21,14 @@ pub enum Click<W, P> {
     /// A folder (a worktree checkout) as a space: shown if a space is
     /// already there, else opened.
     Folder(String),
+    /// Continue a saved session: `claude --resume ID`, in this folder.
+    Chat(String, String),
+    /// New work from this issue, pull request or branch (`issue/12`).
+    From(String),
+    /// Whatever has an action of its own.
+    Act(crate::engine::action::Action),
+    /// A page, in the browser.
+    Link(String),
     Member(crate::workspace::SpaceId, std::path::PathBuf),
     /// A space on this SSH machine: shown if there is one, else opened.
     Machine(String),
@@ -163,7 +171,7 @@ pub struct RowLayout {
     pub detail: Vec<String>,
 }
 
-pub const SPACE_ROW: &str = "name | branch sync machine muted";
+pub const SPACE_ROW: &str = "name | branch sync machine ports muted";
 pub const AGENT_ROW: &str = "agent | place";
 
 impl RowLayout {
@@ -300,6 +308,7 @@ pub fn mark_for(state: &str) -> (&'static str, Tone) {
         "error" => ("✕", Tone::Alert),
         "done" => ("✓", Tone::Done),
         "working" => ("◌", Tone::Working),
+        "paused" => ("‖", Tone::Dim),
         _ => ("·", Tone::Dim),
     }
 }
@@ -535,6 +544,7 @@ pub fn mark_tone(mark: &str) -> Tone {
         "●" | "✕" => Tone::Alert,
         "✓" => Tone::Done,
         "◌" => Tone::Working,
+        "‖" => Tone::Dim,
         _ => Tone::Normal,
     }
 }
@@ -544,7 +554,7 @@ pub fn urgency(state: &str) -> u8 {
         "blocked" => 4,
         "error" => 3,
         "done" => 2,
-        "working" => 1,
+        "working" | "paused" => 1,
         _ => 0,
     }
 }

@@ -193,7 +193,7 @@ pub fn from_agy_usage(v: &Value, updated: i64) -> Option<Usage> {
 }
 
 /// `2026-12-24T08:21:57Z` (or with `.123` and/or `+02:00`) -> epoch seconds.
-fn rfc3339_secs(s: &str) -> Option<i64> {
+pub fn rfc3339_secs(s: &str) -> Option<i64> {
     let (date, time) = s.split_once(['T', 't', ' '])?;
     let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
     let (y, m, day) = (d.next()??, d.next()??, d.next()??);
@@ -289,6 +289,25 @@ pub fn from_claude_statusline(input: &Value, now: i64) -> Option<Usage> {
         week: rl
             .get("seven_day")
             .and_then(|v| limit_from(v, "used_percentage")),
+        updated: now,
+        today: None,
+    };
+    (u.five_hour.is_some() || u.week.is_some()).then_some(u)
+}
+
+/// The `rate_limit_info` a chat with Claude gets with every answer: the
+/// same windows, as fractions. Works with the status line switched off.
+pub fn from_claude_stream(info: &Value, now: i64) -> Option<Usage> {
+    let window = |name: &str| {
+        let l = limit_from(&info["unifiedWindows"][name], "utilization")?;
+        Some(Limit {
+            used: (l.used * 100.0).round().clamp(0.0, 100.0),
+            ..l
+        })
+    };
+    let u = Usage {
+        five_hour: window("five_hour"),
+        week: window("seven_day"),
         updated: now,
         today: None,
     };
@@ -451,12 +470,12 @@ pub fn read_claude(cache: &Path) -> Option<Usage> {
     serde_json::from_str(&text).ok()
 }
 
-/// Saves what Claude Code's status line got (written through a temporary
-/// file: the bar may read it at any time).
+/// Saves what Claude Code's status line or a chat got (written through a
+/// temporary file, one per process: the bar may read it at any time).
 pub fn save_claude(cache: &Path, u: &Usage) -> Result<(), String> {
     std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
     let file = cache.join("claude.json");
-    let tmp = cache.join("claude.json.tmp");
+    let tmp = cache.join(format!("claude.json.{}.tmp", std::process::id()));
     let text = serde_json::to_string(u).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
@@ -705,6 +724,30 @@ mod tests {
         let only = json!({"rate_limits": {"seven_day": {"used_percentage": 5}}});
         let u = from_claude_statusline(&only, 0).unwrap();
         assert!(u.five_hour.is_none() && u.week.is_some());
+    }
+
+    #[test]
+    fn reads_the_limits_a_chat_gets() {
+        let info = serde_json::json!({
+            "status": "allowed", "resetsAt": 1797976800, "rateLimitType": "five_hour",
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.13, "resetsAt": 1797976800, "status": "allowed"},
+                "seven_day": {"utilization": 0.28, "resetsAt": 1798358400, "status": "allowed"},
+            },
+        });
+        let u = from_claude_stream(&info, 9).unwrap();
+        let limit = |used, at| {
+            Some(Limit {
+                used,
+                resets_at: Some(at),
+            })
+        };
+        assert_eq!(u.five_hour, limit(13.0, 1797976800));
+        assert_eq!(u.week, limit(28.0, 1798358400));
+        assert_eq!(u.updated, 9);
+        // Older versions say only whether it's allowed.
+        let old = serde_json::json!({"status": "allowed", "resetsAt": 1});
+        assert_eq!(from_claude_stream(&old, 9), None);
     }
 
     #[test]

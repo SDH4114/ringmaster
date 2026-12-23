@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn rename_never_replaces_an_existing_entry() {
-        let root = std::env::temp_dir().join(format!("ring-rename-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("ring-file-rename-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let from = root.join("source");
         let to = root.join("destination");

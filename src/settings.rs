@@ -37,6 +37,13 @@ pub struct Section {
     pub items: Vec<Item>,
 }
 
+/// Which section `name` means: its title in small letters, `status_bar`.
+pub fn section_at(name: &str) -> Option<usize> {
+    let known = sections(Vec::new(), Vec::new(), Vec::new());
+    let small = |s: &Section| s.title.to_lowercase().replace(' ', "_");
+    known.iter().position(|s| small(s) == name)
+}
+
 fn choice(values: &[&str]) -> Kind {
     Kind::Choice(values.iter().map(|s| s.to_string()).collect())
 }
@@ -184,6 +191,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     choice(&["auto", "always", "never"]),
                 ),
                 item(
+                    "pull_request_status",
+                    "Pull request status",
+                    "How they stand, in Changes and in chats, asked through your gh",
+                    Kind::Bool,
+                ),
+                item(
                     "padding",
                     "Padding",
                     "Space around the terminal text, points",
@@ -204,6 +217,18 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "status:space",
                     "Space",
                     "The current space's name",
+                    Kind::Bool,
+                ),
+                item(
+                    "status:resources",
+                    "Resources",
+                    "CPU and memory of everything in the terminals",
+                    Kind::Bool,
+                ),
+                item(
+                    "status:awake",
+                    "Kept awake",
+                    "Says so while the computer is kept from sleeping (see Agents)",
                     Kind::Bool,
                 ),
                 item("status:time", "Clock", "The time of day", Kind::Bool),
@@ -322,6 +347,30 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     num(5.0, 0.0, 600.0),
                 ),
                 item(
+                    "agent_view",
+                    "Agents open as",
+                    "chat: drawn by Ringmaster · terminal: the agent's own interface",
+                    choice(&["chat", "terminal"]),
+                ),
+                item(
+                    "continue_after_limit",
+                    "Go on after a usage limit",
+                    "A chat that hit the plan's limit goes on by itself when it resets",
+                    Kind::Bool,
+                ),
+                item(
+                    "chat_snapshots",
+                    "Undo for chats",
+                    "Keeps the project's files before and after each turn (not ignored ones)",
+                    Kind::Bool,
+                ),
+                item(
+                    "keep_awake",
+                    "Keep the computer awake",
+                    "agents: while one works · on: while Ringmaster is open",
+                    choice(&crate::config::KEEP_AWAKE),
+                ),
+                item(
                     "agent_approvals",
                     "Agents approve helpers",
                     "safe: listed commands only (agent_safe_commands) · all · off: only you",
@@ -337,6 +386,10 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
         },
         Section {
             title: COMMANDS,
+            items: Vec::new(),
+        },
+        Section {
+            title: crate::shortcuts::SECTION,
             items: Vec::new(),
         },
         Section {
@@ -464,13 +517,19 @@ pub fn reset() -> Result<(), String> {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let new = remove_keys(&text, &reset_keys());
     toml::from_str::<toml::Value>(&new).map_err(|e| format!("config.toml: {e}"))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, new).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    crate::config::replace(&path, &new)
 }
 
 /// The words of `tab_bar_status` a Status row turns on and off.
-const STATUS_WORDS: [&str; 5] = ["zoom", "space", "time", "host", "command"];
+const STATUS_WORDS: [&str; 7] = [
+    "zoom",
+    "space",
+    "resources",
+    "awake",
+    "time",
+    "host",
+    "command",
+];
 
 /// Whether `word` is in `status` (`time` also as `time:<format>`).
 fn status_has(status: &str, word: &str) -> bool {
@@ -595,7 +654,12 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "desktop_notifications" => b(cfg.desktop_notifications),
         "theme_follow_system" => b(cfg.theme_follow_system),
         "update_check" => b(cfg.update_check),
+        "pull_request_status" => b(cfg.pull_request_status),
         "command_notify_after" => n(cfg.command_notify_after as f64),
+        "agent_view" => cfg.agent_view.clone(),
+        "continue_after_limit" => b(cfg.continue_after_limit),
+        "chat_snapshots" => b(cfg.chat_snapshots),
+        "keep_awake" => cfg.keep_awake.clone(),
         "agent_approvals" => cfg.agent_approvals.clone(),
         "agent_helpers_max" => n(cfg.agent_helpers_max as f64),
         "sound_done" => cfg.sound_done.clone(),
@@ -722,9 +786,7 @@ pub fn save(key: &str, value: &str) -> Result<(), String> {
     let new = upsert(&text, key, value);
     // Never write a file that no longer parses.
     toml::from_str::<toml::Value>(&new).map_err(|e| format!("config.toml: {e}"))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, new).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    crate::config::replace(&path, &new)
 }
 
 #[cfg(test)]
@@ -824,6 +886,10 @@ mod tests {
         assert_eq!(status_toggle("zoom time", "space"), "zoom space time");
         assert_eq!(status_toggle("time:%H:%M", "time"), "");
         assert_eq!(status_toggle("time:%H:%M", "zoom"), "zoom time:%H:%M");
+        assert_eq!(
+            status_toggle("zoom space time", "resources"),
+            "zoom space resources time"
+        );
         assert_eq!(status_toggle("time hello", "host"), "time hello host");
         assert_eq!(status_toggle("", "command"), "command");
         assert!(status_has("zoom time:%R", "time"));
@@ -833,7 +899,10 @@ mod tests {
         assert_eq!(current(&cfg, "status:host"), "off");
         assert_eq!(
             change(&cfg, &it, 1),
-            ("tab_bar_status", "\"zoom space time host\"".to_string())
+            (
+                "tab_bar_status",
+                "\"zoom space awake time host\"".to_string()
+            )
         );
     }
 

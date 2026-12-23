@@ -152,6 +152,9 @@ pub struct SavedNode {
     /// a file name in `history_dir()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
+    /// A chat with an agent: what `ring chat` continues it with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<Box<SavedSplit>>,
 }
@@ -162,6 +165,7 @@ pub struct Leaf {
     pub cwd: String,
     pub terminal: Option<String>,
     pub history: Option<String>,
+    pub chat: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -179,6 +183,7 @@ impl SavedNode {
                 cwd: Some(leaf.cwd.clone()),
                 terminal: leaf.terminal.clone(),
                 history: leaf.history.clone(),
+                chat: leaf.chat.clone(),
                 split: None,
             },
             Tree::Split {
@@ -190,6 +195,7 @@ impl SavedNode {
                 cwd: None,
                 terminal: None,
                 history: None,
+                chat: None,
                 split: Some(Box::new(SavedSplit {
                     horizontal: *horizontal,
                     ratio: *ratio,
@@ -213,6 +219,7 @@ impl SavedNode {
                 cwd: self.cwd.clone().unwrap_or_default(),
                 terminal: self.terminal.clone(),
                 history: self.history.clone(),
+                chat: self.chat.clone(),
             }),
         }
     }
@@ -316,11 +323,13 @@ mod tests {
                 cwd: "/tmp".into(),
                 terminal: Some("t4".into()),
                 history: Some("p3.vt".into()),
+                chat: None,
             })),
             b: Box::new(Tree::Leaf(Leaf {
                 cwd: "/Users/x/my dir".into(),
                 terminal: None,
                 history: None,
+                chat: None,
             })),
         };
         let s = Session {
@@ -350,6 +359,7 @@ mod tests {
                             cwd: "/".into(),
                             terminal: None,
                             history: None,
+                            chat: None,
                         })),
                         focused: 0,
                         space: 1,

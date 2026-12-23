@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::palette::Palette;
+use crate::pr::source::Work;
 use crate::presets::{Preset, Tab};
 
 /// (label, panes, split).
@@ -79,6 +80,8 @@ pub struct SpaceForm {
     pub worktree: bool,
     /// How many tabs, each with the panes above.
     pub tabs: usize,
+    /// The issue, pull request or branch it is about.
+    pub work: Option<Work>,
 }
 
 /// Most tabs the window makes at once.
@@ -150,6 +153,40 @@ impl SpaceForm {
             recent_at: None,
             worktree: false,
             tabs: 1,
+            work: None,
+        }
+    }
+
+    /// Filled in for work on something in the repository `folder`.
+    pub fn for_work(mut self, folder: &str, work: Work) -> SpaceForm {
+        self.folder = field(folder);
+        self.name = field(&work.name);
+        self.branch = field(&work.branch);
+        self.start = field(&work.start);
+        self.worktree = true;
+        self.agent = usize::from(self.agents.len() > 1);
+        self.focus = Field::Create;
+        self.work = Some(work);
+        self.refresh_refs();
+        self
+    }
+
+    /// With this agent, or another command; "none" is a plain shell.
+    pub fn with_agent(mut self, cmd: &str) -> SpaceForm {
+        let there = |(_, c): &(String, String)| c == cmd || cmd == "none" && c.is_empty();
+        self.agent = self.agents.iter().position(there).unwrap_or_else(|| {
+            self.agents.push((cmd.to_string(), cmd.to_string()));
+            self.agents.len() - 1
+        });
+        self
+    }
+
+    /// The folder is another one now: its branches are, too.
+    pub fn moved(&mut self) {
+        self.refs.clear();
+        self.start_at = None;
+        if self.work.take().is_some() && self.start.query.is_empty() {
+            self.start = field("HEAD");
         }
     }
 
@@ -165,7 +202,9 @@ impl SpaceForm {
         match f {
             Field::Every => self.agent > 0 && LAYOUTS[self.layout].1 > 1,
             Field::Recent => !self.recent.is_empty(),
-            Field::Branch | Field::Start => self.worktree,
+            Field::Branch => self.worktree,
+            // A pull request, or a branch that is there already.
+            Field::Start => self.worktree && self.work.as_ref().is_none_or(|w| !w.start.is_empty()),
             _ => true,
         }
     }
@@ -223,8 +262,7 @@ impl SpaceForm {
                 self.recent_at = Some(i);
                 self.folder.query = self.recent[i].clone();
                 self.folder.cursor = self.folder.query.len();
-                self.refs.clear();
-                self.start_at = None;
+                self.moved();
             }
             _ => {}
         }
@@ -368,6 +406,40 @@ mod tests {
         assert_eq!(f.start.query, "main");
         f.step(Field::Start, 1);
         assert_eq!(f.start.query, "origin/main");
+    }
+
+    #[test]
+    fn work_on_something_fills_the_window_in() {
+        let work = |start: &str| Work {
+            label: "Issue #12  Fold it".into(),
+            name: "#12 Fold it".into(),
+            branch: "12-fold-it".into(),
+            start: start.into(),
+            issue: Some(12),
+            pull: None,
+        };
+        let f = form().for_work("/tmp", work("origin/main"));
+        assert_eq!(
+            (f.name(), f.branch_name()),
+            ("#12 Fold it".into(), "12-fold-it")
+        );
+        assert_eq!((f.agent, f.focus), (1, Field::Create));
+        assert!(f.shows(Field::Start) && f.problem().is_none());
+        assert_eq!(f.with_agent("codex").agent, 2);
+        let mine = form().with_agent("mine --fast");
+        assert_eq!(mine.to_preset().unwrap().tabs[0].panes, ["mine --fast"]);
+        assert_eq!(
+            mine.with_agent("none").to_preset().unwrap().tabs[0].panes,
+            [""]
+        );
+        // Its branch is there: nothing to start from.
+        let mut f = SpaceForm::new("/x", Vec::new()).for_work("/tmp", work(""));
+        assert!(f.shows(Field::Branch) && !f.shows(Field::Start));
+        assert_eq!(f.agent, 0, "none installed");
+        // Another repository has no such issue.
+        f.moved();
+        assert!(f.work.is_none() && f.shows(Field::Start));
+        assert_eq!(f.start.query, "HEAD");
     }
 
     #[test]

@@ -7,10 +7,24 @@ Open **Spaces + → New Worktree…**, or right-click a project's space.
 - **Folder:** the existing Git checkout to start from.
 - **Name:** the workspace's display name.
 - **Branch:** a new branch or an existing local branch; blank uses Name.
-- **Start from:** HEAD, a local/remote ref, tag or commit. The arrows cycle through known branches. No network fetch happens automatically. Existing local branches use their existing history; leave Start from at HEAD for those.
+- **Start from:** HEAD, a local/remote ref, tag or commit. The arrows cycle through known branches. No network fetch happens automatically. Existing local branches use their existing history; leave Start from at HEAD for those. A new branch doesn't follow the one it starts from, so `git push` never offers to push into `main`; it follows only the remote's branch of the same name.
 - Choose the agent, panels and tabs, then **Create**.
 
 Creation runs in the background. New worktrees appear under their source project's space when it is open. The worktree location still follows `worktree_dir` in Ringmaster's config.
+
+### Start from an issue, a pull request or a branch
+
+**Spaces + → New Worktree From…**, ⌘⌥B (Linux: Ctrl+Shift+Alt+B) or `workspace_from` lists the open pull requests and issues of the repository on GitHub, the last touched first, and its branches. Search in it, or type a number or paste an address to get one that isn't listed. GitHub is asked through `gh`; without it the list has the branches.
+
+- **Enter** fills in the New Worktree window. ⌘Enter makes the worktree at once with the first installed agent.
+- **An issue** gets a branch like `12-fold-the-sidebar` from the default branch. Its title, address and text wait in the agent's message field, quoted, for you to finish and send. A pull request opened from that branch gets "Closes #12".
+- **A pull request** is checked out with `gh pr checkout` as its own branch, or `pr-12` when it comes from a fork. Push and Pull go where it came from.
+- **A branch** that is only on the remote gets a local one that follows it.
+- One that is checked out already opens its folder instead.
+
+The branch it starts from is fetched first, so the work begins with what is on the remote now. The other ways to make a worktree fetch nothing.
+
+`workspace_from:issue/12`, `:pull/3`, `:branch/feat/x`, a number or an address go straight to that one; a command after it (`workspace_from:12 claude`, or `none` for a plain shell) skips the window.
 
 The project's saved root stays fixed when a terminal changes directory. Terminal cwd is still used to restore each shell and for commands that inherit its cwd.
 
@@ -33,6 +47,40 @@ Ringmaster asks you to trust these settings before applying them; the question l
 Setup runs on the local host using `sh -c`, with its working directory set to the new checkout and no input. When Ringmaster runs it from the window, PATH comes from your login shell (an app started from the Dock has only the system's short PATH), unless `[workspace.env]` sets PATH. Besides `[workspace.env]` it gets `RING_ROOT_PATH` (the checkout it was made from), `RING_WORKTREE_PATH` and `RING_WORKSPACE_NAME`; these three take precedence over the file. It is stopped, with everything it started in its process group, after 30 minutes; error messages keep the last 16 KiB of each output stream. If setup fails, the checkout is kept. Fix the problem, then use **Retry Workspace Setup** in the command palette. A setup failure does not start the agent. The retry uses the settings approved for that attempt; recreate the request to load edited configuration.
 
 When an agent runs `ring agent start` in a project whose `ringmaster.toml` has workspace settings, the command waits while the Ringmaster window asks you (a sheet plus a notification listing the variables, paths and setup). Trust and Start continues; Cancel, no open window or no answer within 2 minutes refuses the helper. Only a connection registered as a window app can answer, so an agent's flag is not consent; the old `--trust-project` flag is still accepted and changes nothing. This is a guardrail for cooperating agents, not a sandbox: a process that registers itself as a window app could answer too. `ring agent finish <terminal> --merge` names its source and destination, checks that both are clean, and merges into the original coordinator checkout. `--keep` preserves the worktree.
+
+## Clean up worktrees
+
+**Spaces + → Clean Up Worktrees…**, a space's right-click menu, `clean_worktrees` or `ring worktrees` lists the worktrees of the repository with what stands in the way of removing each. Tab (or `--all`) shows those of every project.
+
+- **Green: can go.** Its commits are in the main branch, also squashed or rebased; its pull request is merged or closed; its folder is gone; or everything is pushed and nobody touched it for 30 days.
+- **Yellow: look first.** Uncommitted changes, ignored files that are nowhere else, commits of its own, an open pull request, a paused merge or rebase, or a worktree made in the last two days with nothing in it yet.
+- **Grey: stays.** A program runs in it, it is locked, it holds another worktree or submodules, its commits are on no branch, its disk isn't connected, or you are in it.
+
+Space picks, **a** picks everything that can go, **d** asks and removes. The question says for each one what happens to its folder and its branch. Enter shows what is in it, **l** keeps it (`git worktree lock`), **v** opens its changes in the review, **o** opens it as a space.
+
+What is removed, and how:
+
+- Everything is looked at once more right before. If something new is in the folder, or a program started there, it stays.
+- With uncommitted changes or ignored files that are only there (`.env`, a data folder), the whole folder goes to the Trash. Files that are the same in the main checkout, links, and what a build or an install makes again (`node_modules`, `target` beside a `Cargo.toml`) don't count. `build`, `out`, `dist` or `target` without a build file beside them count as data.
+- The branch goes only when its work is in the main branch or its pull request was merged at that very commit. The list then says how to bring it back (`git branch NAME COMMIT`). Branches on the remote are never touched.
+
+**Delete Worktree Checkout…** in a space's menu does the same for that one worktree and closes its space first; the question names the programs that end with it. Recognizing squashed work needs Git 2.38 or newer, or `gh` for merged pull requests.
+
+For scripts and agents: `ring worktrees list [--all] [--json]`.
+
+## Resources and ports
+
+**Window → Resources…**, ⌘⌥E (Linux: Ctrl+Shift+Alt+E), `resources` or `ring top` lists every terminal by space with the CPU and memory its programs take. CPU is in percent of one core, so a build on eight cores shows up to 800 %; memory on macOS is the footprint Activity Monitor shows. Space unfolds a terminal's programs, Enter goes to the terminal, **s** or a click on a column sorts, **x** stops the terminal or the program under the cursor after a question. A program that doesn't end can be forced the second time.
+
+Tab (or **Listening Ports…**, `resources:ports`, `ring top --ports`) shows who listens on which port: servers from the terminals first, other programs of yours below. Enter opens the port in the browser at the address the server printed (`http://localhost:5173/app/`), **y** copies it, **t** goes to its terminal. "network" at the end of a row means that other computers can reach it.
+
+- A server left over from a closed terminal is listed with the space whose folder it works in, as "not in a terminal", so it can be found and stopped.
+- Ports the system hands out by itself (49152 and up on macOS, 32768 and up on Linux) are greyed at the end of the list and never shown elsewhere.
+- The sidebar shows a space's servers behind its branch (`:5173`, the `ports` token of `sidebar_space_row`). They are looked for shortly after a terminal prints something; an idle window looks for nothing.
+- A space's right-click menu and a pane's … menu open them: **Open localhost:5173** (`open_port:5173`).
+- The word `resources` in `tab_bar_status` (Settings → Status Bar → Resources, off by default) shows what everything in the terminals takes; a click opens the list.
+
+For scripts and agents: `ring top list [--json]`. It names programs without the arguments they were started with, which may hold secrets.
 
 ## Presets and archives
 
@@ -57,6 +105,15 @@ In a local repository, **Stage File** puts the selected file's current changes i
 
 ## Search and jump
 
+**Go To…** (Cmd-P, Linux Ctrl-Shift-G, or the button at the foot of the sidebar) is one list for whatever there is, in groups that say what is open and what a row will open:
+
+- **Open**: terminals and agents of every window, those that need you first, and spaces without terminals.
+- **Files in** the project, once something is typed: words in any order, names before folders, `view.rs:120` for a line. They open in the editor; a file that is open is shown.
+- **New**: a terminal, the installed agents, a worktree from an issue, a pull request or a branch.
+- **Continue a session**: saved sessions of the agents in this folder. One that is open is shown instead of being started twice.
+
+Typed as they are: `#12` or a GitHub address makes a worktree from it, a web address or `localhost:3000` opens in the browser, `~/folder` opens as a space and `~/notes.txt` in the editor. In an editor tab Cmd-P is the editor's own file finder.
+
 - **Jump to Workspace…** in the command palette searches open spaces across windows by name, branch, host or path.
 - **Find Files in Project…** matches words in any order and favors names over directories. **Search Text in Project…** opens the project root in Files and searches contents. Use the two magnifying glasses for the current folder, or right-click a folder to narrow the search.
 - With Files focused, Cmd-Shift-F on macOS or Ctrl-Shift-F on Linux starts text search. Match text is literal and case insensitive. Click a result or press Enter to open the line. Text search reads UTF-8 files up to 2 MiB and skips binaries, links, build outputs and common dependency caches.
@@ -72,13 +129,15 @@ Existing entries are never replaced. Moves use a single filesystem rename and ca
 
 Open **Changes → …** or search for Git in the command palette. Review the working tree, staged or unstaged diffs, commit graph, branches and stashes. Right-click a file for its diffs, history and blame. Git views use a terminal preview with `less`. Press **q** to close it. When Changes is open, Files also shows its Git marks.
 
-**Commit Staged Changes…** asks for a message and confirmation, then commits the current index with normal Git hooks. Fetch, fast-forward-only pull and push each ask for confirmation and use `origin`. Pull and push use the current branch's name on both sides. Push sends the reviewed commit without force. Configure authentication first. Linux requires Zenity or KDialog for these confirmations and for project trust, archive and worktree removal.
+**Commit Staged Changes…** asks for a message and confirmation, then commits the current index with normal Git hooks. Fetch, fast-forward-only pull and push each ask for confirmation and use `origin`. Pull and push use the current branch's name on both sides; the branch of a checked-out pull request goes back to the fork it came from. Push sends the reviewed commit without force. Configure authentication first. Linux requires Zenity or KDialog for these confirmations and for project trust, archive and worktree removal.
 
 **Draft Commit Message With Agent…** sends the staged file list and staged diff (at most 200,000 characters, shared between files so one large generated file can't crowd out the rest) to the non-interactive mode of Claude Code, or Codex when Claude Code isn't installed, through your login shell. It runs with no tools, no hooks and no saved session (Codex: ephemeral, read-only sandbox), stops after 2 minutes, and opens the usual commit prompt with the drafted subject to edit or accept. Nothing is committed until you confirm.
 
 **Resolve Conflicts With Agent…** works while a merge, rebase, cherry-pick or revert is paused. It opens an agent tab in the current space at the repository root and gives it the operation, the continue/skip commands and the unmerged files with how each conflicted. The agent is told to keep unrelated changes, avoid reset/checkout/stash/abort, not to push, and to report per file. With several agents installed, a menu asks which one to use.
 
 The sidebar's `sync` token (on by default in `sidebar_space_row`) shows `↑ahead ↓behind` against the branch's upstream for local spaces. It is counted with `git rev-list` on a thread at most every 30 seconds per folder and never fetches, so it reflects the last fetch.
+
+Reviewing a diff with comments for an agent (**Changes → Review**, `review_changes`) and the branch's pull request (`pull_request[:number]`) are described in `docs/chat-and-review.md`.
 
 Bindable actions include `jump_space`, `find_project_files`, `search_project_text`, `git_history`, `git_staged`, `git_unstaged`, `git_commit`, `draft_commit`, `resolve_conflicts[:agent]`, `git_fetch`, `git_pull` and `git_push`.
 
@@ -107,6 +166,16 @@ ring inbox --working --json
 ```
 
 These commands query the core's live terminals. Screen-only notices detected in the GUI may appear only in the app.
+
+## Keep the computer awake
+
+**Settings → Agents → Keep the computer awake** (`keep_awake`, or *Keep Awake: …* in the palette) decides when the computer may not fall asleep by itself:
+
+- `agents`: while an agent works, also in a terminal no window shows and after Ringmaster is closed. It may sleep again when every agent is done or waits for you. An agent that was interrupted without saying so counts for 15 minutes after its last output. A chat that goes on by itself when its usage limit resets counts too, in the last 6 hours before the reset.
+- `on`: while Ringmaster is open.
+- `off` (default).
+
+The screen may still turn off and lock, and closing the lid still puts the computer to sleep. While it is held, the tab row says *awake* (the word `awake` in `tab_bar_status`). On Linux this needs systemd (`systemd-inhibit`). `pmset -g assertions` (macOS) and `systemd-inhibit --list` show it as "An agent is working" or "Ringmaster is open". `agents` needs terminals in the core (`core = true`, the default).
 
 ## Workspace notes and repositories
 

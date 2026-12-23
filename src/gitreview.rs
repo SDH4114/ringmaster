@@ -12,6 +12,8 @@ pub enum Review {
     Unstaged,
     Summary,
     FileHistory,
+    /// Everything changed in one file since the last commit.
+    File,
     FileStaged,
     FileUnstaged,
     Blame,
@@ -22,6 +24,7 @@ pub fn command(review: Review, path: Option<&Path>) -> Result<String, String> {
         Review::History => "log --graph --oneline --decorate --all",
         Review::Branches => "branch --all --verbose --verbose --sort=-committerdate",
         Review::Stashes => "stash list --date=relative",
+        Review::File => "diff HEAD",
         Review::Staged | Review::FileStaged => "diff --cached",
         Review::Unstaged | Review::FileUnstaged => "diff",
         Review::Summary => "status --short --branch",
@@ -31,7 +34,11 @@ pub fn command(review: Review, path: Option<&Path>) -> Result<String, String> {
     let mut cmd = format!("git --no-pager --literal-pathspecs -c color.ui=always {args}");
     if matches!(
         review,
-        Review::FileHistory | Review::FileStaged | Review::FileUnstaged | Review::Blame
+        Review::FileHistory
+            | Review::File
+            | Review::FileStaged
+            | Review::FileUnstaged
+            | Review::Blame
     ) {
         let file = path
             .filter(|p| !p.as_os_str().is_empty())
@@ -93,6 +100,8 @@ impl Sync {
 pub struct SyncPlan {
     root: std::path::PathBuf,
     pub action: Sync,
+    /// A remote's name or an address, and the ref there.
+    place: (String, String),
     remote: String,
     branch: String,
     head: String,
@@ -100,6 +109,16 @@ pub struct SyncPlan {
 
 impl SyncPlan {
     pub fn prepare(root: &Path, action: Sync) -> Result<Self, String> {
+        Self::prepare_at(root, action, None)
+    }
+
+    /// The same for a branch that isn't origin's branch of this name:
+    /// `place` is a remote (its name or its address) and the ref there.
+    pub fn prepare_at(
+        root: &Path,
+        action: Sync,
+        place: Option<(&str, &str)>,
+    ) -> Result<Self, String> {
         let read = |args: &[&str]| -> Result<String, String> {
             let out = Command::new("git")
                 .current_dir(root)
@@ -113,13 +132,19 @@ impl SyncPlan {
                 .map(|s| s.trim_end().to_owned())
                 .map_err(|e| e.to_string())
         };
-        let remote = if action == Sync::Push {
-            read(&["remote", "get-url", "--push", "--all", "origin"])?
+        let name = place.map_or("origin", |(r, _)| r);
+        if name.starts_with('-') {
+            return Err(format!("{name} is not a remote"));
+        }
+        let remote = if place.is_some() && !read(&["remote"])?.lines().any(|r| r == name) {
+            name.to_string()
+        } else if action == Sync::Push {
+            read(&["remote", "get-url", "--push", "--all", name])?
         } else {
-            read(&["remote", "get-url", "origin"])?
+            read(&["remote", "get-url", name])?
         };
         if remote.is_empty() || remote.lines().count() != 1 {
-            return Err("Expected one origin URL".into());
+            return Err(format!("Expected one {name} URL"));
         }
         let (branch, head) = if action == Sync::Fetch {
             (String::new(), String::new())
@@ -130,30 +155,58 @@ impl SyncPlan {
                 read(&["rev-parse", "--verify", "HEAD"])?,
             )
         };
+        let there = match place {
+            Some((_, there)) => there.to_string(),
+            None => format!("refs/heads/{branch}"),
+        };
         Ok(Self {
             root: root.into(),
             action,
+            place: (name.into(), there),
             remote,
             branch,
             head,
         })
     }
 
+    /// "origin", or whose repository it is. Never the whole address: it may
+    /// hold a password.
+    fn whose(&self) -> String {
+        match (
+            self.place.0.as_str(),
+            crate::pr::local::repo_of(&self.remote),
+        ) {
+            ("origin", _) => "origin".into(),
+            (_, Some((owner, name))) => format!("{owner}/{name}"),
+            _ => "the pull request's repository".into(),
+        }
+    }
+
+    pub fn question(&self) -> String {
+        format!("{} with {}?", self.action.label(), self.whose())
+    }
+
     pub fn description(&self) -> String {
+        let whose = self.whose();
+        let there = self.place.1.trim_start_matches("refs/heads/");
         let what = match self.action {
             Sync::Fetch => "Fetch changes from origin without updating working files.".into(),
-            Sync::Pull => format!("Update {} from origin by fast-forward only.", self.branch),
+            Sync::Pull => format!("Update {} from {whose} by fast-forward only.", self.branch),
+            Sync::Push if whose == "origin" => format!(
+                "Publish {} to origin/{there} without force.",
+                &self.head[..8]
+            ),
             Sync::Push => format!(
-                "Publish {} to origin/{} without force.",
-                &self.head[..8],
-                self.branch
+                "Publish {} to {there} of {whose} without force.",
+                &self.head[..8]
             ),
         };
         format!("{}\n\n{}", self.root.display(), what)
     }
 
     pub fn run(&self) -> Result<String, String> {
-        if Self::prepare(&self.root, self.action)? != *self {
+        let (name, there) = (&self.place.0, &self.place.1);
+        if Self::prepare_at(&self.root, self.action, Some((name, there)))? != *self {
             return Err("Branch, commit or origin changed. Review and retry.".into());
         }
         let mut git = Command::new("git");
@@ -163,25 +216,15 @@ impl SyncPlan {
                 git.args(["fetch", "--no-prune", "origin"]);
             }
             Sync::Pull => {
-                git.args([
-                    "pull",
-                    "--ff-only",
-                    "--no-rebase",
-                    "--no-autostash",
-                    "origin",
-                ])
-                .arg(format!("refs/heads/{}", self.branch));
+                git.args(["pull", "--ff-only", "--no-rebase", "--no-autostash"])
+                    .args([name, there]);
             }
             Sync::Push => {
-                git.args([
-                    "-c",
-                    "remote.origin.mirror=false",
-                    "push",
-                    "--no-force",
-                    "--no-follow-tags",
-                    "origin",
-                ])
-                .arg(format!("{}:refs/heads/{}", self.head, self.branch));
+                git.arg("-c")
+                    .arg(format!("remote.{name}.mirror=false"))
+                    .args(["push", "--no-force", "--no-follow-tags"])
+                    .arg(name)
+                    .arg(format!("{}:{there}", self.head));
             }
         }
         let out = git.output().map_err(|e| e.to_string())?;
@@ -190,8 +233,13 @@ impl SyncPlan {
         }
         // Transport diagnostics can contain embedded URL credentials.
         Err(format!(
-            "{} failed. Check origin, authentication and branch history in the terminal.",
-            self.action.label()
+            "{} failed. Check {}, authentication and branch history in the terminal.",
+            self.action.label(),
+            if name == "origin" {
+                "origin"
+            } else {
+                "the remote"
+            }
         ))
     }
 }

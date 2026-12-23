@@ -144,10 +144,12 @@ sidebar_width = 30
 # What a sidebar row shows: tokens before | make its text, those after it
 # the dimmer detail (joined with " · "; a token without a value is left out).
 # Space rows: name, branch, sync (↑ahead ↓behind its upstream, counted every
-# 30 s without fetching), machine, folder, path, tabs, muted.
+# 30 s without fetching), pr (the branch's pull request, asked through
+# `gh`), ports (servers running in its terminals), machine, folder, path,
+# tabs, muted.
 # Agent cards: agent, state, place, space, tab, folder, title, terminal,
 # and $<key> for a terminal's label (`ring label t3 task="fix login"`).
-sidebar_space_row = "name | branch sync machine muted"
+sidebar_space_row = "name | branch sync machine ports muted"
 sidebar_agent_row = "agent | place"
 # The tab row above the panes: "always", "auto" (only when the space has
 # more than one tab) or "never".
@@ -155,16 +157,22 @@ tab_bar = "always"
 # Header above each pane (title, agent state, split/zoom/close buttons):
 # "auto" (when the tab is split), "always" or "never".
 pane_header = "auto"
-# Right end of the tab row: zoom, space, time (or time:<strftime format>),
-# host, command, or any word. `command` shows the last line of
-# tab_bar_command, re-run every tab_bar_command_interval seconds.
-tab_bar_status = "zoom space time"
+# Right end of the tab row: zoom, space, resources (CPU and memory of
+# everything in the terminals), awake (said while keep_awake keeps the
+# computer from sleeping), time (or time:<strftime format>), host, command,
+# or any word. `command` shows the last line of tab_bar_command, re-run
+# every tab_bar_command_interval seconds.
+tab_bar_status = "zoom space awake time"
 tab_bar_command = ""
 tab_bar_command_interval = 5.0
 # Where "New Worktree" puts checkouts: <worktree_dir>/<repo>/<branch>.
 worktree_dir = "~/.ring/worktrees"
 # Width of the Changes / Files panel, in columns.
 panel_width = 34
+# Show how pull requests stand: the branch's above Changes, those an agent
+# opened or pushed to under its answer in a chat. While they show, or their
+# checks run, GitHub is asked through your `gh` every minute or two.
+pull_request_status = true
 # SSH machines in the sidebar (user@host or a Host from ~/.ssh/config).
 # A space on a machine starts `ssh -t <machine>` for its tabs and splits.
 machines = []
@@ -176,6 +184,21 @@ agent_toasts = true
 # needing you (a question or a failure). A space can be muted from its right-click menu.
 notify_finished = true
 notify_needs_you = true
+# How agents you start open: "chat" = Ringmaster draws the conversation
+# (Claude Code, Codex, OpenCode, Antigravity...), "terminal" = the agent's
+# own interface. Chat ⇄ Terminal in the pane's … menu switches one.
+agent_view = "chat"
+# A chat that hit the plan's usage limit goes on by itself when it resets
+# (the row over its composer says when, and can turn it off for that chat).
+continue_after_limit = true
+# Chats keep a snapshot of the project's files before and after each turn, so
+# the turn can be undone. They are in Ringmaster's state folder (also of files
+# that aren't in Git; not of ignored ones) for two to three weeks.
+chat_snapshots = true
+# Keep the computer from falling asleep: "agents" = while an agent works,
+# "on" = while Ringmaster is open, "off" = never. The screen may still turn
+# off, and a closed lid still puts it to sleep.
+keep_awake = "off"
 # Agents directing helper agents (`ring agent start`, `ring approve`): may
 # an agent answer its helpers' permission dialogs? "safe" = only commands
 # on agent_safe_commands (and refusals), "all" = anything, "off" = only you.
@@ -325,11 +348,16 @@ pub struct Config {
     pub tab_bar_command_interval: f64,
     pub worktree_dir: String,
     pub panel_width: u16,
+    pub pull_request_status: bool,
     pub machines: Vec<String>,
     pub agent_toasts: bool,
     pub notify_finished: bool,
     pub move_follows_folder: bool,
     pub notify_needs_you: bool,
+    pub agent_view: String,
+    pub continue_after_limit: bool,
+    pub chat_snapshots: bool,
+    pub keep_awake: String,
     pub agent_approvals: String,
     pub agent_safe_commands: Vec<String>,
     pub agent_helpers_max: usize,
@@ -409,16 +437,21 @@ impl Default for Config {
             sidebar_agent_row: crate::sidebar::AGENT_ROW.into(),
             tab_bar: "always".into(),
             pane_header: "auto".into(),
-            tab_bar_status: "zoom space time".into(),
+            tab_bar_status: "zoom space awake time".into(),
             tab_bar_command: String::new(),
             tab_bar_command_interval: 5.0,
             worktree_dir: "~/.ring/worktrees".into(),
             panel_width: 34,
+            pull_request_status: true,
             machines: Vec::new(),
             agent_toasts: true,
             notify_finished: true,
             move_follows_folder: true,
             notify_needs_you: true,
+            agent_view: "chat".into(),
+            continue_after_limit: true,
+            chat_snapshots: true,
+            keep_awake: "off".into(),
             agent_approvals: "safe".into(),
             agent_safe_commands: [
                 "git status",
@@ -882,6 +915,9 @@ fn parse_hex(s: &str) -> Result<u32, String> {
     u32::from_str_radix(hex, 16).map_err(|_| format!("bad color `{s}` (want #rrggbb)"))
 }
 
+/// What `keep_awake` may be.
+pub const KEEP_AWAKE: [&str; 3] = ["off", "agents", "on"];
+
 /// `~/.config/ringmaster`, or `$RING_CONFIG_DIR` if set (handy for testing a
 /// config without touching the real one).
 pub fn config_dir() -> PathBuf {
@@ -1062,6 +1098,20 @@ impl UserLayer {
             keybinds,
         }
     }
+}
+
+/// Writes a file of the person's settings in one step. A link (dotfiles)
+/// stays one: what it points to is replaced.
+pub fn replace(path: &Path, text: &str) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let path = &fs::canonicalize(path).unwrap_or(path.to_path_buf());
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".tmp");
+    fs::write(&tmp, text).map_err(failed)?;
+    if let Ok(old) = fs::metadata(path) {
+        let _ = fs::set_permissions(&tmp, old.permissions());
+    }
+    fs::rename(&tmp, path).map_err(failed)
 }
 
 /// Creates `~/.config/ringmaster/` with commented starter files, without

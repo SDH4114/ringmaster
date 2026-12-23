@@ -552,13 +552,75 @@ impl App {
     }
 
     fn git_view(&mut self, review: gitreview::Review, path: Option<&std::path::Path>) {
-        let result = self.git_root(path).and_then(|root| {
-            let cmd = gitreview::command(review, path)?;
-            self.peek_command(&cmd, root, "Git")
+        use gitreview::Review as R;
+        // Diffs show in the review, where they can be staged and commented.
+        let only = match review {
+            R::Staged | R::FileStaged => Some("--staged"),
+            R::Unstaged | R::FileUnstaged => Some("--unstaged"),
+            R::File => Some(""),
+            _ => None,
+        };
+        let result = self.git_root(path).and_then(|root| match only {
+            Some(option) => self.review(option, path, root, true),
+            None => {
+                let cmd = gitreview::command(review, path)?;
+                self.peek_command(&cmd, root, "Git")
+            }
         });
         if let Err(e) = result {
             self.error_toast("Git", &e);
         }
+    }
+
+    /// `ring review`: over the tab (peek), or in a tab of its own.
+    fn review(
+        &mut self,
+        options: &str,
+        file: Option<&std::path::Path>,
+        root: PathBuf,
+        peek: bool,
+    ) -> Result<(), String> {
+        let mut argv = vec!["ring".to_string(), "review".to_string()];
+        argv.extend(options.split_whitespace().map(String::from));
+        if let Some(f) = file {
+            argv.push("--".into());
+            argv.push(f.to_str().ok_or("File name is not UTF-8")?.to_string());
+        }
+        if !peek {
+            self.open_tool(argv, "Review".into(), root);
+            return Ok(());
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        argv[0] = exe.to_string_lossy().into_owned();
+        let words: Vec<String> = argv.iter().map(|a| panels::shell_quote(a)).collect();
+        let name = file
+            .and_then(|f| f.file_name())
+            .map_or("Review".into(), |n| n.to_string_lossy().into_owned());
+        self.peek_command(&words.join(" "), root, &name)
+    }
+
+    fn review_changes(&mut self, options: &str) {
+        let result = self
+            .git_root(None)
+            .and_then(|root| self.review(options, None, root, false));
+        if let Err(e) = result {
+            self.error_toast("Review", &e);
+        }
+    }
+
+    /// `ring pr`: the branch's pull request, or the one with this number.
+    fn pull_request(&mut self, number: &str) {
+        match self.git_root(None) {
+            Ok(root) => self.open_pull(number, root),
+            Err(e) => self.error_toast("Pull request", &e),
+        }
+    }
+
+    /// The same for the repository in `root`, also with an address.
+    fn open_pull(&mut self, which: &str, root: PathBuf) {
+        let mut argv = vec!["ring".to_string(), "pr".to_string()];
+        argv.extend(which.split_whitespace().map(String::from));
+        self.open_tool(argv, "Pull request".into(), root);
     }
 
     fn ask_git_commit(&mut self) {
@@ -606,7 +668,7 @@ impl App {
         let Some(w) = win_ref!(self) else { return };
         let plan = match self
             .git_root(None)
-            .and_then(|dir| gitreview::SyncPlan::prepare(&dir, action))
+            .and_then(|dir| pr::local::sync(&dir, action))
         {
             Ok(plan) => plan,
             Err(e) => {
@@ -618,7 +680,7 @@ impl App {
         let wid = w.window.id();
         os::confirm_required(
             &w.window,
-            &format!("{} with origin?", action.label()),
+            &plan.question(),
             &plan.description(),
             action.label(),
             move || {
@@ -809,37 +871,8 @@ impl App {
                 }
                 let diff = git(&["diff", "--cached", "--no-ext-diff"])?;
                 let prompt = agenttask::commit_prompt(&stat, &diff);
-                // A private folder of our own: on a shared /tmp a planted
-                // link could make the agent write somewhere else.
-                use std::os::unix::fs::DirBuilderExt;
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                let dir = std::env::temp_dir()
-                    .join(format!("ring-commit-{}-{nanos}", std::process::id()));
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&dir)
-                    .map_err(|e| e.to_string())?;
-                let out_file = dir.join("reply.txt");
-                let Some(command) = agenttask::headless_command(&agent, &out_file) else {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return Err("This agent has no non-interactive mode".to_string());
-                };
-                let reply = agenttask::run_in_login_shell(
-                    &shell,
-                    &command,
-                    &prompt,
-                    &root,
-                    Duration::from_secs(120),
-                );
-                // Codex writes its last message to the file; Claude prints it.
-                let written = std::fs::read_to_string(&out_file);
-                let _ = std::fs::remove_dir_all(&dir);
-                let reply = match written {
-                    Ok(text) => reply.map(|_| text),
-                    Err(_) => reply,
-                }?;
+                let limit = Duration::from_secs(120);
+                let reply = agenttask::ask_headless(&shell, &agent, &prompt, &root, limit)?;
                 agenttask::parse_subject(&reply)
                     .ok_or_else(|| "The agent gave no subject.".to_string())
             })();
@@ -950,7 +983,7 @@ impl App {
             base: base.clone(),
             transcript,
         };
-        self.create_workspace(preset, root, Some(branch), Some(base), false, Some(fork));
+        self.create_workspace(preset, root, Some(branch), Some(base), false, Why::Fork(fork));
     }
 
     /// Another agent takes over in this space's folder (a new tab); with

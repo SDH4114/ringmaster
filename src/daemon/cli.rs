@@ -29,6 +29,16 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
                          new_split:right, start_agent:claude, goto_space:2
   ring edit [file[:line]...]  a code editor in this terminal (ring edit --help)
   ring view <file> [page]     pictures and PDFs in this terminal (ring view --help)
+  ring chat <agent>      talk to an agent in a chat Ringmaster draws
+                         (ring chat --help; --list: saved sessions)
+  ring review            look through a diff, stage parts of it and comment on
+                         lines for an agent (ring review --help)
+  ring pr [NUMBER]       the branch's pull request: checks, comments, merge, or
+                         a form that opens one; ring pr status (ring pr --help)
+  ring worktrees [--all] which worktrees can go, and removing them safely;
+                         ring worktrees list (ring worktrees --help)
+  ring top [--ports]     CPU and memory of every terminal, who listens on
+                         which port; ring top list (ring top --help)
   ring markdown PATH     preview Markdown in the terminal
   ring checkpoint [--dir DIR] [--note TEXT] [--status STATUS] [--json]
                          read or update the worktree note and status
@@ -629,6 +639,10 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             if !crate::engine::status::STATES.contains(&state.as_str()) {
                 return Err(bad(format!("unknown state {state:?}")));
             }
+            // An agent in a chat: the chat reports for it.
+            if std::env::var_os("RING_CHAT").is_some() {
+                return Ok(0);
+            }
             let Some(t) = a.get("t").map(String::from).or_else(me) else {
                 return Ok(0); // not in a Ringmaster terminal
             };
@@ -637,12 +651,14 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             };
             // --hook-input: a Claude Code hook's JSON on stdin says what is
             // asked (a permission, for what).
+            let mut session = String::new();
             let (asked, about) = if a.has("hook-input") {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(
                     &mut std::io::Read::take(std::io::stdin(), 1 << 20),
                     &mut input,
                 );
+                session = super::integration::hook_session(&input);
                 super::integration::hook_ask(&input)
             } else {
                 (None, String::new())
@@ -655,6 +671,7 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
                 title: a.get("title").unwrap_or_default().to_string(),
                 progress: a.get("progress").and_then(|p| p.parse().ok()),
                 id: String::new(),
+                session,
             };
             let c = Client::open(stream, |_| {}).map_err(bad)?;
             c.call(Op::Status { t, report })?;
@@ -1487,7 +1504,7 @@ fn status_word(i: &Info) -> String {
     }
     i.status
         .as_ref()
-        .map(|s| s.state.clone())
+        .map(|s| s.shown().to_string())
         .unwrap_or_else(|| "-".into())
 }
 

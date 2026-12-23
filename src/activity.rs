@@ -51,13 +51,14 @@ impl Feed {
         project: &str,
         looking: bool,
     ) {
-        if before == Some(&report.state) {
+        if before == Some(report.shown()) {
             return;
         }
-        let state = match report.state.as_str() {
+        let state = match report.shown() {
             "blocked" => "blocked",
             "done" => "done",
             "error" => "error",
+            "paused" => "paused",
             "idle" if before == Some("working") => "done",
             _ => return,
         };
@@ -118,6 +119,15 @@ mod tests {
         assert!(!feed.rows[0].unread);
         feed.read(1);
         assert!(feed.rows.iter().all(|i| !i.unread));
+        // At its usage limit; when it goes on, that is no news.
+        let paused = Report {
+            kind: Some("limit".into()),
+            ..report("working")
+        };
+        feed.record(3, Some("working"), &paused, "one", false);
+        assert_eq!(feed.rows[0].state, "paused");
+        feed.record(3, Some("paused"), &report("working"), "one", false);
+        assert_eq!(feed.rows.len(), 3);
     }
     #[test]
     fn history_is_bounded_and_filters_live_states_separately() {

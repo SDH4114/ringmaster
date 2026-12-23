@@ -99,7 +99,7 @@ keybind = super+shift+backslash=toggle_terminal_mode
 keybind = super+p=goto_picker
 keybind = super+alt+n=new_space
 keybind = super+/=keybind_help
-keybind = super+shift+g=toggle_panel:changes
+keybind = super+alt+g=toggle_panel:changes
 keybind = super+shift+e=toggle_panel:files
 keybind = super+alt+]=next_space
 keybind = super+alt+[=previous_space
@@ -108,6 +108,7 @@ keybind = super+ctrl+[=previous_agent
 keybind = super+alt+a=agent_activity
 keybind = super+alt+m=toggle_space_mute
 keybind = super+alt+o=copy_last_output
+keybind = super+l=send_to_agent
 keybind = super+alt+s=move_to_space
 keybind = super+alt+f=fork_agent
 keybind = super+alt+y=hand_off
@@ -115,6 +116,10 @@ keybind = super+alt+r=archived_spaces
 keybind = super+alt+k=jump_space
 keybind = super+alt+t=new_worktree
 keybind = super+alt+c=draft_commit
+keybind = super+alt+v=review_changes
+keybind = super+alt+p=pull_request
+keybind = super+alt+b=workspace_from
+keybind = super+alt+e=resources
 keybind = super+shift+o=find_project_files
 keybind = super+alt+shift+f=search_project_text
 keybind = ctrl+1=goto_space:1
@@ -200,6 +205,7 @@ keybind = ctrl+shift+alt+j=write_screen_file:open,plain
 keybind = ctrl+shift+alt+a=agent_activity
 keybind = ctrl+shift+alt+m=toggle_space_mute
 keybind = ctrl+shift+alt+o=copy_last_output
+keybind = ctrl+shift+l=send_to_agent
 keybind = ctrl+shift+alt+s=move_to_space
 keybind = ctrl+shift+alt+f=fork_agent
 keybind = ctrl+shift+alt+y=hand_off
@@ -207,6 +213,10 @@ keybind = ctrl+shift+alt+r=archived_spaces
 keybind = ctrl+shift+alt+k=jump_space
 keybind = ctrl+shift+alt+t=new_worktree
 keybind = ctrl+shift+alt+c=draft_commit
+keybind = ctrl+shift+alt+v=review_changes
+keybind = ctrl+shift+alt+u=pull_request
+keybind = ctrl+shift+alt+b=workspace_from
+keybind = ctrl+shift+alt+e=resources
 keybind = ctrl+shift+alt+p=find_project_files
 keybind = ctrl+shift+alt+g=search_project_text
 keybind = shift+arrow_left=adjust_selection:left
@@ -338,12 +348,8 @@ impl Keybinds {
             self.tables.clear();
             return Ok(());
         }
-        // `name/binding` goes into key table `name`; `name/` (re)defines it
-        // empty. A `/` after a modifier (`super+/`) is the slash key.
-        if let Some((name, rest)) = value.split_once('/')
-            && !name.is_empty()
-            && !name.contains(['=', '+', '>'])
-        {
+        // `name/` (re)defines the table empty.
+        if let Some((name, rest)) = table_of(value) {
             let table = self.tables.entry(name.to_string()).or_default();
             if rest.trim().is_empty() {
                 *table = Keybinds::default();
@@ -351,27 +357,8 @@ impl Keybinds {
             }
             return table.apply_one(rest.trim());
         }
-        let mut value = value;
-        let mut performable = false;
-        let mut unconsumed = false;
-        let mut global = false;
-        loop {
-            if let Some(rest) = value.strip_prefix("performable:") {
-                performable = true;
-                value = rest;
-            } else if let Some(rest) = value.strip_prefix("unconsumed:") {
-                unconsumed = true;
-                value = rest;
-            } else if let Some(rest) = value.strip_prefix("global:") {
-                global = true;
-                value = rest;
-            } else if let Some(rest) = value.strip_prefix("all:") {
-                // Ringmaster has one app per user: `all:` is the same as plain.
-                value = rest;
-            } else {
-                break;
-            }
-        }
+        let (prefixes, value) = split_prefixes(value);
+        let [performable, unconsumed, global] = prefixes;
         let (mut keys, action) = split_binding(value)?;
         let text = action.trim().to_string();
         let action = Action::parse(action)?;
@@ -503,6 +490,42 @@ impl Keybinds {
         out
     }
 
+    /// Every binding outside key tables, the simplest keys first.
+    pub fn list(&self) -> Vec<Bound> {
+        let single = self.map.keys().map(std::slice::from_ref);
+        let all = single.chain(self.sequences.keys().map(Vec::as_slice));
+        let mut out: Vec<Bound> = all.filter_map(|keys| self.bound(keys)).collect();
+        out.sort_by_key(|b| {
+            let mods: u32 = b.keys.iter().map(|t| t.mods.count_ones()).sum();
+            (b.keys.len(), mods, written(&b.keys))
+        });
+        out
+    }
+
+    /// What these keys do, outside key tables.
+    pub fn bound(&self, keys: &[Trigger]) -> Option<Bound> {
+        let b = match keys {
+            [one] => self.map.get(one)?,
+            _ => self.sequences.get(keys)?,
+        };
+        let global = matches!(keys, [one] if self.globals.contains(one));
+        let on = [b.performable, b.unconsumed, global];
+        let prefix = PREFIXES.iter().zip(on).filter(|(_, on)| *on);
+        Some(Bound {
+            keys: keys.to_vec(),
+            prefix: prefix.map(|(p, _)| *p).collect(),
+            text: b.text.clone(),
+            action: b.action.clone(),
+        })
+    }
+
+    /// A longer sequence that begins with these keys: they wait for it.
+    pub fn starting(&self, keys: &[Trigger]) -> Option<Bound> {
+        let longer = |k: &&Vec<Trigger>| k.len() > keys.len() && k.starts_with(keys);
+        let first = self.sequences.keys().filter(longer);
+        self.bound(first.min_by_key(|k| written(k))?)
+    }
+
     /// Every binding as (`super+shift+d`, `new_split:down`), sorted.
     pub fn entries(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
@@ -544,8 +567,70 @@ impl std::fmt::Display for Trigger {
             }
         }
         match &self.key {
+            // A bare space at the end of a line would be trimmed away.
+            KeyName::Char(' ') => write!(f, "space"),
             KeyName::Char(c) => write!(f, "{c}"),
             KeyName::Named(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+/// Keys and what they do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bound {
+    /// One, or a sequence of them.
+    pub keys: Vec<Trigger>,
+    /// What stands before the keys: `global:`, `performable:`...
+    pub prefix: String,
+    /// The action as written.
+    pub text: String,
+    pub action: Action,
+}
+
+/// Keys as a `keybinds` line has them: `super+t`, `ctrl+a>n`.
+pub fn written(keys: &[Trigger]) -> String {
+    let all: Vec<String> = keys.iter().map(Trigger::to_string).collect();
+    all.join(">")
+}
+
+/// The keys a line of `keybinds` binds and the action it gives them; None
+/// for comments, `clear`, key tables and lines that don't parse.
+pub fn line_keys(line: &str) -> Option<(Vec<Trigger>, &str)> {
+    let value = line.trim().strip_prefix("keybind")?.trim_start();
+    let value = value.strip_prefix('=')?.trim();
+    if table_of(value).is_some() {
+        return None;
+    }
+    let (keys, action) = split_binding(split_prefixes(value).1).ok()?;
+    Some((keys, action.trim()))
+}
+
+/// `name/binding` is about key table `name`. A `/` after a modifier
+/// (`super+/`) is the slash key.
+fn table_of(value: &str) -> Option<(&str, &str)> {
+    value
+        .split_once('/')
+        .filter(|(name, _)| !name.is_empty() && !name.contains(['=', '+', '>']))
+}
+
+/// Can stand before the keys, in any order.
+const PREFIXES: [&str; 3] = ["performable:", "unconsumed:", "global:"];
+
+/// Which of `PREFIXES` `value` starts with, and what follows them.
+fn split_prefixes(mut value: &str) -> ([bool; 3], &str) {
+    let mut found = [false; 3];
+    'more: loop {
+        for (i, prefix) in PREFIXES.iter().enumerate() {
+            if let Some(rest) = value.strip_prefix(prefix) {
+                found[i] = true;
+                value = rest;
+                continue 'more;
+            }
+        }
+        // Ringmaster has one app per user: `all:` is the same as plain.
+        match value.strip_prefix("all:") {
+            Some(rest) => value = rest,
+            None => return (found, value),
         }
     }
 }
@@ -568,7 +653,7 @@ fn split_binding(s: &str) -> Result<(Vec<Trigger>, &str), String> {
 
 /// `a>b>c` → three triggers. A `>` that ends a trigger with nothing
 /// after it is the `>` key itself (`shift+>`).
-fn parse_keys(s: &str) -> Result<Vec<Trigger>, String> {
+pub fn parse_keys(s: &str) -> Result<Vec<Trigger>, String> {
     let mut parts: Vec<String> = Vec::new();
     for piece in s.split('>') {
         match parts.last_mut() {
@@ -582,7 +667,8 @@ fn parse_keys(s: &str) -> Result<Vec<Trigger>, String> {
 
 /// ⌘ keys Ringmaster keeps while a program asked for ⌘ keys (mode
 /// ?7502, `ring edit`): quitting, windows, tabs, spaces, settings, the
-/// palette and the sidebar. Every other ⌘ key goes to the program.
+/// palette, the sidebar and its ⌥⌘ screens (review, pull request...).
+/// Every other ⌘ key goes to the program.
 pub fn kept_from_programs(t: &Trigger) -> bool {
     if t.mods & mods::SUPER == 0 {
         return false;
@@ -595,6 +681,8 @@ pub fn kept_from_programs(t: &Trigger) -> bool {
     match &t.key {
         KeyName::Char(c) => match c {
             'q' | 'w' | 't' | 'n' | 'h' | 'm' | ',' | '`' | '\\' => true,
+            // ⌥⌘F is Find and Replace in the editor.
+            _ if alt => *c != 'f',
             '1'..='9' => !shift,
             '[' | ']' => shift,
             'p' => shift,
@@ -689,6 +777,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_built_in_key_is_bound_twice() {
+        for defaults in [GHOSTTY_DEFAULTS, LINUX_DEFAULTS] {
+            let mut seen = std::collections::HashSet::new();
+            for line in defaults.lines().filter(|l| !l.is_empty()) {
+                let (keys, _) = line_keys(line).unwrap_or_else(|| panic!("{line}"));
+                assert!(seen.insert(keys), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_space_reads_back_as_it_is_written() {
+        let t = parse_trigger("ctrl+space").unwrap();
+        assert_eq!(t.to_string(), "ctrl+space");
+        assert_eq!(parse_trigger(t.to_string().trim()), Ok(t));
+    }
+
+    #[test]
+    fn lines_say_which_keys_they_bind() {
+        let keys = |l: &str| line_keys(l).map(|(k, a)| (written(&k), a.to_string()));
+        let some = |k: &str, a: &str| Some((k.to_string(), a.to_string()));
+        assert_eq!(
+            keys("keybind = cmd+shift+t=undo"),
+            some("shift+super+t", "undo")
+        );
+        assert_eq!(keys("  keybind=super+==x:a=b"), some("super+=", "x:a=b"));
+        assert_eq!(
+            keys("keybind = global:ctrl+a>n=new_tab"),
+            some("ctrl+a>n", "new_tab")
+        );
+        assert_eq!(
+            keys("keybind = super+/=keybind_help"),
+            some("super+/", "keybind_help")
+        );
+        for other in [
+            "",
+            "# keybind = super+k=undo",
+            "keybind = clear",
+            "keybind = vi/k=undo",
+            "keybind = nope+k=undo",
+        ] {
+            assert_eq!(keys(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn lists_what_is_bound_with_its_prefixes() {
+        let mut kb = Keybinds::default();
+        let errors = kb.apply("keybind = global:unconsumed:super+k=clear_screen\nkeybind = ctrl+a>n=new_tab\nkeybind = vi/k=undo");
+        assert!(errors.is_empty(), "{errors:?}");
+        let all: Vec<String> = kb
+            .list()
+            .iter()
+            .map(|b| format!("{}{}={}", b.prefix, written(&b.keys), b.text))
+            .collect();
+        assert_eq!(
+            all,
+            ["unconsumed:global:super+k=clear_screen", "ctrl+a>n=new_tab"]
+        );
+        let first = parse_trigger("ctrl+a").unwrap();
+        assert_eq!(kb.bound(std::slice::from_ref(&first)), None);
+        assert_eq!(
+            kb.starting(std::slice::from_ref(&first)).unwrap().text,
+            "new_tab"
+        );
+    }
+
+    #[test]
     fn programs_get_editing_keys_but_not_window_keys() {
         let t = |s: &str| parse_trigger(s).unwrap();
         for kept in [
@@ -703,6 +859,9 @@ mod tests {
             "super+alt+arrow_left",
             "super+ctrl+f",
             "super+backslash",
+            // Ringmaster's screens: a pull request, a review...
+            "super+alt+p",
+            "super+alt+v",
         ] {
             assert!(kept_from_programs(&t(kept)), "{kept}");
         }
@@ -721,6 +880,8 @@ mod tests {
             "super+arrow_left",
             "super+enter",
             "super+bracket_left",
+            // Find and Replace of `ring edit`.
+            "super+alt+f",
             "ctrl+g",
             "alt+arrow_up",
         ] {

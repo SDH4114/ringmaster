@@ -2,9 +2,32 @@
 //! tab is an NSWindow in one tab group, like Ghostty on macOS).
 
 use objc2::rc::Retained;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_app_kit::{NSView, NSWindow};
+use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
+
+/// While it lives the computer doesn't fall asleep by itself. The screen
+/// may still turn off, and a closed lid still puts it to sleep.
+pub struct Awake(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+impl Awake {
+    /// `why` is what `pmset -g assertions` shows.
+    pub fn hold(why: &str) -> Option<Awake> {
+        let what = NSActivityOptions::Background | NSActivityOptions::IdleSystemSleepDisabled;
+        let info = NSProcessInfo::processInfo();
+        let why = NSString::from_str(why);
+        Some(Awake(info.beginActivityWithOptions_reason(what, &why)))
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: the activity `hold` began, ended once.
+        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) };
+    }
+}
 
 /// The NSWindow behind a winit window.
 pub fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
@@ -488,6 +511,26 @@ pub fn choose_folder(
     start: &std::path::Path,
     on_pick: impl Fn(std::path::PathBuf) + 'static,
 ) {
+    open_panel(window, start, "Folder for the new space", false, on_pick);
+}
+
+/// Like `choose_folder`, for a file.
+pub fn choose_file(
+    window: &Window,
+    start: &std::path::Path,
+    message: &str,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
+    open_panel(window, start, message, true, on_pick);
+}
+
+fn open_panel(
+    window: &Window,
+    start: &std::path::Path,
+    message: &str,
+    files: bool,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
     use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel};
     use objc2_foundation::{NSString, NSURL};
     let Some(ns) = ns_window(window) else { return };
@@ -495,12 +538,12 @@ pub fn choose_folder(
         return;
     };
     let panel = NSOpenPanel::openPanel(mtm);
-    panel.setCanChooseFiles(false);
-    panel.setCanChooseDirectories(true);
+    panel.setCanChooseFiles(files);
+    panel.setCanChooseDirectories(!files);
     panel.setAllowsMultipleSelection(false);
     panel.setCanCreateDirectories(true);
     panel.setPrompt(Some(&NSString::from_str("Choose")));
-    panel.setMessage(Some(&NSString::from_str("Folder for the new space")));
+    panel.setMessage(Some(&NSString::from_str(message)));
     let url = NSURL::fileURLWithPath(&NSString::from_str(&start.to_string_lossy()));
     panel.setDirectoryURL(Some(&url));
     let picked = panel.clone();
@@ -513,6 +556,40 @@ pub fn choose_folder(
         }
     });
     panel.beginSheetModalForWindow_completionHandler(&ns, &handler);
+}
+
+/// Files copied in Finder (the clipboard holds file URLs).
+pub fn clipboard_files() -> Vec<std::path::PathBuf> {
+    use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::{NSString, NSURL};
+    let board = NSPasteboard::generalPasteboard();
+    let kind = NSString::from_str("public.file-url");
+    let Some(items) = board.pasteboardItems() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|i| i.stringForType(&kind))
+        .filter_map(|u| NSURL::URLWithString(&u)?.path())
+        .map(|p| std::path::PathBuf::from(p.to_string()))
+        .collect()
+}
+
+/// A picture in the clipboard (a screenshot), as PNG.
+pub fn clipboard_picture() -> Option<Vec<u8>> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard};
+    use objc2_foundation::{NSDictionary, NSString};
+    let board = NSPasteboard::generalPasteboard();
+    if let Some(png) = board.dataForType(&NSString::from_str("public.png")) {
+        return Some(png.to_vec());
+    }
+    let tiff = board.dataForType(&NSString::from_str("public.tiff"))?;
+    let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+    // SAFETY: no properties, which every file type takes.
+    let png = unsafe {
+        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }?;
+    Some(png.to_vec())
 }
 
 /// A system notification (UserNotifications). Works only from Ringmaster.app:

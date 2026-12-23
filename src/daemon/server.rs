@@ -41,6 +41,8 @@ struct Terminal {
     exit: Option<i32>,
     /// The program's own status (OSC 7501, record without id).
     status: Option<Report>,
+    /// When its state became what it is, Unix seconds.
+    status_at: u64,
     /// Child records (subagents) by id.
     records: BTreeMap<String, Report>,
     parent: Option<u32>,
@@ -80,6 +82,15 @@ struct Terminal {
 const TASK_GRACE: Duration = Duration::from_secs(10);
 /// Without hooks, a delivered task is done once its output settles.
 const TASK_QUIET: Duration = Duration::from_secs(5);
+/// An agent that says it works but printed nothing for this long was
+/// stopped without saying so: at work they show how long they are at it.
+const WORK_QUIET: Duration = Duration::from_secs(15 * 60);
+
+/// Whether an agent is at work, for `keep_awake`. `quiet`: how long its
+/// terminal has been silent; a chat says itself when its turn ends.
+fn at_work(reports: &[&Report], chat: bool, quiet: Option<Duration>) -> bool {
+    reports.iter().any(|r| r.state == "working") && (chat || quiet.is_some_and(|q| q < WORK_QUIET))
+}
 
 impl Terminal {
     fn tid(&self) -> String {
@@ -124,6 +135,7 @@ impl Terminal {
             state: if self.live() { "live" } else { "finished" }.into(),
             exit_code: self.exit,
             status: self.status.clone(),
+            status_at: self.status_at,
             parent: self.parent.map(|p| format!("t{p}")),
             labels: self.labels.clone(),
             title: self.term.title.clone(),
@@ -139,6 +151,14 @@ impl Terminal {
             viewers: self.viewers.len(),
             first_message: self.first_message.clone(),
             links: self.links.iter().map(|l| format!("t{l}")).collect(),
+        }
+    }
+
+    /// Its status changed; the state was `was`.
+    fn status_changed(&mut self, was: Option<&str>) {
+        self.generation += 1;
+        if self.status.as_ref().map(|s| s.state.as_str()) != was {
+            self.status_at = now();
         }
     }
 
@@ -191,6 +211,8 @@ struct Core {
     /// Messages between agents waiting for the user's OK.
     peer_asks: Vec<PeerAsk>,
     next_peer: u64,
+    /// The computer is being kept from sleeping (`keep_awake`).
+    awake: bool,
 }
 
 struct Shared {
@@ -347,9 +369,14 @@ pub fn run() -> Result<(), String> {
             hooks: Some(start_plugins()),
             peer_asks: Vec::new(),
             next_peer: 1,
+            awake: false,
         }),
         changed: Condvar::new(),
     });
+    let watched = shared.clone();
+    let _ = thread::Builder::new()
+        .name("ring-core-awake".into())
+        .spawn(move || keep_awake(&watched));
     let mut next_conn: ConnId = 1;
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -361,6 +388,49 @@ pub fn run() -> Result<(), String> {
             .spawn(move || serve(shared, conn, stream));
     }
     Ok(())
+}
+
+/// Keeps the computer from falling asleep while agents work, when the user
+/// wants that (`keep_awake = "agents"`). Never returns.
+fn keep_awake(shared: &Shared) {
+    let (mut held, mut decided) = (None, false);
+    let mut core = shared.lock();
+    loop {
+        let want = core.user.config.keep_awake == "agents"
+            && core.terms.values().filter(|t| t.live()).any(|t| {
+                let reports: Vec<&Report> = t.status.iter().chain(t.records.values()).collect();
+                let quiet = t.last_output.map(|at| at.elapsed());
+                match &t.term.chat {
+                    // It waits for its limit to reset.
+                    Some(c) if c.limit.hit => c.limit.soon(crate::chat::host::now_ms()),
+                    chat => at_work(&reports, chat.is_some(), quiet),
+                }
+            });
+        if want != decided {
+            decided = want;
+            // On Linux this starts a program: not while everyone waits.
+            drop(core);
+            drop(held.take());
+            if want {
+                held = crate::os::Awake::hold("An agent is working");
+            }
+            core = shared.lock();
+            if core.awake != held.is_some() {
+                core.awake = held.is_some();
+                core.event(0, json!({"ev": "awake", "on": core.awake}));
+            }
+            continue;
+        }
+        // An agent may go quiet without a word; one that starts is heard.
+        core = if want {
+            let look_again = Duration::from_secs(60);
+            let woken = shared.changed.wait_timeout(core, look_again);
+            woken.unwrap_or_else(|e| e.into_inner()).0
+        } else {
+            let woken = shared.changed.wait(core);
+            woken.unwrap_or_else(|e| e.into_inner())
+        };
+    }
 }
 
 /// Runs plugins' startup hooks, then their event hooks as events come.
@@ -464,6 +534,7 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
         Op::Hello => Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
+            "awake": core.awake,
         })),
         Op::Reload => {
             core.user = UserLayer::load();
@@ -471,6 +542,7 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             for t in core.terms.values_mut() {
                 t.term.clear_to_scrollback = clear;
             }
+            shared.changed.notify_all();
             Ok(json!(true))
         }
         Op::Run(run) => {
@@ -699,7 +771,7 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
                     let was = term.status.as_ref().map(|s| s.state.clone());
                     let changed = apply_status(term, report);
                     if changed {
-                        term.generation += 1;
+                        term.status_changed(was.as_deref());
                     }
                     (term.id, was, changed)
                 }
@@ -836,6 +908,32 @@ const LATER: Value = Value::String(String::new());
 
 /// What a terminal's permission dialog asks, as `ring asks` prints it.
 fn asks(t: &Terminal) -> Value {
+    if let Some(chat) = &t.term.chat {
+        use crate::chat::model::{Ask, ToolKind};
+        let ask = chat.asking().map(|(_, a)| a);
+        let (question, command) = match ask {
+            Some(Ask::Permission {
+                title,
+                target,
+                kind,
+                ..
+            }) => (
+                Some(title.clone()),
+                (*kind == ToolKind::Run).then(|| target.clone()),
+            ),
+            Some(Ask::Plan { .. }) => (Some("Approve this plan?".to_string()), None),
+            _ => (None, None),
+        };
+        return json!({
+            "t": t.tid(),
+            "agent": chat.agent,
+            "dialog": question.is_some(),
+            "question": question,
+            "ready": question.is_some(),
+            "command": command,
+            "reported": t.status.as_ref().filter(|s| s.state == "blocked").map(|s| s.msg.clone()),
+        });
+    }
     let dialog = crate::agents::find_dialog(&t.term.screen_text());
     let reported = t
         .status
@@ -911,7 +1009,14 @@ fn answer(
             "the selection isn't on the approving choice; answer in the terminal",
         ));
     }
-    t.pty.write(if allow { b"\r" } else { b"\x1b" });
+    // A chat takes the reason with the answer.
+    let note = reason.clone().unwrap_or_default();
+    let chat = t.term.chat.as_ref().and_then(|c| c.yes_no(allow, &note));
+    let reason = reason.filter(|_| chat.is_none());
+    match chat {
+        Some(a) => t.pty.write(&crate::chat::wire::encode(&a)),
+        None => t.pty.write(if allow { b"\r" } else { b"\x1b" }),
+    }
     let id = t.id;
     let ev = json!({
         "ev": "answered",
@@ -1142,6 +1247,17 @@ fn reach_term<'a>(
 /// Pastes `text` (bracketed if the program asked for it), then after
 /// `gap_ms` (so full-screen apps see the paste end) the `submit` keys.
 fn type_text(t: &mut Terminal, text: &str, submit: Vec<u8>, gap_ms: u64) {
+    // A chat takes the message in one piece: two of them in a row can't
+    // run together.
+    if t.term.chat.is_some() && !submit.is_empty() {
+        let message = crate::chat::model::Input::Send {
+            text: text.to_string(),
+            images: Vec::new(),
+            steer: false,
+        };
+        t.pty.write(&crate::chat::wire::encode(&message));
+        return;
+    }
     let mut bytes = Vec::new();
     if t.term.bracketed_paste {
         bytes.extend_from_slice(b"\x1b[200~");
@@ -1378,6 +1494,7 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         inliner: Default::default(),
         exit: None,
         status: None,
+        status_at: 0,
         records: BTreeMap::new(),
         parent,
         outlive_parent: run.outlive_parent,
@@ -1578,7 +1695,7 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
         changed |= dialog_status(t);
     }
     if changed {
-        t.generation += 1;
+        t.status_changed(was.as_deref());
         events
             .push(json!({"ev": "status", "t": t.tid(), "status": t.status, "records": t.records}));
     }
@@ -1621,6 +1738,10 @@ fn output(shared: &Shared, id: u32, bytes: &[u8]) {
 /// Makes a dialog on a helper's screen its status (blocked, permission)
 /// and puts the earlier status back once it's gone. True if it changed.
 fn dialog_status(t: &mut Terminal) -> bool {
+    // A chat says itself what it asks.
+    if t.term.chat.is_some() {
+        return false;
+    }
     let dialog = crate::agents::find_dialog(&t.term.screen_text());
     let told = t.status.as_ref().is_some_and(|s| s.state == "blocked");
     match (dialog, t.asked_on_screen.is_some()) {
@@ -1670,6 +1791,7 @@ fn apply_status(t: &mut Terminal, report: Report) -> bool {
             t.records.clear();
             return had;
         }
+        let report = report.keep_session(t.status.as_ref());
         let changed = t.status.as_ref() != Some(&report);
         t.status = Some(report);
         return changed;
@@ -1865,6 +1987,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn knows_when_an_agent_is_at_work() {
+        let said = |state: &str| Report {
+            state: state.into(),
+            ..Report::default()
+        };
+        let (working, idle, blocked) = (said("working"), said("idle"), said("blocked"));
+        let now = Some(Duration::ZERO);
+        assert!(at_work(&[&working], false, now));
+        // The agent waits, a subagent of it works.
+        assert!(at_work(&[&idle, &working], false, now));
+        assert!(!at_work(&[&idle, &blocked], false, now));
+        assert!(!at_work(&[], false, now));
+        // Interrupted: it never said that it stopped.
+        assert!(!at_work(&[&working], false, Some(WORK_QUIET)));
+        assert!(!at_work(&[&working], false, None));
+        // A long build in a chat prints nothing.
+        assert!(at_work(&[&working], true, Some(WORK_QUIET * 4)));
+    }
+
+    #[test]
     fn keys_and_escapes() {
         assert_eq!(key_bytes("enter"), b"\r");
         assert_eq!(key_bytes("ctrl-c"), b"\x03");
@@ -1901,17 +2043,29 @@ mod live {
             std::thread::sleep(Duration::from_millis(20));
         }
         let c = Client::open(stream.expect("core up"), |_| {}).unwrap();
-        let run = |argv: &[&str], name: &str| {
-            c.call(Op::Run(Run {
-                argv: argv.iter().map(|s| s.to_string()).collect(),
-                cwd: Some("/tmp".into()),
-                name: Some(name.into()),
-                cols: Some(60),
-                rows: Some(10),
-                ..Run::default()
-            }))
-            .unwrap()
-        };
+        // It mostly waits, so it runs beside the rest.
+        std::thread::scope(|s| {
+            s.spawn(|| helpers_without_hooks(&sock));
+            terminals_and_windows(&c, &sock);
+        });
+        // (No Op::Stop: it ends the process, i.e. the test runner.)
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    fn start(c: &Client, argv: &[&str], name: &str) -> Value {
+        c.call(Op::Run(Run {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: Some("/tmp".into()),
+            name: Some(name.into()),
+            cols: Some(60),
+            rows: Some(10),
+            ..Run::default()
+        }))
+        .unwrap()
+    }
+
+    fn terminals_and_windows(c: &Client, sock: &str) {
+        let run = |argv: &[&str], name: &str| start(c, argv, name);
         let wait = |t: &str, output: Option<&str>| {
             c.call(Op::Wait {
                 t: Some(t.into()),
@@ -2102,7 +2256,7 @@ mod live {
         assert_eq!(err.kind, "not_found", "project trust needs a window app");
         let (tx, rx) = std::sync::mpsc::channel();
         let app = Client::open(
-            std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+            std::os::unix::net::UnixStream::connect(sock).unwrap(),
             move |ev| {
                 if let Some(ev) = ev
                     && ev["ev"] == "do"
@@ -2128,7 +2282,7 @@ mod live {
         let (tx, rx) = std::sync::mpsc::channel();
         let app = std::sync::Arc::new(
             Client::open(
-                std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+                std::os::unix::net::UnixStream::connect(sock).unwrap(),
                 move |ev| {
                     if let Some(ev) = ev
                         && ev["ev"] == "window"
@@ -2168,7 +2322,7 @@ mod live {
         let (tx, rx) = std::sync::mpsc::channel();
         let app = std::sync::Arc::new(
             Client::open(
-                std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+                std::os::unix::net::UnixStream::connect(sock).unwrap(),
                 move |ev| {
                     if let Some(ev) = ev
                         && ev["ev"] == "trust"
@@ -2182,7 +2336,7 @@ mod live {
         app.call(Op::WindowApp).unwrap();
         let answer = app.clone();
         let other = Client::open(
-            std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+            std::os::unix::net::UnixStream::connect(sock).unwrap(),
             |_| {},
         )
         .unwrap();
@@ -2196,7 +2350,7 @@ mod live {
             assert_eq!(refused.unwrap_err().kind, "not_allowed");
             answer.call(Op::TrustAnswer { q, allow: false }).unwrap();
         });
-        assert_eq!(trust(&c).unwrap()["allow"], false);
+        assert_eq!(trust(c).unwrap()["allow"], false);
         responder.join().unwrap();
         drop(app);
 
@@ -2219,7 +2373,7 @@ mod live {
         };
 
         let window = Client::open(
-            std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+            std::os::unix::net::UnixStream::connect(sock).unwrap(),
             |_| {},
         )
         .unwrap();
@@ -2283,33 +2437,22 @@ mod live {
             "not_linked"
         );
         drop(window);
+    }
 
-        // A helper without hooks stays alive after its turn. Both child
-        // waits must notice quiet output, even without a status event.
+    /// A helper without hooks stays alive after its turn. Both child waits
+    /// must notice quiet output, even without a status event.
+    fn helpers_without_hooks(sock: &str) {
+        let open = || {
+            let stream = std::os::unix::net::UnixStream::connect(sock).unwrap();
+            Client::open(stream, |_| {}).unwrap()
+        };
+        let c = open();
+        let run = |argv: &[&str], name: &str| start(&c, argv, name);
         run(&["/bin/sh", "-c", "sleep 120"], "quiet-boss");
         run(&["/bin/sh", "-c", "sleep 120"], "background-boss");
         run(&["/bin/sh", "-c", "sleep 120"], "working-boss");
-        for (name, parent, script, task) in [
-            (
-                "background",
-                "background-boss",
-                "echo ready; sleep 120",
-                None,
-            ),
-            (
-                "working-helper",
-                "working-boss",
-                "echo ready; read x; printf '\\033]7501;state=working:app=fake\\033\\\\'; sleep 120",
-                Some("go"),
-            ),
-            (
-                "quiet-helper",
-                "quiet-boss",
-                "echo ready; read x; echo accepted; sleep 6; echo final-output; sleep 120",
-                Some("go"),
-            ),
-        ] {
-            let v = c
+        let helper = |name: &str, parent: &str, script: &str, task: Option<&str>| {
+            let v = open()
                 .call(Op::Run(Run {
                     argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
                     cwd: Some("/tmp".into()),
@@ -2323,13 +2466,22 @@ mod live {
             if task.is_some() {
                 assert_eq!(v["first_message"]["sent"], true, "{v}");
             }
-        }
+        };
+        // Each start waits until the program is quiet.
+        std::thread::scope(|s| {
+            let script = "echo ready; sleep 120";
+            s.spawn(move || helper("background", "background-boss", script, None));
+            let script = "echo ready; read x; printf '\\033]7501;state=working:app=fake\\033\\\\'; sleep 120";
+            s.spawn(move || helper("working-helper", "working-boss", script, Some("go")));
+        });
+        let script = "echo ready; read x; echo accepted; sleep 6; echo final-output; sleep 120";
+        helper("quiet-helper", "quiet-boss", script, Some("go"));
         let started = std::time::Instant::now();
         let waits: Vec<_> = ["any", "all"]
             .into_iter()
             .map(|mode| {
                 let client = Client::open(
-                    std::os::unix::net::UnixStream::connect(&sock).unwrap(),
+                    std::os::unix::net::UnixStream::connect(sock).unwrap(),
                     |_| {},
                 )
                 .unwrap();
@@ -2391,7 +2543,5 @@ mod live {
             })
             .unwrap();
         }
-        // (No Op::Stop: it ends the process, i.e. the test runner.)
-        let _ = std::fs::remove_file(&sock);
     }
 }

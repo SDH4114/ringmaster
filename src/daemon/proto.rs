@@ -302,6 +302,9 @@ pub struct Info {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub status: Option<Report>,
+    /// When its state became what it is, seconds since the Unix epoch.
+    #[serde(default)]
+    pub status_at: u64,
     #[serde(default)]
     pub parent: Option<String>,
     #[serde(default)]

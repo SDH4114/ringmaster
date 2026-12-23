@@ -41,6 +41,13 @@ thread_local! {
     static LINES: RefCell<HashMap<Key, Option<Rc<Line>>>> = RefCell::new(HashMap::new());
     static FAMILY: RefCell<String> = const { RefCell::new(String::new()) };
     static BODY: RefCell<Option<Option<Rc<Body>>>> = const { RefCell::new(None) };
+    static EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Changes when the interface's family does: glyphs and widths kept
+/// elsewhere are stale then.
+pub fn epoch() -> u64 {
+    EPOCH.with(std::cell::Cell::get)
 }
 
 fn parse(data: &crate::engine::fonts::FontData) -> Option<Rc<fontdue::Font>> {
@@ -90,6 +97,7 @@ pub fn set_font(family: &str) {
     FAMILY.with(|f| *f.borrow_mut() = family);
     BODY.with(|b| *b.borrow_mut() = None);
     LINES.with(|c| c.borrow_mut().clear());
+    EPOCH.with(|e| e.set(e.get() + 1));
 }
 
 /// Width of `s` in pixels (no drawing).
@@ -178,31 +186,13 @@ fn rasterize(s: &str, px: f32, weight: Weight) -> Option<Line> {
     })
 }
 
-/// The longest start of `s` that fits in `max` pixels, with "…" when cut.
+/// The part of `s` that fits in `max` pixels, with "…" when cut.
 pub fn fit(s: &str, px: f64, weight: Weight, max: usize) -> String {
+    // One mark (−, +, ×, a spinner) is never cut: it is its own label.
     if s.chars().count() <= 1 || width(s, px, weight) <= max {
         return s.to_string();
     }
-    let chars: Vec<char> = s.chars().collect();
-    let (mut lo, mut hi) = (0, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let cut: String = chars[..mid].iter().collect::<String>() + "…";
-        if width(&cut, px, weight) <= max {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if lo == 0 {
-        return String::new();
-    }
-    chars[..lo]
-        .iter()
-        .collect::<String>()
-        .trim_end()
-        .to_string()
-        + "…"
+    crate::cut::cut(s, |t| width(t, px, weight) <= max)
 }
 
 #[cfg(test)]

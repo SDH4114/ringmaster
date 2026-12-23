@@ -1,14 +1,28 @@
 //! Command palette (Ghostty's toggle_command_palette): every Action with a
 //! readable name, filtered by fuzzy typing.
 
-use crate::engine::action::{
-    Action, CloseTabMode, SplitTarget, TabTarget, WindowTheme, WriteMode, WriteWhat,
-};
-use crate::engine::layout::Direction;
+use crate::engine::action::Action;
+
+/// Where a row or typed text of a list of places leads.
+pub type To = crate::sidebar::Click<winit::window::WindowId, crate::engine::layout::PaneId>;
+
+/// What a list of places is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum List {
+    #[default]
+    Places,
+    /// Saved sessions of agents.
+    Sessions,
+    /// Issues, pull requests and branches to start work from.
+    Sources,
+    /// Go To: what is open, files, sessions and new things (`goto::Pool`).
+    Anything,
+}
 
 /// Open palette state of a window.
 pub struct Palette {
-    pub caption: Option<&'static str>,
+    pub caption: Option<String>,
+    pub list: List,
     pub query: String,
     /// Byte index of the text cursor in `query` (on a char boundary).
     pub cursor: usize,
@@ -22,9 +36,13 @@ pub struct Palette {
     pub places: Option<Vec<Place>>,
     /// Set for the keyboard shortcuts list: (keys, action text, action).
     pub keys: Option<Vec<(String, String, Action)>>,
-    /// Go To list where Enter with no match takes the typed text as an
-    /// SSH machine.
-    pub typed_machine: bool,
+    /// What Enter does with the typed text when nothing in the list of
+    /// places matches it.
+    pub typed: Option<fn(&str) -> To>,
+    /// What a list of `Anything` is made of; `places` are its rows then.
+    pub pool: Option<Box<crate::goto::Pool>>,
+    /// The headings over the rows of `places`.
+    pub heads: Vec<Option<String>>,
 }
 
 /// Editing of the palette's text field (macOS and readline keys).
@@ -51,14 +69,32 @@ pub enum Edit {
 }
 
 /// A Go To destination: a pane (agent or shell) or a background terminal.
+#[derive(Clone)]
 pub struct Place {
     pub tab: Option<crate::workspace::TabId>,
     pub title: String,
     /// Where it is and its status, shown on the right.
     pub detail: String,
-    pub to: crate::sidebar::Click<winit::window::WindowId, crate::engine::layout::PaneId>,
+    pub to: To,
     /// Logo of the agent or program there.
     pub icon: Option<&'static crate::icons::Icon>,
+}
+
+impl Place {
+    /// Its SF Symbol in Go To, where a row can be anything.
+    pub fn symbol(&self) -> Option<&'static str> {
+        Some(match &self.to {
+            To::Act(Action::EditFile(_)) => "doc.text",
+            To::Act(Action::NewTab) => "terminal",
+            To::Act(_) => crate::chrome::command_symbol(&self.title),
+            To::Link(_) => "globe",
+            To::Folder(_) => "folder",
+            To::Chat(..) => "bubble.left",
+            To::From(_) => "arrow.triangle.branch",
+            To::Pane(..) | To::Terminal(_) | To::Open(_) => "terminal",
+            _ => return None,
+        })
+    }
 }
 
 /// A question shown in the palette (Ringmaster's own text input; no system
@@ -89,6 +125,7 @@ impl Palette {
     pub fn new() -> Palette {
         Palette {
             caption: None,
+            list: List::Places,
             query: String::new(),
             cursor: 0,
             killed: String::new(),
@@ -96,8 +133,43 @@ impl Palette {
             ask: None,
             places: None,
             keys: None,
-            typed_machine: false,
+            typed: None,
+            pool: None,
+            heads: Vec::new(),
         }
+    }
+
+    /// Go To, over everything there is.
+    pub fn anything(pool: crate::goto::Pool) -> Palette {
+        let mut p = Palette {
+            list: List::Anything,
+            pool: Some(Box::new(pool)),
+            ..Palette::new()
+        };
+        p.fill();
+        p
+    }
+
+    /// Makes the rows for what is typed.
+    fn fill(&mut self) {
+        if let Some(pool) = &self.pool {
+            let (heads, places) = pool.rows(&self.query).into_iter().unzip();
+            self.heads = heads;
+            self.places = Some(places);
+        }
+    }
+
+    /// Puts what came in late into the pool. The chosen row stays chosen.
+    pub fn add(&mut self, to: impl FnOnce(&mut crate::goto::Pool)) {
+        let Some(pool) = &mut self.pool else { return };
+        to(pool);
+        let chosen = |p: &Palette| Some(p.places.as_ref()?.get(p.selected)?.to.clone());
+        let before = chosen(self);
+        self.fill();
+        let now = self.places.iter().flatten();
+        let same = before.and_then(|b| now.map(|p| &p.to).position(|t| *t == b));
+        let last = self.places.as_ref().map_or(0, Vec::len).saturating_sub(1);
+        self.selected = same.unwrap_or(self.selected).min(last);
     }
 
     /// The keyboard shortcuts list.
@@ -125,6 +197,7 @@ impl Palette {
         self.query.insert_str(self.cursor, text);
         self.cursor += text.len();
         self.selected = 0;
+        self.fill();
     }
 
     /// Applies an editing key. False if nothing changed.
@@ -183,6 +256,7 @@ impl Palette {
                 self.killed = removed;
             }
             self.selected = 0;
+            self.fill();
         }
         self.cursor = cursor.min(self.query.len());
         (self.query.clone(), self.cursor) != before
@@ -200,11 +274,18 @@ impl Palette {
         let Some(places) = &self.places else {
             return Vec::new();
         };
+        if self.pool.is_some() {
+            return (0..places.len()).collect();
+        }
         let texts: Vec<(String, ())> = places
             .iter()
             .map(|p| (format!("{} {}", p.title, p.detail), ()))
             .collect();
-        filter_by(&texts, &self.query)
+        let mut hits = filter_by(&texts, &self.query);
+        // "12" is #12 before it is #120.
+        let number = format!("#{} ", self.query.trim().trim_start_matches('#'));
+        hits.sort_by_key(|&i| !texts[i].0.starts_with(&number));
+        hits
     }
 
     pub fn asking(label: String, current: String, then: Answer) -> Palette {
@@ -289,189 +370,203 @@ pub fn with_plugins() -> Vec<(String, Action)> {
     all
 }
 
+/// The palette's own commands: the title, and the action as `keybinds` and
+/// `ring do` write it.
+const COMMANDS: &[(&str, &str)] = &[
+    ("New Window", "new_window"),
+    ("New Tab", "new_tab"),
+    ("Open File in Editor…", "edit_file"),
+    ("Reset Settings to Defaults…", "reset_settings"),
+    ("Connect Claude Code (agent status)", "connect_agent:claude"),
+    ("Connect Codex (agent status)", "connect_agent:codex"),
+    (
+        "Connect Antigravity (agent status)",
+        "connect_agent:antigravity",
+    ),
+    ("Split Right", "new_split:right"),
+    ("Split Down", "new_split:down"),
+    ("Split Left", "new_split:left"),
+    ("Split Up", "new_split:up"),
+    ("Close", "close_surface"),
+    ("Close Tab", "close_tab"),
+    ("Close Other Tabs", "close_tab:other"),
+    ("Close Tabs to the Right", "close_tab:right"),
+    ("Close Window", "close_window"),
+    ("Close All Windows", "close_all_windows"),
+    ("Undo Close", "undo"),
+    ("Redo", "redo"),
+    ("Next Tab", "next_tab"),
+    ("Previous Tab", "previous_tab"),
+    ("Last Tab", "last_tab"),
+    ("Move Tab Left", "move_tab:-1"),
+    ("Move Tab Right", "move_tab:1"),
+    ("Move Tab to New Window", "move_tab_to_new_window"),
+    ("Move Tab to Space…", "move_to_space"),
+    ("Copy Last Command Output", "copy_last_output"),
+    ("Send Selection or Output to Agent…", "send_to_agent"),
+    ("Fork Agent into New Worktree", "fork_agent"),
+    ("Hand Off to Another Agent…", "hand_off"),
+    ("Switch Agent Between Chat and Terminal", "toggle_chat"),
+    ("Continue an Agent Session…", "chat_history"),
+    ("Move Space to Window…", "move_space_to_window"),
+    ("Move Space to New Window", "move_space_to_new_window"),
+    ("Move Tab to New Space", "move_to_new_space"),
+    ("Show All Tabs", "toggle_tab_overview"),
+    ("New Space", "new_space"),
+    ("Keyboard Shortcuts", "keybind_help"),
+    ("Settings", "settings"),
+    ("Change Keyboard Shortcuts…", "settings:shortcuts"),
+    ("New Worktree…", "new_worktree"),
+    (
+        "New Worktree From Issue, Pull Request or Branch…",
+        "workspace_from",
+    ),
+    ("Retry Workspace Setup", "retry_workspace_setup"),
+    ("Archive Space…", "archive_space"),
+    ("Archived Spaces…", "archived_spaces"),
+    ("Open Worktree…", "open_worktree"),
+    ("Delete Worktree Checkout…", "delete_worktree"),
+    ("Clean Up Worktrees…", "clean_worktrees"),
+    ("Resources: CPU and Memory…", "resources"),
+    ("Listening Ports…", "resources:ports"),
+    ("Keep Awake: While Agents Work", "keep_awake:agents"),
+    ("Keep Awake: While Ringmaster Is Open", "keep_awake:on"),
+    ("Keep Awake: Off", "keep_awake:off"),
+    ("Close Space", "close_space"),
+    ("Jump to Workspace…", "jump_space"),
+    ("Find Nested Repositories…", "find_repositories"),
+    ("Workspace Note…", "workspace_note"),
+    ("Workspace Status…", "workspace_status"),
+    (
+        "Mute or Unmute This Space's Notifications",
+        "toggle_space_mute",
+    ),
+    ("Agent Activity", "agent_activity"),
+    ("Unread Agent Activity", "unread_activity"),
+    ("Agents Needing You", "needs_attention"),
+    ("Working Agents", "working_agents"),
+    ("Find Files in Project…", "find_project_files"),
+    ("Search Text in Project…", "search_project_text"),
+    ("Git: Review Changes and Comment…", "review_changes"),
+    ("Git: Pull Request…", "pull_request"),
+    ("Git: Commit Staged Changes…", "git_commit"),
+    ("Git: Draft Commit Message With Agent…", "draft_commit"),
+    ("Git: Resolve Conflicts With Agent…", "resolve_conflicts"),
+    ("Git: Fetch Origin…", "git_fetch"),
+    ("Git: Pull Fast-Forward Only…", "git_pull"),
+    ("Git: Push Current Branch…", "git_push"),
+    ("Git: Commit History", "git_history"),
+    ("Git: Branches", "git_branches"),
+    ("Git: Stashes", "git_stashes"),
+    ("Git: Staged Diff", "git_staged"),
+    ("Git: Unstaged Diff", "git_unstaged"),
+    ("Git: Working Tree Summary", "git_summary"),
+    ("Show Changes", "toggle_panel:changes"),
+    ("Show Files", "toggle_panel:files"),
+    ("Add SSH Machine…", "add_machine"),
+    ("Stop All Background Terminals", "stop_background"),
+    (
+        "Restart Core (update it; its terminals end)",
+        "restart_core",
+    ),
+    ("Install ring Command (~/.local/bin)", "install_cli"),
+    ("What's New", "show_whats_new"),
+    ("Welcome", "show_welcome"),
+    ("Save Space as Preset…", "save_space_preset"),
+    ("Next Space", "next_space"),
+    ("Previous Space", "previous_space"),
+    ("Move Space Up", "move_space:-1"),
+    ("Move Space Down", "move_space:1"),
+    ("Next Agent", "next_agent"),
+    ("Previous Agent", "previous_agent"),
+    ("Next Window", "goto_window:next"),
+    ("Previous Window", "goto_window:previous"),
+    ("Next Split", "goto_split:next"),
+    ("Previous Split", "goto_split:previous"),
+    ("Zoom Split", "toggle_split_zoom"),
+    ("Toggle Floating Pane", "toggle_floating_pane"),
+    ("Equalize Splits", "equalize_splits"),
+    ("Copy", "copy_to_clipboard"),
+    ("Paste", "paste_from_clipboard"),
+    ("Paste Selection", "paste_from_selection"),
+    ("Select All", "select_all"),
+    ("Copy Link Under Mouse", "copy_url_to_clipboard"),
+    ("Copy Title", "copy_title_to_clipboard"),
+    ("Find…", "start_search"),
+    ("Find Selection", "search_selection"),
+    ("Find Next", "navigate_search:next"),
+    ("Find Previous", "navigate_search:previous"),
+    ("End Find", "end_search"),
+    ("Jump to Previous Prompt", "jump_to_prompt:-1"),
+    ("Jump to Next Prompt", "jump_to_prompt:1"),
+    ("Scroll to Top", "scroll_to_top"),
+    ("Scroll to Bottom", "scroll_to_bottom"),
+    ("Scroll to Selection", "scroll_to_selection"),
+    ("Clear Screen", "clear_screen"),
+    ("Reset Terminal", "reset"),
+    ("Bigger Text", "increase_font_size"),
+    ("Smaller Text", "decrease_font_size"),
+    ("Actual Size", "reset_font_size"),
+    ("Toggle Full Screen", "toggle_fullscreen"),
+    ("Toggle Maximize", "toggle_maximize"),
+    ("Float on Top", "toggle_window_float_on_top"),
+    ("Toggle Background Opacity", "toggle_background_opacity"),
+    ("Toggle Sidebar", "toggle_sidebar"),
+    ("Toggle Terminal Mode", "toggle_terminal_mode"),
+    ("New Quick Command…", "new_command"),
+    ("Go To Agent or Terminal…", "goto_picker"),
+    ("Copy Mode", "copy_mode"),
+    ("Swap Split Left", "swap_split:left"),
+    ("Swap Split Right", "swap_split:right"),
+    ("Swap Split Up", "swap_split:up"),
+    ("Swap Split Down", "swap_split:down"),
+    ("Rename Space…", "rename_space"),
+    ("Toggle Window Decorations", "toggle_window_decorations"),
+    ("Reset Window Size", "reset_window_size"),
+    ("Hide or Show Ringmaster", "toggle_visibility"),
+    ("Quick Terminal", "toggle_quick_terminal"),
+    ("Terminal Read-only", "toggle_readonly"),
+    ("Secure Keyboard Entry", "toggle_secure_input"),
+    ("Mouse Reporting On/Off", "toggle_mouse_reporting"),
+    ("Change Terminal Title…", "prompt_surface_title"),
+    ("Change Tab Title…", "prompt_tab_title"),
+    ("Save Screen to File and Open", "write_screen_file:open"),
+    (
+        "Save Scrollback to File and Open",
+        "write_scrollback_file:open",
+    ),
+    (
+        "Save Selection to File and Open",
+        "write_selection_file:open",
+    ),
+    ("Terminal Inspector", "inspector"),
+    ("Open Config", "open_config"),
+    ("Reload Config", "reload_config"),
+    ("Window Theme: Dark", "set_window_theme:dark"),
+    ("Window Theme: Light", "set_window_theme:light"),
+    ("Window Theme: System", "set_window_theme:system"),
+    ("Check for Updates", "check_for_updates"),
+    ("Install Update and Restart", "install_update"),
+    ("Quit Ringmaster", "quit"),
+];
+
 /// All palette entries: title and the Action it runs.
 pub fn entries() -> Vec<(&'static str, Action)> {
-    use crate::gitreview::Review;
-    use Action::*;
-    vec![
-        ("New Window", NewWindow),
-        ("New Tab", NewTab),
-        ("Open File in Editor…", EditFile(String::new())),
-        ("Reset Settings to Defaults…", ResetSettings),
-        (
-            "Connect Claude Code (agent status)",
-            ConnectAgent("claude".into()),
-        ),
-        ("Connect Codex (agent status)", ConnectAgent("codex".into())),
-        (
-            "Connect Antigravity (agent status)",
-            ConnectAgent("antigravity".into()),
-        ),
-        ("Split Right", NewSplit(Direction::Right)),
-        ("Split Down", NewSplit(Direction::Down)),
-        ("Split Left", NewSplit(Direction::Left)),
-        ("Split Up", NewSplit(Direction::Up)),
-        ("Close", CloseSurface),
-        ("Close Tab", CloseTab(CloseTabMode::This)),
-        ("Close Other Tabs", CloseTab(CloseTabMode::Other)),
-        ("Close Tabs to the Right", CloseTab(CloseTabMode::Right)),
-        ("Close Window", CloseWindow),
-        ("Close All Windows", CloseAllWindows),
-        ("Undo Close", Undo),
-        ("Redo", Redo),
-        ("Next Tab", GotoTab(TabTarget::Offset(1))),
-        ("Previous Tab", GotoTab(TabTarget::Offset(-1))),
-        ("Last Tab", GotoTab(TabTarget::Last)),
-        ("Move Tab Left", MoveTab(-1)),
-        ("Move Tab Right", MoveTab(1)),
-        ("Move Tab to New Window", MoveTabToNewWindow),
-        ("Move Tab to Space…", MoveToSpace(None)),
-        ("Copy Last Command Output", CopyLastOutput),
-        ("Fork Agent into New Worktree", ForkAgent(None)),
-        ("Hand Off to Another Agent…", HandOff(None, None)),
-        ("Move Space to Window…", MoveSpacePicker),
-        ("Move Space to New Window", MoveSpaceToWindow(None)),
-        ("Move Tab to New Space", MoveToNewSpace(None)),
-        ("Show All Tabs", ToggleTabOverview),
-        ("New Space", NewSpace),
-        ("Keyboard Shortcuts", KeybindHelp),
-        ("Settings", Settings),
-        ("New Worktree…", NewWorktree),
-        ("Retry Workspace Setup", RetryWorkspaceSetup),
-        ("Archive Space…", ArchiveSpace),
-        ("Archived Spaces…", ArchivedSpaces),
-        ("Open Worktree…", OpenWorktree),
-        ("Delete Worktree Checkout…", DeleteWorktree),
-        ("Close Space", CloseSpace),
-        ("Jump to Workspace…", JumpSpace),
-        ("Find Nested Repositories…", FindRepositories),
-        ("Workspace Note…", WorkspaceNote),
-        ("Workspace Status…", WorkspaceStatus),
-        ("Mute or Unmute This Space's Notifications", ToggleSpaceMute),
-        ("Agent Activity", AgentFeed(crate::activity::View::History)),
-        (
-            "Unread Agent Activity",
-            AgentFeed(crate::activity::View::Unread),
-        ),
-        (
-            "Agents Needing You",
-            AgentFeed(crate::activity::View::Attention),
-        ),
-        ("Working Agents", AgentFeed(crate::activity::View::Working)),
-        ("Find Files in Project…", ProjectSearch(false)),
-        ("Search Text in Project…", ProjectSearch(true)),
-        ("Git: Commit Staged Changes…", GitCommit),
-        ("Git: Draft Commit Message With Agent…", DraftCommit),
-        ("Git: Resolve Conflicts With Agent…", ResolveConflicts(None)),
-        ("Git: Fetch Origin…", GitSync(crate::gitreview::Sync::Fetch)),
-        (
-            "Git: Pull Fast-Forward Only…",
-            GitSync(crate::gitreview::Sync::Pull),
-        ),
-        (
-            "Git: Push Current Branch…",
-            GitSync(crate::gitreview::Sync::Push),
-        ),
-        ("Git: Commit History", GitReview(Review::History)),
-        ("Git: Branches", GitReview(Review::Branches)),
-        ("Git: Stashes", GitReview(Review::Stashes)),
-        ("Git: Staged Diff", GitReview(Review::Staged)),
-        ("Git: Unstaged Diff", GitReview(Review::Unstaged)),
-        ("Git: Working Tree Summary", GitReview(Review::Summary)),
-        ("Show Changes", TogglePanel("changes".into())),
-        ("Show Files", TogglePanel("files".into())),
-        ("Add SSH Machine…", AddMachine),
-        ("Stop All Background Terminals", StopBackground),
-        ("Restart Core (update it; its terminals end)", RestartCore),
-        ("Install ring Command (~/.local/bin)", InstallCli),
-        ("What's New", ShowWhatsNew),
-        ("Welcome", ShowWelcome),
-        ("Save Space as Preset…", SaveSpacePreset),
-        ("Next Space", GotoSpace(TabTarget::Offset(1))),
-        ("Previous Space", GotoSpace(TabTarget::Offset(-1))),
-        ("Move Space Up", MoveSpace(-1)),
-        ("Move Space Down", MoveSpace(1)),
-        ("Next Agent", GotoAgent(1)),
-        ("Previous Agent", GotoAgent(-1)),
-        ("Next Window", GotoWindow(1)),
-        ("Previous Window", GotoWindow(-1)),
-        ("Next Split", GotoSplit(SplitTarget::Next)),
-        ("Previous Split", GotoSplit(SplitTarget::Previous)),
-        ("Zoom Split", ToggleSplitZoom),
-        ("Toggle Floating Pane", ToggleFloatingPane),
-        ("Equalize Splits", EqualizeSplits),
-        ("Copy", CopyToClipboard),
-        ("Paste", PasteFromClipboard),
-        ("Paste Selection", PasteFromSelection),
-        ("Select All", SelectAll),
-        ("Copy Link Under Mouse", CopyUrlToClipboard),
-        ("Copy Title", CopyTitleToClipboard),
-        ("Find…", StartSearch),
-        ("Find Selection", SearchSelection),
-        ("Find Next", NavigateSearch(true)),
-        ("Find Previous", NavigateSearch(false)),
-        ("End Find", EndSearch),
-        ("Jump to Previous Prompt", JumpToPrompt(-1)),
-        ("Jump to Next Prompt", JumpToPrompt(1)),
-        ("Scroll to Top", ScrollToTop),
-        ("Scroll to Bottom", ScrollToBottom),
-        ("Scroll to Selection", ScrollToSelection),
-        ("Clear Screen", ClearScreen),
-        ("Reset Terminal", Reset),
-        ("Bigger Text", IncreaseFontSize(1.0)),
-        ("Smaller Text", DecreaseFontSize(1.0)),
-        ("Actual Size", ResetFontSize),
-        ("Toggle Full Screen", ToggleFullscreen),
-        ("Toggle Maximize", ToggleMaximize),
-        ("Float on Top", ToggleWindowFloatOnTop),
-        ("Toggle Background Opacity", ToggleBackgroundOpacity),
-        ("Toggle Sidebar", ToggleSidebar),
-        ("Toggle Terminal Mode", ToggleTerminalMode),
-        ("New Quick Command…", NewCommand),
-        ("Go To Agent or Terminal…", GotoPicker),
-        ("Copy Mode", CopyMode),
-        ("Swap Split Left", SwapSplit(Direction::Left)),
-        ("Swap Split Right", SwapSplit(Direction::Right)),
-        ("Swap Split Up", SwapSplit(Direction::Up)),
-        ("Swap Split Down", SwapSplit(Direction::Down)),
-        ("Rename Space…", RenameSpace),
-        ("Toggle Window Decorations", ToggleWindowDecorations),
-        ("Reset Window Size", ResetWindowSize),
-        ("Hide or Show Ringmaster", ToggleVisibility),
-        ("Quick Terminal", ToggleQuickTerminal),
-        ("Terminal Read-only", ToggleReadonly),
-        ("Secure Keyboard Entry", ToggleSecureInput),
-        ("Mouse Reporting On/Off", ToggleMouseReporting),
-        ("Change Terminal Title…", PromptTitle { window: false }),
-        ("Change Tab Title…", PromptTitle { window: true }),
-        (
-            "Save Screen to File and Open",
-            WriteFile(WriteWhat::Screen, WriteMode::Open),
-        ),
-        (
-            "Save Scrollback to File and Open",
-            WriteFile(WriteWhat::Scrollback, WriteMode::Open),
-        ),
-        (
-            "Save Selection to File and Open",
-            WriteFile(WriteWhat::Selection, WriteMode::Open),
-        ),
-        ("Terminal Inspector", Inspector(None)),
-        ("Open Config", OpenConfig),
-        ("Reload Config", ReloadConfig),
-        (
-            "Window Theme: Dark",
-            SetWindowTheme(Some(WindowTheme::Dark)),
-        ),
-        (
-            "Window Theme: Light",
-            SetWindowTheme(Some(WindowTheme::Light)),
-        ),
-        ("Window Theme: System", SetWindowTheme(None)),
-        ("Check for Updates", CheckForUpdates),
-        ("Install Update and Restart", InstallUpdate),
-        ("Quit Ringmaster", Quit),
-    ]
+    let parsed = |(title, text): &(&'static str, &str)| Some((*title, Action::parse(text).ok()?));
+    COMMANDS.iter().filter_map(parsed).collect()
+}
+
+/// A palette entry's action as `keybinds` and `ring do` write it.
+pub fn written(title: &str, action: &Action) -> Option<String> {
+    Some(match action {
+        Action::OpenSpace(name) => format!("open_space:{name}"),
+        Action::RunCommand(name) => format!("run_command:{name}"),
+        Action::EditCommand(name) => format!("edit_command:{name}"),
+        Action::StartAgent(cmd) => format!("start_agent:{cmd}"),
+        Action::Plugin(id) => format!("plugin:{id}"),
+        Action::PluginPane(id) => format!("plugin_pane:{id}"),
+        _ => COMMANDS.iter().find(|(t, _)| *t == title)?.1.to_string(),
+    })
 }
 
 fn is_word(c: char) -> bool {
@@ -482,25 +577,41 @@ fn is_word(c: char) -> bool {
 /// in order (case-insensitive). Higher is better; None = no match.
 /// Rewards matches at word starts and runs of consecutive characters.
 pub fn score(title: &str, query: &str) -> Option<i32> {
-    let t: Vec<char> = title.to_lowercase().chars().collect();
-    let mut score = 0;
-    let mut ti = 0;
-    let mut prev: Option<usize> = None;
-    for qc in query.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
-        let found = (ti..t.len()).find(|&i| t[i] == qc)?;
-        score += 1;
-        if found == 0 || !t[found - 1].is_alphanumeric() {
-            score += 8;
+    let query = query.to_lowercase();
+    let letters: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).collect();
+    score_low(&title.to_lowercase(), &letters)
+}
+
+/// `score` of texts that are in lowercase already (many files at once).
+pub fn score_low(title: &str, letters: &[char]) -> Option<i32> {
+    let mut left = letters.iter();
+    let Some(mut want) = left.next() else {
+        return Some(0);
+    };
+    let (mut score, mut gap, mut before, mut run) = (0, 0, None, false);
+    for c in title.chars() {
+        if c == *want {
+            score += 1;
+            if before.is_none_or(|b: char| !b.is_alphanumeric()) {
+                score += 8;
+            }
+            if run {
+                score += 4;
+            }
+            // Gaps cost a little, so tighter matches win.
+            score -= gap.min(10) / 3;
+            match left.next() {
+                Some(w) => want = w,
+                None => return Some(score),
+            }
+            (gap, run) = (0, true);
+        } else {
+            gap += 1;
+            run = false;
         }
-        if prev.is_some_and(|p| p + 1 == found) {
-            score += 4;
-        }
-        // Gaps cost a little, so tighter matches win.
-        score -= (found - ti).min(10) as i32 / 3;
-        prev = Some(found);
-        ti = found + 1;
+        before = Some(c);
     }
-    Some(score)
+    None
 }
 
 /// Indexes into `entries` matching `query`, best first (stable for ties).
@@ -530,11 +641,77 @@ mod tests {
     }
 
     #[test]
+    fn commands_are_written_as_they_are_parsed() {
+        let all = entries();
+        assert_eq!(all.len(), COMMANDS.len(), "each one parses");
+        for (title, action) in all {
+            let text = written(title, &action).unwrap();
+            assert_eq!(Action::parse(&text), Ok(action), "{title}");
+        }
+        let run = Action::RunCommand("Tests: fast".into());
+        assert_eq!(Action::parse(&written("Run", &run).unwrap()), Ok(run));
+        assert_eq!(written("nothing", &Action::NewTab), None);
+    }
+
+    #[test]
     fn terminal_mode_is_in_the_palette() {
         let e = entries();
         let i = filter(&e, "terminal mode");
         assert_eq!(e[i[0]].1, Action::ToggleTerminalMode);
         assert!(e.iter().any(|(_, a)| *a == Action::ToggleSidebar));
+    }
+
+    /// Files and sessions come in while somebody types and chooses.
+    #[test]
+    fn what_comes_in_late_moves_no_choice() {
+        let place = |title: &str| Place {
+            tab: None,
+            title: title.into(),
+            detail: String::new(),
+            to: To::Terminal(title.into()),
+            icon: None,
+        };
+        let open = vec![place("main one"), place("main two")];
+        let pool = crate::goto::Pool::new(open, Vec::new(), Some("/p".into()));
+        let mut p = Palette::anything(pool);
+        let titles = |p: &Palette| -> Vec<String> {
+            let rows = p.places.iter().flatten();
+            rows.map(|p| p.title.clone()).collect()
+        };
+        assert_eq!(titles(&p), ["main one", "main two"]);
+        p.insert("main.rs");
+        assert_eq!(p.place_hits(), [0usize; 0]);
+        p.edit(Edit::KillToStart);
+        p.insert("main");
+        p.selected = 1;
+        p.add(|pool| pool.set_files(vec!["src/main".into(), "a.rs".into()]));
+        // The file is named exactly so and comes first now.
+        assert_eq!(titles(&p), ["main", "main one", "main two"]);
+        assert_eq!((p.selected, p.place_hits()), (2, vec![0, 1, 2]));
+        assert_eq!(
+            p.heads,
+            [Some("Files in p".into()), Some("Open".into()), None]
+        );
+        p.insert(" one");
+        assert_eq!((p.selected, titles(&p)), (0, vec!["main one".into()]));
+    }
+
+    #[test]
+    fn a_number_finds_its_own_row_first() {
+        let place = |title: &str| Place {
+            tab: None,
+            title: title.into(),
+            detail: "issue".into(),
+            to: To::NewSpace,
+            icon: None,
+        };
+        let mut p = Palette::goto(vec![place("#120  A"), place("#312  B"), place("#12  C")]);
+        for typed in ["12", "#12"] {
+            p.query = typed.into();
+            assert_eq!(p.place_hits()[0], 2, "{typed}");
+        }
+        p.query = "a".into();
+        assert_eq!(p.place_hits(), [0]);
     }
 
     #[test]

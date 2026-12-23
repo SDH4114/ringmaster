@@ -40,12 +40,13 @@ Keys (⌘ needs Ringmaster or a kitty-protocol terminal):
   Ctrl+J join lines   Ctrl+T transpose   F9 sort lines
   ⌘K then ⌘U upper case, ⌘L lower case, ⌘D skip occurrence, ⌘X trim spaces,
            ⌘C copy with file and lines (for an agent)
+  ⌘> send the selection to an agent (in Ringmaster)
   ⌘P searches path parts in any order (parser src), with optional :line:column.
   Type :line in ⌘P to jump within the current file.
   Saving trims trailing spaces (not in Markdown) and ends the file with a newline.
 ";
 
-struct Pb;
+pub(crate) struct Pb;
 
 impl Clipboard for Pb {
     fn get(&mut self) -> String {
@@ -79,7 +80,7 @@ fn split_place(arg: &str) -> (PathBuf, Option<(usize, usize)>) {
     (path.into(), place)
 }
 
-fn place_suffix(arg: &str) -> (&str, Option<(usize, usize)>) {
+pub(crate) fn place_suffix(arg: &str) -> (&str, Option<(usize, usize)>) {
     let Some((prefix, last)) = arg.rsplit_once(':') else {
         return (arg, None);
     };
@@ -100,7 +101,13 @@ pub const HOLD_ERRORS: &str = "--hold-errors";
 
 /// Says `e` and waits for a key, for `--hold-errors`.
 fn hold_error(e: &str) {
-    print!("ring edit: {e}\r\nPress any key to close.");
+    print!("ring edit: {e}\r\n");
+    wait_for_key();
+}
+
+/// After an error, so that its pane doesn't close with it.
+pub fn wait_for_key() {
+    print!("Press any key to close.");
     let _ = std::io::stdout().flush();
     if let Ok(_restore) = raw_mode() {
         let _ = std::io::stdin().read(&mut [0u8; 16]);
@@ -359,6 +366,11 @@ fn event_loop(ed: &mut Editor) -> i32 {
         if out.write_all(&frame).and_then(|_| out.flush()).is_err() {
             return 1;
         }
+        if let Some(action) = ed.ask.take()
+            && let Err(e) = crate::tui::window::act(action)
+        {
+            ed.say(&e);
+        }
         if ed.quit {
             return 0;
         }
@@ -394,6 +406,13 @@ fn event_loop(ed: &mut Editor) -> i32 {
             match e {
                 Event::Key(k) => ed.key(&k),
                 Event::Paste(t) => ed.paste_event(&t),
+                Event::Focus(_) => {}
+                Event::Osc(s) => {
+                    if let Some(place) = crate::tui::tool::place(&s) {
+                        let (path, at) = split_place(place);
+                        ed.show(&path, at);
+                    }
+                }
                 Event::Mouse {
                     kind,
                     col,

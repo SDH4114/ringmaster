@@ -1,7 +1,8 @@
 //! The status area at the right end of the tab row (like Herdr's
 //! `tab_bar_right`): `tab_bar_status = "zoom space time host command"`.
 //! Items: `zoom` (shown while a pane is zoomed), `space` (the space's
-//! name), `time` or `time:<strftime format>`, `host` (the SSH machine of a space on one), `command` (the last
+//! name), `resources` (what everything in the terminals takes), `awake`
+//! (shown while the computer is kept from sleeping), `time` or `time:<strftime format>`, `host` (the SSH machine of a space on one), `command` (the last
 //! line of `tab_bar_command`, re-run every `tab_bar_command_interval`
 //! seconds), and any other word as plain text.
 
@@ -9,6 +10,8 @@
 pub enum Item {
     Zoom,
     Space,
+    Resources,
+    Awake,
     Time(String),
     Host,
     Command,
@@ -20,6 +23,8 @@ pub fn parse(spec: &str) -> Vec<Item> {
         .map(|w| match w {
             "zoom" => Item::Zoom,
             "space" => Item::Space,
+            "resources" => Item::Resources,
+            "awake" => Item::Awake,
             "time" => Item::Time("%H:%M".into()),
             "host" => Item::Host,
             "command" => Item::Command,
@@ -34,6 +39,8 @@ pub fn parse(spec: &str) -> Vec<Item> {
 pub struct Ctx<'a> {
     pub zoomed: bool,
     pub space: &'a str,
+    pub resources: &'a str,
+    pub awake: bool,
     pub command: &'a str,
     pub host: &'a str,
     /// Unix time (seconds).
@@ -48,6 +55,9 @@ pub fn texts(items: &[Item], ctx: &Ctx) -> Vec<String> {
             Item::Zoom if ctx.zoomed => "ZOOM".to_string(),
             Item::Zoom => String::new(),
             Item::Space => ctx.space.to_string(),
+            Item::Resources => ctx.resources.to_string(),
+            Item::Awake if ctx.awake => "awake".to_string(),
+            Item::Awake => String::new(),
             Item::Time(fmt) => strftime(fmt, ctx.now),
             Item::Host => ctx.host.to_string(),
             Item::Command => ctx.command.to_string(),
@@ -170,12 +180,14 @@ mod tests {
 
     #[test]
     fn items_and_texts() {
-        let items = parse("zoom space time:%Y host prod command");
+        let items = parse("zoom space time:%Y host prod command resources awake");
         assert_eq!(items[2], Item::Time("%Y".into()));
         assert_eq!(items[4], Item::Text("prod".into()));
         let ctx = Ctx {
             zoomed: false,
             space: "ring",
+            resources: "",
+            awake: false,
             command: "",
             host: "mac",
             now: 1_700_000_000,
@@ -186,9 +198,13 @@ mod tests {
         assert_eq!(&t[2..], ["mac", "prod"]);
         let zoomed = Ctx {
             zoomed: true,
+            resources: "2 GB",
+            awake: true,
             ..ctx
         };
-        assert_eq!(texts(&items, &zoomed)[0], "ZOOM");
+        let t = texts(&items, &zoomed);
+        assert_eq!(t[0], "ZOOM");
+        assert_eq!(&t[5..], ["2 GB", "awake"]);
     }
 
     #[test]

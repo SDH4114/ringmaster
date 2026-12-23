@@ -1,0 +1,148 @@
+# Chats, reviews and pull requests
+
+## Chats with agents
+
+Claude Code, Codex, OpenCode, Antigravity and other agents that speak the Agent Client Protocol open as a chat that Ringmaster draws, instead of their own terminal interface. The agent is the same program with the same account, settings and permissions; Ringmaster runs it in its structured mode and shows what it reports.
+
+- **Start one:** the **+** menu. The small button at the end of an agent's row opens its other view (terminal or chat). Settings → Agents → *Agents open as* (`agent_view`) picks the usual one.
+- **Switch:** the pane's **…** menu → *Show as Terminal* / *Show as Chat* (`toggle_chat`). The conversation goes on in the other view. A turn that is running ends; Ringmaster asks first.
+- **Continue:** **+** → *Continue a Session…* (`chat_history`) lists the saved sessions of every installed agent in this folder.
+- **Relaunch, presets, archives:** chats come back with their conversation. Presets start a new one.
+- Chats run on this computer only. In spaces on SSH machines agents open in their terminal.
+
+### Writing
+
+| Key | |
+|---|---|
+| Enter | send; while the agent works the message waits in the queue |
+| ⌘Enter | send into the running turn |
+| ⇧Enter | new line |
+| Esc | stop the turn, or close the open menu |
+| @ | mention a file |
+| / | commands and skills of the agent |
+| ↑ in an empty message | your last messages |
+| ⇧Tab | the next permission mode |
+
+Paste or drop pictures and files. A long paste (more than 20 lines or 2,000 characters) goes beside the message under its size instead of filling the field: click it to put the text into the message, × to leave it out. In the conversation such texts, and your own long messages, are folded; click to open them.
+
+A queued message can be edited, moved, sent at once or removed. The bar under the message has the model, the effort and the permissions the agent offers. `/clear`, `/compact`, `/model`, `/effort`, `/plan`, `/rename` and `/exit` work in every chat; other commands go to the agent.
+
+Questions (permissions, plans, choices) show as cards above the message with the answers the agent offers. A refusal may carry words for the agent. Notifications and `ring approve` / `ring deny` answer the same card.
+
+### Sending text to an agent
+
+⌘L (Linux: Ctrl+Shift+L), *Send to Agent…* in a terminal's right-click and … menus, or `send_to_agent` takes what you most likely mean and asks who gets it:
+
+- **in a terminal:** the selection, else the last command with everything it printed (also while it still runs), else the screen. The last command needs shell integration.
+- **in a chat:** the selection, else the last answer. So one agent can look at what another said.
+- **in the editor:** ⌘> takes the selection with its file and lines.
+
+The menu has the agents that run, those of this space first, and new ones. A new one opens beside a wide terminal, else in a tab. Nothing is sent yet: in a chat the text waits beside your message, in an agent's own terminal it is pasted without Enter. When the agent works in another folder, the text says where it is from. Of a very long output the agent gets the command and the last 24 KB.
+
+`send_to_agent:t5` or `send_to_agent:claude` skip the menu.
+
+### Going back, copies and side questions
+
+- **Change an earlier message:** the pencil beside it (under the mouse), `/rewind`, or Esc twice with nothing written. The message comes back into the field, what came after it turns pale and goes when you send. The agent goes on from there in a copy; the old chat stays among the saved sessions. When files were changed after that message, a row says how many go back with it; a click on it leaves them as they are.
+- **A copy from an answer:** the branch button under it opens a tab with the conversation up to there. `/fork` copies all of it, and `/fork <message>` asks something there at once.
+- **Ask aside:** `/side <question>` (or `/btw`) asks in a copy beside the chat, also while the agent works. The answer stays out of the main conversation.
+- **Quote:** select text with the mouse. *Quote* puts it into your message, *Ask Aside* into a side question.
+
+Claude Code and Codex go back to any finished turn. Other agents copy whole conversations, if they can copy at all (OpenCode does); the buttons are there only for what the agent can do.
+
+### What a turn did to the files
+
+At the end of an answer a card lists the files that changed during the turn, whoever changed them: the agent's edits, its shell commands, a formatter. **Undo** puts them back as they were before the turn, **Redo** brings the changes again. What you or another agent wrote into the same files since then stays; where both touched the same lines, the file is left alone and the card says so. The agent hears about it with your next message.
+
+**Review** shows what that turn did as a diff, also after the agent has committed it. ⇧D undoes one file, one change or the picked lines there; what is undone turns pale, and ⇧D on it does it again.
+
+- For this Ringmaster keeps the files as they are before and after each turn, in a Git store of its own (`snapshots/` in the state folder: `~/Library/Application Support/ringmaster`, on Linux `~/.local/share/ringmaster`). Your repository, its index and its branches aren't touched. The copies stay on this computer; once they are two to three weeks old, the next chat that opens deletes them.
+- Not kept, so not undone: files Git ignores (`.env`, build folders), files over 20 MB, other repositories inside the folder. The card says which of the agent's files these are. The home folder is never kept, nor a folder with more than 20,000 files or 300 MB that aren't in Git.
+- When another agent worked in the same folder during the turn, the card has only the files this agent's own tools changed.
+- Settings → Agents → *Undo for chats* (`chat_snapshots`, on by default) turns it off. The card then shows what the agent's tools say they changed, without Undo.
+
+### Its pull request
+
+When a turn opened a pull request (`gh pr create`) or pushed a branch, a row under the answer shows it: number, title, size, and how its checks stand, kept up to date while you look. A click opens it in Ringmaster, the arrow opens the page on GitHub.
+
+- **Fix**, when checks failed or it conflicts with its base: the ends of the logs go beside your next message. You send it.
+- **Create…** stands there when the pushed branch has no pull request yet.
+- When its checks are over and you are somewhere else, a notification says how they ended. It follows the same switches as the news of agents, also a muted space.
+- Ringmaster asks through your `gh`. Settings → Layout → *Pull request status* (`pull_request_status`, on by default) turns that off; the row then has the number and the links.
+
+### At the usage limit
+
+When a turn ends because the plan's usage limit is used up, the row above the message says when it resets. The chat waits, *paused* in the sidebar, and goes on by itself then: it asks the agent to continue where it left off, with the same models. Queued messages go after that.
+
+- **Don't** (or Esc) keeps it stopped, **Go On Now** doesn't wait, and a message of your own goes out at once.
+- Settings → Agents → *Go on after a usage limit* (`continue_after_limit`, on by default) decides it for every chat.
+- Claude Code and Codex say when their limits reset. When an agent doesn't, or the reset is more than a month away, the chat waits for you.
+- The chat has to stay open. A computer that sleeps through the reset goes on when it wakes up; see *Keep the computer awake* in [workspaces.md](workspaces.md).
+
+### From a shell
+
+```sh
+ring chat claude --model opus "Why does the build fail?"
+ring chat --list
+ring chat claude --fork <session> "What did we decide about the cache?"
+ring send t5 "Also update the docs"
+```
+
+`ring send`, `ring read`, `ring wait`, `ring asks` and `ring approve` work with chats as with terminals. In a terminal that can't draw chats `ring chat` prints plain text.
+
+## Review changes
+
+**Changes → Review**, ⌘⌥V (Linux: Ctrl+Shift+Alt+V) or `ring review` shows the diff of the repository. A click on a file in Changes shows only that file. **Review** on the card of changed files at the end of an agent's answer shows only that turn (`Tab` goes on to all changes). A review that is open in the space is shown again instead of a second one; so are the pull request, Resources, Worktrees and a file in the editor.
+
+| Key | |
+|---|---|
+| ↑ ↓ | lines; with ⇧ pick several |
+| n p, ⇧N ⇧P | next and previous change, file |
+| c | comment on the line or the picked lines (⇧C: a second one) |
+| a | send the comments to an agent as one message |
+| Space | stage or unstage the change, or only the picked lines; ⇧S the file |
+| ⇧D | discard the change (asks), or undo it in a chat's turn; z brings the last step back |
+| m | mark the file as viewed |
+| Tab | all, unstaged, staged changes, the whole branch, the chat's turn |
+| s | both versions side by side (from 100 columns) |
+| + − | more or less context |
+| f, / | list of files, search |
+| e, y | open the line in the editor, copy it |
+| ? | all keys |
+
+Comments stay after they are sent: check the new version, then mark them done (d) or send them again. They are kept on this computer, outside the repository, and follow their line when the code around it moves.
+
+Agents can take part:
+
+```sh
+ring review list --json
+ring review add src/main.rs:120-124 "This can overflow"
+ring review done 3
+```
+
+## Pull requests
+
+⌘⌥P (Linux: Ctrl+Shift+Alt+U), the row above **Changes** or `ring pr` shows the pull request of the branch that is checked out: its checks with their logs, reviews and comments, and what stands before the merge. A branch without one gets a form that opens it. This needs [`gh`](https://cli.github.com), GitHub's command line tool, signed in (`gh auth login`); Ringmaster asks it and keeps no token of its own.
+
+| Key | |
+|---|---|
+| ↑ ↓, Enter | up and down; a check's log, the rest of a text |
+| f | an agent fixes the failed checks and conflicts: it gets the logs |
+| Space, a | pick comments, give them to an agent |
+| x, e | resolve a conversation, open its file |
+| p, u | push, bring in what is newer |
+| r | run the failed checks again |
+| w, m | ready or a draft, merge |
+| n | a new worktree for it, when the folder is on another branch |
+| d, o, y | the changes in the review, the page on GitHub, its address |
+| ? | all keys |
+
+- Everything that changes something on GitHub asks first and says what will happen: "Push 1 commit to main of ana/r?".
+- The commits of a pull request from a fork go to that fork, when its author allows it. Push and Pull in Changes do the same for its branch.
+- In the form an agent can write the title and the text from the commits and the diff.
+- Text from GitHub reaches agents quoted, marked as data and not as instructions.
+- While Changes is open, its row asks GitHub how the branch's pull request stands. *Settings → Layout → Pull request status* (`pull_request_status`) turns that off. The token `pr` in `sidebar_space_row` puts the number and the state into the sidebar.
+
+`ring pr` also takes the address of a pull request. `ring pr status [NUMBER] [--json]` says the same in a few lines, for scripts and agents.
+
+Work can also start from GitHub: see *Start from an issue, a pull request or a branch* in `docs/workspaces.md`.

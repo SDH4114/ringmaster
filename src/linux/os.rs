@@ -11,6 +11,35 @@ use std::time::{Duration, Instant};
 
 use winit::window::Window;
 
+/// While it lives the computer doesn't fall asleep by itself (needs
+/// systemd). The screen may still turn off, and a closed lid still puts it
+/// to sleep.
+pub struct Awake(std::process::Child);
+
+impl Awake {
+    /// `why` is what `systemd-inhibit --list` shows.
+    pub fn hold(why: &str) -> Option<Awake> {
+        Command::new(tool(&["systemd-inhibit"])?)
+            .args(["--what=sleep:idle", "--who=Ringmaster", "--mode=block"])
+            // Ends when nobody holds its input any more, also when this
+            // process is killed.
+            .args([&format!("--why={why}"), "cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .map(Awake)
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
 /// A number that orders windows by when they were made.
 pub fn ns_id(window: &Window) -> usize {
     u64::from(window.id()) as usize
@@ -161,25 +190,109 @@ pub fn choose_folder(
     start: &std::path::Path,
     on_pick: impl Fn(std::path::PathBuf) + 'static,
 ) {
+    open_panel(start, "Folder for the new space", false, on_pick);
+}
+
+/// Like `choose_folder`, for a file.
+pub fn choose_file(
+    _window: &Window,
+    start: &std::path::Path,
+    message: &str,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
+    open_panel(start, message, true, on_pick);
+}
+
+/// Files copied in a file manager (`text/uri-list`).
+pub fn clipboard_files() -> Vec<std::path::PathBuf> {
+    let Some(out) = clipboard_as("text/uri-list") else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("file://"))
+        .map(|p| std::path::PathBuf::from(percent_decode(p)))
+        .collect()
+}
+
+/// A picture in the clipboard, as PNG.
+pub fn clipboard_picture() -> Option<Vec<u8>> {
+    clipboard_as("image/png").filter(|d| d.starts_with(b"\x89PNG"))
+}
+
+/// The clipboard as `kind`, when it has that.
+fn clipboard_as(kind: &str) -> Option<Vec<u8>> {
+    let mut cmd = match tool(&["wl-paste", "xclip"])? {
+        "wl-paste" => {
+            let mut c = Command::new("wl-paste");
+            c.args(["--no-newline", "--type", kind]);
+            c
+        }
+        _ => {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", kind, "-o"]);
+            c
+        }
+    };
+    let out = cmd.stderr(Stdio::null()).output().ok()?;
+    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && let (Some(h), Some(l)) = (
+                b.get(i + 1).copied().and_then(hex),
+                b.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[test]
+fn file_urls_decode() {
+    assert_eq!(percent_decode("/a%20b/%D1%84.png"), "/a b/ф.png");
+    assert_eq!(percent_decode("/100%"), "/100%");
+}
+
+fn open_panel(
+    start: &std::path::Path,
+    message: &str,
+    files: bool,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
     let mut start = start.to_string_lossy().into_owned();
     if !start.ends_with('/') {
         start.push('/');
     }
     let out = match tool(&["zenity", "kdialog"]) {
         Some("zenity") => Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--directory",
-                "--title=Folder for the new space",
-            ])
+            .arg("--file-selection")
+            .args((!files).then_some("--directory"))
+            .arg(format!("--title={message}"))
             .arg(format!("--filename={start}"))
             .stderr(Stdio::null())
             .output(),
         Some(_) => Command::new("kdialog")
             .args([
                 "--title",
-                "Folder for the new space",
-                "--getexistingdirectory",
+                message,
+                if files {
+                    "--getopenfilename"
+                } else {
+                    "--getexistingdirectory"
+                },
             ])
             .arg(&start)
             .stderr(Stdio::null())

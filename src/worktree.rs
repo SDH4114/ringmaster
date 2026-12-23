@@ -5,13 +5,19 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Worktree {
     pub path: PathBuf,
     /// None when detached.
     pub branch: Option<String>,
+    /// The commit that is checked out.
+    pub head: String,
     /// The repo's main checkout (can't be removed).
     pub main: bool,
+    /// `git worktree lock`: why, or "".
+    pub locked: Option<String>,
+    /// Its folder isn't there any more.
+    pub gone: bool,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -61,21 +67,23 @@ pub fn repo_name(dir: &Path) -> Result<String, String> {
 pub fn parse_list(text: &str) -> Vec<Worktree> {
     let mut out = Vec::new();
     for block in text.split("\n\n") {
-        let mut path = None;
-        let mut branch = None;
+        let mut w = Worktree {
+            main: out.is_empty(),
+            ..Worktree::default()
+        };
         for line in block.lines() {
-            if let Some(p) = line.strip_prefix("worktree ") {
-                path = Some(PathBuf::from(p));
-            } else if let Some(b) = line.strip_prefix("branch ") {
-                branch = Some(b.trim_start_matches("refs/heads/").to_string());
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "worktree" => w.path = PathBuf::from(value),
+                "HEAD" => w.head = value.to_string(),
+                "branch" => w.branch = Some(value.trim_start_matches("refs/heads/").to_string()),
+                "locked" => w.locked = Some(value.to_string()),
+                "prunable" => w.gone = true,
+                _ => {}
             }
         }
-        if let Some(path) = path {
-            out.push(Worktree {
-                path,
-                branch,
-                main: out.is_empty(),
-            });
+        if !w.path.as_os_str().is_empty() {
+            out.push(w);
         }
     }
     out
@@ -163,6 +171,31 @@ pub fn refs(dir: &Path) -> Result<Vec<String>, String> {
     })
 }
 
+/// The folder of a new checkout of `branch`: nothing is there yet.
+fn new_path(dir: &Path, branch: &str, root: &Path) -> Result<PathBuf, String> {
+    git(dir, &["check-ref-format", "--branch", branch])
+        .map_err(|_| format!("`{branch}` is not a valid branch name"))?;
+    let path = root.join(repo_name(dir)?).join(slug(branch));
+    if path.exists() {
+        return Err(format!("{} already exists", path.display()));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    Ok(path)
+}
+
+/// A checkout for `branch` that isn't on any branch yet: something else
+/// (`gh pr checkout`) makes the branch in it.
+pub fn add_detached(dir: &Path, branch: &str, root: &Path) -> Result<PathBuf, String> {
+    let path = new_path(dir, branch, root)?;
+    git(
+        dir,
+        &["worktree", "add", "--detach", &path.to_string_lossy()],
+    )?;
+    Ok(path)
+}
+
 pub fn add_from(
     dir: &Path,
     branch: &str,
@@ -183,33 +216,17 @@ pub fn add_from(
             return Err("An existing branch cannot have a new start ref".into());
         }
     }
-    git(dir, &["check-ref-format", "--branch", branch])
-        .map_err(|_| format!("`{branch}` is not a valid branch name"))?;
-    let path = root.join(repo_name(dir)?).join(slug(branch));
-    if path.exists() {
-        return Err(format!("{} already exists", path.display()));
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    let path = new_path(dir, branch, root)?;
     let p = path.to_string_lossy().into_owned();
-    let exists = git(
-        dir,
-        &[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-    )
-    .is_ok();
-    if exists {
+    if branch_exists(dir, branch) {
         git(dir, &["worktree", "add", &p, branch])?;
     } else {
-        git(
-            dir,
-            &["worktree", "add", "-b", branch, &p, start.unwrap_or("HEAD")],
-        )?;
+        let start = start.unwrap_or("HEAD");
+        // By default Git makes it follow a remote's branch it starts from,
+        // whatever its name; `git push` then offers to push into that one.
+        let same = start.split_once('/').is_some_and(|(_, b)| b == branch);
+        let track = if same { "--track" } else { "--no-track" };
+        git(dir, &["worktree", "add", track, "-b", branch, &p, start])?;
     }
     Ok(path)
 }
@@ -224,6 +241,17 @@ pub fn remove(dir: &Path, path: &Path, force: bool) -> Result<(), String> {
     }
     args.push(&p);
     git(dir, &args).map(|_| ())
+}
+
+/// Keeps `git worktree remove` and `prune` away from a checkout, with a
+/// reason; None takes that back.
+pub fn lock(dir: &Path, path: &Path, why: Option<&str>) -> Result<(), String> {
+    let p = path.to_string_lossy();
+    match why {
+        Some(why) => git(dir, &["worktree", "lock", "--reason", why, &p]),
+        None => git(dir, &["worktree", "unlock", &p]),
+    }
+    .map(|_| ())
 }
 
 /// The repo's main checkout, from any of its checkouts.
@@ -272,10 +300,16 @@ mod tests {
 
     #[test]
     fn parses_porcelain_list() {
-        let text = "worktree /r\nHEAD abc\nbranch refs/heads/main\n\nworktree /w/r/feat-x\nHEAD def\nbranch refs/heads/feat/x\n\nworktree /w/r/det\nHEAD 123\ndetached\n";
+        let text = "worktree /r\nHEAD abc\nbranch refs/heads/main\n\nworktree /w/r/feat-x\nHEAD def\nbranch refs/heads/feat/x\n\nworktree /w/r/det\nHEAD 123\ndetached\nlocked for later\n\nworktree /w/r/no\nHEAD 4\ndetached\nlocked\nprunable gitdir file points to non-existent location\n";
         let l = parse_list(text);
-        assert_eq!(l.len(), 3);
+        assert_eq!(l.len(), 4);
         assert!(l[0].main && !l[1].main);
+        assert_eq!(
+            (&*l[1].head, &l[1].locked, l[1].gone),
+            ("def", &None, false)
+        );
+        assert_eq!(l[2].locked.as_deref(), Some("for later"));
+        assert!(l[3].gone && l[3].locked.as_deref() == Some(""));
         assert_eq!(l[1].branch.as_deref(), Some("feat/x"));
         assert_eq!(l[2].branch, None);
     }
@@ -321,6 +355,23 @@ mod tests {
         let from = add_from(&wt, "from-main", &root, Some("main")).unwrap();
         assert_eq!(current_branch(&from).unwrap().as_deref(), Some("from-main"));
         assert!(refs(&repo).unwrap().contains(&"main".to_string()));
+        // New work doesn't follow what it starts from (`git push` would
+        // offer to push into it), only the remote's branch of its name.
+        run(&["remote", "add", "origin", "."]);
+        run(&["update-ref", "refs/remotes/origin/main", "main"]);
+        run(&["update-ref", "refs/remotes/origin/theirs", "main"]);
+        let follows = |name: &str, start: &str| {
+            let path = add_from(&repo, name, &root, Some(start)).unwrap();
+            let up = git(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
+            remove(&repo, &path, false).unwrap();
+            up.ok().map(|u| u.trim().to_string())
+        };
+        assert_eq!(follows("new-work", "origin/main"), None);
+        assert_eq!(
+            follows("theirs", "origin/theirs").as_deref(),
+            Some("origin/theirs")
+        );
+        run(&["remote", "remove", "origin"]);
         assert!(add_from(&repo, "bad-ref", &root, Some("--help")).is_err());
         remove(&repo, &from, false).unwrap();
         assert!(add_from(&repo, "from-main", &root, Some("main")).is_err());

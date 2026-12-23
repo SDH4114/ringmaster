@@ -40,6 +40,13 @@ thread_local! {
     static FONTS: RefCell<HashMap<(u32, Weight), CFRetained<CTFont>>> = RefCell::new(HashMap::new());
     /// The interface's family: None = SF Pro.
     static BODY: RefCell<Option<Body>> = const { RefCell::new(None) };
+    static EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Changes when the interface's family does: glyphs and widths kept
+/// elsewhere are stale then.
+pub fn epoch() -> u64 {
+    EPOCH.with(std::cell::Cell::get)
 }
 
 /// Where the body font comes from.
@@ -68,6 +75,7 @@ pub fn set_font(family: &str) {
     BODY.with(|b| *b.borrow_mut() = want);
     FONTS.with(|f| f.borrow_mut().clear());
     LINES.with(|c| c.borrow_mut().clear());
+    EPOCH.with(|e| e.set(e.get() + 1));
 }
 
 /// The body font at `px`, or None for SF Pro (also when the family can't
@@ -219,33 +227,13 @@ fn rasterize(s: &str, px: f64, weight: Weight) -> Option<Line> {
     })
 }
 
-/// The longest start of `s` that fits in `max` pixels, with "…" when cut.
+/// The part of `s` that fits in `max` pixels, with "…" when cut.
 pub fn fit(s: &str, px: f64, weight: Weight, max: usize) -> String {
     // One mark (−, +, ×, a spinner) is never cut: it is its own label.
     if s.chars().count() <= 1 || width(s, px, weight) <= max {
         return s.to_string();
     }
-    let chars: Vec<char> = s.chars().collect();
-    // Binary search on how many characters stay.
-    let (mut lo, mut hi) = (0, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let cut: String = chars[..mid].iter().collect::<String>() + "…";
-        if width(&cut, px, weight) <= max {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if lo == 0 {
-        return String::new();
-    }
-    chars[..lo]
-        .iter()
-        .collect::<String>()
-        .trim_end()
-        .to_string()
-        + "…"
+    crate::cut::cut(s, |t| width(t, px, weight) <= max)
 }
 
 #[cfg(test)]

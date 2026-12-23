@@ -149,7 +149,8 @@ if [[ -n "$RING_INTEGRATION" ]]; then
   _ring_cursor="$RING_CURSOR"
   _ring_input_mark=1
   _ring_marks_precmd() {
-    print -rn -- $'\e]133;D\a\e]133;A\a\e]7;file://'"${HOST}${PWD}"$'\a'
+    # redraw=1: zsh draws its prompt again itself when the width changes.
+    print -rn -- $'\e]133;D\a\e]133;A;redraw=1\a\e]7;file://'"${HOST}${PWD}"$'\a'
     print -Pn -- '\e]2;%~\a'
     [[ -n "$_ring_cursor" ]] && print -rn -- $'\e['"$_ring_cursor"' q'
   }
@@ -651,6 +652,75 @@ mod tests {
         pty.write(b"exit\n");
         let _ = fs::remove_dir_all(dir);
         assert!(running, "normal cursor while a command runs");
+    }
+
+    /// A real zsh in a pane that gets narrower and wider: its prompt is
+    /// there once, and the text above it stays.
+    #[test]
+    fn zsh_prompt_stays_single_when_the_width_changes() {
+        use crate::engine::grid::Term;
+        use crate::engine::parser::Parser;
+        use crate::engine::pty::Pty;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tmp("width");
+        let prompt = format!("RING{}> ", "w".repeat(26));
+        let mut o = opts("zsh", &prompt);
+        o.integration = true;
+        let mut pty = Pty::spawn(&build(&o, &dir), 60, 10).expect("spawn");
+        let (tx, rx) = mpsc::channel();
+        pty.spawn_reader(move |b| drop(tx.send(b)), || {})
+            .expect("reader");
+        let mut term = Term::new(60, 10, 100);
+        let mut parser = Parser::new();
+        // Reads until a line starts with `text` and nothing more comes.
+        let mut wait = |pty: &mut Pty, term: &mut Term, text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(200)) {
+                    parser.advance(term, &bytes);
+                    let replies = std::mem::take(&mut term.responses);
+                    pty.write(&replies);
+                } else if term.lines_text().iter().any(|l| l.starts_with(text)) {
+                    return true;
+                }
+            }
+            false
+        };
+        let typed = format!("{prompt}ls -la");
+        assert!(
+            wait(&mut pty, &mut term, prompt.trim_end()),
+            "{:?}",
+            term.lines_text()
+        );
+        pty.write(b"echo a''bove\n");
+        assert!(
+            wait(&mut pty, &mut term, "above"),
+            "{:?}",
+            term.lines_text()
+        );
+        pty.write(b"ls -la");
+        assert!(wait(&mut pty, &mut term, &typed), "{:?}", term.lines_text());
+        for (cols, end) in [(20, &typed[20..]), (60, &typed[..]), (25, &typed[25..])] {
+            term.resize(cols, 10);
+            pty.resize(cols as u16, 10, 8, 16);
+            assert!(wait(&mut pty, &mut term, end), "{:?}", term.lines_text());
+            let lines = term.lines_text();
+            let above = lines.iter().position(|l| l.trim_end() == "above");
+            let rows: Vec<&str> = lines[above.expect("the output") + 1..]
+                .iter()
+                .map(|l| l.trim_end())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let expected: Vec<&str> = match cols {
+                60 => vec![&typed],
+                _ => vec![&typed[..cols], end],
+            };
+            assert_eq!(rows, expected, "{cols} columns");
+        }
+        pty.write(b"\x15exit\n");
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// Runs the real shell (with the user's own dotfiles) and waits until
