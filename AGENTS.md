@@ -236,7 +236,7 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 
 ## Commands (verified)
 - Run: `cargo run --release`
-- Linux: `scripts/linux-release.sh [aarch64|x86_64]` -> `dist/`; tests in the image: `docker run --rm -v "$PWD":/src -e TERM=xterm-256color -e USER=root ring-build:aarch64 cargo test` (369 on Linux: macOS-only tests are `#[cfg]`-gated); cross-check from the Mac: `RUSTC=~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc ~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo check --target x86_64-unknown-linux-gnu --target-dir target/linux-check` (Homebrew's cargo has no Linux std)
+- Linux: `scripts/linux-release.sh [aarch64|x86_64]` -> `dist/`; tests in the image: `docker run --rm -v "$PWD":/src -e TERM=xterm-256color -e USER=root ring-build:aarch64 cargo test` (1263 on Linux: macOS-only tests are `#[cfg]`-gated; add `--init`, and Git 2.38 or newer in the container (22.04 has 2.34): `merge-tree --write-tree`, else the tests of landed worktrees fail); cross-check from the Mac: `RUSTC=~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc ~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo check --target x86_64-unknown-linux-gnu --target-dir target/linux-check` (Homebrew's cargo has no Linux std)
 - Test: `cargo test` (1285 tests on macOS, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh` (ad-hoc signs the bundle: notifications need the bundle id in the signature); icon: `swift scripts/make_icon.swift assets/icon.png 1024`

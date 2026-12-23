@@ -1702,7 +1702,11 @@ mod tests {
             let said = |b: &Block, t: &str| b.lines.iter().any(|l| l.row.text().contains(t));
             assert_eq!(rows(&b), FILE_ROWS);
             assert!(said(&b, "Show 32 more") && !said(&b, "60 more files"));
-            assert!(said(&b, "b.rs stays as it is"));
+            // Wherever this font breaks the line.
+            let all: Vec<String> = b.lines.iter().map(|l| l.row.text()).collect();
+            let all = all.join(" ");
+            let words: Vec<&str> = all.split_whitespace().collect();
+            assert!(words.join(" ").contains("b.rs stays as it is"), "{all}");
             let b = draw(true);
             assert_eq!(rows(&b), 40);
             assert!(said(&b, "Show fewer") && said(&b, "60 more files"));

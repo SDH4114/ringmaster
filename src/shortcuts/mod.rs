@@ -747,13 +747,17 @@ mod tests {
         assert_eq!(group("agent_activity"), Some("Agents"));
         assert_eq!(group("reset"), Some("Text and Scrolling"));
         assert_eq!(group("search_project_text"), Some("Git and Files"));
-        assert_eq!(group("esc:b"), Some("Sent to Programs"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(group("esc:b"), Some("Sent to Programs"));
+        }
         assert_eq!(group("settings"), Some("Ringmaster"));
         assert_eq!(group("reset_settings"), Some("Ringmaster"));
         // The groups follow each other, none comes twice.
         let mut order: Vec<&str> = all.iter().map(|r| r.group).collect();
         order.dedup();
-        let listed: Vec<&str> = GROUPS.iter().map(|(g, _)| *g).collect();
+        let mut listed: Vec<&str> = GROUPS.iter().map(|(g, _)| *g).collect();
+        // No built-in key on Linux sends text to a program.
+        listed.retain(|g| cfg!(target_os = "macos") || *g != "Sent to Programs");
         assert_eq!(order, listed);
         // Whole names in the table are names of commands.
         for name in GROUPS.iter().flat_map(|(_, names)| *names) {

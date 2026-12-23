@@ -121,6 +121,7 @@ pub struct Entry {
     dev: u64,
     ino: u64,
     mtime: Option<SystemTime>,
+    len: u64,
     /// Hard links when opened: with several, a rename can't be told from
     /// another name that was there all along.
     links: u64,
@@ -145,6 +146,7 @@ impl Entry {
             dev: m.dev(),
             ino: m.ino(),
             mtime: m.modified().ok(),
+            len: m.len(),
             links: m.nlink(),
         }
     }
@@ -153,10 +155,12 @@ impl Entry {
         (self.dev, self.ino)
     }
 
-    /// The same file, unchanged (a rename keeps both; a reused inode or
-    /// an edit elsewhere changes the time).
+    /// The same file, unchanged (a rename keeps all of it; a reused inode or
+    /// an edit elsewhere changes the time). Linux counts time in steps of some
+    /// milliseconds and gives a freed inode away at once, so the size counts
+    /// too.
     fn same(&self, other: &Entry) -> bool {
-        self.inode() == other.inode() && self.mtime == other.mtime
+        self.inode() == other.inode() && self.mtime == other.mtime && self.len == other.len
     }
 }
 
