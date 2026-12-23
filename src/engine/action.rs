@@ -271,6 +271,9 @@ pub enum Action {
     Resources(bool),
     /// Agents that get a prompt at a time (`ring schedules`).
     Schedules,
+    /// Agents that other agents started (`ring helpers`): `helpers`, at one
+    /// of them: `helpers:t5`.
+    Helpers(Option<String>),
     /// Open the space's folder in another app: `open_in:Zed`; without a
     /// name a menu of them, and of the space's pages on the web.
     OpenIn(String),
@@ -787,6 +790,10 @@ impl Action {
                     .to_string(),
             ),
             "schedules" => Action::Schedules,
+            "helpers" => {
+                let at = param.map(str::trim).filter(|p| !p.is_empty());
+                Action::Helpers(at.map(String::from))
+            }
             "resources" => match param.map(str::trim).unwrap_or_default() {
                 "" => Action::Resources(false),
                 "ports" => Action::Resources(true),
@@ -1002,6 +1009,11 @@ mod tests {
         assert_eq!(Action::parse("clean_worktrees"), Ok(Action::CleanWorktrees));
         assert_eq!(Action::parse("resources"), Ok(Action::Resources(false)));
         assert_eq!(Action::parse("schedules"), Ok(Action::Schedules));
+        assert_eq!(Action::parse("helpers"), Ok(Action::Helpers(None)));
+        assert_eq!(
+            Action::parse("helpers:t5"),
+            Ok(Action::Helpers(Some("t5".into())))
+        );
         assert_eq!(
             Action::parse("resources:ports"),
             Ok(Action::Resources(true))

@@ -494,6 +494,7 @@ fn stop(v: Victim) -> Result<(), String> {
             .call(Op::Kill {
                 t,
                 from: std::env::var("RING_TERMINAL_ID").ok(),
+                note: None,
             })
             .map(drop)
             .map_err(|e| e.message),

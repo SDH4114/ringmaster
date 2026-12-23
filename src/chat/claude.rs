@@ -1155,10 +1155,18 @@ impl Adapter for Claude {
             "--include-partial-messages",
             "--permission-prompt-tool",
             "stdio",
-            "--allow-dangerously-skip-permissions",
         ]
         .map(String::from)
         .to_vec();
+        a.extend(match self.start.read_only {
+            // The mode by name: the person's own default may be to ask for
+            // nothing.
+            true => vec![
+                "--disallowedTools=Edit,Write,NotebookEdit".to_string(),
+                "--permission-mode=default".into(),
+            ],
+            false => vec!["--allow-dangerously-skip-permissions".into()],
+        });
         for (id, flag) in [
             ("model", "--model"),
             ("effort", "--effort"),
@@ -2007,6 +2015,12 @@ mod tests {
         let line = c.argv().join(" ");
         assert!(line.contains(" --model small "), "{line}");
         assert!(!line.contains("--effort") && !line.contains("--permission-mode"));
+        assert!(!line.contains("--disallowedTools"), "{line}");
+        c.start.read_only = true;
+        let reads = c.argv().join(" ");
+        let no = "--disallowedTools=Edit,Write,NotebookEdit --permission-mode=default";
+        assert!(reads.contains(no) && !reads.contains("skip-permissions"));
+        c.start.read_only = false;
         assert!(
             line.ends_with("--thinking-display summarized --resume abc"),
             "{line}"

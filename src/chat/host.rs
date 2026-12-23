@@ -35,6 +35,7 @@ Options:
   --fork <id>         a copy of a saved session; it stays as it is
       --at <point>    ... up to the end of one of its turns
   --model <name>      model, --effort <level>, --mode <permissions>
+  --read-only         it edits no files (claude, codex)
   --image <file>      a picture for the first message
   --                  the rest is the message
 
@@ -1483,6 +1484,7 @@ fn parse(
             }
             "--at" => at = Some(value()?),
             "--image" => images.push(value()?),
+            "--read-only" => start.read_only = true,
             "--" => prompt.extend(it.by_ref().cloned()),
             "--model" | "--effort" | "--mode" => {
                 let v = value()?;
@@ -1505,6 +1507,24 @@ fn parse(
     let profile = resolve(&agent)?;
     if !super::supports(&profile.agent) {
         return Err(format!("{agent} has no chat (ring chat --help lists them)"));
+    }
+    if start.read_only {
+        if !super::only_reads(&profile.agent) {
+            return Err(format!("{agent} can't be held to only reading"));
+        }
+        if start.settings.iter().any(|(k, _)| k == "mode") {
+            return Err("--read-only is a mode of its own: leave --mode out".into());
+        }
+        // They would come after ours.
+        let allows = |a: &&String| a.contains("permission") || a.starts_with("--allow");
+        if let Some(a) = profile.args.iter().find(allows) {
+            return Err(format!("{agent} can't be held to only reading: it has {a}"));
+        }
+        let mode = match &*profile.agent {
+            "codex" => "read",
+            _ => "default",
+        };
+        start.settings.push(("mode".into(), mode.into()));
     }
     // What was said here comes before what the file says.
     for (id, value) in profile.settings() {
@@ -1753,6 +1773,7 @@ fn talk(args: Args) -> i32 {
                 shown: goes_on,
                 run: run + 1,
                 settings: wanted.clone(),
+                read_only: args.start.read_only,
             };
             let Some(mut next) = Session::of(&args.profile, start) else {
                 break;
@@ -2655,6 +2676,31 @@ mod tests {
         assert!(parse(&a("claude --resume abc --at p")).is_err());
         assert!(parse(&a("nano")).is_err());
         assert!(parse(&a("claude --what")).is_err());
+    }
+
+    #[test]
+    fn a_chat_that_only_reads() {
+        let mut work = Profile {
+            id: "work".into(),
+            mode: "bypassPermissions".into(),
+            ..Profile::plain("claude")
+        };
+        let read = |words: &str, p: &Profile| {
+            let words: Vec<String> = words.split(' ').map(String::from).collect();
+            parse(&words, |_| Ok(p.clone())).map(|a| a.start)
+        };
+        let start = read("--read-only work look", &work).unwrap();
+        // Before the profile's own mode.
+        assert_eq!(start.settings, [("mode".into(), "default".into())]);
+        assert!(start.read_only);
+        let codex = read("codex --read-only", &Profile::plain("codex")).unwrap();
+        assert_eq!(codex.settings, [("mode".into(), "read".into())]);
+        assert!(read("opencode --read-only", &Profile::plain("opencode")).is_err());
+        assert!(read("work --read-only --mode plan", &work).is_err());
+        work.args = vec!["--dangerously-skip-permissions".into()];
+        let e = read("work --read-only", &work).unwrap_err();
+        assert!(e.contains("--dangerously-skip-permissions"), "{e}");
+        assert!(!read("work", &work).unwrap().read_only);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 impl Held {
     /// Files that are nowhere else.
-    pub(super) fn at_risk(&self) -> bool {
+    pub fn at_risk(&self) -> bool {
         !self.changed.is_empty() || !self.ignored.is_empty()
     }
 }
@@ -279,6 +279,22 @@ pub fn read(repo: &Path, t: &Worktree) -> Result<Held, String> {
     h.nested = worktree::list(repo)?
         .iter()
         .any(|o| o.path != t.path && o.path.starts_with(&t.path) && !o.gone);
+    files(repo, t, &mut h)?;
+    let dir = line(&t.path, &["rev-parse", "--absolute-git-dir"]).ok_or("Git doesn't know it")?;
+    let dir = PathBuf::from(dir);
+    h.paused = paused_op(&dir);
+    h.modules = std::fs::read_dir(dir.join("modules")).is_ok_and(|mut d| d.next().is_some());
+    let files = h.changed.iter().chain(&h.ignored).take(200);
+    h.touched = files
+        .map(|f| mtime(&t.path.join(f)))
+        .chain([mtime(&dir.join("logs/HEAD")), h.touched])
+        .max()
+        .unwrap_or(0);
+    Ok(h)
+}
+
+/// The files in it that no commit has.
+pub fn files(repo: &Path, t: &Worktree, h: &mut Held) -> Result<(), String> {
     let args = [
         "status",
         "--porcelain=v1",
@@ -303,17 +319,7 @@ pub fn read(repo: &Path, t: &Worktree) -> Result<Held, String> {
             h.ignored.push(path);
         }
     }
-    let dir = line(&t.path, &["rev-parse", "--absolute-git-dir"]).ok_or("Git doesn't know it")?;
-    let dir = PathBuf::from(dir);
-    h.paused = paused_op(&dir);
-    h.modules = std::fs::read_dir(dir.join("modules")).is_ok_and(|mut d| d.next().is_some());
-    let files = h.changed.iter().chain(&h.ignored).take(200);
-    h.touched = files
-        .map(|f| mtime(&t.path.join(f)))
-        .chain([mtime(&dir.join("logs/HEAD")), h.touched])
-        .max()
-        .unwrap_or(0);
-    Ok(h)
+    Ok(())
 }
 
 /// The programs that work in a checkout, each once.

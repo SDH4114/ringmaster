@@ -653,7 +653,7 @@ impl Program {
                 }
                 Cmd::Review => {
                     let r = window::ring(&["review", "--branch"])
-                        .and_then(|argv| window::run_in_tab(argv, "Review", &root, None));
+                        .and_then(|argv| window::show_in_tab(argv, "Review", &root));
                     if let Err(e) = r {
                         self.view.say(e, true);
                     }

@@ -43,6 +43,28 @@ The menu has the agents that run, those of this space first, and new ones. A new
 
 `send_to_agent:t5` or `send_to_agent:claude` skip the menu.
 
+### Helpers of an agent
+
+An agent can start others with `ring agent start` (`ring skills ringmaster-orchestrate` tells it how). They open as chats too, each in its own worktree. When a helper finishes a turn, its answer comes to the agent that started it, with its branch; when it asks for a permission, fails or ends, the agent hears that. So an agent can hand out work, end its turn and go on when the answers arrive.
+
+- An answer waits until the agent's own turn is over. What needs it now (a helper that is stuck) goes into the running turn.
+- Nothing is sent while the agent asks *you* something: it would answer the question.
+- `ring wait --children any|all` gives the same news to an agent that waits, and then there is no message.
+- A helper in its own terminal interface can only say that it is done, not what its answer was.
+- `ring run --bg --no-notify` starts one that tells nothing.
+- `ring agent review <t> [agent]` has a second agent look at a helper's work before it is merged. It reads the commits in the helper's checkout, and what it finds reaches the agent that asked, like a helper's answer. The same command after a fix: the same reviewer looks at what is new. Only Claude Code (without its editing tools) and Codex (in its read-only sandbox) review; a command that isn't harmless still asks for permission, and a profile whose arguments give permissions is refused. The reviewer stands in `ring helpers` too and closes with the helper.
+- An agent has at most `agent_helpers_max` helpers (Settings > Agents). One more waits and starts by itself, in the order they came, when another is finished; one that is only done keeps its place. Its worktree is made then, so it has what was merged meanwhile. If the project has a setup in `ringmaster.toml`, you are asked at once, and again only if that file changed by then. A helper that waits ends with its agent.
+
+**Helpers of Agents…** in the palette (`ring helpers`, or **Helpers…** in the menu of an agent's card) shows them all under their agents: the task, how it goes, the last answer, commits and files that aren't committed. `Space` unfolds one, `↩` shows its terminal, `w` writes to it, `s` stops its turn, `r` reviews its changes against the branch it was started from.
+
+You can also decide what becomes of the work, and the agent is told:
+
+- `m` merges the branch into the checkout the helper was started from and closes the helper. Both sides have to be committed; a conflict changes nothing.
+- `c` closes it and keeps the branch and the worktree.
+- `d` drops both, or takes back a helper that still waits for a place. Files that are nowhere else go to the Trash with the folder, and the message names the commit that brings the branch back.
+
+Each asks first, and does nothing if the work changed since you looked.
+
 ### Going back, copies and side questions
 
 - **Change an earlier message:** the pencil beside it (under the mouse), `/rewind`, or Esc twice with nothing written. The message comes back into the field, what came after it turns pale and goes when you send. The agent goes on from there in a copy; the old chat stays among the saved sessions. When files were changed after that message, a row says how many go back with it; a click on it leaves them as they are.

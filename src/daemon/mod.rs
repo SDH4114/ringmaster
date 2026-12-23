@@ -4,6 +4,7 @@
 
 pub mod cli;
 pub mod integration;
+mod notes;
 pub mod plugins;
 pub mod proto;
 pub mod server;

@@ -728,24 +728,29 @@ impl View {
             What::User { text, images, edit } => {
                 let (pad, max) = (pt(14.0), w * 0.82);
                 b.y = pt(9.0);
-                // From another agent, or Ringmaster: say so.
-                let (from, text) = sender(text);
+                let letters = letters(text);
                 let mut wide = 0.0f32;
-                if let Some(from) = from {
-                    let (y, h) = (b.y, pt(18.0));
-                    b.symbol("arrow.turn.down.right", "↳", 0.0, y + pt(2.5), c.dim);
-                    let look = s.look(11.5, c.dim);
-                    wide = pt(19.0) + b.label(pt(19.0), y, h, max - pt(60.0), from, look, false);
-                    b.y += h;
-                }
                 let inner = max - 2.0 * pad;
-                for (n, part) in said::parts(text).iter().enumerate() {
+                let parts = letters.iter().flat_map(|(from, text)| {
+                    let parts = said::parts(text).into_iter().enumerate();
+                    parts.map(|(n, part)| (from.filter(|_| n == 0), part))
+                });
+                for (n, (from, part)) in parts.enumerate() {
                     if n > 0 {
-                        b.y += pt(5.0);
+                        b.y += pt(if from.is_some() { 12.0 } else { 5.0 });
+                    }
+                    // From another agent, or Ringmaster: say so.
+                    if let Some(from) = from {
+                        let (y, h) = (b.y, pt(18.0));
+                        b.symbol("arrow.turn.down.right", "↳", 0.0, y + pt(2.5), c.dim);
+                        let look = s.look(11.5, c.dim);
+                        let lw = b.label(pt(19.0), y, h, max - pt(60.0), from, look, false);
+                        wide = wide.max(pt(19.0) + lw);
+                        b.y += h;
                     }
                     let key = format!("{}/{n}", r.key);
                     let finding = self.finding();
-                    let (t, x, h, look) = match part {
+                    let (t, x, h, look) = match &part {
                         said::Part::Block { name, lang, text } => {
                             let small = text.lines().count() <= SMALL_BLOCK;
                             let open = self.is_open(&key, small) || finding;
@@ -811,7 +816,8 @@ impl View {
                 let (h, bx) = (pt(24.0), w - bw - pt(6.0));
                 let (y, step) = (pt(7.0), pt(page::ICON));
                 let copy = face("doc.on.doc", "⧉", "Copy");
-                b.icon(bx - step, y, h, copy, Act::Copy(text.trim_end().into()));
+                let said: Vec<&str> = letters.iter().map(|(_, t)| t.trim_end()).collect();
+                b.icon(bx - step, y, h, copy, Act::Copy(said.join("\n\n").into()));
                 if *edit {
                     let pencil = face("pencil", "✎", "Change it and go on from here");
                     b.icon(bx - 2.0 * step, y, h, pencil, Act::Edit(r.key.clone()));
@@ -2012,17 +2018,25 @@ impl View {
     }
 }
 
-/// `<ring from="t5 name">text</ring>` → who, and the text.
-fn sender(text: &str) -> (Option<&str>, &str) {
-    let parts = || {
-        let rest = text.trim().strip_prefix("<ring from=\"")?;
-        let (from, rest) = rest.split_once("\">")?;
-        Some((from, rest.strip_suffix("</ring>")?))
-    };
-    match parts() {
-        Some((from, said)) => (Some(from), said),
-        None => (None, text),
+/// `<ring from="t5 name">text</ring>`, or several → who, and the text.
+fn letters(text: &str) -> Vec<(Option<&str>, &str)> {
+    let mut out = Vec::new();
+    let mut rest = text.trim();
+    while let Some(next) = rest.strip_prefix("<ring from=\"") {
+        let one = next.split_once("\">").and_then(|(from, after)| {
+            let (said, rest) = after.split_once("</ring>")?;
+            Some((from, said, rest))
+        });
+        let Some((from, said, after)) = one else {
+            break;
+        };
+        out.push((Some(from), said));
+        rest = after.trim_start();
     }
+    if out.is_empty() || !rest.is_empty() {
+        return vec![(None, text)];
+    }
+    out
 }
 
 // ---- drawing with signed places (a block may start above the frame) ----
@@ -3384,8 +3398,38 @@ mod tests {
     #[test]
     fn a_message_of_an_agent_says_whose_it_is() {
         let t = "<ring from=\"t5 tests\">All pass</ring>";
-        assert_eq!(sender(t), (Some("t5 tests"), "All pass"));
-        assert_eq!(sender("<ring> is a tag"), (None, "<ring> is a tag"));
+        assert_eq!(letters(t), [(Some("t5 tests"), "All pass")]);
+        let two = format!("{t}\n<ring from=\"t6\">is blocked</ring>");
+        let both = [(Some("t5 tests"), "All pass"), (Some("t6"), "is blocked")];
+        assert_eq!(letters(&two), both);
+        for plain in [
+            "<ring> is a tag",
+            "<ring from=\"x\">",
+            &format!("{t} and more"),
+        ] {
+            assert_eq!(letters(plain), [(None, plain)]);
+        }
+        // Several answers in one bubble, each under its name.
+        let mut c = finished();
+        let answer = "finished:\nAll green, `cargo test` has 12 more tests.\n\n\
+                      ```rust\nassert!(ok);\n```\n(branch ring/tests, in ~/worktrees/app/ring-tests)";
+        let text = [
+            ("t5 tests", answer),
+            ("t6 docs", "is blocked: Bash: rm -r build"),
+        ]
+        .map(|(who, said)| format!("<ring from=\"{who}\">{said}</ring>"))
+        .join("\n");
+        c.items.push(Item::new(
+            "news",
+            Kind::User {
+                text,
+                images: Vec::new(),
+                at: 0,
+                steer: false,
+            },
+        ));
+        let mut v = View::default();
+        shot(&mut v, &c, "chat-letters", &Theme::ringmaster(), 1100);
     }
 
     #[test]

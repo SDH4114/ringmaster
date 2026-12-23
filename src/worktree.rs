@@ -39,6 +39,11 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Before `worktree add` and `checkout`: files are written by all cores. Git
+/// uses one by default; 49,000 files took 6.2 s, so 2.1 s. It does few files
+/// one by one anyway.
+const FAST: [&str; 2] = ["-c", "checkout.workers=0"];
+
 /// The checkout `dir` is in (a worktree's own folder for a worktree).
 pub fn toplevel(dir: &Path) -> Result<PathBuf, String> {
     git(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
@@ -197,7 +202,10 @@ pub fn add_detached(
     let path = new_path(dir, branch, root)?;
     let p = path.to_string_lossy().into_owned();
     if only.is_empty() {
-        git(dir, &["worktree", "add", "--detach", &p])?;
+        git(
+            dir,
+            &[&FAST[..], &["worktree", "add", "--detach", &p]].concat(),
+        )?;
         return Ok(path);
     }
     git(dir, &["worktree", "add", "--no-checkout", "--detach", &p])?;
@@ -244,7 +252,7 @@ fn fill(path: &Path, only: &[String]) -> Result<(), String> {
     let mut set = vec!["sparse-checkout", "set", "--"];
     set.extend(only.iter().map(String::as_str));
     git(path, &set)?;
-    git(path, &["checkout", "--quiet"]).map(|_| ())
+    git(path, &[&FAST[..], &["checkout", "--quiet"]].concat()).map(|_| ())
 }
 
 /// The folders the checkout with this Git folder is limited to. None when
@@ -342,7 +350,7 @@ fn put(
     only: &[String],
 ) -> Result<(), String> {
     let p = path.to_string_lossy().into_owned();
-    let mut add = vec!["worktree", "add"];
+    let mut add = [&FAST[..], &["worktree", "add"]].concat();
     if !only.is_empty() {
         add.push("--no-checkout");
     }
@@ -540,6 +548,32 @@ mod tests {
         assert_eq!(slug("feat/login page"), "feat-login-page");
         assert_eq!(slug("v1.2_x"), "v1.2_x");
         assert_eq!(slug("/"), "branch");
+    }
+
+    #[test]
+    fn many_files_with_real_git() {
+        let base = std::env::temp_dir().join(format!("ring-many-{}", std::process::id()));
+        let repo = base.join("proj");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        // Git writes with several processes from 100 files on.
+        for n in 0..250 {
+            std::fs::write(repo.join(format!("sub/{n}")), n.to_string()).unwrap();
+        }
+        let me = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &[&me[..], &["commit", "-qm", "one"]].concat()).unwrap();
+        let root = base.join("trees");
+        let at = [
+            add(&repo, "feat/many", &root).unwrap(),
+            add_detached(&repo, "pr-1", &root, &[]).unwrap(),
+        ];
+        for at in at {
+            assert!(is_clean(&at).unwrap());
+            let text = std::fs::read_to_string(at.join("sub/249")).unwrap();
+            assert_eq!(text, "249");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
