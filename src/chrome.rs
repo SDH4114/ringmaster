@@ -2388,12 +2388,7 @@ pub fn space_form<H: Clone>(
                 text_field(p, cx, y, cwide, &f.name, focused, &hint);
             }
             Field::Branch => {
-                let hint = if f.names_itself() && f.name.query.trim().is_empty() {
-                    "blank: named after your first message"
-                } else {
-                    "branch name (defaults to Name)"
-                };
-                text_field(p, cx, y, cwide, &f.branch, focused, hint);
+                text_field(p, cx, y, cwide, &f.branch, focused, &f.branch_hint());
             }
             Field::Start | Field::Only => {
                 let (text, hint, steps) = match row {
@@ -4816,6 +4811,36 @@ pub fn settings<H: Clone>(
                 p.hit(sw, hit(SetHit::Step(i, 1)));
                 sw.x
             }
+            K::Text(empty) => {
+                // A capsule with a pencil: a click asks for the text.
+                let value = if row.value.is_empty() {
+                    empty
+                } else {
+                    row.value
+                };
+                let (vw, bh) = (p.label_w(value, Style::Body).min(px * 180), ch + ch / 3);
+                let sz = p.symbol_px() * 3 / 4;
+                let total = vw + sz + px * 30;
+                let b = Rect {
+                    x: inner_r.saturating_sub(total),
+                    y: y + (row_h - bh) / 2,
+                    w: total,
+                    h: bh,
+                };
+                let lit = if p.hovered(b) { 0.2 } else { 0.1 };
+                p.round(b, bh / 2, mix(card, c.fg, lit));
+                p.label(b.x + px * 12, b.y, bh, value, c.fg, Style::Body, vw + 1);
+                p.symbol(
+                    "pencil",
+                    b.x + px * 20 + vw,
+                    b.y + (bh - sz) / 2,
+                    sz,
+                    c.fg,
+                    crate::symbols::Weight::Semibold,
+                );
+                p.hit(b, hit(SetHit::Step(i, 1)));
+                b.x
+            }
             K::Choice(_) | K::Number { .. } => {
                 // A pop-up-like capsule: ‹ value › (or − value +).
                 let (minus, plus) = match row.kind {
@@ -5308,6 +5333,7 @@ fn section_icon(title: &str) -> (&'static str, u32) {
         "Status Bar" => ("menubar.rectangle", 0x30d158),
         "Usage" => ("gauge.with.dots.needle.67percent", 0x64d2ff),
         "Agents" => ("sparkles", 0xff9f0a),
+        "Worktrees" => ("arrow.triangle.branch", 0x34c759),
         DICTATION => ("mic.fill", 0xff453a),
         "Cursor" => ("character.cursor.ibeam", 0x5e5ce6),
         "Terminal" => ("terminal.fill", 0x636366),

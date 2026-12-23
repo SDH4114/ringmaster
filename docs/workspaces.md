@@ -63,6 +63,12 @@ Leave Name and Branch blank and pick an agent. The worktree starts on a stand-in
 
 The folder keeps its name, since the agent works in it. A branch that was pushed, renamed or made by hand is left alone, and so is a space you named yourself. If no name is found, the next two turns try again; after that `task-1` stays, and `git branch -m` renames it.
 
+### A prefix for branches
+
+**Settings > Worktrees > Branch prefix** (`branch_prefix` in `config.toml`), `haos/` for example, goes before the names of branches Ringmaster makes itself: a worktree with Branch left blank (also `haos/task-1` and the name it gets later), one for an issue, a fork, a run of a schedule, a task over several repositories. The empty Branch field of the New Worktree window shows the name the branch will get.
+
+It never goes before a branch you typed, one that exists, or a pull request's, and helper agents keep `ring/<name>`. A prefix Git doesn't allow in a branch name is refused with the reason.
+
 ### Start from an issue, a pull request or a branch
 
 **Spaces + → New Worktree From…**, ⌘⌥B (Linux: Ctrl+Shift+Alt+B) or `workspace_from` lists the open pull requests and issues of the repository on GitHub, the last touched first, and its branches. Search in it, or type a number or paste an address to get one that isn't listed. GitHub is asked through `gh`, GitLab through `glab`; without them the list has the branches.
@@ -153,6 +159,10 @@ For scripts and agents: `ring top list [--json]`. It names programs without the 
 **Save as Preset** stores the space's nested layout, split sizes, floating panes, host, environment and known launch commands including their arguments. You can edit per-pane `launches` in the preset TOML. Commands launched through Ringmaster are recorded; arbitrary commands typed manually into a terminal are not reconstructed from the shell's process list. Old presets remain supported.
 
 **Archive Space…** asks before stopping programs, saves the space and removes it from the open spaces. It never deletes the checkout or its files. A preset's auto-open is disabled when its space is archived. The **Archived** button on the Spaces heading (shown while anything is archived; also Spaces + → Archived Spaces…) lists them; picking one restores the layout and recorded launch commands. Agents and chats go on with their last conversation; the old processes are gone. An empty archived space restores without starting a terminal. Close an already-open space with the same folder and host before restoring its archive.
+
+### Pin a space
+
+**Pin Space** (a space's right-click menu, or `toggle_space_pin` in the palette) keeps a space at the top of the sidebar, with a pin. Pinned spaces stand in their own order: drag them among each other, drag another space above one of them to pin it, or a pinned one below the others to unpin it. A pinned worktree stands on its own, without its project's space above it. Pins are saved with the space. A pinned space's worktree is never cleaned up automatically, and `ring worktrees` says so.
 
 ### Put a space to sleep
 

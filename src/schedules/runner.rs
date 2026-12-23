@@ -392,6 +392,7 @@ fn launch(
         let root = worktree::expand(&cfg.worktree_dir);
         let stamp = crate::tabstatus::strftime("%m%d-%H%M", run.started);
         let first = branch_of(&s.name, &stamp);
+        let first = crate::branchname::prefixed(&cfg.branch_prefix, &first);
         let free = |b: &String| {
             let at = worktree::path_for(&top, b, &root);
             !worktree::branch_exists(&top, b) && !at.is_some_and(|p| p.exists())

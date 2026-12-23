@@ -1034,13 +1034,17 @@ impl App {
             Ok(None) => return self.error_toast(TITLE, "The checkout has no branch (detached HEAD)."),
             Err(e) => return self.error_toast(TITLE, &e),
         };
-        let stem = format!("{}-fork", worktree::slug(&base));
+        // The prefix comes first, not in the middle too.
+        let prefix = self.user.config.branch_prefix.trim();
+        let bare = base.strip_prefix(prefix).unwrap_or(&base);
+        let name = format!("{}-fork", worktree::slug(bare));
+        let stem = branchname::prefixed(prefix, &name);
         let branch = (1..100)
             .map(|n| if n == 1 { stem.clone() } else { format!("{stem}-{n}") })
             .find(|b| !worktree::branch_exists(&root, b))
             .unwrap_or_else(|| format!("{stem}-{}", std::process::id()));
         let preset = presets::Preset {
-            name: branch.clone(),
+            name: branch.strip_prefix(prefix).unwrap_or(&branch).to_string(),
             dir: root.to_string_lossy().into_owned(),
             machine: None,
             env: Default::default(),

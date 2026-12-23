@@ -168,7 +168,7 @@ impl App {
                 // One the person named keeps that.
                 let ours = s.name.as_deref().is_none_or(|n| n == old);
                 if ours && s.dir.as_deref().and_then(real) == real(root) {
-                    s.name = Some(branchname::title(&name));
+                    s.name = Some(branchname::title(&name, old));
                 }
             }
         }

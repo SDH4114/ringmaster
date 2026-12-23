@@ -119,6 +119,8 @@ pub enum Answer {
     SpaceName,
     /// The name to save the current space as a preset under.
     PresetName,
+    /// A setting that is typed (`settings::Kind::Text`).
+    Setting(&'static str),
 }
 
 impl Palette {

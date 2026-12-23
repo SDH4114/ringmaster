@@ -3321,7 +3321,7 @@ impl App {
             return false;
         };
         match named {
-            Some(NamedKey::Escape) => w.palette = None,
+            Some(NamedKey::Escape) => w.close_palette(),
             Some(NamedKey::ArrowDown) => {
                 pal.selected = (pal.selected + 1).min(count.saturating_sub(1));
             }
@@ -8541,6 +8541,7 @@ impl App {
         let root = worktree::expand(&self.user.config.worktree_dir);
         let proxy = self.proxy.clone();
         let shell = self.login_shell();
+        let prefix = self.user.config.branch_prefix.clone();
         self.push_toast(
             "Preparing workspace".into(),
             request.preset.name.clone(),
@@ -8567,7 +8568,7 @@ impl App {
                             })?
                         }
                         Some(none) if none.is_empty() => {
-                            let name = branchname::stand_in(&request.source, &root)?;
+                            let name = branchname::stand_in(&request.source, &root, &prefix)?;
                             let (start, only) = (request.start.as_deref(), &request.only);
                             let source = &request.source;
                             let path = worktree::add_from(source, &name, &root, start, only)?;
@@ -11471,6 +11472,7 @@ impl App {
         let chats = self.user.config.agent_view != "terminal";
         let form = spaceform::SpaceForm {
             chats,
+            prefix: self.user.config.branch_prefix.trim().to_string(),
             profiles: profiles::load().0,
             ..form
         };
@@ -11557,7 +11559,7 @@ impl App {
         let folder = f.folder_path();
         let start = Some(f.start.query.trim().to_string());
         let tree = make_worktree.then(|| NewTree {
-            branch: f.branch_name().to_string(),
+            branch: f.branch_name(),
             start: start.filter(|s| !s.is_empty() && s != "HEAD"),
             // `to_preset` has checked them.
             only: f.only_folders().unwrap_or_default(),
@@ -12458,6 +12460,9 @@ impl App {
                 Some(id) => UserEvent::SetSpaceName(id, value),
                 None => return,
             },
+            palette::Answer::Setting(key) => {
+                return self.type_setting(key, value.unwrap_or_default());
+            }
             palette::Answer::PresetName => {
                 if let Some(name) = value {
                     self.save_space_preset(&name);
@@ -13376,6 +13381,10 @@ impl App {
         let Some(item) = sections.get(section).and_then(|s| s.items.get(row)) else {
             return;
         };
+        if let settings::Kind::Text(_) = item.kind {
+            let now = settings::current(&self.user.config, item.key);
+            return self.ask_setting(item.key, item.title, now);
+        }
         let (key, value) = settings::change(&self.user.config, item, delta);
         if let Err(e) = settings::save(key, &value) {
             eprintln!("ring: settings: {e}");
@@ -13785,7 +13794,7 @@ impl App {
             }
             Ui::PaletteClose => {
                 if let Some(w) = win!(self) {
-                    w.palette = None;
+                    w.close_palette();
                     w.window.request_redraw();
                 }
             }

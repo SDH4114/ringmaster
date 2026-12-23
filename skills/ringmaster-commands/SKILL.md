@@ -49,7 +49,7 @@ servers), `open_port:<number>` (in the browser), `spending` (what
 chats used), `schedules` (agents that
 get a prompt at a time), `extensions[:mcp|skills|plugins]` (what agents and
 Ringmaster are extended with),
-`keep_awake:off|agents|on` (when the computer may not sleep), `import_settings:ghostty|kitty` (takes over their settings, asks first), `open_agents` (agents.toml: agent profiles, `start_agent:<profile>` starts one), `toggle_space_sleep` (ends what runs in the space and keeps its tabs, or opens them again), `new_menu` (the "+" menu), `space_menu` (the SPACES "+" menu: new space, open or delete a saved one), `new_space_dialog`,
+`keep_awake:off|agents|on` (when the computer may not sleep), `import_settings:ghostty|kitty` (takes over their settings, asks first), `open_agents` (agents.toml: agent profiles, `start_agent:<profile>` starts one), `toggle_space_pin` (keeps the space at the top of the sidebar), `toggle_space_sleep` (ends what runs in the space and keeps its tabs, or opens them again), `new_menu` (the "+" menu), `space_menu` (the SPACES "+" menu: new space, open or delete a saved one), `new_space_dialog`,
 `connect_agent:claude`,
 `toggle_sidebar`, `goto_picker`, `toggle_command_palette`,
 `keybind_help`, `settings[:<section>]` (`settings:shortcuts`,

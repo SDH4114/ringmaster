@@ -78,6 +78,18 @@ impl Source {
             Source::Branch { name, .. } => name.clone(),
         }
     }
+
+    /// Whether work on it happens on this branch. An issue's may have a
+    /// prefix (`haos/12-fold`), whatever that is now.
+    fn is_on(&self, branch: &str) -> bool {
+        let name = self.branch();
+        let issue = matches!(self, Source::Issue { .. });
+        match branch.strip_suffix(name.as_str()) {
+            Some("") => true,
+            Some(before) => issue && !before.ends_with(char::is_alphanumeric),
+            None => false,
+        }
+    }
 }
 
 impl Item {
@@ -241,8 +253,8 @@ pub fn online(gh: &dyn Hub, now: i64) -> Result<Vec<Item>, String> {
 /// One list: what is on GitHub first. A pull request stands for its branch.
 pub fn together(mut online: Vec<Item>, mut branches: Vec<Item>) -> Vec<Item> {
     for i in &mut online {
-        let name = i.source.branch();
-        let same = |b: &Item| matches!(&b.source, Source::Branch { name: n, .. } if *n == name);
+        let same =
+            |b: &Item| matches!(&b.source, Source::Branch { name, .. } if i.source.is_on(name));
         if let Some(b) = branches.iter().position(same) {
             i.at = branches[b].at.clone();
             branches.remove(b);
@@ -366,8 +378,15 @@ pub fn plan(root: &Path, i: &Item) -> Plan {
     if let Some(p) = &i.at {
         return Plan::Open(p.clone());
     }
-    let branch = i.source.branch();
-    let there = worktree::branch_exists(root, &branch);
+    let here = ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"];
+    let here = git(root, &here, None).unwrap_or_default();
+    let here = String::from_utf8_lossy(&here);
+    let mut there = here.lines().filter(|b| i.source.is_on(b));
+    let name = i.source.branch();
+    // The one that is called exactly so before one with a prefix.
+    let found = there.clone().find(|b| *b == name).or_else(|| there.next());
+    let branch = found.map_or(name, String::from);
+    let there = found.is_some();
     let title: String = i.title().replace("  ", " ").chars().take(48).collect();
     let work = Work {
         name: title.trim_end().to_string(),
@@ -598,6 +617,20 @@ mod tests {
         assert_eq!(long, "1-many-words-many-words-many-words-many");
         assert_eq!(issue_branch(7, "Сложить панель"), "issue-7");
         assert_eq!(issue_branch(7, ""), "issue-7");
+    }
+
+    #[test]
+    fn an_issue_knows_its_branch_with_a_prefix() {
+        let issue = Source::Issue {
+            number: 12,
+            title: "Fold it".into(),
+        };
+        for on in ["12-fold-it", "haos/12-fold-it", "me-12-fold-it"] {
+            assert!(issue.is_on(on), "{on}");
+        }
+        for other in ["112-fold-it", "12-fold-it-2", "x"] {
+            assert!(!issue.is_on(other), "{other}");
+        }
     }
 
     #[test]

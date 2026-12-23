@@ -14,6 +14,8 @@ pub enum Kind {
         min: f64,
         max: f64,
     },
+    /// Text that is typed; what is shown while there is none.
+    Text(&'static str),
 }
 
 #[derive(Clone, Debug)]
@@ -387,12 +389,6 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     choice(&crate::config::KEEP_AWAKE),
                 ),
                 item(
-                    "worktree_teardown",
-                    "Teardown scripts",
-                    "A project's own, before its worktree is deleted · ask: shows it first",
-                    choice(&crate::projectsetup::TEARDOWN),
-                ),
-                item(
                     "agent_approvals",
                     "Agents approve helpers",
                     "safe: listed commands only (agent_safe_commands) · all · off: only you",
@@ -403,6 +399,23 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "Helpers per agent",
                     "Most helper agents one agent has at once; more wait for a place",
                     num(1.0, 1.0, 16.0),
+                ),
+            ],
+        },
+        Section {
+            title: "Worktrees",
+            items: vec![
+                item(
+                    "branch_prefix",
+                    "Branch prefix",
+                    "Before the names of branches Ringmaster makes, haos/ for example",
+                    Kind::Text("None"),
+                ),
+                item(
+                    "worktree_teardown",
+                    "Teardown scripts",
+                    "A project's own, before its worktree is deleted · ask: shows it first",
+                    choice(&crate::projectsetup::TEARDOWN),
                 ),
             ],
         },
@@ -724,6 +737,7 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "continue_after_limit" => b(cfg.continue_after_limit),
         "chat_idle_stop" => n(cfg.chat_idle_stop as f64),
         "chat_snapshots" => b(cfg.chat_snapshots),
+        "branch_prefix" => cfg.branch_prefix.clone(),
         "worktree_teardown" => cfg.worktree_teardown.clone(),
         "dictation_language" => match cfg.dictation_language.as_str() {
             "" => crate::dictation::SYSTEM.to_string(),
@@ -784,6 +798,7 @@ pub fn font_choices(available: &[String], current: &str) -> Vec<String> {
 pub fn step(kind: &Kind, now: &str, delta: i32) -> String {
     match kind {
         Kind::Bool => (now != "on").to_string(),
+        Kind::Text(_) => toml_string(now),
         Kind::Choice(values) => {
             let n = values.len().max(1) as i32;
             let i = values.iter().position(|v| v == now).map_or(0, |i| i as i32);
@@ -805,6 +820,14 @@ pub fn step(kind: &Kind, now: &str, delta: i32) -> String {
             }
         }
     }
+}
+
+/// The line of config.toml for a typed value, or why it can't be one.
+pub fn typed(key: &str, text: &str) -> Result<String, String> {
+    if key == "branch_prefix" {
+        crate::branchname::check_prefix(text)?;
+    }
+    Ok(toml_string(text))
 }
 
 /// `theme = <this>` for a theme picked by name.
@@ -981,6 +1004,14 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_prefix_is_refused() {
+        assert_eq!(typed("branch_prefix", "haos/").unwrap(), "\"haos/\"");
+        assert_eq!(typed("branch_prefix", "").unwrap(), "\"\"");
+        let e = typed("branch_prefix", "my work/").unwrap_err();
+        assert!(e.ends_with("it has a space in it"), "{e}");
+    }
+
+    #[test]
     fn steps_values() {
         assert_eq!(step(&Kind::Bool, "on", 1), "false");
         assert_eq!(step(&Kind::Bool, "off", -1), "true");
@@ -1014,7 +1045,7 @@ mod tests {
         ) {
             for it in s.items {
                 let now = current(&cfg, it.key);
-                if !matches!(it.kind, Kind::Choice(_)) {
+                if !matches!(it.kind, Kind::Choice(_) | Kind::Text(_)) {
                     assert!(!now.is_empty(), "{} has no value", it.key);
                 }
                 let (key, v) = change(&cfg, &it, 1);

@@ -173,6 +173,11 @@ tab_bar_command = ""
 tab_bar_command_interval = 5.0
 # Where "New Worktree" puts checkouts: <worktree_dir>/<repo>/<branch>.
 worktree_dir = "~/.ring/worktrees"
+# Put before the names of branches Ringmaster makes itself, "haos/" for
+# haos/fix-login: a worktree without a typed branch, one for an issue, a
+# fork, a schedule's. Not before a branch you typed or that exists, a pull
+# request's, or a helper agent's (ring/<name>).
+branch_prefix = ""
 # Width of the Changes / Files panel, in columns.
 panel_width = 34
 # Show how pull requests stand: the branch's above Changes, those an agent
@@ -397,6 +402,7 @@ pub struct Config {
     pub tab_bar_command: String,
     pub tab_bar_command_interval: f64,
     pub worktree_dir: String,
+    pub branch_prefix: String,
     pub panel_width: u16,
     pub pull_request_status: bool,
     pub gitlab_hosts: Vec<String>,
@@ -504,6 +510,7 @@ impl Default for Config {
             tab_bar_command: String::new(),
             tab_bar_command_interval: 5.0,
             worktree_dir: "~/.ring/worktrees".into(),
+            branch_prefix: String::new(),
             panel_width: 34,
             pull_request_status: true,
             gitlab_hosts: Vec::new(),
