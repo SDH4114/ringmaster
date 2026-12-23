@@ -12,6 +12,7 @@ use super::model::{
     ToolKind, shorten,
 };
 use super::{Adapter, Answer, Out, Start, s, tools};
+use crate::spending::store::Used;
 
 /// A question of the agent that waits for its answer.
 struct Pending {
@@ -56,6 +57,12 @@ pub struct Claude {
     stopping: bool,
     turn_at: u64,
     spent: f64,
+    /// The session's tokens and costs as of the last turn, a model each.
+    counted: Vec<Used>,
+    /// `counted` and `spent` are what the agent counts from.
+    known: bool,
+    /// The model that spoke last.
+    speaks: String,
     counter: u64,
     /// Tool calls the person refused: not failures.
     refused: HashSet<String>,
@@ -75,8 +82,13 @@ pub struct Claude {
 
 impl Claude {
     pub fn new(start: Start) -> Claude {
+        let counted = start.counted.clone().unwrap_or_default();
         Claude {
             cwd: start.cwd.clone(),
+            spent: counted.iter().filter_map(|u| u.cost).sum(),
+            known: start.resume.is_none() || start.counted.is_some(),
+            counted,
+            speaks: String::new(),
             start,
             next: 0,
             sent: HashMap::new(),
@@ -93,7 +105,6 @@ impl Claude {
             said: false,
             stopping: false,
             turn_at: 0,
-            spent: 0.0,
             counter: 0,
             refused: HashSet::new(),
             limits: HashMap::new(),
@@ -461,6 +472,10 @@ impl Claude {
             }
         }
         let u = &m["usage"];
+        // What it says itself ("<synthetic>") is no model's.
+        if parent.is_empty() && !matches!(s(m, "model"), "" | "<synthetic>") {
+            self.speaks = s(m, "model").to_string();
+        }
         if parent.is_empty() && u.is_object() {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
             let used = n("input_tokens")
@@ -768,6 +783,52 @@ impl Claude {
         Some(last.copied().unwrap_or(0))
     }
 
+    /// What this turn used, and its cost. A result has the turn's own
+    /// tokens only without subagents (`usage`); `modelUsage` and the total
+    /// cost have everything, but of the whole session: also of its turns
+    /// before it was resumed.
+    fn used(&mut self, v: &Value) -> (Option<Vec<Used>>, f64) {
+        let totals = totals(&v["modelUsage"]);
+        let total = v["total_cost_usd"].as_f64();
+        let known = std::mem::replace(&mut self.known, true);
+        // Nothing asked a model (or it crashed and says zeros).
+        let priced = total.filter(|t| *t > 0.0 && known);
+        if totals.iter().all(Used::is_empty) {
+            self.known = known;
+            let cost = priced.map_or(0.0, |t| (t - self.spent).max(0.0));
+            self.spent = priced.unwrap_or(self.spent);
+            return (None, cost);
+        }
+        let own = Used {
+            model: self.speaks.clone(),
+            ..tokens(&v["usage"], SNAKE)
+        };
+        let all: u64 = totals.iter().map(Used::tokens).sum();
+        let before = std::mem::replace(&mut self.counted, totals.clone());
+        let mut spent = self.spent;
+        self.spent = total.unwrap_or(spent);
+        if !known && all > own.tokens() {
+            // Earlier turns may be in the totals, nobody knows how much.
+            return ((own.tokens() > 0).then(|| vec![own]), 0.0);
+        }
+        let find = |u: &Used| before.iter().find(|b| b.model == u.model);
+        // Counting began anew: all of it is new.
+        let gone = |b: &Used| !totals.iter().any(|u| u.model == b.model);
+        let fell = totals.iter().any(|u| find(u).is_some_and(|b| u.fell(b)));
+        let anew = fell || before.iter().any(gone);
+        if anew {
+            spent = 0.0;
+        }
+        let none = Used::default();
+        let news = totals.iter().map(|u| match find(u).filter(|_| !anew) {
+            Some(b) => u.since(b),
+            None => u.since(&none),
+        });
+        let news: Vec<Used> = news.filter(|u| !u.is_empty()).collect();
+        let cost = total.map_or(0.0, |t| (t - spent).max(0.0));
+        ((!news.is_empty()).then_some(news), cost)
+    }
+
     fn result(&mut self, v: &Value, now: u64, out: &mut Out) {
         let failed = v["is_error"].as_bool() == Some(true);
         let text = s(v, "result");
@@ -819,7 +880,8 @@ impl Claude {
         if let Some((id, true)) = self.open.take() {
             out.ops.push(super::model::Op::Remove { id });
         }
-        let total = v["total_cost_usd"].as_f64().unwrap_or(self.spent);
+        let (used, cost) = self.used(v);
+        out.used = used;
         let ms = match v["duration_ms"].as_u64() {
             Some(ms) => ms,
             None => now.saturating_sub(self.turn_at),
@@ -834,20 +896,19 @@ impl Claude {
                     (_, true) => Status::Failed,
                     _ => Status::Done,
                 },
-                cost: (total - self.spent).max(0.0),
+                cost,
                 at: now,
                 point: self.point.clone(),
                 changes: None,
             },
         ));
-        self.spent = total;
         let max = v["modelUsage"]
             .as_object()
             .and_then(|m| m.values().filter_map(|u| u["contextWindow"].as_u64()).max());
         out.set(Patch {
             state: Some(State::Idle),
             activity: Some(String::new()),
-            cost: Some(total),
+            cost: v["total_cost_usd"].as_f64(),
             max,
             ..Patch::default()
         });
@@ -954,6 +1015,54 @@ impl Claude {
             },
         ));
     }
+}
+
+/// What the fields of the tokens are called: input, output, read from the
+/// cache, written to it.
+const SNAKE: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+];
+const CAMEL: [&str; 4] = [
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+];
+
+fn tokens(u: &Value, names: [&str; 4]) -> Used {
+    let [input, output, read, write] = names.map(|k| u[k].as_u64().unwrap_or(0));
+    Used {
+        input,
+        output,
+        read,
+        write,
+        turns: 1,
+        ..Used::default()
+    }
+}
+
+/// `modelUsage` of a result, or of the totals Claude Code leaves in a
+/// session's file. The cost is its own estimate at API prices; it says when
+/// it doesn't know a model's.
+fn totals(of: &Value) -> Vec<Used> {
+    let all = of.as_object().into_iter().flatten();
+    let one = |(model, u): (&String, &Value)| Used {
+        model: model.clone(),
+        cost: u["costUSD"]
+            .as_f64()
+            .filter(|_| u["costBasis"] != "unknown"),
+        ..tokens(u, CAMEL)
+    };
+    all.map(one).collect()
+}
+
+/// The totals a session's file ends with (`cost-state`): where the next
+/// start of this session, or of a copy, counts from.
+pub fn counted(line: &Value) -> Option<Vec<Used>> {
+    (s(line, "type") == "cost-state").then(|| totals(&line["modelUsage"]))
 }
 
 /// The content of a user line that is a tool's answer.
@@ -1514,6 +1623,102 @@ mod tests {
         json!({"type": "control_request", "request_id": id, "request": {
             "subtype": "can_use_tool", "tool_name": tool, "input": input,
             "tool_use_id": format!("use-{id}"), "permission_suggestions": suggestions}})
+    }
+
+    /// A result with the totals of the session: (model, output, cost); and
+    /// the turn's own output.
+    fn totals_are(of: &[(&str, u64, f64)], own: u64) -> Value {
+        let models: serde_json::Map<String, Value> = of
+            .iter()
+            .map(|(m, out, cost)| {
+                let u = json!({"inputTokens": 1, "outputTokens": out, "costUSD": cost,
+                    "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0});
+                (m.to_string(), u)
+            })
+            .collect();
+        let total: f64 = of.iter().map(|x| x.2).sum();
+        json!({"type": "result", "subtype": "success", "result": "ok",
+            "total_cost_usd": total, "modelUsage": models,
+            "usage": {"input_tokens": 1, "output_tokens": own}})
+    }
+
+    fn turn(t: &mut Talk<Claude>, v: Value) -> Vec<(String, u64, Option<f64>)> {
+        t.send("go", false);
+        t.line(v);
+        let cents = |c: f64| (c * 100.0).round() / 100.0;
+        let used = t.last.used.take().into_iter().flatten();
+        used.map(|u| (u.model, u.output, u.cost.map(cents)))
+            .collect()
+    }
+
+    fn one(model: &str, output: u64, cost: f64) -> (String, u64, Option<f64>) {
+        (model.into(), output, Some(cost))
+    }
+
+    #[test]
+    fn a_turn_counts_only_what_it_used_itself() {
+        let mut t = ready(&[]);
+        let first = turn(&mut t, totals_are(&[("big", 100, 1.0)], 100));
+        assert_eq!(first, [one("big", 100, 1.0)]);
+        // The next one had a helper with a smaller model.
+        let next = totals_are(&[("big", 150, 1.5), ("small", 30, 0.1)], 50);
+        let next = turn(&mut t, next);
+        assert_eq!(next, [one("big", 50, 0.5), one("small", 30, 0.1)]);
+        let ends = t.chat.items.iter().filter_map(|i| match i.kind {
+            Kind::End { cost, .. } => Some((cost * 100.0).round()),
+            _ => None,
+        });
+        assert_eq!(ends.collect::<Vec<_>>(), [100.0, 60.0]);
+        // A command of its own asks no model; a crash says zeros.
+        let same = totals_are(&[("big", 150, 1.5), ("small", 30, 0.1)], 0);
+        assert_eq!(turn(&mut t, same), []);
+        assert_eq!(turn(&mut t, totals_are(&[], 0)), []);
+        let after = totals_are(&[("big", 151, 1.6), ("small", 30, 0.1)], 1);
+        assert_eq!(turn(&mut t, after), [one("big", 1, 0.1)]);
+        // It began to count anew.
+        let anew = totals_are(&[("big", 7, 0.2)], 7);
+        assert_eq!(turn(&mut t, anew), [one("big", 7, 0.2)]);
+        // It doesn't know what this model costs.
+        let mut v = totals_are(&[("big", 9, 0.2), ("own", 5, 0.0)], 7);
+        v["modelUsage"]["own"]["costBasis"] = json!("unknown");
+        let own = ("own".to_string(), 5, None);
+        assert_eq!(turn(&mut t, v), [one("big", 2, 0.0), own]);
+    }
+
+    #[test]
+    fn a_resumed_session_isnt_counted_twice() {
+        let resumed = |counted: Option<Vec<Used>>| {
+            Talk::new(Claude::new(Start {
+                resume: Some("old".into()),
+                counted,
+                ..Start::default()
+            }))
+            .0
+        };
+        // Its file says where it stopped counting.
+        let line = json!({"type": "cost-state", "totalCostUSD": 9.0, "modelUsage": {
+            "big": {"inputTokens": 0, "outputTokens": 900, "costUSD": 9.0}}});
+        let mut t = resumed(counted(&line));
+        assert!(counted(&json!({"type": "user"})).is_none());
+        let first = turn(&mut t, totals_are(&[("big", 910, 9.25)], 10));
+        assert_eq!(first, [one("big", 10, 0.25)]);
+        // An older version starts at zero.
+        let mut t = resumed(counted(&line));
+        let first = turn(&mut t, totals_are(&[("big", 10, 0.25)], 10));
+        assert_eq!(first, [one("big", 10, 0.25)]);
+        // Nothing in the file, but there was something: only the turn's own
+        // tokens are sure, its cost isn't.
+        let mut t = resumed(None);
+        t.line(json!({"type": "assistant", "parent_tool_use_id": null,
+            "message": {"id": "m", "model": "big", "content": []}}));
+        let first = turn(&mut t, totals_are(&[("big", 910, 9.25)], 10));
+        assert_eq!(first, [("big".to_string(), 10, None)]);
+        let next = turn(&mut t, totals_are(&[("big", 930, 9.5)], 20));
+        assert_eq!(next, [one("big", 20, 0.25)]);
+        // And there was nothing.
+        let mut t = resumed(None);
+        let first = turn(&mut t, totals_are(&[("big", 10, 0.25)], 10));
+        assert_eq!(first, [one("big", 10, 0.25)]);
     }
 
     #[test]

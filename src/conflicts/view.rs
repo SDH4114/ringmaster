@@ -689,7 +689,7 @@ impl View {
         let bg = Some(mix(self.colors.bg, self.colors.fg, 0.07));
         let mut ink = Ink::new(w);
         if let Mode::Ask(q, _) = &self.mode {
-            put_question(&mut ink, w, q, "1;33", bg);
+            put_question(&mut ink, w, q, "1;33", bg, &self.colors);
             return ink.done(bg);
         }
         if let Some(b) = &self.busy {

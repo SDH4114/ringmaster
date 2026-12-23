@@ -2734,6 +2734,339 @@ pub fn find_bar<H: Clone>(
     r
 }
 
+/// What a click on a browser pane does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WebHit {
+    /// The page's own area: marks where the web view shows.
+    Page,
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    Address,
+    Annotate,
+    Notes,
+    Send,
+    Outside,
+    /// The note field, and its buttons.
+    NoteField,
+    NoteSave,
+    NoteCancel,
+    /// A notice's "Open in Browser" and its ×.
+    NoticeOpen,
+    NoticeClose,
+    /// Rows of the list of notes.
+    Edit(u32),
+    Delete(u32),
+    Clear,
+}
+
+/// A browser pane's toolbar.
+pub struct WebBar<'a> {
+    pub url: &'a str,
+    pub loading: bool,
+    pub back: bool,
+    pub forward: bool,
+    pub notes: usize,
+    pub annotating: bool,
+    pub list: bool,
+    /// The address being typed; `all` = still selected as a whole.
+    pub address: Option<(&'a crate::palette::Palette, bool)>,
+}
+
+/// The line under the toolbar.
+pub enum WebRow<'a> {
+    /// The words of a note on the part called `label`.
+    Note {
+        label: &'a str,
+        field: &'a crate::palette::Palette,
+    },
+    /// Why something didn't happen; `open`: offer the system's browser.
+    Notice { text: &'a str, open: bool },
+}
+
+/// A button of words; `on` fills it with the accent. Returns its width.
+fn web_button<H: Clone>(
+    p: &mut Painter<H>,
+    right: usize,
+    line: Rect,
+    label: &str,
+    on: bool,
+    hit: H,
+) -> usize {
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    let w = p.label_w(label, Style::Body) + cw * 2;
+    let h = (ch * 3 / 2).min(line.h);
+    let r = Rect {
+        x: right.saturating_sub(w),
+        y: line.y + line.h.saturating_sub(h) / 2,
+        w,
+        h,
+    };
+    let c = p.c;
+    if on {
+        p.round(r, h / 2, c.tint);
+    } else if p.hovered(r) {
+        p.round(r, h / 2, c.hover);
+    } else {
+        p.round(r, h / 2, mix(c.chrome, c.fg, 0.08));
+    }
+    let color = if on { c.on_tint } else { c.fg };
+    p.label(r.x + cw, r.y, h, label, color, Style::Body, w - cw + px);
+    p.hit(r, hit);
+    w + px * 4
+}
+
+/// A one-line field: its box, the text scrolled to the caret, the caret.
+/// `all`: the whole text is selected.
+fn web_field<H: Clone>(
+    p: &mut Painter<H>,
+    bx: Rect,
+    field: &crate::palette::Palette,
+    all: bool,
+    hint: &str,
+) {
+    let c = p.c;
+    let (cw, px) = (p.cw(), p.px());
+    p.ring(bx, bx.h / 2, px * 2, c.tint, mix(c.bg, c.fg, 0.03));
+    let tx = bx.x + cw;
+    let room = bx.w.saturating_sub(cw * 2);
+    let text = &field.query;
+    let cursor = field.cursor.min(text.len());
+    if text.is_empty() {
+        p.label(tx, bx.y, bx.h, hint, c.dim, Style::Body, room);
+    }
+    let mut from = 0;
+    for (i, ch) in text[..cursor].char_indices() {
+        if p.label_w(&text[from..cursor], Style::Body) <= room {
+            break;
+        }
+        from = i + ch.len_utf8();
+    }
+    let shown = &text[from..];
+    let caret_h = p.ch();
+    let top = bx.y + bx.h.saturating_sub(caret_h) / 2;
+    if all && !text.is_empty() {
+        let w = p.label_w(shown, Style::Body).min(room);
+        let mark = Rect {
+            x: tx,
+            y: top,
+            w,
+            h: caret_h,
+        };
+        p.fill_alpha(mark, c.tint, 80);
+    }
+    p.label(tx, bx.y, bx.h, shown, c.fg, Style::Body, room);
+    let x = tx + p.label_w(&text[from..cursor], Style::Body);
+    let caret = Rect {
+        x: x + px,
+        y: top,
+        w: px * 2,
+        h: caret_h,
+    };
+    p.fill(caret, c.tint);
+}
+
+/// The toolbar of a browser pane in `bar`, and the line under it in `row`.
+pub fn browser_bar<H: Clone>(
+    p: &mut Painter<H>,
+    bar: Rect,
+    b: &WebBar,
+    row: Rect,
+    under: Option<&WebRow>,
+    hit: &dyn Fn(WebHit) -> H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    p.fill(bar, c.chrome);
+    let size = (ch * 3 / 2).min(bar.h);
+    let y = bar.y + bar.h.saturating_sub(size) / 2;
+    let mut x = bar.x + px * 4;
+    let reload = match b.loading {
+        true => ("xmark", "×", WebHit::Stop),
+        false => ("arrow.clockwise", "R", WebHit::Reload),
+    };
+    for (symbol, mark, act, enabled) in [
+        ("chevron.left", "<", WebHit::Back, b.back),
+        ("chevron.right", ">", WebHit::Forward, b.forward),
+        (reload.0, reload.1, reload.2, true),
+    ] {
+        let color = if enabled {
+            c.fg
+        } else {
+            mix(c.chrome, c.dim, 0.5)
+        };
+        p.icon_button(x, y, size, symbol, mark, color, hit(act));
+        x += size + px * 2;
+    }
+    // From the right: what doesn't fit is left out, the address stays.
+    let mut right = bar.x + bar.w - px * 4;
+    let count = match b.notes {
+        1 => "1 note".to_string(),
+        n => format!("{n} notes"),
+    };
+    let buttons = [
+        ("Open in Browser", false, WebHit::Outside),
+        ("Send to Agent", false, WebHit::Send),
+        (count.as_str(), b.list, WebHit::Notes),
+        ("Annotate", b.annotating, WebHit::Annotate),
+    ];
+    let least = x + cw * 16;
+    let mut shown = Vec::new();
+    let mut used = 0;
+    // The most needed are placed first.
+    for i in [3, 1, 2, 0] {
+        let w = p.label_w(buttons[i].0, Style::Body) + cw * 2 + px * 4;
+        if least + used + w > right {
+            break;
+        }
+        used += w;
+        shown.push(i);
+    }
+    shown.sort_unstable();
+    for i in shown {
+        let (label, on, act) = buttons[i];
+        right -= web_button(p, right, bar, label, on, hit(act));
+    }
+    let bx = Rect {
+        x: x + px * 4,
+        y,
+        w: right.saturating_sub(x + px * 8),
+        h: size,
+    };
+    match b.address {
+        Some((field, all)) => web_field(p, bx, field, all, "Address or search"),
+        None => {
+            p.round(bx, size / 2, mix(c.chrome, c.fg, 0.06));
+            let room = bx.w.saturating_sub(cw * 2);
+            let (text, color) = match b.url {
+                "about:blank" => ("Address or search", c.dim),
+                url => (url, c.fg),
+            };
+            p.label(bx.x + cw, bx.y, bx.h, text, color, Style::Body, room);
+        }
+    }
+    p.hit(bx, hit(WebHit::Address));
+    let line = Rect {
+        y: (bar.y + bar.h).saturating_sub(px),
+        h: px,
+        ..bar
+    };
+    p.fill(line, c.line);
+
+    let Some(under) = under.filter(|_| row.h > 0) else {
+        return;
+    };
+    p.fill(row, c.chrome);
+    let right = row.x + row.w - px * 4;
+    let size = (ch * 3 / 2).min(row.h);
+    let y = row.y + row.h.saturating_sub(size) / 2;
+    match under {
+        WebRow::Note { label, field } => {
+            let mut end = right;
+            end -= web_button(p, end, row, "Cancel", false, hit(WebHit::NoteCancel));
+            end -= web_button(p, end, row, "Save Note", true, hit(WebHit::NoteSave));
+            let x = row.x + cw;
+            let most = end.saturating_sub(x) / 3;
+            let w = p.label_w(label, Style::Caption).min(most);
+            p.label(x, row.y, row.h, label, c.dim, Style::Caption, w + px);
+            let bx = Rect {
+                x: x + w + cw,
+                y,
+                w: end.saturating_sub(x + w + cw * 2),
+                h: size,
+            };
+            web_field(p, bx, field, false, "What should the agent do with it?");
+            p.hit(bx, hit(WebHit::NoteField));
+        }
+        WebRow::Notice { text, open } => {
+            let x = right.saturating_sub(size);
+            p.icon_button(x, y, size, "xmark", "×", c.dim, hit(WebHit::NoticeClose));
+            let mut end = x.saturating_sub(px * 4);
+            if *open {
+                end -= web_button(
+                    p,
+                    end,
+                    row,
+                    "Open in Browser",
+                    true,
+                    hit(WebHit::NoticeOpen),
+                );
+            }
+            let room = end.saturating_sub(row.x + cw * 2);
+            p.label(row.x + cw, row.y, row.h, text, c.alert, Style::Body, room);
+        }
+    }
+    let line = Rect {
+        y: (row.y + row.h).saturating_sub(px),
+        h: px,
+        ..row
+    };
+    p.fill(line, c.line);
+}
+
+/// The notes of a browser pane, in place of the page: (number, the part,
+/// the words).
+pub fn browser_notes<H: Clone>(
+    p: &mut Painter<H>,
+    area: Rect,
+    notes: &[(u32, String, &str)],
+    hit: &dyn Fn(WebHit) -> H,
+) {
+    let c = p.c;
+    let (cw, ch, px) = (p.cw(), p.ch(), p.px());
+    p.fill(area, c.bg);
+    let row_h = ch * 3;
+    let right = area.x + area.w.saturating_sub(px * 6);
+    if notes.is_empty() {
+        let text = "No notes yet. Press Annotate and click a part of the page.";
+        let room = area.w.saturating_sub(cw * 4);
+        p.label(
+            area.x + cw * 2,
+            area.y,
+            row_h,
+            text,
+            c.dim,
+            Style::Body,
+            room,
+        );
+        return;
+    }
+    let mut y = area.y + px * 4;
+    // The newest are the ones being worked on: they stay in view.
+    let fit = (area.h.saturating_sub(row_h) / row_h.max(1)).max(1);
+    for (id, label, words) in notes.iter().skip(notes.len().saturating_sub(fit)) {
+        let line = Rect {
+            x: area.x,
+            y,
+            w: area.w,
+            h: row_h,
+        };
+        let mut end = right;
+        end -= web_button(p, end, line, "Delete", false, hit(WebHit::Delete(*id)));
+        end -= web_button(p, end, line, "Edit", false, hit(WebHit::Edit(*id)));
+        let x = area.x + cw * 2;
+        let room = end.saturating_sub(x + cw);
+        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        p.label(x, y + ch / 4, ch * 3 / 2, &words, c.fg, Style::Body, room);
+        p.label(x, y + ch * 3 / 2, ch, label, c.dim, Style::Caption, room);
+        let under = Rect {
+            y: (y + row_h).saturating_sub(px),
+            h: px,
+            ..line
+        };
+        p.fill(under, c.line);
+        y += row_h;
+    }
+    let line = Rect {
+        x: area.x,
+        y,
+        w: area.w,
+        h: row_h.min((area.y + area.h).saturating_sub(y)),
+    };
+    web_button(p, right, line, "Delete All", false, hit(WebHit::Clear));
+}
+
 /// What a click in the Quick Command window does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CmdHit {
@@ -3948,14 +4281,18 @@ pub fn command_symbol(title: &str) -> &'static str {
             "bolt"
         }
         _ if has("in editor") => "doc.text",
+        _ if has("browser tab") => "globe",
         _ if has("reset settings") => "arrow.counterclockwise",
         _ if has("what's new") => "sparkles",
         _ if has("schedules") => "calendar.badge.clock",
+        _ if has("spending") => "chart.bar",
+        _ if has("mcp, skills") => "puzzlepiece.extension",
         _ if has("helpers") => "person.2",
         _ if has("resources") => "cpu",
         _ if has("review conflicts") => CONFLICT_SYMBOL,
         _ if has("another app") => "arrow.up.forward.app",
         _ if has("to sleep") => "moon.zzz",
+        _ if has("dictation") => "mic",
         _ if has("keep awake") => "cup.and.saucer",
         _ if has("listening ports") => "network",
         _ if has("welcome") => "hand.wave",
@@ -4947,6 +5284,8 @@ fn command_list<H: Clone>(
     }
 }
 
+use crate::settings::DICTATION;
+
 fn section_icon(title: &str) -> (&'static str, u32) {
     match title {
         "Commands" => ("bolt.fill", 0xffd60a),
@@ -4958,8 +5297,10 @@ fn section_icon(title: &str) -> (&'static str, u32) {
         "Status Bar" => ("menubar.rectangle", 0x30d158),
         "Usage" => ("gauge.with.dots.needle.67percent", 0x64d2ff),
         "Agents" => ("sparkles", 0xff9f0a),
+        DICTATION => ("mic.fill", 0xff453a),
         "Cursor" => ("character.cursor.ibeam", 0x5e5ce6),
         "Terminal" => ("terminal.fill", 0x636366),
+        "Editor" => ("square.and.pencil", 0x34c759),
         _ => ("gearshape.fill", 0x8e8e93),
     }
 }
@@ -5649,6 +5990,80 @@ pub mod tests {
         );
         assert!(bar.y < h / 2, "at the top");
         snapshot("find_bar", &buf, w, h);
+    }
+
+    #[test]
+    fn a_browser_panes_toolbar_field_and_notes() {
+        let typed = |text: &str| {
+            let mut f = crate::palette::Palette::new();
+            f.insert(text);
+            f
+        };
+        let address = typed("localhost:5173/settings");
+        let words = typed("make this button bigger");
+        for (name, cells) in [("browser_bar", 100), ("browser_bar_narrow", 40)] {
+            let mut hits = Vec::new();
+            let (buf, w, h) = painter_test(cells, 18, |p, area| {
+                let ch = p.ch();
+                let line = |i: usize| Rect {
+                    y: area.y + i * ch * 2,
+                    h: ch * 2,
+                    ..area
+                };
+                let mut bar = WebBar {
+                    url: "http://localhost:5173/",
+                    loading: false,
+                    back: true,
+                    forward: false,
+                    notes: 2,
+                    annotating: true,
+                    list: false,
+                    address: None,
+                };
+                let note = WebRow::Note {
+                    label: "button \u{201c}Save\u{201d}",
+                    field: &words,
+                };
+                browser_bar(p, line(0), &bar, line(1), Some(&note), &|h| {
+                    T::Row(format!("{h:?}"))
+                });
+                bar.address = Some((&address, true));
+                bar.loading = true;
+                let notice = WebRow::Notice {
+                    text: "This is a download: nothing is saved here",
+                    open: true,
+                };
+                browser_bar(p, line(2), &bar, line(3), Some(&notice), &|h| {
+                    T::Row(format!("{h:?}"))
+                });
+                let rest = Rect {
+                    y: line(4).y,
+                    h: area.h - line(4).y,
+                    ..area
+                };
+                let notes = [(1, "button".to_string(), "bigger"), (2, "h1".into(), "red")];
+                browser_notes(p, rest, &notes, &|h| T::Row(format!("{h:?}")));
+                hits = std::mem::take(&mut p.hits);
+            });
+            snapshot(name, &buf, w, h);
+            let has = |want: &str| hits.iter().any(|h| h.1 == T::Row(want.into()));
+            for want in ["Back", "Forward", "Reload", "Stop", "Address", "Annotate"] {
+                assert!(has(want), "{name}: {want}");
+            }
+            for want in ["NoteSave", "NoteCancel", "NoticeClose", "NoticeOpen"] {
+                assert!(has(want), "{name}: {want}");
+            }
+            for want in ["Edit(1)", "Delete(2)", "Clear"] {
+                assert!(has(want), "{name}: {want}");
+            }
+            assert!(
+                hits.iter().all(|(r, _)| r.x + r.w <= w && r.y + r.h <= h),
+                "{name}: inside the pane"
+            );
+            if cells == 100 {
+                assert!(has("Send") && has("Outside") && has("Notes"));
+            }
+        }
     }
 
     #[test]
@@ -6344,6 +6759,49 @@ pub mod tests {
         assert!(kinds.contains(&T::Tab(1, true)), "second section");
         assert!(kinds.contains(&T::New), "Close button");
         snapshot("settings", &buf, w, h);
+    }
+
+    #[test]
+    fn the_agents_section_has_a_button_for_extensions() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.ui_w * 120, r.ui_h * 30);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let mut p = Painter {
+            clip: None,
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        let footer = [
+            ("Reset to Defaults…", T::Foot("reset")),
+            ("Open Agents File", T::Foot("agents")),
+            ("MCP, Skills, Plugins…", T::Foot("extensions")),
+            ("Done", T::Foot("done")),
+        ];
+        settings(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &["General", "Agents"],
+            1,
+            &SetBody::Rows(&[]),
+            0,
+            &|_| T::None,
+            &footer,
+            T::None,
+            T::None,
+        );
+        let need = p.label_w("MCP, Skills, Plugins…", Style::Body);
+        let mut hits = p.hits.iter();
+        let b = hits.find(|(_, t)| *t == T::Foot("extensions"));
+        let b = b.expect("the button").0;
+        assert!(b.w >= need, "its name is cut: {} < {need}", b.w);
+        snapshot("settings_agents_footer", &buf, w, h);
     }
 
     #[test]

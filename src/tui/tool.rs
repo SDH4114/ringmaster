@@ -25,7 +25,7 @@ fn name(command: &str) -> String {
             }
             kept.join(" ")
         }
-        Some(one @ ("conflicts" | "helpers")) => format!("ring {one}"),
+        Some(one @ ("conflicts" | "helpers" | "extensions")) => format!("ring {one}"),
         Some("edit") => crate::editor::place_suffix(&command).0.to_string(),
         _ => command,
     }
@@ -50,7 +50,7 @@ pub fn go_to(asked: &[String]) -> Option<String> {
             }
         }
         Some("conflicts") => words.skip_while(|w| *w != "--").nth(1).cloned(),
-        Some("helpers") => words.find(|w| !w.starts_with("--")).cloned(),
+        Some("helpers" | "extensions") => words.find(|w| !w.starts_with("--")).cloned(),
         Some("edit") => words.next_back().filter(|w| !w.starts_with("--")).cloned(),
         _ => None,
     }?;
@@ -97,6 +97,8 @@ mod tests {
         assert!(!is_open("ring edit --hold-errors /r/b.rs", &edit));
         assert!(is_open("ring pr 12", &argv("ring|pr|12")));
         assert!(!is_open("ring pr 12", &argv("ring|pr")));
+        let extensions = argv("ring|extensions|skills");
+        assert!(is_open("ring extensions --hold-errors mcp", &extensions));
         let helpers = argv("ring|helpers|t5");
         assert!(is_open("ring helpers --hold-errors", &helpers));
         assert!(is_open("ring helpers --hold-errors t9", &helpers));
@@ -119,6 +121,7 @@ mod tests {
         assert_eq!(told("ring|conflicts"), None);
         assert_eq!(told("ring|helpers|t5").unwrap(), "t5");
         assert_eq!(told("ring|helpers"), None);
+        assert_eq!(told("ring|extensions|skills").unwrap(), "skills");
         let edit = "ring|edit|--hold-errors|/r/a.rs:12:1";
         assert_eq!(told(edit).unwrap(), "/r/a.rs:12:1");
         for none in [

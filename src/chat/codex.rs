@@ -10,6 +10,7 @@ use super::model::{
     Tool, ToolKind, shorten,
 };
 use super::{Adapter, Answer, Out, Start, claude, s, tools};
+use crate::spending::store::Used;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sent {
@@ -50,6 +51,9 @@ pub struct Codex {
     pending: HashMap<String, Pending>,
     /// The plan's limits as last told: `primary`, `secondary`.
     limits: Value,
+    /// The tokens of each thread (this one and those of its subagents):
+    /// the total that is counted already, and the last one told.
+    tokens: HashMap<String, (Used, Used)>,
     counter: u64,
     now: u64,
 }
@@ -79,6 +83,21 @@ const MODES: &[(&str, &str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Codex counts the cache's tokens and the reasoning in (`TokenUsage` of
+/// its protocol): input + output are the total.
+fn tokens(u: &Value) -> Used {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    let (read, write) = (n("cachedInputTokens"), n("cacheWriteInputTokens"));
+    Used {
+        input: n("inputTokens").saturating_sub(read + write),
+        output: n("outputTokens"),
+        read,
+        write,
+        turns: 1,
+        ..Used::default()
+    }
+}
+
 impl Codex {
     pub fn new(start: Start) -> Codex {
         Codex {
@@ -95,6 +114,7 @@ impl Codex {
             tools: HashMap::new(),
             pending: HashMap::new(),
             limits: Value::Null,
+            tokens: HashMap::new(),
             counter: 0,
             now: 0,
         }
@@ -659,7 +679,57 @@ impl Codex {
         }
     }
 
+    /// A thread's tokens: its total grows, also over the times it is
+    /// resumed.
+    fn count(&mut self, p: &Value) {
+        let thread = s(p, "threadId");
+        let own = thread.is_empty() || thread == self.thread;
+        let total = tokens(&p["tokenUsage"]["total"]);
+        let before = total.since(&tokens(&p["tokenUsage"]["last"]));
+        // Told before a turn runs, it is what the turns before used.
+        let turn = p["turnId"].as_str();
+        let runs = self.turn.is_some() && (turn.is_none() || turn == self.turn.as_deref());
+        let thread = if own { "" } else { thread }.to_string();
+        let first = || match own && !runs {
+            true => (total.clone(), total.clone()),
+            false => (before.clone(), total.clone()),
+        };
+        let known = self.tokens.entry(thread).or_insert_with(first);
+        if total.fell(&known.0) {
+            known.0 = before;
+        }
+        known.1 = total;
+    }
+
+    /// What came to the totals since the last turn ended. Codex reports no
+    /// cost, and no model with the tokens: this thread's is the chosen one.
+    fn used(&mut self) -> Option<Vec<Used>> {
+        let mut own = Used::default();
+        let mut others = Used {
+            turns: 1,
+            ..Used::default()
+        };
+        for (thread, (counted, now)) in &mut self.tokens {
+            let news = now.since(counted);
+            *counted = now.clone();
+            match thread.is_empty() {
+                true => own = news,
+                false => {
+                    others.add(&news);
+                    others.turns = 1;
+                }
+            }
+        }
+        own.model = self.value("model");
+        let all = [own, others].into_iter().filter(|u| !u.is_empty());
+        let all: Vec<Used> = all.collect();
+        (!all.is_empty()).then_some(all)
+    }
+
     fn notified(&mut self, method: &str, p: &Value, out: &mut Out) {
+        if method == "thread/tokenUsage/updated" {
+            self.count(p);
+        }
         // Another thread's news (a subagent's) stays out of this chat.
         if let Some(t) = p["threadId"].as_str()
             && !self.thread.is_empty()
@@ -671,6 +741,7 @@ impl Codex {
             "turn/started" => self.turn = p["turn"]["id"].as_str().map(String::from),
             "turn/completed" => {
                 self.turn_end(&p["turn"], out);
+                out.used = self.used();
                 if p["turn"]["error"]["codexErrorInfo"] == "usageLimitExceeded" {
                     out.limit = Some(self.resets());
                 }
@@ -1216,6 +1287,87 @@ mod tests {
         ));
         assert!(t.last.ready);
         t
+    }
+
+    /// Input with the cache, cached, output, as Codex counts them.
+    fn told(thread: &str, turn: &str, total: [u64; 3], last: [u64; 3]) -> Value {
+        let of = |[input, cached, output]: [u64; 3]| {
+            json!({"inputTokens": input, "cachedInputTokens": cached,
+                "outputTokens": output, "totalTokens": input + output})
+        };
+        let mut v = news(
+            "thread/tokenUsage/updated",
+            json!({"turnId": turn, "tokenUsage": {"total": of(total), "last": of(last)}}),
+        );
+        v["params"]["threadId"] = json!(thread);
+        v
+    }
+
+    /// A turn with these news: its model and tokens (input, output, cache).
+    fn turn(t: &mut Talk<Codex>, id: &str, all: Vec<Value>) -> Vec<(String, [u64; 3])> {
+        t.send("go", false);
+        t.line(news("turn/started", json!({"turn": {"id": id}})));
+        t.lines(all);
+        t.line(news(
+            "turn/completed",
+            json!({"turn": {"id": id, "status": "completed"}}),
+        ));
+        let used = t.last.used.take().into_iter().flatten();
+        used.map(|u| {
+            assert_eq!((u.cost, u.turns), (None, 1), "Codex reports no cost");
+            (u.model, [u.input, u.output, u.read])
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_turn_counts_only_what_came_to_the_total() {
+        let mut t = ready(Start::default(), "workspaceWrite");
+        let first = turn(
+            &mut t,
+            "a",
+            vec![
+                told("th", "a", [100, 40, 10], [100, 40, 10]),
+                told("th", "a", [300, 140, 30], [200, 100, 20]),
+                // The same again (it does so with the plan's limits).
+                told("th", "a", [300, 140, 30], [200, 100, 20]),
+            ],
+        );
+        assert_eq!(first, [("big".into(), [160, 30, 140])]);
+        // A subagent has a thread of its own, its model isn't told.
+        let next = turn(
+            &mut t,
+            "b",
+            vec![
+                told("th", "b", [400, 140, 35], [100, 0, 5]),
+                told("sub", "x", [50, 0, 5], [50, 0, 5]),
+                told("sub", "x", [70, 0, 6], [20, 0, 1]),
+            ],
+        );
+        assert_eq!(next, [("big".into(), [100, 5, 0]), ("".into(), [70, 6, 0])]);
+        assert_eq!(turn(&mut t, "c", vec![]), []);
+    }
+
+    #[test]
+    fn a_resumed_thread_isnt_counted_twice() {
+        let resumed = || {
+            let start = Start {
+                resume: Some("th".into()),
+                shown: true,
+                ..Start::default()
+            };
+            let (mut t, _) = Talk::new(Codex::new(start));
+            t.a.thread = "th".into();
+            t
+        };
+        let now = || vec![told("th", "n", [1010, 0, 101], [10, 0, 1])];
+        // It says at once where the total stands...
+        let mut t = resumed();
+        t.line(told("th", "old", [1000, 0, 100], [500, 0, 50]));
+        assert_eq!(turn(&mut t, "n", now()), [("".into(), [10, 1, 0])]);
+        // ...or only with the first answer.
+        let mut t = resumed();
+        assert_eq!(turn(&mut t, "n", now()), [("".into(), [10, 1, 0])]);
     }
 
     #[test]

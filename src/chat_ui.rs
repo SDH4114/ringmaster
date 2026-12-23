@@ -384,7 +384,7 @@ impl App {
                     };
                     let tx = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let found = pr::repair(&pr::gh::Gh::new(&cwd), &url);
+                        let found = pr::repair(&*pr::hub::about(&cwd, Some(&url)), &url);
                         let _ = tx.send_event(UserEvent::PullRepair(id, found));
                     });
                 }
@@ -394,8 +394,13 @@ impl App {
                     };
                     self.open_chat(args, cwd, beside);
                 }
+                Effect::GoOnWith => self.pick_who_goes_on(id),
                 Effect::Tell(why) => self.push_toast(why.into(), String::new(), "idle", None),
                 Effect::Paste => self.chat_paste(id),
+                Effect::Dictate => {
+                    self.toggle_dictation();
+                }
+                Effect::DictationMenu => self.dictation_menu(),
                 Effect::PickImage => {
                     let Some(w) = win_ref!(self) else { continue };
                     let cwd = w.panes.get(&id).and_then(|p| p.term.chat.as_ref());
@@ -536,7 +541,7 @@ impl App {
             return;
         }
         sound::play(sound);
-        let mut body = format!("#{} {}", b.number, b.title);
+        let mut body = format!("{} {}", b.name(), b.title);
         if b.failed > 0 {
             body += &format!(": {} failed", b.failed);
         }
@@ -758,8 +763,7 @@ impl App {
     /// The program of a chat pane: `ring chat <args>` with the PATH of the
     /// user's shell.
     fn chat_spec(&self, args: Vec<String>, cwd: PathBuf) -> shell::SpawnSpec {
-        let mut argv = vec!["ring".to_string(), "chat".to_string()];
-        argv.extend(args);
+        let argv = program_argv(args);
         let mut spec = daemon::server::default_spec(&self.user, &argv, cwd);
         spec.program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ring"));
         spec.argv = argv;

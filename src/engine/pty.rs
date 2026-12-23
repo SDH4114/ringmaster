@@ -396,6 +396,7 @@ mod tests {
         .expect("reader");
         rx.recv_timeout(Duration::from_secs(5)).expect("prompt");
         assert_eq!(pty.running_program(), None);
+        assert_eq!(crate::procs::in_front(pty.pid()), Some(pty.pid()));
         pty.write(b"sleep 5\n");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut found = None;
@@ -404,5 +405,7 @@ mod tests {
             found = pty.running_program();
         }
         assert_eq!(found.as_deref(), Some("sleep"));
+        let front = crate::procs::in_front(pty.pid()).unwrap();
+        assert_eq!(crate::procs::args(front), ["sleep", "5"]);
     }
 }

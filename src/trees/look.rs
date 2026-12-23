@@ -4,6 +4,7 @@
 
 use crate::agenttask::{GitOp, paused_op};
 use crate::pr::gh::{Past, State};
+use crate::pr::hub::Service;
 use crate::pr::source;
 use crate::projectsetup::Teardown;
 use crate::review::repo::{self, git, line};
@@ -414,6 +415,16 @@ pub fn names(list: &[String], max: usize) -> String {
     }
 }
 
+/// "pull request #12", "merge request !12".
+pub fn request(p: &Past) -> String {
+    format!("{} {}", p.service.request(), p.service.numbered(p.number))
+}
+
+/// Why nobody knows what became of the branches.
+pub fn not_asked(on: Service, why: &str) -> String {
+    format!("{} wasn't asked: {why}", on.name())
+}
+
 impl Facts<'_> {
     /// Why its commits are safe without its branch.
     fn finished(&self) -> Option<String> {
@@ -423,7 +434,7 @@ impl Facts<'_> {
         // the commit tells.
         let merged = |p: &&Past| p.state == State::Merged && p.commit == self.tree.head;
         if let Some(p) = self.pull.filter(merged) {
-            Some(format!("pull request #{} is merged", p.number))
+            Some(format!("{} is merged", request(p)))
         } else if h.landed {
             Some(format!("merged into {base}"))
         } else if h.ahead == 0 && !base.is_empty() {
@@ -509,7 +520,7 @@ impl Facts<'_> {
             .pull
             .filter(|p| p.state.is_open() || p.commit == t.head);
         if let Some(p) = its.filter(|p| p.state.is_open()) {
-            return Fate::Look(format!("pull request #{} is open", p.number));
+            return Fate::Look(format!("{} is open", request(p)));
         }
         if h.ahead == 0 && days < 2 && its.is_none() {
             return Fate::Look("nothing in it yet".into());
@@ -518,7 +529,7 @@ impl Facts<'_> {
             return Fate::Done(why);
         }
         if let Some(p) = its {
-            return Fate::Done(format!("pull request #{} was closed", p.number));
+            return Fate::Done(format!("{} was closed", request(p)));
         }
         let commits = many(h.ahead, "commit");
         match self.unpushed() {
@@ -955,6 +966,7 @@ pub mod tests {
         assert_eq!(l.after(), ["its branch goes too: merged into main"]);
         // GitHub knows of merges that weren't fetched, commit by commit.
         let mut pull = Past {
+            service: Default::default(),
             number: 12,
             state: State::Merged,
             head: "fold".into(),

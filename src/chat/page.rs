@@ -14,6 +14,7 @@ use crate::config::Theme;
 use crate::editor::syntax::{self, Tok};
 use crate::engine::render::mix;
 use crate::pr::brief::{Found, Tone};
+use crate::pr::hub::Service;
 
 /// A rectangle in pixels, relative to its block.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -155,7 +156,14 @@ impl Shown {
         matches!(self.pull, Pull::Opened(_)) || self.found != Found::Nothing
     }
 
-    /// Its address on GitHub.
+    fn service(&self) -> Service {
+        match &self.found {
+            Found::CanOpenMerge => Service::GitLab,
+            _ => Service::of_page(self.url()),
+        }
+    }
+
+    /// Its address on GitHub or GitLab.
     pub fn url(&self) -> &str {
         match (&self.found, &self.pull) {
             (Found::Pr(b), _) if !b.url.is_empty() => &b.url,
@@ -1238,7 +1246,7 @@ impl<'a> Builder<'a> {
     pub fn pulls(&mut self, all: &[&Shown]) {
         let (top, pad, w, h) = (self.y, self.pt(12.0), self.w, self.pt(34.0));
         for (i, s) in all.iter().enumerate() {
-            let (y, url) = (self.y, s.url());
+            let (y, url, on) = (self.y, s.url(), s.service());
             let brief = match &s.found {
                 Found::Pr(b) => Some(b),
                 _ => None,
@@ -1276,7 +1284,10 @@ impl<'a> Builder<'a> {
                 let face = Face {
                     name: "arrow.up.right",
                     mark: "↗",
-                    words: "Open on GitHub",
+                    words: match on {
+                        Service::GitHub => "Open on GitHub",
+                        Service::GitLab => "Open on GitLab",
+                    },
                     color: self.s.c.dim,
                     hover: false,
                 };
@@ -1312,16 +1323,17 @@ impl<'a> Builder<'a> {
             let bold = self.s.look(12.5, self.s.c.fg).bold();
             let title = match (brief, &s.pull) {
                 (Some(b), _) => b.title.as_str(),
-                (None, Pull::Opened(_)) => "Pull request",
+                (None, Pull::Opened(_)) => on.title(),
                 (None, Pull::Pushed { branch, .. }) => branch,
             };
             if !number.is_empty() {
-                let n = format!("#{number}");
+                let n = on.numbered(number);
                 x += self.label(x, y, h, right - x, &n, quiet.clone(), false) + self.pt(7.0);
             }
             x += self.label(x, y, h, (right - x).max(0.0), title, bold, false) + self.pt(8.0);
             if url.is_empty() && right - x > self.pt(60.0) {
-                self.label(x, y, h, right - x, "no pull request yet", quiet, false);
+                let none = format!("no {} yet", on.request());
+                self.label(x, y, h, right - x, &none, quiet, false);
             }
             self.y += h;
         }

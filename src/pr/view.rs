@@ -3,6 +3,7 @@
 //! around it.
 
 use super::gh::{Check, Decision, Merge, New, Pr, Rules, Run, Said, State, Thread, plain};
+use super::hub::Service;
 use super::local::Local;
 use crate::chat::field::Field;
 use crate::chat::history::ago;
@@ -173,6 +174,8 @@ const RED: &str = "31";
 
 pub struct View {
     pub colors: Colors,
+    /// Whose words it uses.
+    pub service: Service,
     /// The pull request asked for by number, not the one of the branch.
     pub asked: bool,
     /// Unix seconds, for "2 h ago".
@@ -241,6 +244,7 @@ impl View {
     pub fn new() -> View {
         View {
             colors: Colors::default(),
+            service: Service::GitHub,
             asked: false,
             now: 0,
             rules: None,
@@ -276,6 +280,11 @@ impl View {
     pub fn wake(&self) -> Option<Duration> {
         let (_, _, at) = self.message.as_ref()?;
         Some(NOTE_FOR.saturating_sub(at.elapsed()))
+    }
+
+    /// The last look found nothing but a reason.
+    pub fn failed(&self) -> bool {
+        self.problem.is_some()
     }
 
     pub fn pr(&self) -> Option<&Pr> {
@@ -318,6 +327,7 @@ impl View {
         self.local = look.local;
         self.pr = look.pr;
         if let Some(pr) = &self.pr {
+            self.service = pr.service;
             self.form = None;
             // What was picked or read may be gone.
             let ids: HashSet<String> = pr
@@ -448,6 +458,7 @@ impl View {
         };
         let l = &self.local;
         let here = self.here();
+        let hub = self.service.name();
         if !pr.state.is_open() {
             let (mark, text) = match pr.state {
                 State::Merged => (GOOD, format!("Merged into {}", pr.base)),
@@ -467,15 +478,15 @@ impl View {
             add("elsewhere", INFO, text, &[('n', "New worktree")]);
         }
         if here && l.newer {
-            let text = "GitHub has commits that aren't here".to_string();
+            let text = format!("{hub} has commits that aren't here");
             let pull = l.place.as_ref().map_or("", |_| "Pull them");
             add("newer", WAIT, text, &[('u', pull)]);
         }
         if here && l.ahead > 0 {
             let what = many(l.ahead, "commit");
             let text = match l.ahead {
-                1 => format!("{what} here isn't on GitHub"),
-                _ => format!("{what} here aren't on GitHub"),
+                1 => format!("{what} here isn't on {hub}"),
+                _ => format!("{what} here aren't on {hub}"),
             };
             let push = self.no_push(pr).map_or("Push", |_| "");
             add("ahead", WAIT, text, &[('p', push)]);
@@ -499,7 +510,11 @@ impl View {
         }
         if pr.merge == Merge::Behind {
             let text = format!("{} has newer commits that must come in first", pr.base);
-            add("behind", WAIT, text, &[('u', "Bring them in")]);
+            let bring = match self.service {
+                Service::GitHub => "Bring them in",
+                Service::GitLab => "Rebase it",
+            };
+            add("behind", WAIT, text, &[('u', bring)]);
         }
         if running > 0 {
             let is = if running == 1 { "is" } else { "are" };
@@ -548,7 +563,7 @@ impl View {
                     id: "blocked",
                     mark: WAIT,
                     text,
-                    acts: vec![('o', "See on GitHub".into())],
+                    acts: vec![('o', format!("See on {hub}"))],
                 });
             }
         }
@@ -603,6 +618,7 @@ impl View {
         }
         let Some(pr) = &self.pr else { return };
         let (n, base, headed) = (pr.number, pr.base.clone(), pr.head.clone());
+        let (hub, name) = (self.service.name(), self.service.numbered(n));
         let (open, here) = (pr.state.is_open(), self.here());
         let failed = pr.count(Run::Failed);
         match c {
@@ -616,6 +632,7 @@ impl View {
                 self.cmds.push(Cmd::Copy(url));
             }
             'e' => match self.thread_here().map(|t| (t.path.clone(), t.line)) {
+                Some((path, _)) if path.is_empty() => self.say("It's about no file", false),
                 Some((path, line)) => self.cmds.push(Cmd::Open(path, line.max(1))),
                 None => self.say("Put the cursor on a conversation", false),
             },
@@ -648,8 +665,8 @@ impl View {
             }
             'p' if self.local.ahead == 0 => {
                 let text = match self.local.dirty {
-                    0 => "GitHub has every commit already",
-                    _ => "Commit the changes first",
+                    0 => format!("{hub} has every commit already"),
+                    _ => "Commit the changes first".into(),
                 };
                 self.say(text, false);
             }
@@ -669,7 +686,13 @@ impl View {
                 self.ask(text, Cmd::Do(Step::Pull));
             }
             'u' if pr.merge == Merge::Behind => {
-                let text = format!("Bring {base} into {headed} on GitHub?");
+                let text = match self.service {
+                    Service::GitHub => format!("Bring {base} into {headed} on GitHub?"),
+                    Service::GitLab => format!(
+                        "Rebase {headed} onto {base} on GitLab? That writes its commits anew; \
+                         this folder keeps the old ones."
+                    ),
+                };
                 self.ask(text, Cmd::Do(Step::Update));
             }
             'u' => self.say(format!("{headed} has everything it needs"), false),
@@ -684,8 +707,8 @@ impl View {
             'w' => {
                 let draft = pr.state == State::Draft;
                 let text = match draft {
-                    true => format!("Ask for reviews of #{n}? It isn't a draft any more then."),
-                    false => format!("Turn #{n} back into a draft?"),
+                    true => format!("Ask for reviews of {name}? It isn't a draft any more then."),
+                    false => format!("Turn {name} back into a draft?"),
                 };
                 self.ask(text, Cmd::Do(Step::Ready(draft)));
             }
@@ -705,8 +728,8 @@ impl View {
             'x' => match self.thread_here().map(|t| (t.id.clone(), t.resolved)) {
                 Some((thread, resolved)) => {
                     let text = match resolved {
-                        true => "Open this conversation again on GitHub?",
-                        false => "Mark this conversation as resolved on GitHub?",
+                        true => format!("Open this conversation again on {hub}?"),
+                        false => format!("Mark this conversation as resolved on {hub}?"),
                     };
                     let done = !resolved;
                     self.ask(text, Cmd::Do(Step::Resolve { thread, done }));
@@ -760,15 +783,21 @@ impl View {
         let Some(pr) = &self.pr else {
             return Vec::new();
         };
-        let all = ["squash", "merge", "rebase"].map(String::from).to_vec();
+        let all: &[&str] = match self.service {
+            Service::GitHub => &["squash", "merge", "rebase"],
+            Service::GitLab => &["squash", "merge"],
+        };
         let known = self.rules.as_ref().map(|r| r.methods.clone());
-        let methods = known.filter(|m| !m.is_empty()).unwrap_or(all);
+        let methods = known
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| all.iter().map(|m| m.to_string()).collect());
         // What GitHub would refuse now can still wait for its turn.
         let wait = pr.merge == Merge::Blocked || pr.count(Run::Pending) > 0;
         let now = pr.merge != Merge::Blocked;
         let name = |m: &str| match m {
             "squash" => "Squash into one commit",
             "rebase" => "Rebase the commits",
+            "ff" => "Merge without a merge commit",
             _ => "Merge with a merge commit",
         };
         let mut out = Vec::new();
@@ -799,7 +828,11 @@ impl View {
             0 => String::new(),
             n => format!("{} failed. ", many(n, "check")),
         };
-        let text = format!("{warn}{name}: #{} into {}?", pr.number, pr.base);
+        let text = format!(
+            "{warn}{name}: {} into {}?",
+            self.service.numbered(pr.number),
+            pr.base
+        );
         self.ask(text, Cmd::Do(Step::Merge { method, when_green }));
     }
 
@@ -1084,10 +1117,14 @@ impl View {
             head: branch.clone(),
             draft: f.draft,
         };
-        let what = if f.draft { "a draft" } else { "a pull request" };
+        let hub = self.service.name();
+        let what = match f.draft {
+            true => "a draft".to_string(),
+            false => format!("a {}", self.service.request()),
+        };
         let text = match self.local.pushed && self.local.ahead == 0 {
-            true => format!("Open {what} into {base} on GitHub?"),
-            false => format!("Push {branch} and open {what} into {base} on GitHub?"),
+            true => format!("Open {what} into {base} on {hub}?"),
+            false => format!("Push {branch} and open {what} into {base} on {hub}?"),
         };
         self.ask(text, Cmd::Do(Step::Create(new)));
     }
@@ -1317,9 +1354,12 @@ impl View {
         let branch = self.local.branch.as_deref();
         let text = match (&self.problem, self.loaded, branch) {
             (Some(e), ..) => e.clone(),
-            (_, false, _) => "Looking for the pull request…".into(),
+            (_, false, _) => format!("Looking for the {}…", self.service.request()),
             (.., None) => "No branch is checked out here".into(),
-            (.., Some(b)) => format!("This is {b}. A pull request needs a branch of its own"),
+            (.., Some(b)) => format!(
+                "This is {b}. A {} needs a branch of its own",
+                self.service.request()
+            ),
         };
         let wide = prose(&text, w.saturating_sub(4).min(70));
         let from = (n / 2).saturating_sub(wide.len() / 2);
@@ -1343,7 +1383,11 @@ impl View {
             .next_step()
             .map(|(c, t)| (c, format!(" {t}  {c} ")))
             .filter(|(_, b)| w > cells(b) + 31);
-        let used = cells(&format!(" #{}  {}    ", pr.number, pr.state.label()));
+        let used = cells(&format!(
+            " {}  {}    ",
+            self.service.numbered(pr.number),
+            pr.state.label()
+        ));
         let need = button.as_ref().map_or(0, |(_, b)| cells(b) + 1);
         (button, w.saturating_sub(used + need))
     }
@@ -1355,13 +1399,14 @@ impl View {
         let Some(pr) = &self.pr else {
             let branch = self.local.branch.as_deref().unwrap_or_default();
             let text = match &self.form {
-                Some(_) => format!(" {branch} has no pull request yet"),
-                None => " Pull request".to_string(),
+                Some(_) => format!(" {branch} has no {} yet", self.service.request()),
+                None => format!(" {}", self.service.title()),
             };
             ink.put(&text, "1", bg);
             return ink.done(bg);
         };
-        ink.put(&format!(" #{} ", pr.number), "1", bg);
+        let name = self.service.numbered(pr.number);
+        ink.put(&format!(" {name} "), "1", bg);
         let state = format!(" {} ", pr.state.label());
         match pr.state {
             State::Open => ink.put(&state, "30;42", None),
@@ -1385,7 +1430,7 @@ impl View {
         let bg = Some(mix(self.colors.bg, self.colors.fg, 0.07));
         let mut ink = Ink::new(w);
         if let Mode::Ask { text, .. } = &self.mode {
-            put_question(&mut ink, w, text, "1;33", bg);
+            put_question(&mut ink, w, text, "1;33", bg, &self.colors);
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {
@@ -1409,7 +1454,7 @@ impl View {
                 ("↩", "log"),
                 ("f", "fix"),
                 ("r", "run again"),
-                ("o", "GitHub"),
+                ("o", self.service.name()),
             ],
             Item::Thread(_) => vec![
                 ("Space", "pick"),
@@ -1422,7 +1467,7 @@ impl View {
             _ => vec![
                 ("↩", "open"),
                 ("d", "changes"),
-                ("o", "GitHub"),
+                ("o", self.service.name()),
                 ("m", "merge"),
                 ("R", "look again"),
                 ("?", "keys"),
@@ -1479,7 +1524,7 @@ const KEYS: &[(&str, &str)] = &[
     ("w   m", "ready or a draft, merge"),
     ("d", "the changes, in the review"),
     ("n", "a new worktree for it, from another branch"),
-    ("o   y", "on GitHub, copy the address"),
+    ("o   y", "its page in the browser, copy the address"),
     ("R   q", "look again, close"),
 ];
 
@@ -1793,8 +1838,9 @@ impl<'a> Page<'a> {
             let mut ink = self.start();
             ink.to(6, self.bg());
             let text = format!(
-                "… {} before this (o shows them on GitHub)",
-                many(left, "line")
+                "… {} before this (o shows them on {})",
+                many(left, "line"),
+                self.v.service.name()
             );
             ink.put(&text, DIM, shade);
             ink.to(self.w.saturating_sub(1), shade);
@@ -1891,7 +1937,11 @@ impl<'a> Page<'a> {
         let room = self
             .w
             .saturating_sub(ink.col + cells(&lines) + cells(note) + 2);
-        let path = tail(&t.path, room);
+        let path = match t.path.is_empty() {
+            // GitLab has them without a line, too.
+            true => "On all of it".to_string(),
+            false => tail(&t.path, room),
+        };
         let (dir, name) = path.rsplit_once('/').map_or(("", &path[..]), |(d, _)| {
             (&path[..d.len() + 1], &path[d.len() + 1..])
         });
@@ -2667,5 +2717,48 @@ mod tests {
                 b.screen();
             }
         }
+    }
+
+    #[test]
+    fn gitlab_has_words_of_its_own() {
+        let mut p = pr();
+        p.service = Service::GitLab;
+        p.checks.clear();
+        p.merge = Merge::Behind;
+        let mut b = Bench::new(p.clone(), local());
+        assert!(b.has(" !12 ") && b.has("Rebase it") && b.has("o GitLab"));
+        b.typed("u");
+        assert!(b.has("Rebase feat/fold onto main on GitLab?"));
+        assert_eq!(b.typed("y"), [Cmd::Do(Step::Update)]);
+        b.typed("w");
+        assert!(b.has("Turn !12 back into a draft?"));
+        b.typed("n");
+        // Before its rules are known: only what every project can have.
+        p.merge = Merge::Clean;
+        b.look(p.clone(), local());
+        b.typed("m");
+        assert!(b.has("Squash into one commit") && !b.has("Rebase"));
+        b.typed("n");
+        b.v.rules = Some(Rules {
+            methods: vec!["ff".into(), "squash".into()],
+            ..Rules::default()
+        });
+        b.typed("m");
+        b.key(K::Enter, 0);
+        assert!(b.has("Merge without a merge commit: !12 into main?"));
+        b.typed("n");
+        // A conversation about the whole of it has no file to open.
+        p.threads[0].path = String::new();
+        p.threads[0].line = 0;
+        b.look(p, local());
+        assert!(b.has("On all of it"));
+        b.click("On all of it");
+        assert!(b.typed("e").is_empty() && b.has("It's about no file"));
+        assert!(!b.screen().join("\n").contains("GitHub"));
+        let mut b = Bench::form(&["a1 Fold it"]);
+        b.v.service = Service::GitLab;
+        assert!(b.has("has no merge request yet"));
+        b.key(K::Enter, m::SUPER);
+        assert!(b.has("open a merge request into main on GitLab?"));
     }
 }

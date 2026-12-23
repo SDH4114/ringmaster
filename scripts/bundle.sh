@@ -40,12 +40,22 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Dictation turns what you say into text on this Mac. Nothing is recorded or sent.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Dictation turns what you say into text on this Mac. Nothing is recorded or sent.</string>
+  <!-- Browser panes load pages over http too (a server on this network). -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
 </dict>
 </plist>
 PLIST
 
 # Ad-hoc sign the whole bundle so its signature carries the bundle id:
 # macOS refuses notifications to an app signed only by the linker.
+# Without the hardened runtime (--options runtime) the microphone needs no
+# entitlement; with it, dictation also needs com.apple.security.device.audio-input.
 codesign --force --sign - "$APP"
 
 echo "Built $APP"

@@ -683,7 +683,11 @@ impl App {
     fn open_pull(&mut self, which: &str, root: PathBuf) {
         let mut argv = vec!["ring".to_string(), "pr".to_string()];
         argv.extend(which.split_whitespace().map(String::from));
-        self.open_tool(argv, "Pull request".into(), root);
+        let on = match which.contains("://") {
+            true => pr::hub::Service::of_page(which),
+            false => pr::hub::guess(&root),
+        };
+        self.open_tool(argv, on.title().into(), root);
     }
 
     fn ask_git_commit(&mut self) {

@@ -22,6 +22,7 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Shortcuts screen: search by name or key, taken keys, recording, built-in keys back.
 - [x] One picker over open tabs, files, sessions and agents (Go To).
 - [x] Open a folder or file in another app; links to the issue and the pull request of a space.
+- [x] SIXEL and iTerm2 images in the terminal, Copy Image and Save Image As… in their right-click menu.
 
 ## Git and review
 
@@ -37,7 +38,8 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 ## Editor and browser
 
 - [x] Read-only Markdown preview in Files, Changes and the CLI.
-- [ ] Support more media formats, configurable autosave and language services.
+- [x] Autosave and formatters in the editor, with buttons in its status row.
+- [ ] Support more media formats and language services.
 - [ ] Browser tabs, per-space profiles, local preview, page inspection and visual annotations.
 
 ## Agents and automation
@@ -47,11 +49,15 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Keep the computer awake while agents work.
 - [x] Chats go on by themselves when a usage limit resets.
 - [x] Agent profiles: program, arguments, environment (another account), model and permissions.
-- [ ] Switching accounts at a usage limit, persistent usage history.
+- [x] A history of what chats used, by project, agent and model.
+- [x] Going on with another account or agent at a usage limit (a click, never by itself).
 - [x] Task schedules with run history; a setup script needs a yes, agents can only write schedules that are off.
 - [ ] Event triggers.
+- [x] Dictation into chats and terminals, on this Mac only (macOS).
+- [x] GitLab like GitHub, through `glab`: merge requests with their jobs, chats' cards, worktrees from issues and merge requests. Not tried with the real program yet.
 - [ ] GitHub, Linear, Jira and Slack integrations, with per-project permissions.
-- [ ] Manage skills, tools, MCP servers, plugin catalogs and declarative plugin interfaces.
+- [x] One screen for MCP servers and skills of the agents and for plugins: look, add, copy, turn on and off, remove.
+- [ ] Plugin catalogs and declarative plugin interfaces.
 
 ## Remote work
 

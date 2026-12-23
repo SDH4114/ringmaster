@@ -251,6 +251,68 @@ pub fn choose_file(
     open_panel(start, message, true, on_pick);
 }
 
+/// The desktop's save dialog, for a new file `name`. `on_pick` isn't
+/// called on Cancel.
+pub fn choose_save(
+    _window: &Window,
+    start: &std::path::Path,
+    name: &str,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
+    let file = start.join(name);
+    let out = match tool(&["zenity", "kdialog"]) {
+        Some("zenity") => Command::new("zenity")
+            .args(["--file-selection", "--save", "--confirm-overwrite"])
+            .arg(format!("--filename={}", file.display()))
+            .stderr(Stdio::null())
+            .output(),
+        Some(_) => Command::new("kdialog")
+            .arg("--getsavefilename")
+            .arg(&file)
+            .stderr(Stdio::null())
+            .output(),
+        None => {
+            eprintln!("ring: no zenity or kdialog for a save dialog");
+            return;
+        }
+    };
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        let path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !path.is_empty() {
+            on_pick(std::path::PathBuf::from(path));
+        }
+    }
+}
+
+/// Puts a PNG on the clipboard (wl-copy or xclip).
+pub fn copy_picture(png: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let (program, args): (_, &[&str]) = match tool(&["wl-copy", "xclip"]) {
+        Some("wl-copy") => ("wl-copy", &["--type", "image/png"]),
+        Some(_) => (
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-i"],
+        ),
+        None => return Err("install wl-clipboard or xclip".into()),
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(png).map_err(|e| e.to_string())?;
+    }
+    match child.wait() {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err(format!("{program} didn't take it")),
+    }
+}
+
 /// Files copied in a file manager (`text/uri-list`).
 pub fn clipboard_files() -> Vec<std::path::PathBuf> {
     let Some(out) = clipboard_as("text/uri-list") else {

@@ -26,6 +26,9 @@
 //! placement = "split"    # or "tab"
 //! command = ["./board"]
 //! ```
+//!
+//! `plugins-off.toml` beside the folder names the ones that are off
+//! (`ring extensions plugins`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -103,13 +106,15 @@ fn split() -> String {
 pub struct Plugin {
     pub root: PathBuf,
     pub manifest: Manifest,
+    /// One that is off adds nothing and runs nothing.
+    pub on: bool,
 }
 
 pub fn dir() -> PathBuf {
     crate::config::config_dir().join("plugins")
 }
 
-fn valid_id(id: &str, dots: bool) -> bool {
+pub fn valid_id(id: &str, dots: bool) -> bool {
     !id.is_empty()
         && id
             .chars()
@@ -151,23 +156,89 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
     Ok(m)
 }
 
-/// Every plugin folder (symlinks count), sorted by id. Broken ones come
-/// back as (folder, error). Files are read fresh each time.
-pub fn discover() -> (Vec<Plugin>, Vec<(PathBuf, String)>) {
+/// Which plugins are off, by the name of their folder in `plugins/` (an id
+/// can change in the manifest, a folder's name can't without the person).
+const OFF: &str = "plugins-off.toml";
+
+#[derive(Default, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Off {
+    #[serde(default)]
+    off: std::collections::BTreeSet<String>,
+}
+
+/// The file that says which plugins are off, for the plugins in `dir`.
+pub fn off_file(dir: &Path) -> PathBuf {
+    dir.with_file_name(OFF)
+}
+
+fn read_off(dir: &Path) -> Result<Off, String> {
+    let file = off_file(dir);
+    match std::fs::read_to_string(&file) {
+        Ok(text) => {
+            toml::from_str(&text).map_err(|e| format!("{}: {}", file.display(), e.message()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Off::default()),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+/// Turns the plugin in the folder `name` of `dir` on or off.
+pub fn turn(dir: &Path, name: &str, on: bool) -> Result<(), String> {
+    let mut all = read_off(dir)?;
+    let changed = match on {
+        true => all.off.remove(name),
+        false => all.off.insert(name.to_string()),
+    };
+    if !changed {
+        return Ok(());
+    }
+    let file = off_file(dir);
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let text = toml::to_string(&all).map_err(|e| e.to_string())?;
+    let head = "# Plugins that are off (`ring extensions plugins`).\n";
+    crate::config::replace(&file, &format!("{head}{text}"))
+}
+
+/// Every plugin in `dir` (symlinks count), sorted by id, also those that
+/// are off. Broken ones come back as (folder, error). Files are read fresh
+/// each time. When the list of the ones that are off can't be read, all are
+/// off: one of them may be a plugin nobody agreed to yet.
+pub fn all_in(dir: &Path) -> (Vec<Plugin>, Vec<(PathBuf, String)>) {
     let mut found = BTreeMap::new();
     let mut broken = Vec::new();
-    for entry in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
-        let root = entry.path();
+    let off = read_off(dir);
+    if let Err(e) = &off {
+        broken.push((off_file(dir), format!("all plugins are off: {e}")));
+    }
+    let mut roots: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    roots.sort();
+    for root in roots {
         let file = manifest_in(&root);
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
+        let name = root.file_name().unwrap_or_default().to_string_lossy();
+        let on = off.as_ref().is_ok_and(|o| !o.off.contains(&*name));
         match parse(&text) {
             Ok(m) if found.contains_key(&m.id) => {
                 broken.push((root, format!("id {} is used twice", m.id)));
             }
             Ok(m) => {
-                found.insert(m.id.clone(), Plugin { root, manifest: m });
+                let id = m.id.clone();
+                let plugin = Plugin {
+                    root,
+                    manifest: m,
+                    on,
+                };
+                found.insert(id, plugin);
             }
             Err(e) => broken.push((root, e)),
         }
@@ -175,9 +246,24 @@ pub fn discover() -> (Vec<Plugin>, Vec<(PathBuf, String)>) {
     (found.into_values().collect(), broken)
 }
 
+/// Every plugin, also those that are off.
+pub fn all() -> (Vec<Plugin>, Vec<(PathBuf, String)>) {
+    all_in(&dir())
+}
+
+/// The plugins that are on.
+pub fn discover() -> (Vec<Plugin>, Vec<(PathBuf, String)>) {
+    let (mut found, broken) = all();
+    found.retain(|p| p.on);
+    (found, broken)
+}
+
 /// `id.action` → (plugin, action).
 pub fn find_action(name: &str) -> Option<(Plugin, Entry)> {
-    let (plugins, _) = discover();
+    action_in(discover().0, name)
+}
+
+pub fn action_in(plugins: Vec<Plugin>, name: &str) -> Option<(Plugin, Entry)> {
     plugins.into_iter().find_map(|p| {
         let a = p
             .manifest
@@ -566,7 +652,7 @@ echo "$(date '+%H:%M:%S') $RING_PLUGIN_EVENT ${RING_PLUGIN_TERMINAL:-}"
 /// The folder of plugin `id_or_folder`: an installed plugin's id, else a
 /// path to a folder with a manifest.
 pub fn locate(id_or_folder: &str) -> Option<PathBuf> {
-    let (found, broken) = discover();
+    let (found, broken) = all();
     if let Some(p) = found.into_iter().find(|p| p.manifest.id == id_or_folder) {
         return Some(p.root);
     }
@@ -627,6 +713,41 @@ command = ["./hello.sh"]
         assert!(all.contains("has no #! line"), "{all}");
         assert!(all.contains("\"nosuchtool\" is not on PATH"), "{all}");
         assert_eq!(problems.len(), 4, "{all}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_plugin_that_is_off_stays_off() {
+        let base = std::env::temp_dir().join(format!("ring-plugin-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("plugins");
+        let on = || -> Vec<(String, bool)> {
+            let (all, _) = all_in(&dir);
+            all.into_iter().map(|p| (p.manifest.id, p.on)).collect()
+        };
+        let is = |id: &str, on: bool| (id.to_string(), on);
+        scaffold(&dir.join("a"), "a").unwrap();
+        scaffold(&dir.join("b"), "b").unwrap();
+        // Plugins from before there was a switch are on.
+        assert_eq!(on(), [is("a", true), is("b", true)]);
+        turn(&dir, "a", false).unwrap();
+        // Before the folder is there, too.
+        turn(&dir, "c", false).unwrap();
+        scaffold(&dir.join("c"), "c").unwrap();
+        assert_eq!(on(), [is("a", false), is("b", true), is("c", false)]);
+        // Another id in the manifest doesn't turn it on.
+        let file = dir.join("a").join(MANIFEST);
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("id = \"a\"", "id = \"z\"")).unwrap();
+        assert_eq!(on(), [is("b", true), is("c", false), is("z", false)]);
+        turn(&dir, "a", true).unwrap();
+        assert_eq!(on()[2], is("z", true));
+        // A file nobody can read turns nothing on and stays as it is.
+        std::fs::write(off_file(&dir), "off = [").unwrap();
+        assert!(on().iter().all(|p| !p.1));
+        assert!(all_in(&dir).1[0].1.starts_with("all plugins are off"));
+        assert!(turn(&dir, "b", true).is_err());
+        assert_eq!(std::fs::read_to_string(off_file(&dir)).unwrap(), "off = [");
         let _ = std::fs::remove_dir_all(base);
     }
 
