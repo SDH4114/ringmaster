@@ -6,7 +6,7 @@
 
 Formerly Silk: on first launch your Silk settings, spaces and Claude Code integration move over by themselves. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
 
-Status: 1.4.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
+Status: 1.7.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
 
 ![Ringmaster: spaces, three agents and their status, the gold theme](docs/screenshots/main.png)
 
@@ -134,7 +134,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Ghostty's default macOS keybinds; works with non-Latin keyboard layouts
 
 ## Configuration
-Press **Cmd+,** to create and open `~/.config/ringmaster/`. **Cmd+Shift+,** reloads it.
+**Cmd+,** opens the settings; they are plain files in `~/.config/ringmaster/`, and **Open Config File** there makes and opens them. **Cmd+Shift+,** reloads them.
 
 - `config.toml`: font, theme, colors, shell, working directory, prompt, splits, mouse, window size. `ring +show-config` prints every option with comments.
 - Coming from Ghostty or Kitty: **Ringmaster > Import Settings** (also in the palette) reads their files, lists what would change (old → new, and what stays behind) and writes it into `config.toml`, `themes/` and `keybinds` after you agree. Kitty's `map` lines have a syntax of their own and stay behind.
@@ -151,7 +151,7 @@ Press **Cmd+,** to create and open `~/.config/ringmaster/`. **Cmd+Shift+,** relo
 font_family = "Fira Code"
 theme = "ember"
 shell = "bash"
-prompt = "ring"          # presets: ring, minimal, classic, arrow; or your own
+prompt = "ringmaster"    # presets: ringmaster, minimal, classic, arrow; or your own
 working_directory = "~/projects"
 ```
 
