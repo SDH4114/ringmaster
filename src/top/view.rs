@@ -9,8 +9,9 @@ use crate::sidebar::{Tone, mark_for, state_words};
 use crate::spaceform::tilde;
 pub use crate::trees::view::size_text;
 use crate::tui::{
-    ACCENT, Colors, DIM, Entry, Ink, Rgb, Spot, Title, cells, head, is_yes, latin, mix, overlay,
-    prose, put_keys, put_message, put_question, tail,
+    ACCENT, Button, Colors, DIM, Entry, HelpLine, Ink, Presses, Rgb, Spot, Title, cells, head,
+    is_yes, latin, light, mix, overlay, press, prose, put_buttons, put_help, put_message,
+    put_question, tail,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -67,6 +68,10 @@ enum Mode {
 enum Hit {
     Row(usize),
     Key(char),
+    /// Yes to the question.
+    Yes,
+    /// A line of the list of keys.
+    Help(char),
     Sort(Sort),
     Page(Page),
 }
@@ -137,6 +142,10 @@ pub struct View {
     follow: bool,
     size: (usize, usize),
     hits: Vec<Spot<Hit>>,
+    /// Where the mouse is.
+    pointer: Option<(usize, usize)>,
+    presses: Presses,
+    help_top: usize,
 }
 
 const NOTE_FOR: Duration = Duration::from_secs(6);
@@ -188,6 +197,9 @@ impl View {
             follow: true,
             size: (80, 24),
             hits: Vec::new(),
+            pointer: None,
+            presses: Presses::default(),
+            help_top: 0,
         }
     }
 
@@ -544,23 +556,34 @@ impl View {
 
     pub fn mouse(&mut self, kind: MouseKind, col: usize, row: usize) {
         match kind {
-            MouseKind::WheelDown => return self.scroll(3),
-            MouseKind::WheelUp => return self.scroll(-3),
+            MouseKind::WheelDown => return self.wheel(3),
+            MouseKind::WheelUp => return self.wheel(-3),
             MouseKind::Press => {}
+            // Moving, with a button or without one.
+            MouseKind::Drag => return self.pointer = Some((col, row)),
             _ => return,
         }
         self.message = None;
-        if !matches!(self.mode, Mode::Browse) {
-            return self.mode = Mode::Browse;
-        }
+        let twice = self.presses.again(col, row);
         let hit = self
             .hits
             .iter()
             .rev()
             .find(|(r, c, _)| *r == row && c.contains(&col))
             .map(|h| h.2);
+        match (&self.mode, hit) {
+            (Mode::Browse, _) => {}
+            (Mode::Help, Some(Hit::Help(c))) => {
+                self.mode = Mode::Browse;
+                return self.key(&press(c));
+            }
+            // A double click on what asked is no answer.
+            (Mode::Stop(_), _) if twice => return,
+            (Mode::Stop(_), Some(Hit::Yes)) => return self.key(&press('y')),
+            _ => return self.mode = Mode::Browse,
+        }
         match hit {
-            Some(Hit::Key(c)) => self.letter(c),
+            Some(Hit::Key(c)) => self.key(&press(c)),
             Some(Hit::Sort(s)) => self.sort_by(s),
             Some(Hit::Page(p)) => self.turn(p),
             Some(Hit::Row(i)) if i == self.index => match self.page {
@@ -568,7 +591,14 @@ impl View {
                 Page::Ports => {}
             },
             Some(Hit::Row(i)) => self.go(i),
-            None => {}
+            Some(Hit::Yes | Hit::Help(_)) | None => {}
+        }
+    }
+
+    fn wheel(&mut self, by: isize) {
+        match self.mode {
+            Mode::Help => self.help_top = self.help_top.saturating_add_signed(by.signum()),
+            _ => self.scroll(by),
         }
     }
 
@@ -614,7 +644,8 @@ impl View {
         }
         self.scroll(0);
         if lines.is_empty() {
-            out.extend(self.draw_empty(w, body));
+            let at = out.len();
+            out.extend(self.draw_empty(w, body, at));
         }
         for line in lines.into_iter().skip(self.top).take(body) {
             if let Some(i) = line.row {
@@ -625,14 +656,23 @@ impl View {
         out.resize_with(h - 1, || Ink::new(w).done(None));
         out.push(self.draw_foot(w, h - 1));
         self.draw_overlay(&mut out, w);
+        let browse = matches!(self.mode, Mode::Browse);
+        light(&mut out, &self.hits, self.pointer, &self.colors, |h| {
+            browse || matches!(h, Hit::Help(_) | Hit::Yes)
+        });
         (out, None)
     }
 
-    fn draw_empty(&self, w: usize, n: usize) -> Vec<String> {
-        let text = match (&self.seen, self.page) {
-            (None, _) => "Looking at what runs…",
-            (_, Page::Terminals) => "No terminals: Ringmaster isn't running",
-            (_, Page::Ports) => "No program listens on a port",
+    /// What there is to say on an empty page, and what to do there; `at`:
+    /// the screen's row it starts on.
+    fn draw_empty(&mut self, w: usize, n: usize, at: usize) -> Vec<String> {
+        let (text, next) = match (&self.seen, self.page) {
+            (None, _) => ("Looking at what runs…", None),
+            (_, Page::Terminals) => ("No terminals: Ringmaster isn't running", None),
+            (_, Page::Ports) => (
+                "No program listens on a port",
+                Some(Button::new("Show Terminals", "Tab", Hit::Key('\t')).main()),
+            ),
         };
         (0..n)
             .map(|r| {
@@ -640,6 +680,12 @@ impl View {
                 if r == n / 2 {
                     ink.to(w.saturating_sub(cells(text)) / 2, None);
                     ink.put(text, DIM, None);
+                } else if let Some(b) = next.as_ref().filter(|_| r == n / 2 + 2) {
+                    ink.to(w.saturating_sub(24) / 2, None);
+                    let button = std::slice::from_ref(b);
+                    let hits = put_buttons(&mut ink, button, None, &self.colors, None);
+                    self.hits
+                        .extend(hits.into_iter().map(|(c, h)| (at + r, c, h)));
                 }
                 ink.done(None)
             })
@@ -714,7 +760,8 @@ impl View {
         let bg = Some(mix(self.colors.bg, self.colors.fg, 0.07));
         let mut ink = Ink::new(w);
         if let Mode::Stop(q) = &self.mode {
-            put_question(&mut ink, w, &q.ask, "1;33", bg, &self.colors);
+            let (yes, _) = put_question(&mut ink, w, &q.ask, "1;33", bg, &self.colors);
+            self.hits.push((row, yes, Hit::Yes));
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {
@@ -722,32 +769,64 @@ impl View {
             put_message(&mut ink, w, text, code, bg);
             return ink.done(bg);
         }
+        let more = Some(Hit::Key('?'));
+        let hits = put_buttons(&mut ink, &self.buttons(), more, &self.colors, bg);
+        self.hits.extend(hits.into_iter().map(|(c, h)| (row, c, h)));
+        ink.done(bg)
+    }
+
+    /// What can be done with the row at the cursor, the most wanted first.
+    fn buttons(&self) -> Vec<Button<Hit>> {
+        let key = |label: &str, key, c| Button::new(label, key, Hit::Key(c));
+        let mut all = Vec::new();
         let rows = self.rows();
-        let at = rows.get(self.index);
-        let mut keys: Vec<(&str, &str)> = Vec::new();
-        match self.page {
-            _ if at.is_none() => {}
-            Page::Terminals => {
-                keys.extend([("↩", "go there"), ("Space", "programs"), ("x", "stop")]);
-                if at.is_some_and(|r| r.port().is_some_and(|p| p.chosen())) {
-                    keys.push(("o", "open in the browser"));
+        if let Some(row) = rows.get(self.index) {
+            let mine = match row {
+                Row::Item(_, i) | Row::Program(i, _) | Row::Port(_, i, _) => {
+                    i.kind == Kind::Ringmaster
                 }
-            }
-            Page::Ports => {
-                keys.extend([("↩", "open in the browser"), ("x", "stop"), ("y", "copy")]);
-                if at.is_some_and(|r| r.terminal().is_some()) {
-                    keys.push(("t", "its terminal"));
+                Row::Stranger(_) => false,
+            };
+            let me = row.terminal().is_some() && row.terminal() == self.me.as_deref();
+            let there = row.terminal().is_some() && !me;
+            let stop = (!mine && !me).then(|| key("Stop", "x", 'x').danger());
+            let port = row.port();
+            match self.page {
+                Page::Terminals => {
+                    all.extend(there.then(|| key("Go There", "↩", '\n').main()));
+                    let fold = match row {
+                        Row::Program(..) => Some("Hide Programs"),
+                        Row::Item(_, i) if self.open.contains(&i.id) => Some("Hide Programs"),
+                        Row::Item(_, i) if i.programs.len() > 1 => Some("Show Programs"),
+                        _ => None,
+                    };
+                    all.extend(fold.map(|f| key(f, "Space", ' ')));
+                    all.extend(stop);
+                    let served = port.is_some_and(|p| p.chosen());
+                    all.extend(served.then(|| key("Open in Browser", "o", 'o')));
+                    let copy = match (port, row) {
+                        (Some(_), _) => "Copy Address",
+                        (None, Row::Program(..)) => "Copy Number",
+                        _ => "Copy ID",
+                    };
+                    all.push(key(copy, "y", 'y'));
+                    all.push(key("Sort", "s", 's'));
+                }
+                Page::Ports => {
+                    all.push(key("Open in Browser", "↩", '\n').main());
+                    all.extend(stop);
+                    all.push(key("Copy Address", "y", 'y'));
+                    all.extend(there.then(|| key("Its Terminal", "t", 't')));
                 }
             }
         }
-        keys.push(("?", "keys"));
-        keys.push(match self.page {
-            Page::Terminals => ("Tab", "ports"),
-            Page::Ports => ("Tab", "terminals"),
+        all.push(match self.page {
+            Page::Terminals => key("Show Ports", "Tab", '\t'),
+            Page::Ports => key("Show Terminals", "Tab", '\t'),
         });
-        put_keys(&mut ink, &keys, bg);
-        self.hits.push((row, 0..w, Hit::Key('?')));
-        ink.done(bg)
+        all.push(key("Help", "?", '?'));
+        all.push(key("Close", "q", 'q'));
+        all
     }
 
     fn draw_overlay(&mut self, rows: &mut [String], w: usize) {
@@ -756,10 +835,11 @@ impl View {
             ..Entry::default()
         };
         match &self.mode {
-            Mode::Browse => {}
+            Mode::Browse => self.help_top = 0,
             Mode::Help => {
-                let l = KEYS.iter().map(|(k, t)| entry(format!("{k:<12}{t}")));
-                overlay(rows, w, &self.colors, Title::Text("Keys"), l.collect());
+                let hits = put_help(rows, w, &self.colors, KEYS, &mut self.help_top);
+                let hits = hits.into_iter().map(|(r, c, k)| (r, c, Hit::Help(k)));
+                self.hits.extend(hits);
             }
             Mode::Stop(q) => {
                 let cols = w.saturating_sub(12).clamp(16, 64);
@@ -771,17 +851,21 @@ impl View {
     }
 }
 
-const KEYS: &[(&str, &str)] = &[
-    ("↑ ↓  j k", "up, down"),
-    ("Tab", "terminals, ports"),
-    ("↩", "go to the terminal; a port: open it in the browser"),
-    ("Space  ← →", "the programs in a terminal"),
-    ("o", "open its port in the browser"),
-    ("t", "the terminal of a port"),
-    ("x", "stop it (asks; the second time by force)"),
-    ("y", "copy the address"),
-    ("s", "sort: sidebar, CPU, memory"),
-    ("q", "close"),
+const KEYS: &[HelpLine] = &[
+    ("↑ ↓  j k", "up, down", '\0'),
+    ("Tab", "terminals, ports", '\t'),
+    (
+        "↩",
+        "go to the terminal; a port: open it in the browser",
+        '\n',
+    ),
+    ("Space  ← →", "the programs in a terminal", ' '),
+    ("o", "open its port in the browser", 'o'),
+    ("t", "the terminal of a port", 't'),
+    ("x", "stop it (asks; the second time by force)", 'x'),
+    ("y", "copy the address", 'y'),
+    ("s", "sort: sidebar, CPU, memory", 's'),
+    ("q", "close", 'q'),
 ];
 
 /// Columns of the numbers.
@@ -1104,6 +1188,46 @@ mod tests {
             self.v.mouse(MouseKind::Press, col, row);
             std::mem::take(&mut self.v.cmds)
         }
+    }
+
+    /// Clicks a button of the last row.
+    fn button(b: &mut Bench, what: &str) -> Vec<Cmd> {
+        let rows = b.screen();
+        let line = rows.last().unwrap();
+        let at = line
+            .find(what)
+            .unwrap_or_else(|| panic!("no {what}: {line}"));
+        b.v.mouse(MouseKind::Press, cells(&line[..at]), rows.len() - 1);
+        std::mem::take(&mut b.v.cmds)
+    }
+
+    #[test]
+    fn buttons_do_what_their_keys_do() {
+        for (what, c) in [("Go There", 't'), ("Copy", 'y')] {
+            let mut a = Bench::new(Page::Terminals);
+            let mut b = Bench::new(Page::Terminals);
+            (a.w, b.w) = (160, 160);
+            let clicked = button(&mut a, what);
+            assert!(!clicked.is_empty(), "{what}");
+            assert_eq!(clicked, b.typed(&c.to_string()), "{what}");
+        }
+        let mut b = Bench::new(Page::Terminals);
+        b.w = 160;
+        assert_eq!(button(&mut b, "Stop  x"), []);
+        assert!(b.screen().last().unwrap().contains("Stop Claude Code?"));
+        assert_eq!(button(&mut b, "other key no"), []);
+        button(&mut b, "Stop  x");
+        assert!(matches!(
+            &button(&mut b, "y or ↩ yes")[..],
+            [Cmd::Stop(Victim::Terminal(_))]
+        ));
+        button(&mut b, "Show Ports");
+        assert_eq!(b.v.page, Page::Ports);
+        b.w = 20;
+        button(&mut b, "More…");
+        assert!(b.has("Keys"));
+        b.click("Tab ");
+        assert_eq!(b.v.page, Page::Terminals);
     }
 
     #[test]

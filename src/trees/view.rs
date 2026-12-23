@@ -9,8 +9,9 @@ use crate::pr::hub::Service;
 use crate::projectsetup::Teardown;
 use crate::spaceform::tilde;
 use crate::tui::{
-    ACCENT, Colors, DIM, Entry, Ink, Rgb, Spot, Title, cells, head, is_yes, latin, mix, overlay,
-    prose, put_keys, put_message, put_question, tail,
+    ACCENT, Button, Colors, DIM, Entry, HelpLine, Ink, Presses, Rgb, Spot, Title, cells, head,
+    is_yes, latin, light, mix, overlay, press, prose, put_buttons, put_help, put_message,
+    put_question, tail,
 };
 use crate::worktree::Worktree;
 use std::collections::HashSet;
@@ -22,6 +23,8 @@ use std::time::{Duration, Instant};
 pub enum Cmd {
     Quit,
     Reload,
+    /// The window's New Worktree form.
+    New,
     /// The checkouts of every project, or of this repository.
     All(bool),
     Remove(Vec<Doomed>),
@@ -115,6 +118,12 @@ enum Hit {
     Row(usize),
     Pick(usize),
     Key(char),
+    /// Yes to the question.
+    Yes,
+    /// A line of the list of keys.
+    Help(char),
+    /// The empty screen's way to a new worktree.
+    New,
 }
 
 pub struct View {
@@ -147,6 +156,10 @@ pub struct View {
     follow: bool,
     size: (usize, usize),
     hits: Vec<Spot<Hit>>,
+    /// Where the mouse is.
+    pointer: Option<(usize, usize)>,
+    presses: Presses,
+    help_top: usize,
 }
 
 const NOTE_FOR: Duration = Duration::from_secs(6);
@@ -199,6 +212,9 @@ impl View {
             follow: true,
             size: (80, 24),
             hits: Vec::new(),
+            pointer: None,
+            presses: Presses::default(),
+            help_top: 0,
         }
     }
 
@@ -547,33 +563,46 @@ impl View {
             MouseKind::WheelDown => 1,
             MouseKind::WheelUp => -1,
             MouseKind::Press => 0,
+            // Moving, with a button or without one.
+            MouseKind::Drag => return self.pointer = Some((col, row)),
             _ => return,
         };
         if wheel != 0 {
             return match &mut self.mode {
                 Mode::Remove(_, top) => *top = top.saturating_add_signed(wheel),
-                _ => self.scroll(wheel * 3),
+                Mode::Help => self.help_top = self.help_top.saturating_add_signed(wheel),
+                Mode::Browse => self.scroll(wheel * 3),
             };
         }
         self.message = None;
-        if !matches!(self.mode, Mode::Browse) {
-            return self.mode = Mode::Browse;
-        }
+        let twice = self.presses.again(col, row);
         let hit = self
             .hits
             .iter()
             .rev()
             .find(|(r, c, _)| *r == row && c.contains(&col))
             .map(|h| h.2);
+        match (&self.mode, hit) {
+            (Mode::Browse, _) => {}
+            (Mode::Help, Some(Hit::Help(c))) => {
+                self.mode = Mode::Browse;
+                return self.key(&press(c));
+            }
+            // A double click on what asked is no answer.
+            (Mode::Remove(..), _) if twice => return,
+            (Mode::Remove(..), Some(Hit::Yes)) => return self.key(&press('y')),
+            _ => return self.mode = Mode::Browse,
+        }
         match hit {
-            Some(Hit::Key(c)) => self.letter(c),
+            Some(Hit::Key(c)) => self.key(&press(c)),
+            Some(Hit::New) => self.cmds.push(Cmd::New),
             Some(Hit::Pick(i)) => {
                 self.go(i);
                 self.pick(i);
             }
             Some(Hit::Row(i)) if i == self.index => self.letter('\n'),
             Some(Hit::Row(i)) => self.go(i),
-            None => {}
+            Some(Hit::Yes | Hit::Help(_)) | None => {}
         }
     }
 
@@ -621,7 +650,8 @@ impl View {
         self.scroll(0);
         let body = self.body();
         if lines.is_empty() {
-            rows.extend(self.draw_empty(w, body));
+            let at = rows.len();
+            rows.extend(self.draw_empty(w, body, at));
         }
         for line in lines.into_iter().skip(self.top).take(body) {
             let row = rows.len();
@@ -632,25 +662,59 @@ impl View {
         rows.resize_with(h - 1, || Ink::new(w).done(None));
         rows.push(self.draw_foot(w, h - 1));
         self.draw_overlay(&mut rows, w);
+        let browse = matches!(self.mode, Mode::Browse);
+        light(&mut rows, &self.hits, self.pointer, &self.colors, |h| {
+            browse || matches!(h, Hit::Help(_) | Hit::Yes)
+        });
         (rows, None)
     }
 
-    fn draw_empty(&self, w: usize, n: usize) -> Vec<String> {
+    /// What there is to say without a worktree, and what to do then; `at`:
+    /// the screen's row it starts on.
+    fn draw_empty(&mut self, w: usize, n: usize, at: usize) -> Vec<String> {
         let text = match (&self.problem, &self.repos) {
-            (Some(e), _) => e.as_str(),
-            (_, None) => "Looking for worktrees…",
-            _ if self.all => "No project has worktrees besides its main checkout",
-            _ => "This repository has no worktrees besides its main checkout",
+            (Some(e), _) => e.clone(),
+            (_, None) => "Looking for worktrees…".to_string(),
+            _ if self.all => "No project has worktrees besides its main checkout".into(),
+            _ => "This repository has no worktrees besides its main checkout".into(),
         };
-        let wide = prose(text, w.saturating_sub(4).min(70));
-        let from = (n / 2).saturating_sub(wide.len() / 2);
+        let cols = w.saturating_sub(4).min(70);
+        let mut lines: Vec<(String, &str)> = prose(&text, cols)
+            .into_iter()
+            .map(|r| (text[r].trim_end().to_string(), ""))
+            .collect();
+        let mut buttons = Vec::new();
+        if self.problem.is_some() {
+            buttons.push(Button::new("Look Again", "r", Hit::Key('r')).main());
+        } else if self.repos.is_some() {
+            let what = "A worktree is a second checkout, for work beside the one you have \
+                        open. This screen says which of them can go.";
+            lines.push((String::new(), ""));
+            let wide = prose(what, cols).into_iter();
+            lines.extend(wide.map(|r| (what[r].trim_end().to_string(), DIM)));
+            if self.has_one {
+                buttons.push(Button::new("New Worktree", "", Hit::New).main());
+                if !self.all {
+                    buttons.push(Button::new("Show All Projects", "Tab", Hit::Key('\t')));
+                }
+            }
+        }
+        let tall = lines.len() + if buttons.is_empty() { 0 } else { 2 };
+        let from = n.saturating_sub(tall) / 2;
         (0..n)
             .map(|r| {
                 let mut ink = Ink::new(w);
-                if let Some(t) = r.checked_sub(from).and_then(|i| wide.get(i)) {
-                    let t = text[t.clone()].trim_end();
+                let i = r.checked_sub(from);
+                if let Some((t, code)) = i.and_then(|i| lines.get(i)) {
                     ink.to(w.saturating_sub(cells(t)) / 2, None);
-                    ink.put(t, DIM, None);
+                    ink.put(t, code, None);
+                } else if i == Some(lines.len() + 1) && !buttons.is_empty() {
+                    let wide: usize = buttons.iter().map(|b| b.width(true) + 1).sum();
+                    ink.to(w.saturating_sub(wide + 1) / 2, None);
+                    let more = Some(Hit::Key('?'));
+                    let hits = put_buttons(&mut ink, &buttons, more, &self.colors, None);
+                    self.hits
+                        .extend(hits.into_iter().map(|(c, h)| (at + r, c, h)));
                 }
                 ink.done(None)
             })
@@ -715,14 +779,9 @@ impl View {
                 [one] => one.name(),
                 l => many(l.len(), "worktree"),
             };
-            put_question(
-                &mut ink,
-                w,
-                &format!("Remove {what}?"),
-                "1;33",
-                bg,
-                &self.colors,
-            );
+            let ask = format!("Remove {what}?");
+            let (yes, _) = put_question(&mut ink, w, &ask, "1;33", bg, &self.colors);
+            self.hits.push((row, yes, Hit::Yes));
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {
@@ -734,39 +793,72 @@ impl View {
             ink.put(&format!(" {b}"), ACCENT, bg);
             return ink.done(bg);
         }
-        let other = if self.all {
-            "this repository"
-        } else {
-            "all projects"
-        };
-        let mut keys = vec![
-            ("Space", "pick"),
-            ("d", "remove"),
-            ("↩", "details"),
-            ("l", "keep"),
-        ];
-        if self.count() == 0 {
-            keys.clear();
-        }
-        keys.push(("?", "keys"));
-        if self.has_one {
-            keys.push(("Tab", other));
-        }
-        put_keys(&mut ink, &keys, bg);
-        self.hits.push((row, 0..w, Hit::Key('?')));
+        let more = Some(Hit::Key('?'));
+        let hits = put_buttons(&mut ink, &self.buttons(), more, &self.colors, bg);
+        self.hits.extend(hits.into_iter().map(|(c, h)| (row, c, h)));
         ink.done(bg)
+    }
+
+    /// What can be done with the checkout at the cursor, and with the list.
+    fn buttons(&self) -> Vec<Button<Hit>> {
+        let key = |label: &str, key, c| Button::new(label, key, Hit::Key(c));
+        let mut all = Vec::new();
+        let at = self.at();
+        let fate = at.and_then(|t| t.fate(self.now));
+        let can_go = matches!(fate, Some(Fate::Done(_) | Fate::Look(_)));
+        match self.picked.len() {
+            0 if can_go => all.push(key("Remove", "d", 'd').danger()),
+            0 => {}
+            n => all.push(key(&format!("Remove {n}"), "d", 'd').danger()),
+        }
+        if let Some(t) = at {
+            if can_go {
+                let picked = self.picked.contains(&t.tree.path);
+                let pick = if picked { "Unpick" } else { "Pick" };
+                all.push(key(pick, "Space", ' '));
+            }
+            let open = self.open.contains(&t.tree.path);
+            let details = if open { "Hide Details" } else { "Show Details" };
+            all.push(key(details, "↩", '\n'));
+            if !t.tree.gone {
+                all.push(key("Review", "v", 'v'));
+                all.push(key("Open as Space", "o", 'o'));
+            }
+            match t.tree.locked.as_deref() {
+                None => all.push(key("Keep", "l", 'l')),
+                Some(super::look::KEPT) => all.push(key("Stop Keeping", "l", 'l')),
+                Some(_) => {}
+            }
+            if !t.tree.gone {
+                all.push(key("Copy Path", "y", 'y'));
+            }
+        }
+        let done = self.done();
+        if done.iter().any(|p| !self.picked.contains(p)) {
+            all.push(key("Pick All Done", "a", 'a'));
+        }
+        if !self.picked.is_empty() {
+            all.push(key("Clear Picks", "Esc", '\x1b'));
+        }
+        if !self.all {
+            all.push(key("Show All Projects", "Tab", '\t'));
+        } else if self.has_one {
+            all.push(key("Show This Repository", "Tab", '\t'));
+        }
+        all.push(key("Look Again", "r", 'r'));
+        all.push(key("Help", "?", '?'));
+        all.push(key("Close", "q", 'q'));
+        all
     }
 
     fn draw_overlay(&mut self, rows: &mut [String], w: usize) {
         let room = rows.len().saturating_sub(5).max(1);
         match &mut self.mode {
-            Mode::Browse => {}
+            Mode::Browse => self.help_top = 0,
             Mode::Help => {
-                let l = KEYS.iter().map(|(k, t)| Entry {
-                    left: format!("{k:<10}{t}"),
-                    ..Entry::default()
-                });
-                overlay(rows, w, &self.colors, Title::Text("Keys"), l.collect());
+                let hits = put_help(rows, w, &self.colors, KEYS, &mut self.help_top);
+                let hits = hits.into_iter().map(|(r, c, k)| (r, c, Hit::Help(k)));
+                self.hits.extend(hits);
             }
             Mode::Remove(list, top) => {
                 let cols = w.saturating_sub(16).clamp(16, 64);
@@ -823,17 +915,20 @@ impl Doomed {
     }
 }
 
-const KEYS: &[(&str, &str)] = &[
-    ("↑ ↓  j k", "up, down"),
-    ("Space  a", "pick one, all that can go"),
-    ("d", "remove the picked ones, or this one"),
-    ("↩", "what is in it"),
-    ("l", "keep it: it isn't offered any more"),
-    ("v", "its changes, in the review"),
-    ("o", "open it as a space"),
-    ("y", "copy the folder's path"),
-    ("Tab", "this repository, all projects"),
-    ("r   q", "look again, close"),
+const KEYS: &[HelpLine] = &[
+    ("↑ ↓  j k", "up, down", '\0'),
+    ("Space", "pick one", ' '),
+    ("a", "pick all that can go", 'a'),
+    ("Esc", "pick none", '\x1b'),
+    ("d", "remove the picked ones, or this one", 'd'),
+    ("↩", "what is in it", '\n'),
+    ("l", "keep it: it isn't offered any more", 'l'),
+    ("v", "its changes, in the review", 'v'),
+    ("o", "open it as a space", 'o'),
+    ("y", "copy the folder's path", 'y'),
+    ("Tab", "this repository, all projects", '\t'),
+    ("r", "look again", 'r'),
+    ("q", "close", 'q'),
 ];
 
 // ── The page ────────────────────────────────────────────────────────────
@@ -1162,6 +1257,67 @@ mod tests {
             self.v.mouse(MouseKind::Press, at, row);
             std::mem::take(&mut self.v.cmds)
         }
+    }
+
+    /// Clicks a button of the last row.
+    fn button(b: &mut Bench, what: &str) -> Vec<Cmd> {
+        let rows = b.screen();
+        let line = rows.last().unwrap();
+        let at = line
+            .find(what)
+            .unwrap_or_else(|| panic!("no {what}: {line}"));
+        b.v.mouse(MouseKind::Press, cells(&line[..at]), rows.len() - 1);
+        b.screen();
+        std::mem::take(&mut b.v.cmds)
+    }
+
+    #[test]
+    fn buttons_do_what_their_keys_do() {
+        let mut b = Bench::new(three());
+        b.w = 300;
+        b.typed("j");
+        assert!(b.row("done").contains("done"));
+        for (what, key) in [
+            ("Review  v", "v"),
+            ("Open as Space", "o"),
+            ("Copy Path", "y"),
+        ] {
+            let clicked = button(&mut b, what);
+            assert!(!clicked.is_empty(), "{what}");
+            assert_eq!(clicked, b.typed(key), "{what}");
+        }
+        // A message stands where the buttons are, until the next key.
+        b.v.message = None;
+        button(&mut b, "Pick All Done");
+        assert!(b.has("Remove 1  d"));
+        button(&mut b, "Clear Picks");
+        assert!(!b.has("Remove 1  d"));
+        button(&mut b, "Pick All Done");
+        assert_eq!(button(&mut b, "Remove 1  d"), []);
+        assert!(b.screen().last().unwrap().contains("Remove done?"));
+        assert_eq!(button(&mut b, "other key no"), []);
+        button(&mut b, "Remove 1  d");
+        assert!(matches!(
+            &button(&mut b, "y or ↩ yes")[..],
+            [Cmd::Remove(_)]
+        ));
+        b.w = 20;
+        button(&mut b, "More…");
+        assert!(b.has("Keys"));
+    }
+
+    #[test]
+    fn an_empty_repository_offers_a_worktree() {
+        let mut b = Bench::new(Vec::new());
+        assert!(b.has("second checkout"));
+        let rows = b.screen();
+        let at = rows
+            .iter()
+            .position(|r| r.contains("New Worktree"))
+            .unwrap();
+        let col = cells(&rows[at][..rows[at].find("New Worktree").unwrap()]);
+        b.v.mouse(MouseKind::Press, col, at);
+        assert_eq!(std::mem::take(&mut b.v.cmds), [Cmd::New]);
     }
 
     #[test]
