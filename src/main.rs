@@ -28,6 +28,7 @@ mod gitreview;
 #[cfg(target_os = "macos")]
 mod glass;
 mod goto;
+mod helpers;
 mod icons;
 mod importer;
 mod machines;
@@ -8229,9 +8230,15 @@ impl App {
                     .map(|(id, _)| (*wid, *id))
             })
         });
+        // A tab an agent opens for its helper stays behind the one the
+        // person looks at, whichever that is.
+        let mut back = None;
         match pane {
             Some((wid, id)) => {
                 self.active = Some(wid);
+                if let (Action::OpenTerminal(_), Some(w)) = (&action, self.wins.get(&wid)) {
+                    back = Some((wid, w.book.current, w.focused));
+                }
                 if let Some(w) = self.wins.get_mut(&wid)
                     && !w.layout.panes().contains(&id)
                     && let Some(tab) = w.tab_of_pane(id)
@@ -8254,6 +8261,14 @@ impl App {
             }
         }
         self.perform(event_loop, &action);
+        if let Some((wid, tab, focused)) = back
+            && let Some(w) = self.wins.get_mut(&wid)
+        {
+            w.show_tab(tab);
+            if w.layout.panes().contains(&focused) {
+                w.set_focus(focused);
+            }
+        }
         self.redraw_all();
     }
 
@@ -9085,6 +9100,7 @@ impl App {
                 | Action::GotoTerminal(_)
                 | Action::Resources(_)
                 | Action::Schedules
+                | Action::Helpers(_)
                 | Action::OpenPort(_)
                 | Action::OpenLink(_)
                 | Action::KeepAwake(_)
@@ -9272,6 +9288,10 @@ impl App {
             }
             Action::Schedules => {
                 self.schedules();
+                return true;
+            }
+            Action::Helpers(at) => {
+                self.helpers(at.as_deref());
                 return true;
             }
             Action::Resources(ports) => {
@@ -10610,6 +10630,7 @@ impl App {
             | Action::GotoTerminal(_)
             | Action::Resources(_)
             | Action::Schedules
+            | Action::Helpers(_)
             | Action::OpenPort(_)
             | Action::OpenIn(_)
             | Action::OpenLink(_)
@@ -11733,7 +11754,9 @@ impl App {
             {
                 let pinned = self.ui.pinned.contains(&key);
                 let others = self.link_choices(&key);
-                let (menu, commands) = menu::agent_menu(&self.user.keybinds, &key, pinned, &others);
+                let helpers = helpers::look::has(&self.core_infos, &key);
+                let (menu, commands) =
+                    menu::agent_menu(&self.user.keybinds, &key, pinned, &others, helpers);
                 self.context_commands = commands;
                 if let Some(w) = win_ref!(self) {
                     let window = w.window.clone();
@@ -16593,6 +16616,7 @@ fn main() {
         Some("worktrees") => Some(trees::run),
         Some("top") => Some(top::run),
         Some("schedules") => Some(schedules::run),
+        Some("helpers") => Some(helpers::run),
         Some("pr") => Some(pr::run),
         _ => None,
     };

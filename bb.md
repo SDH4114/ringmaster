@@ -21,7 +21,7 @@ an error.
    the core would run Git for every turn.
 2. **Helpers in a pane** (`ring helpers`, the palette, the card's menu): the
    tree with task, state, result, branch; open, message, stop, review, merge,
-   keep, drop, for the person too, not only for the agent.
+   keep, drop, for the person too, not only for the agent. Done.
 3. **A queue instead of an error**: over `agent_helpers_max` a helper waits
    for a place, says so, and can be taken back. It starts once, also after a
    restart of the core.

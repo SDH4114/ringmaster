@@ -41,6 +41,8 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
                          ring worktrees list (ring worktrees --help)
   ring top [--ports]     CPU and memory of every terminal, who listens on
                          which port; ring top list (ring top --help)
+  ring helpers [<t>]     agents that other agents started: their tasks and
+                         answers; write to them, merge or drop their work
   ring schedules         agents that get a prompt at a time, and what came of
                          it; list, add, run... (ring schedules --help)
   ring markdown PATH     preview Markdown in the terminal
@@ -729,7 +731,11 @@ fn dispatch(cmd: &str, rest: &[String]) -> Res {
             let t = a.target()?;
             let op = match cmd {
                 "interrupt" => Op::Interrupt { t, from: me() },
-                "kill" => Op::Kill { t, from: me() },
+                "kill" => Op::Kill {
+                    t,
+                    from: me(),
+                    note: None,
+                },
                 _ => Op::Rm { t, from: me() },
             };
             client()?.call(op)?;
@@ -1031,6 +1037,10 @@ fn agent_cmd(rest: &[String]) -> Res {
                 ("origin", source.to_string_lossy().into_owned()),
                 // What the person said yes to, for `finish`.
                 ("teardown", teardown.map(|t| t.command).unwrap_or_default()),
+                (
+                    crate::helpers::look::TASK,
+                    crate::chat::model::shorten_to(&task, 2000),
+                ),
             ] {
                 if v.is_empty() {
                     continue;
@@ -1083,142 +1093,23 @@ fn agent_cmd(rest: &[String]) -> Res {
                 .get(1)
                 .cloned()
                 .ok_or_else(|| bad("usage: ring agent finish <t> --merge|--keep|--drop"))?;
-            let how = ["merge", "keep", "drop"]
+            use crate::helpers::finish::{By, How, finish};
+            let all = [
+                ("merge", How::Merge),
+                ("keep", How::Keep),
+                ("drop", How::Drop),
+            ];
+            let (_, how) = all
                 .into_iter()
-                .find(|h| a.has(h))
+                .find(|(h, _)| a.has(h))
                 .ok_or_else(|| bad("say what happens to its work: --merge, --keep or --drop"))?;
             let info: Info = serde_json::from_value(c.call(Op::Get { t: t.clone() })?)
                 .map_err(|e| bad(e.to_string()))?;
             if info.parent.as_deref() != Some(me.as_str()) {
                 return Err(bad(format!("{} isn't your helper", info.id)));
             }
-            let (Some(wt), Some(branch)) = (info.labels.get("worktree"), info.labels.get("branch"))
-            else {
-                return Err(bad(format!(
-                    "{} wasn't started by ring agent start",
-                    info.id
-                )));
-            };
-            let wt = std::path::PathBuf::from(wt);
-            if how == "keep" {
-                c.call(Op::Kill {
-                    t: info.id.clone(),
-                    from: Some(me.clone()),
-                })?;
-                c.call(Op::Rm {
-                    t: info.id.clone(),
-                    from: Some(me.clone()),
-                })?;
-                println!("{}: kept {branch} in {}", info.id, wt.display());
-                return Ok(0);
-            }
-            let main = match info.labels.get("origin") {
-                Some(path) => std::path::PathBuf::from(path),
-                None => crate::worktree::main_checkout(&wt).map_err(bad)?,
-            };
-            let target = crate::worktree::toplevel(&main).map_err(bad)?;
-            if !crate::worktree::list(&wt)
-                .map_err(bad)?
-                .iter()
-                .any(|w| w.path == target)
-            {
-                return Err(bad(
-                    "The original checkout no longer belongs to this repository",
-                ));
-            }
-            if how == "merge" && !crate::worktree::is_clean(&target).map_err(bad)? {
-                return Err(bad(format!(
-                    "Merge destination has uncommitted changes: {}",
-                    target.display()
-                )));
-            }
-            if how == "merge" && !crate::worktree::is_clean(&wt).map_err(bad)? {
-                return Err(bad(format!(
-                    "{} has uncommitted changes in {}: have it commit (or --keep)",
-                    info.id,
-                    wt.display()
-                )));
-            }
-            // It may have switched branches: its work is on what is checked
-            // out there, not on the branch it got.
-            if how == "merge" {
-                let on = crate::worktree::current_branch(&wt).map_err(bad)?;
-                if on.as_deref() != Some(branch.as_str()) {
-                    return Err(bad(format!(
-                        "{} is on {} in {}, not {branch}: merge it by hand (or --keep)",
-                        info.id,
-                        on.as_deref().unwrap_or("a detached HEAD"),
-                        wt.display()
-                    )));
-                }
-            }
-            // Merge while the helper still runs: on a conflict nothing
-            // changed and it can still be asked to rebase.
-            if how == "merge" {
-                eprintln!(
-                    "Merge {branch} ({}) into {} ({})",
-                    wt.display(),
-                    crate::worktree::current_branch(&main)
-                        .map_err(bad)?
-                        .unwrap_or_else(|| "detached HEAD".into()),
-                    main.display()
-                );
-                crate::worktree::merge(&main, branch).map_err(|e| {
-                    bad(format!(
-                        "{e}; {} still runs: ask it to rebase on {} (ring send), then finish again",
-                        info.id,
-                        crate::worktree::current_branch(&main)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| "the main checkout".into())
-                    ))
-                })?;
-            }
-            // While it still runs: when this fails it can be finished again.
-            if let Some(command) = info.labels.get("teardown") {
-                let now = crate::projectsetup::teardown_of(&main).map_err(bad)?;
-                let mode = crate::config::UserLayer::load().config.worktree_teardown;
-                let now = now.filter(|_| mode != "skip");
-                if let Some(t) = now {
-                    if t.command != *command {
-                        return Err(bad(format!(
-                            "The teardown script in {}/ringmaster.toml isn't the one that was approved: finish with --keep",
-                            main.display()
-                        )));
-                    }
-                    eprintln!("Teardown: {command}");
-                    t.run(&main, &wt, None).map_err(|e| {
-                        bad(format!("{e}\nNothing was removed: finish again, or --keep"))
-                    })?;
-                    if how == "merge" && !crate::worktree::is_clean(&wt).map_err(bad)? {
-                        return Err(bad(format!(
-                            "The teardown script left changes in {}: --drop removes them (the work is merged)",
-                            wt.display()
-                        )));
-                    }
-                }
-            }
-            let _ = c.call(Op::Kill {
-                t: info.id.clone(),
-                from: Some(me.clone()),
-            });
-            let said = match how {
-                "merge" => {
-                    crate::worktree::remove(&main, &wt, false).map_err(bad)?;
-                    crate::worktree::delete_branch(&main, branch, false).map_err(bad)?;
-                    format!("merged {branch} into {}", main.display())
-                }
-                "drop" => {
-                    crate::worktree::remove(&main, &wt, true).map_err(bad)?;
-                    crate::worktree::delete_branch(&main, branch, true).map_err(bad)?;
-                    format!("dropped {branch} and {}", wt.display())
-                }
-                _ => format!("kept {branch} in {}", wt.display()),
-            };
-            let _ = c.call(Op::Rm {
-                t: info.id.clone(),
-                from: Some(me.clone()),
-            });
+            let say = |text: String| eprintln!("{text}");
+            let said = finish(&|op| c.call(op), &info, how, &By::Agent(me), &say)?;
             println!("{}: {said}", info.id);
             Ok(0)
         }

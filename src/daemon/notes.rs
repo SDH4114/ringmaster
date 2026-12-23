@@ -77,24 +77,27 @@ pub fn tag(from: &str, text: &str) -> String {
     format!("<ring from=\"{from}\">{text}</ring>")
 }
 
-/// What came of a turn: a chat has its answer, any other agent says a few
-/// words with its state at most.
-pub fn result(chat: Option<&Chat>, msg: &str, done: bool) -> String {
+/// The last words of a turn: a chat has its answer, any other agent says a
+/// few words with its state at most.
+pub fn answer(chat: Option<&Chat>, msg: &str) -> String {
     let said = chat.and_then(|c| {
         c.last_turn().iter().rev().find_map(|i| match &i.kind {
             Kind::Text { text, .. } if !text.trim().is_empty() => Some(text.trim()),
             _ => None,
         })
     });
-    let said = said.unwrap_or(msg.trim());
-    // An agent that isn't a chat has no other word for the end of a turn.
-    let how = match done || chat.is_none() {
+    shorten_to(said.unwrap_or(msg.trim()), ANSWER)
+}
+
+/// What came of a turn, for the agent above.
+pub fn result(answer: &str, finished: bool) -> String {
+    let how = match finished {
         true => "finished",
         false => "was stopped before it finished",
     };
-    match said.is_empty() {
+    match answer.is_empty() {
         true => format!("{how}, without an answer (read its screen)"),
-        false => format!("{how}:\n{}", shorten_to(said, ANSWER)),
+        false => format!("{how}:\n{answer}"),
     }
 }
 
@@ -222,17 +225,19 @@ mod tests {
             ],
             ..Chat::default()
         };
-        let said = "finished:\nAll **green**\n\nTwo tests added.";
-        assert_eq!(result(Some(&c), "All green", true), said);
+        let said = "All **green**\n\nTwo tests added.";
+        assert_eq!(answer(Some(&c), "All green"), said);
+        assert_eq!(result(said, true), format!("finished:\n{said}"));
         // A turn without a word doesn't repeat the answer before.
         c.items.extend([user("u2"), end("e2", Status::Stopped)]);
+        assert_eq!(answer(Some(&c), ""), "");
         assert_eq!(
-            result(Some(&c), "", false),
+            result("", false),
             "was stopped before it finished, without an answer (read its screen)"
         );
-        assert_eq!(result(None, "Fixed it", false), "finished:\nFixed it");
+        assert_eq!(answer(None, " Fixed it "), "Fixed it");
         c.items.push(text("long", &"ж".repeat(ANSWER)));
-        let long = result(Some(&c), "", true);
+        let long = answer(Some(&c), "");
         assert!(long.len() < ANSWER + 100 && long.contains("left out"));
     }
 }

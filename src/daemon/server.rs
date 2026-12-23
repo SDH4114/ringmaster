@@ -80,6 +80,8 @@ struct Terminal {
     links: BTreeSet<u32>,
     /// It worked since the agent above last heard how that ended.
     worked: bool,
+    /// The last words of its last turn, if an agent started it.
+    answer: String,
     /// What it hasn't been told yet (`deliver`).
     mail: Mail,
     /// Its `ring wait`s that end with news of a terminal (None: of any
@@ -166,6 +168,7 @@ impl Terminal {
             viewers: self.viewers.len(),
             first_message: self.first_message.clone(),
             links: self.links.iter().map(|l| format!("t{l}")).collect(),
+            answer: String::new(),
         }
     }
 
@@ -678,7 +681,12 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
                 .map(Terminal::info)
                 .collect::<Vec<_>>()
         )),
-        Op::Get { t } => core.term(&t).map(|t| json!(t.info())),
+        Op::Get { t } => core.term(&t).map(|t| {
+            json!(Info {
+                answer: t.answer.clone(),
+                ..t.info()
+            })
+        }),
         Op::Read { t, lines } => core.term(&t).map(|t| {
             let history = lines.unwrap_or(0);
             let screen_top = t.term.scrollback_len();
@@ -779,18 +787,34 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
                 json!(true)
             })
         }
-        Op::Kill { t, from } => {
+        Op::Kill { t, from, note } => {
             let by = core.caller(from.as_deref());
-            let ended = reach_term(&mut core, &t, from.as_deref()).map(|t| {
+            let may = match &note {
+                Some(_) => by_person(&core, from.as_deref()),
+                None => Ok(()),
+            };
+            let ended = may.and_then(|()| {
+                let t = reach_term(&mut core, &t, from.as_deref())?;
                 // Its parent ending it knows: no "exited" note back.
                 let own = by.is_some() && t.parent == by;
-                t.notify &= !own;
+                t.notify &= !own && note.is_none();
                 kill(t);
-                (t.id, own)
+                Ok((t.id, t.parent, own))
             });
-            ended.map(|(id, own)| {
-                if let Some(by) = by.filter(|_| own).and_then(|b| core.terms.get_mut(&b)) {
-                    by.mail.forget(id, true);
+            ended.map(|(id, parent, own)| {
+                if let Some(p) = parent.and_then(|p| core.terms.get_mut(&p)) {
+                    if own {
+                        p.mail.forget(id, true);
+                    } else if let Some(text) = note {
+                        p.mail.forget(id, false);
+                        let note = Note {
+                            about: Some(id),
+                            who: "ringmaster".into(),
+                            text,
+                            result: false,
+                        };
+                        tell(p, note);
+                    }
                 }
                 json!(true)
             })
@@ -1673,6 +1697,7 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         first_message: None,
         links: BTreeSet::new(),
         worked: false,
+        answer: String::new(),
         mail: Mail::default(),
         waits: Vec::new(),
         asked_on_screen: None,
@@ -1774,7 +1799,9 @@ fn note_parent(core: &mut Core, id: u32, was: Option<&str>) {
         Some(s) => (s.state.as_str(), s.msg.as_str()),
         None => ("", ""),
     };
-    let over = matches!(state, "done" | "idle") && t.worked && t.notify;
+    let over = matches!(state, "done" | "idle") && t.worked;
+    let answer = over.then(|| notes::answer(t.term.chat.as_deref(), msg));
+    let over = over && t.notify;
     let text = match (state, msg.is_empty()) {
         ("blocked", true) => "is blocked waiting for a person (read its screen)".to_string(),
         ("blocked", false) => format!("is blocked: {msg}"),
@@ -1783,12 +1810,18 @@ fn note_parent(core: &mut Core, id: u32, was: Option<&str>) {
         _ if over => {
             let place = t.labels.get("branch").zip(t.labels.get("worktree"));
             let place = place.map(|(b, dir)| format!("\n\n(branch {b}, in {dir})"));
-            let result = notes::result(t.term.chat.as_deref(), msg, state == "done");
-            result + &place.unwrap_or_default()
+            // An agent that isn't a chat has no other word for the end of a
+            // turn than idle.
+            let finished = state == "done" || t.term.chat.is_none();
+            let answer = answer.as_deref().unwrap_or_default();
+            notes::result(answer, finished) + &place.unwrap_or_default()
         }
         _ => String::new(),
     };
     t.worked = state == "working" || state == "blocked" && t.worked;
+    if let Some(a) = answer {
+        t.answer = a;
+    }
     let (who, parent) = (t.who(), t.parent);
     let Some(parent) = parent.and_then(|p| core.terms.get_mut(&p)) else {
         return;
@@ -2405,6 +2438,7 @@ mod live {
         c.call(Op::Kill {
             t: "agent".into(),
             from: None,
+            note: None,
         })
         .unwrap();
         let mut finished = false;
@@ -2777,6 +2811,35 @@ mod live {
         shows("manager", "Fixed");
         assert!(!screen("manager").contains("<ring from=\"ringmaster\">"));
         assert_eq!(wait("manager", "all")["reports"], Value::Null);
+        let get = |t: &str| c.call(Op::Get { t: t.into() }).unwrap();
+        assert_eq!(get("docs")["answer"], "Written");
+        // Closed by a person: the agent hears what became of it, and from
+        // nobody else.
+        let note = Some("the user merged ring/docs".to_string());
+        let kill = |t: &str, from: Option<&str>, note: Option<String>| {
+            c.call(Op::Kill {
+                t: t.into(),
+                from: from.map(String::from),
+                note,
+            })
+        };
+        let refused = kill("docs", Some("manager"), note.clone()).unwrap_err();
+        assert_eq!(refused.kind, "refused");
+        says("manager", "working", "");
+        kill("docs", None, note).unwrap();
+        shows(
+            "manager",
+            "<ring from=\"ringmaster\">the user merged ring/docs",
+        );
+        for _ in 0..100 {
+            if get("docs")["state"] == "finished" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        says("manager", "done", "");
+        assert_eq!(wait("manager", "all")["reports"], Value::Null);
+        assert!(!screen("manager").contains("exited"));
         // One that the agent itself ended has nothing more to say.
         says("manager", "working", "");
         says("tests", "working", "");

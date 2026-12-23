@@ -56,6 +56,15 @@ pub fn run_in_tab(
     Ok((id, shown.is_ok()))
 }
 
+/// The same for a person: they go there.
+pub fn show_in_tab(argv: Vec<String>, name: &str, root: &Path) -> Result<(), String> {
+    let (t, shown) = run_in_tab(argv, name, root, None)?;
+    match shown {
+        true => act(format!("goto_terminal:{t}")),
+        false => Ok(()),
+    }
+}
+
 /// This program with other arguments.
 pub fn ring(args: &[&str]) -> Result<Vec<String>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

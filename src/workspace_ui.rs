@@ -196,6 +196,15 @@ impl App {
         self.open_tool(argv, "Schedules".into(), here);
     }
 
+    /// `ring helpers`: what agents started other agents for; at one of them.
+    fn helpers(&mut self, at: Option<&str>) {
+        let mut argv = vec!["ring".to_string(), "helpers".to_string()];
+        argv.extend(at.map(String::from));
+        let here = self.space_folder();
+        let here = here.unwrap_or_else(|| self.user.config.start_dir());
+        self.open_tool(argv, "Helpers".into(), here);
+    }
+
     /// A schedule started an agent: it gets a tab in the space of `folder`,
     /// behind the tab the person looks at. Without a window it goes on in
     /// the core and is in the sidebar later.

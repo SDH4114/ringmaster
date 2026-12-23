@@ -105,6 +105,10 @@ pub enum Op {
         /// its parent, or agents the user linked it with.
         #[serde(default)]
         from: Option<String>,
+        /// What the agent that started it hears instead of that it exited;
+        /// only from a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Forget a finished terminal (kills it first if it still runs).
     Rm {
@@ -344,6 +348,9 @@ pub struct Info {
     /// Agents the user let it message and steer (`ring link`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
+    /// What came of a helper's last turn. Only in the answer to `Get`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

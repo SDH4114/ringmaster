@@ -735,8 +735,7 @@ impl Program {
                 }
                 Cmd::Open(path) => window::act(format!("open_folder:{}", path.display())),
                 Cmd::Review(path) => window::ring(&["review"])
-                    .and_then(|argv| window::run_in_tab(argv, "Review", &path, None))
-                    .map(drop),
+                    .and_then(|argv| window::show_in_tab(argv, "Review", &path)),
                 Cmd::Keep(root, path, keep) => {
                     self.beside(move |tx| {
                         let r = worktree::lock(&root, &path, keep.then_some(look::KEPT));

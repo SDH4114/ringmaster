@@ -1177,12 +1177,14 @@ pub fn agent_menu(
     key: &str,
     pinned: bool,
     others: &[(String, String, bool)],
+    helpers: bool,
 ) -> (Menu, HashMap<MenuId, Command>) {
     let mut b = Builder {
         keybinds,
         commands: HashMap::new(),
         next: 8000,
     };
+    let its = b.action("Helpers…", Action::Helpers(Some(key.to_string())));
     let pin = b.command(
         if pinned { "Unpin" } else { "Pin to Top" },
         Command::Pin(key.to_string(), !pinned),
@@ -1199,12 +1201,14 @@ pub fn agent_menu(
         .collect();
     let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i as &dyn IsMenuItem).collect();
     let link = submenu("Link With", &refs);
-    let menu = if others.is_empty() {
-        Menu::with_items(&[&pin])
-    } else {
-        Menu::with_items(&[&pin, &link])
+    let mut all: Vec<&dyn IsMenuItem> = vec![&pin];
+    if helpers {
+        all.push(&its);
     }
-    .expect("menu items are valid");
+    if !others.is_empty() {
+        all.push(&link);
+    }
+    let menu = Menu::with_items(&all).expect("menu items are valid");
     (menu, b.commands)
 }
 

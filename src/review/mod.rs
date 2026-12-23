@@ -28,6 +28,7 @@ pub const HELP: &str = "ring review: look through changes and comment on them
 Usage: ring review [options] [REVISION] [FILE[:LINE]]
   --staged, --unstaged   only those (default: all changes since the last commit)
   --branch               everything since this branch left the main one
+  --base BRANCH          with --branch: since it left that one
   --turn FROM..TO        what one turn of a chat did (its Review button)
   --split                both versions side by side
   REVISION               a commit or a range (main..work) instead
@@ -56,6 +57,8 @@ struct Args {
     turn: Option<String>,
     split: Option<bool>,
     file: Option<(String, u32)>,
+    /// The branch this one is compared with, if not the main one.
+    base: Option<String>,
 }
 
 /// `a.rs:12` or `a.rs:12-14` -> (path, first, last).
@@ -91,6 +94,7 @@ fn parse(args: &[String], root: &Path, cwd: &Path) -> Result<Args, String> {
         turn: None,
         split: None,
         file: None,
+        base: None,
     };
     let mut only_files = false;
     let mut args = args.iter();
@@ -105,6 +109,11 @@ fn parse(args: &[String], root: &Path, cwd: &Path) -> Result<Args, String> {
                 out.turn = Some(args.next().ok_or("--turn needs a turn")?.clone());
             }
             "--split" if !only_files => out.split = Some(true),
+            "--base" if !only_files => {
+                // A name, never an option.
+                let base = args.next().filter(|b| !b.starts_with('-'));
+                out.base = Some(base.ok_or("--base needs a branch")?.clone());
+            }
             a if a.starts_with("--") && !only_files => return Err(format!("unknown option {a}")),
             a => {
                 let (path, line, _) = place(a);
@@ -288,6 +297,8 @@ struct Loaded {
 
 struct Program {
     root: PathBuf,
+    /// The branch to compare with, when it was said.
+    base: Option<String>,
     turn: Option<Arc<Turn>>,
     view: View,
     tx: Sender<News>,
@@ -318,6 +329,7 @@ fn screen(root: PathBuf, a: Args) -> Result<i32, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut p = Program {
         root,
+        base: a.base,
         turn,
         view,
         tx,
@@ -365,9 +377,13 @@ impl Program {
         let (root, scope) = (self.root.clone(), self.view.scope.clone());
         let (known, tx) = (self.view.base.clone(), self.tx.clone());
         let turn = self.turn.clone().filter(|_| scope == Scope::Turn);
+        let asked = self.base.clone();
         std::thread::spawn(move || {
             let start = Instant::now();
-            let base = if fresh { repo::base(&root) } else { known };
+            let base = match fresh {
+                true => asked.or_else(|| repo::base(&root)),
+                false => known,
+            };
             let r = match turn {
                 Some(t) => t.read(context).map(|(raw, now)| (raw, Vec::new(), now)),
                 None => repo::load(&root, &scope, base.as_deref(), context, &[])
@@ -669,5 +685,14 @@ mod tests {
             Ok((Scope::All, Some(("src/gone.rs".into(), 0))))
         );
         assert!(args(&["--what"], &t.0).is_err());
+        let base = |a: &[&str]| {
+            let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            parse(&a, &t.0, &t.0).map(|a| (a.scope, a.base))
+        };
+        assert_eq!(
+            base(&["--branch", "--base", "feat/x"]),
+            Ok((Scope::Branch, Some("feat/x".into())))
+        );
+        assert!(base(&["--base", "--output=x"]).is_err() && base(&["--base"]).is_err());
     }
 }

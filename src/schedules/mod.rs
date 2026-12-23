@@ -615,10 +615,7 @@ fn open(r: &Run) -> Result<String, String> {
         return Err(format!("Its terminal is closed; the session is {id}"));
     }
     let argv = window::ring(&["chat", &r.agent, "--resume", &r.session])?;
-    let (t, shown) = window::run_in_tab(argv, &r.schedule, &r.folder, None)?;
-    if shown {
-        window::act(format!("goto_terminal:{t}"))?;
-    }
+    window::show_in_tab(argv, &r.schedule, &r.folder)?;
     Ok(String::new())
 }
 
