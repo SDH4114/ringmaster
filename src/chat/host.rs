@@ -546,6 +546,7 @@ impl Session {
                 hit: true,
                 resets,
                 auto: auto && resets > 0,
+                with: String::new(),
             }),
             ..Patch::default()
         });
@@ -554,7 +555,7 @@ impl Session {
     /// Goes on when the limit has reset. Returns how long until something
     /// is to be done; never long, because time asleep isn't waited for.
     fn tick(&mut self, now: u64) -> Duration {
-        let l = self.chat.limit;
+        let l = &self.chat.limit;
         if !l.hit || !l.auto {
             return Duration::from_secs(3600);
         }
@@ -842,13 +843,33 @@ impl Session {
 
     /// Whether to go on by itself when the usage limit resets.
     fn after_limit(&mut self, auto: bool) {
-        let l = self.chat.limit;
-        if l.hit && l.resets > 0 && l.auto != auto {
+        let l = self.chat.limit.clone();
+        let may = l.with.is_empty() || !auto;
+        if l.hit && l.resets > 0 && l.auto != auto && may {
             self.set(Patch {
                 limit: Some(Limit { auto, ..l }),
                 ..Patch::default()
             });
         }
+    }
+
+    /// Another chat goes on with the work: this one stays as it is and does
+    /// nothing by itself, and what went over isn't sent here as well.
+    fn went_on(&mut self, with: String, gone: &[String]) {
+        if !self.chat.limit.hit {
+            return;
+        }
+        let mut queue = self.chat.queue.clone();
+        queue.retain(|q| !gone.contains(&q.id));
+        self.set(Patch {
+            queue: Some(queue),
+            limit: Some(Limit {
+                auto: false,
+                with,
+                ..self.chat.limit.clone()
+            }),
+            ..Patch::default()
+        });
     }
 
     fn input(&mut self, i: Input) {
@@ -927,6 +948,7 @@ impl Session {
             }
             Input::GoOn => self.go_on_after_limit(),
             Input::AfterLimit { auto } => self.after_limit(auto),
+            Input::WentOn { with, queue } => self.went_on(with, &queue),
             Input::StopTask { id } => self.with(|a, out| a.stop_task(&id, out)),
             Input::Clear => self.clear(),
             Input::Compact => self.compact(),
@@ -1296,8 +1318,12 @@ impl Session {
             State::Starting => ("idle", "", String::new()),
             State::Idle if self.chat.limit.hit => {
                 // It needs nobody when it goes on by itself.
-                let state = ["error", "working"][usize::from(self.chat.limit.auto)];
-                (state, "limit", self.chat.limit.words(now_ms()))
+                let l = &self.chat.limit;
+                let state = match l.with.is_empty() {
+                    true => ["error", "working"][usize::from(l.auto)],
+                    false => "idle",
+                };
+                (state, "limit", l.words(now_ms()))
             }
             State::Idle if !self.worked => ("idle", "", String::new()),
             State::Idle => {
@@ -1390,7 +1416,7 @@ impl Plain {
             out.push_str(&clean(&text));
         }
         if self.limit != chat.limit {
-            self.limit = chat.limit;
+            self.limit = chat.limit.clone();
             if self.limit.hit {
                 out.push_str(&format!("  {}\n", self.limit.words(now_ms())));
             }
@@ -1833,7 +1859,7 @@ fn talk(args: Args) -> i32 {
             if goes_on {
                 next.chat.items = std::mem::take(&mut s.chat.items);
                 next.chat.title = std::mem::take(&mut s.chat.title);
-                next.chat.limit = s.chat.limit;
+                next.chat.limit = s.chat.limit.clone();
                 // Until the agent says so itself.
                 next.chat.settings = std::mem::take(&mut s.chat.settings);
                 next.chat.commands = std::mem::take(&mut s.chat.commands);
@@ -2103,6 +2129,46 @@ mod tests {
         assert!(s.restart.is_some());
         let queue: Vec<&str> = s.chat.queue.iter().map(|q| q.text.as_str()).collect();
         assert_eq!(queue, [GO_ON, "two"]);
+    }
+
+    #[test]
+    fn a_chat_somebody_else_goes_on_with_rests() {
+        let resets = NOW + 90 * MINUTE;
+        let mut s = at_limit(resets, true, NOW);
+        let went = |id: &str| Input::WentOn {
+            with: "Claude Work".into(),
+            queue: vec![id.into()],
+        };
+        let id = s.chat.queue[0].id.clone();
+        let mut queue = s.chat.queue.clone();
+        queue.push(Queued {
+            id: "q3".into(),
+            text: "three".into(),
+            images: vec!["/x.png".into()],
+        });
+        s.set(Patch {
+            queue: Some(queue),
+            ..Patch::default()
+        });
+        s.input(went(&id));
+        // It says why it doesn't go on, and needs nobody.
+        let (state, _, words) = s.status();
+        assert_eq!(state, "idle");
+        assert_eq!(words, "Went on with Claude Work in another chat");
+        // Neither the reset nor an old button starts it.
+        s.input(Input::AfterLimit { auto: true });
+        s.tick(resets + 60 * MINUTE);
+        assert!(lines(&mut s).is_empty());
+        // What went over is gone here, the rest waits.
+        let queue: Vec<&str> = s.chat.queue.iter().map(|q| q.text.as_str()).collect();
+        assert_eq!(queue, ["three"]);
+        // The person may still go on here.
+        s.input(Input::GoOn);
+        assert_eq!(lines(&mut s), [json!({"send": GO_ON, "steer": false})]);
+        assert_eq!(s.chat.limit, Limit::default());
+        // Too late: it went on by itself meanwhile.
+        s.input(went(&id));
+        assert_eq!(s.chat.limit, Limit::default());
     }
 
     #[test]

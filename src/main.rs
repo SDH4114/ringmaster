@@ -109,6 +109,7 @@ include!("chat_ui.rs");
 include!("goto_ui.rs");
 include!("shortcuts_ui.rs");
 include!("send_ui.rs");
+include!("limit_ui.rs");
 
 use backend::Backend;
 use std::time::{Duration, Instant};
@@ -300,6 +301,8 @@ enum UserEvent {
     /// A template's agent started in the core (its terminal id), for this
     /// window, folder, as a new space.
     TemplateStarted(Result<String, String>, Option<WindowId>, PathBuf, bool),
+    /// The one that goes on for a chat at its usage limit started.
+    WentOn(Box<WentOn>),
 }
 
 /// An agent session continued in a new worktree once it is ready.
@@ -2030,6 +2033,8 @@ struct App {
     glance: Glance,
     /// Pull requests of chats whose checks run.
     watches: Vec<PullWatch>,
+    /// When a chat at its usage limit was told who could go on instead.
+    others_at: HashMap<PaneId, Instant>,
     /// How often a name was looked for, for the branch in this folder, and
     /// whether that goes on now.
     naming: HashMap<PathBuf, (u8, bool)>,
@@ -2211,6 +2216,7 @@ impl App {
             dialog_due: HashMap::new(),
             glance: Glance::default(),
             watches: Vec::new(),
+            others_at: HashMap::new(),
             naming: HashMap::new(),
             tearing: HashSet::new(),
             awake: None,
@@ -9545,6 +9551,10 @@ impl App {
                 self.hand_off(*pane, to.as_deref());
                 return true;
             }
+            Action::GoOnWith(pane, to) => {
+                self.go_on_with(*pane, to);
+                return true;
+            }
             Action::SendToAgent(to, piece) => {
                 self.send_to_agent(to.as_deref(), piece.as_deref().cloned());
                 return true;
@@ -10615,6 +10625,7 @@ impl App {
             | Action::SendToAgent(..)
             | Action::ForkAgent(_)
             | Action::HandOff(..)
+            | Action::GoOnWith(..)
             | Action::MoveSpacePicker
             | Action::MoveSpaceToWindow(_)
             | Action::MoveTo(..)
@@ -16056,6 +16067,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::TemplateStarted(id, wid, cwd, space) => {
                 self.template_started(id, wid, cwd, space)
             }
+            UserEvent::WentOn(w) => self.went_on(*w),
             UserEvent::CoreGone => {
                 eprintln!("ring: lost the connection to the core");
                 self.core = None;
@@ -16448,6 +16460,7 @@ impl ApplicationHandler<UserEvent> for App {
         // while shown (folders change without events).
         let glance_wake = self.glance_at_programs(now);
         let pulls_wake = self.glance_at_pulls(now);
+        self.glance_at_limits(now);
         let sidebar_shown = self.wins.values().any(|w| w.sidebar_cols > 0);
         if self.core.is_some() && sidebar_shown {
             if self.core_refresh_at.is_some_and(|t| now >= t) {

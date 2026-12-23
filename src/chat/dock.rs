@@ -1,6 +1,7 @@
 //! The bottom of the chat: what the agent asks, the queue, the plan's
 //! steps, and the composer with its menus. Keys come here.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 
@@ -60,6 +61,7 @@ enum Do {
     StopTask(String),
     GoOn,
     AfterLimit(bool),
+    GoOnWith,
     /// The earlier message stays as it is.
     KeepMessage,
     /// Whether the files go back with it.
@@ -184,6 +186,9 @@ pub struct Dock {
     kept: Option<Draft>,
     /// What stands here is newer since then, ms.
     newer: Option<u64>,
+    /// At the usage limit: the names of who could go on instead. The
+    /// window looks them up.
+    pub others: Vec<String>,
 }
 
 impl Default for Dock {
@@ -218,6 +223,7 @@ impl Default for Dock {
             now: 0,
             kept: None,
             newer: None,
+            others: Vec::new(),
         }
     }
 }
@@ -661,20 +667,30 @@ impl Dock {
         let reset = l.resets > 0 && l.resets <= now;
         let time = l.clock(now);
         let mut rx = self.word_button(p, s, right, y, h, "Go On Now", Do::GoOn);
-        if l.resets > 0 && !reset {
+        let gone = !l.with.is_empty();
+        if l.resets > 0 && !reset && !gone {
             let label = match l.auto {
                 true => "Don't".to_string(),
                 false => format!("Go On at {time}"),
             };
             rx = self.word_button(p, s, rx, y, h, &label, Do::AfterLimit(!l.auto));
         }
+        if !gone && !self.others.is_empty() {
+            rx = self.word_button(p, s, rx, y, h, "Go On With…", Do::GoOnWith);
+        }
         let head = match (l.resets, reset) {
+            _ if gone => l.words(now),
             (0, _) => "Usage limit reached".to_string(),
             (_, true) => "The usage limit has reset".to_string(),
             _ => format!("Usage limit until {time}"),
         };
         let room = (rx - x - s.pt(6.0)).max(0.0);
         let look = s.look(12.5, s.soft());
+        // Little room: the time is what counts.
+        let head = match text::width(&head, &look) > room && l.resets > 0 && !reset && !gone {
+            true => time,
+            false => head,
+        };
         let used = put(p, x, y, h, &head, &look, room) + s.pt(8.0);
         let then = "goes on by itself then";
         let look = s.look(12.0, s.c.dim);
@@ -2219,6 +2235,7 @@ impl Dock {
             Some(Do::Todos) => self.todos_open = !self.todos_open,
             Some(Do::StopTask(id)) => return vec![Effect::Send(Input::StopTask { id })],
             Some(Do::GoOn) => return vec![Effect::Send(Input::GoOn)],
+            Some(Do::GoOnWith) => return vec![Effect::GoOnWith],
             Some(Do::AfterLimit(auto)) => return vec![Effect::Send(Input::AfterLimit { auto })],
             Some(Do::KeepMessage) => self.keep_message(),
             Some(Do::FilesToo) => {
@@ -2261,7 +2278,7 @@ impl Dock {
     }
 
     /// What the button at a point does, for one without words of its own.
-    pub fn words(&self, x: f64, y: f64) -> Option<(Rect, &'static str)> {
+    pub fn words(&self, x: f64, y: f64) -> Option<(Rect, Cow<'static, str>)> {
         let spots = self.spots.iter().rev();
         let (r, d) = spots.into_iter().find(|(r, _)| r.contains(x, y))?;
         let words = match d {
@@ -2274,9 +2291,21 @@ impl Dock {
             Do::Unqueue(_) => "Don't send",
             Do::Edit(_) => "Change",
             Do::Steer(_) => "Say it now",
+            Do::GoOnWith => return Some((*r, self.goes_over().into())),
             _ => return None,
         };
-        Some((*r, words))
+        Some((*r, words.into()))
+    }
+
+    /// What "Go On With…" does, and with whom.
+    fn goes_over(&self) -> String {
+        let who = match self.others.as_slice() {
+            [one] => one.clone(),
+            [a, b] => format!("{a} or {b}"),
+            [a, b, ..] => format!("{a}, {b}…"),
+            [] => String::new(),
+        };
+        format!("New chat with {who}: it gets the end of this one as text")
     }
 
     /// The clickable thing under the mouse, for highlights.

@@ -100,6 +100,7 @@ When a turn ends because the plan's usage limit is used up, the row above the me
 
 - **Don't** (or Esc) keeps it stopped, **Go On Now** doesn't wait, and a message of your own goes out at once.
 - Settings → Agents → *Go on after a usage limit* (`continue_after_limit`, on by default) decides it for every chat.
+- *Go On With…* is there when you have another account as an [agent profile](#agent-profiles) or another agent installed. Pick who takes over: a new chat opens in the same folder and gets the end of this conversation as text, with the messages that were waiting (those with pictures stay). Another account can't open the session itself. This chat stays, says who went on, and does nothing by itself after the reset; *Go On Now* still works. Ringmaster never switches accounts by itself. Profiles with the same environment are marked *likely the same limit*.
 - Claude Code and Codex say when their limits reset. When an agent doesn't, or the reset is more than a month away, the chat waits for you.
 - The chat has to stay open. A computer that sleeps through the reset goes on when it wakes up; see *Keep the computer awake* in [workspaces.md](workspaces.md).
 

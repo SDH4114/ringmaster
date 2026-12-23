@@ -213,6 +213,9 @@ pub enum Action {
     /// Another agent takes over a pane's agent work in the same folder:
     /// `hand_off[:agent]` (no agent: pick one).
     HandOff(Option<u64>, Option<String>),
+    /// A chat at its usage limit goes on with this agent or profile. Only
+    /// from the menu a person opened: it has no name to call it by.
+    GoOnWith(u64, String),
     /// The selection or the last command's output to an agent, unsent:
     /// `send_to_agent` (pick one), `:t5` (a terminal), `:claude` (a new
     /// one). `.1`: the text the menu was opened for; a program in a pane

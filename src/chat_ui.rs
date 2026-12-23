@@ -394,6 +394,7 @@ impl App {
                     };
                     self.open_chat(args, cwd, beside);
                 }
+                Effect::GoOnWith => self.pick_who_goes_on(id),
                 Effect::Tell(why) => self.push_toast(why.into(), String::new(), "idle", None),
                 Effect::Paste => self.chat_paste(id),
                 Effect::PickImage => {
