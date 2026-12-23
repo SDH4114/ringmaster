@@ -116,6 +116,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Key tables: modes like vim's (`keybind = resize/h=resize_split:left,10`, `keybind = ctrl+b=activate_key_table:resize`, `catch_all`); the active table is shown in the corner
 - Real italic and bold italic (JetBrains Mono ships them; slanted fallback for fonts without), programming ligatures (`font_ligatures`), color emoji
 - Images like Ghostty: kitty graphics protocol (PNG, RGB, RGBA; direct, file, temp-file or shared-memory transfer, zlib), animation, unicode placeholders (tmux), images under text; works with `viu`, `timg`, `chafa`, `kitten icat`, also after relaunch
+- SIXEL images and iTerm2's inline images (`img2sixel`, `gnuplot`, `imgcat`), in the same way: they scroll, reflow and come back after a relaunch. Right-click an image for Copy Image and Save Image As…; Settings > Terminal > Inline images turns them off ([docs](docs/images.md))
 - Emoji sequences (families, flags, skin tones) and combining marks in one cell
 - Transparent background (`background_opacity`, `background_blur`, `toggle_background_opacity`)
 - Asks before closing a split, tab or window where a program is still running (`confirm_close`)

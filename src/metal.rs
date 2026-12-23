@@ -119,6 +119,9 @@ const ATLAS_PIC_MAX: usize = 512;
 const ATLAS_SIZE: usize = 2048;
 /// A big texture unused for this many frames is dropped.
 const BIG_KEEP_FRAMES: u64 = 240;
+/// With more pixels than this in them (256 MB) they go sooner: a film in
+/// the terminal is a new texture each frame.
+const BIG_PIXELS: usize = 64 * 1024 * 1024;
 
 /// Shelf packing into one texture; slots are keyed by mask/picture id.
 struct Atlas {
@@ -671,6 +674,10 @@ impl Gpu {
         let frame_no = self.frame_no;
         self.big
             .retain(|_, (_, used)| used.saturating_add(BIG_KEEP_FRAMES) >= frame_no);
+        let pixels: usize = self.big.values().map(|(t, _)| t.width() * t.height()).sum();
+        if pixels > BIG_PIXELS {
+            self.big.retain(|_, (_, used)| *used + 8 >= frame_no);
+        }
 
         CATransaction::begin();
         CATransaction::setDisableActions(true);

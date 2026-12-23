@@ -100,6 +100,9 @@ scrollback_lines = 10000
 # Clearing the screen at a prompt (Ctrl+L, `clear`) moves what was on it
 # up into the scrollback instead of erasing it (Ghostty's behavior).
 clear_to_scrollback = false
+# Show images that programs send as SIXEL (img2sixel, gnuplot...) or with
+# iTerm2's protocol (imgcat). Kitty graphics always work.
+inline_images = true
 # Save each pane's scrollback on Quit and show it again after relaunch.
 scrollback_restore = false
 # Option key sends Alt (ESC prefix) instead of typing special characters.
@@ -398,6 +401,7 @@ pub struct Config {
     pub copy_on_select: bool,
     pub cursor_click_to_move: bool,
     pub clear_to_scrollback: bool,
+    pub inline_images: bool,
     pub scrollback_restore: bool,
     pub mouse_hide_while_typing: bool,
     pub mouse_scroll_multiplier: f64,
@@ -528,6 +532,7 @@ impl Default for Config {
             copy_on_select: false,
             cursor_click_to_move: true,
             clear_to_scrollback: false,
+            inline_images: true,
             scrollback_restore: false,
             mouse_hide_while_typing: false,
             mouse_scroll_multiplier: 1.0,

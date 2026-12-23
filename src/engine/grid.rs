@@ -7,6 +7,8 @@ use unicode_width::UnicodeWidthChar;
 use super::action::Adjust;
 use super::grapheme;
 use super::graphics::{self, Graphics};
+#[path = "inline.rs"]
+mod inline;
 use super::keybind;
 use super::parser::Perform;
 
@@ -247,7 +249,10 @@ pub struct Term {
     /// instead of the grid.
     pub chat: Option<Box<crate::chat::model::Chat>>,
     /// Cell size in pixels (for image sizes), set by the window.
-    pub cell_px: (usize, usize),
+    cell_px: (usize, usize),
+    /// SIXEL and iTerm2 images are shown (`inline_images`).
+    pub inline_images: bool,
+    inline: inline::Inline,
     /// ED 2 at a shell prompt moves the screen into the scrollback
     /// instead of erasing it (`clear_to_scrollback`).
     pub clear_to_scrollback: bool,
@@ -305,6 +310,8 @@ impl Term {
             graphics: Graphics::default(),
             chat: None,
             cell_px: (10, 20),
+            inline_images: true,
+            inline: inline::Inline::default(),
             clear_to_scrollback: false,
         }
     }
@@ -550,7 +557,8 @@ impl Term {
             // The primary screen's cursor is lost; apps redraw anyway.
             out.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
             let rows: Vec<&Row> = alt.iter().collect();
-            let places = places(true, self.scrollback.len());
+            // Lines of the alternate screen count from its top.
+            let places = places(true, 0);
             write_rows(&mut out, &rows, Marks::default(), &places);
         }
         let on = |b: bool| if b { 'h' } else { 'l' };
@@ -609,6 +617,7 @@ impl Term {
             modes.push_str(&format!("\x1b]7;file://localhost{cwd}\x1b\\"));
         }
         out.extend_from_slice(modes.as_bytes());
+        out.extend(self.inline_snapshot());
         // Last: DECSTBM above moved the cursor home.
         out.extend_from_slice(
             format!("\x1b[{};{}H", self.cursor.y + 1, self.cursor.x + 1).as_bytes(),
@@ -1244,8 +1253,11 @@ impl Term {
     pub fn reset(&mut self) {
         let (cols, rows, limit) = (self.cols, self.rows, self.scrollback_limit);
         let title = std::mem::take(&mut self.title);
+        let (cell, images) = (self.cell_px, self.inline_images);
         *self = Term::new(cols, rows, limit);
         self.title = title;
+        self.set_cell_px(cell);
+        self.inline_images = images;
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -1467,6 +1479,12 @@ impl Term {
             self.screen.remove(bottom);
             self.screen.insert(top, Row::new(self.cols, blank));
         }
+        if n > 0 && !self.graphics.placements.is_empty() {
+            let sb = self.scrollback_len();
+            let alt = self.alt_active;
+            self.graphics
+                .scroll_region_down(sb + top, sb + bottom, n, alt);
+        }
     }
 
     fn linefeed(&mut self) {
@@ -1494,6 +1512,7 @@ impl Term {
     }
 
     fn erase_cells(&mut self, y: usize, from: usize, to: usize) {
+        self.wipe(y, from, to.min(self.cols));
         let blank = self.blank();
         let row = &mut self.screen[y];
         let to = to.min(self.cols);
@@ -1662,6 +1681,8 @@ impl Term {
                 self.named_keys.clear();
             }
             7503 => self.pixel_wheel = on,
+            80 => self.inline.display = on,
+            8452 => self.inline.right = on,
             9 | 1000 | 1002 | 1003 => {
                 self.mouse_mode = match (on, mode) {
                     (false, _) => MouseMode::Off,
@@ -1957,9 +1978,7 @@ const TYPING: &[u8] = b"\x1b]133;B\x1b\\";
 /// next one wraps onto a new row; other rows drop trailing blanks and end
 /// with CR LF (except the last).
 /// `before(i)`: bytes to send at the start of row `i` (the cursor is at
-/// its first column), e.g. image placements anchored there. Rows that
-/// continue a wrapped line get none (the cursor is still on the row
-/// above).
+/// its first column), e.g. image placements anchored there.
 /// `marks`: the prompt the shell shows now, when it does.
 fn write_rows(out: &mut Vec<u8>, rows: &[&Row], marks: Marks, before: &dyn Fn(usize) -> Vec<u8>) {
     let mut last = Cell::default();
@@ -1989,7 +2008,18 @@ fn write_rows(out: &mut Vec<u8>, rows: &[&Row], marks: Marks, before: &dyn Fn(us
         // The blank after the prompt's sign is part of the prompt.
         let input = marks.input.filter(|p| p.line == i).map(|p| p.col);
         let end = end.max(input.unwrap_or(0)).min(row.cells.len());
+        // On the row of a wrapped line the cursor arrives with its first
+        // character.
+        let mut late = match i > 0 && rows[i - 1].wrapped {
+            true => before(i),
+            false => Vec::new(),
+        };
         for (x, cell) in row.cells[..end].iter().enumerate() {
+            if x == 1 && !late.is_empty() && cell.flags & flags::WIDE_SPACER == 0 {
+                out.push(b'\r');
+                out.append(&mut late);
+                out.extend_from_slice(b"\x1b[C");
+            }
             if input == Some(x) {
                 out.extend_from_slice(TYPING);
             }
@@ -2130,6 +2160,8 @@ impl Perform for Term {
         }
 
         let (x, y) = (self.cursor.x, self.cursor.y);
+        self.wipe(y, x, x + width);
+        self.graphics.asked = false;
         let mut cell = self.cursor.template;
         cell.c = c;
         cell.flags &= !flags::WIDE_SPACER;
@@ -2287,8 +2319,7 @@ impl Perform for Term {
                 }
             }
             (None, [], b'c') if arg0(params, 0) == 0 => {
-                // Primary device attributes: "VT220 with ANSI color".
-                self.responses.extend_from_slice(b"\x1b[?62;22c");
+                self.device_attributes();
             }
             (Some(b'>'), [], b'c') => self.responses.extend_from_slice(b"\x1b[>0;0;0c"),
             (None, [], b'g') => match arg0(params, 0) {
@@ -2327,6 +2358,8 @@ impl Perform for Term {
                     self.goto(0, 0);
                 }
             }
+            (Some(b'?'), [], b'S') => self.graphics_attributes(params),
+            (None, [], b't') => self.report_size(arg0(params, 0)),
             (None, [], b's') => self.save_cursor(),
             (None, [], b'u') => self.restore_cursor(),
             // Kitty keyboard protocol: push / pop / set / query flags.
@@ -2430,6 +2463,10 @@ impl Perform for Term {
         }
     }
 
+    fn sixel(&mut self, params: &[u16], data: &[u8]) {
+        self.show_sixel(params, data);
+    }
+
     fn osc(&mut self, data: &[u8]) {
         let text = String::from_utf8_lossy(data);
         let (kind, rest) = text.split_once(';').unwrap_or((&text, ""));
@@ -2445,6 +2482,7 @@ impl Perform for Term {
                 let cmd = keys.filter(|k| k.mods & keybind::mods::SUPER != 0);
                 self.named_keys = cmd.take(64).collect();
             }
+            "1337" => self.iterm(rest),
             "7501" if rest == "?" => {
                 self.responses
                     .extend_from_slice(super::status::QUERY_REPLY.as_bytes());
@@ -3184,7 +3222,7 @@ mod tests {
     fn snapshot_keeps_images_and_where_they_are() {
         let img = base64_encode(&[1, 2, 3]);
         let mut t = term_with(10, 3, b"a\r\n  ");
-        t.cell_px = (10, 20);
+        t.set_cell_px((10, 20));
         Parser::new().advance(
             &mut t,
             format!("\x1b_Ga=T,f=24,s=1,v=1,i=5,q=2;{img}\x1b\\\r\nb\r\nc\r\nd").as_bytes(),
@@ -3193,7 +3231,7 @@ mod tests {
         let p = t.graphics.placements[0];
         assert_eq!((p.line, p.col), (1, 2));
         let mut back = Term::new(10, 3, 100);
-        back.cell_px = (10, 20);
+        back.set_cell_px((10, 20));
         Parser::new().advance(&mut back, &t.snapshot());
         assert!(back.responses.is_empty(), "quiet");
         assert_eq!(back.graphics.images[&5].pixels()[0], 0xff010203);
@@ -3206,7 +3244,7 @@ mod tests {
     fn images_move_with_reflowed_text() {
         let img = base64_encode(&[1, 2, 3]);
         let mut t = term_with(10, 4, b"");
-        t.cell_px = (10, 20);
+        t.set_cell_px((10, 20));
         // An image after 8 characters of a 10-column line.
         let input = format!("abcdefgh\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1,q=2;{img}\x1b\\");
         Parser::new().advance(&mut t, input.as_bytes());

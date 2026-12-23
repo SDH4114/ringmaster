@@ -82,6 +82,7 @@ src/chat/            chats with agents drawn by Ringmaster (`ring chat <agent>`)
   page.rs text.rs md.rs  transcript blocks laid out as shapes and wrapped text; Markdown that is still being written
   view.rs dock.rs field.rs  the transcript, the dock (questions, queue, composer with its menus), the composer's text
 src/chat_ui.rs       chats in the window: keys, mouse, clipboard, switching chat ⇄ terminal, list of sessions (included by main.rs)
+src/picture_ui.rs    Copy Image and Save Image As… of an image in a terminal (included by main.rs)
 src/send_ui.rs       Send to Agent (⌘L): what the person means in a pane, who gets it, where it waits (included by main.rs)
   files.rs           what turns do to the files: a thread takes a snapshot before and after each one, undoes and redoes it (`Job`, `Done`; the host keeps `Files`)
 src/snapshots.rs     the files of a folder at a moment, in a private Git store: `Folder` (take, changes, take_back, patch, now, apply), `Step` = two snapshots (tested with real Git)
@@ -150,8 +151,11 @@ src/engine/          CORE, fixed
   pty.rs             openpty/fork/execve from a SpawnSpec, reader thread, resize, cwd(), running_program(), RING_TRACE
   shell.rs           SpawnSpec: shell by name, env, login, prompt integration (zsh ZDOTDIR, bash --rcfile)
   status.rs          OSC 7501 agent status reports (parse, states)
-  parser.rs          own VT state machine -> Perform trait (incl. APC for kitty graphics)
-  graphics.rs        kitty graphics protocol: images, frames/animation, placements (anchored to absolute lines, z, virtual), unicode placeholders, file Inliner (core)
+  parser.rs          own VT state machine -> Perform trait (incl. APC for kitty graphics, DCS q for SIXEL, long OSC 1337 files); `unfinished()` = the string that hasn't ended, sent after a snapshot
+  graphics.rs        kitty graphics protocol: images, frames/animation, placements (anchored to absolute lines, z, virtual), unicode placeholders, file Inliner (core); inline images (SIXEL, iTerm2): `add_inline`, `wipe`
+  sixel.rs           SIXEL data -> pixels (pure, tested, with limits)
+  pictures.rs        PNG/JPEG/GIF/WebP files -> pixels (png crate; ImageIO on macOS, ImageMagick on Linux; tested)
+  inline.rs          a child module of grid.rs: SIXEL and iTerm2 images in a `Term` (place, cursor, scrolling, DA1, XTSMGRAPHICS, CSI 14/16/18 t), tested
   grapheme.rs        grapheme clusters interned to plane-16 stand-in chars (one char per cell)
   grid.rs            Term: screens, scrollback, cursor, SGR, modes (mouse/focus), OSC (7/52/9/777/133/10-12), prompt marks, selection, reflow
   search.rs          scrollback search (smart case, across soft wraps), URL and file path under a point
@@ -193,7 +197,7 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 ## Commands (verified)
 - Run: `cargo run --release`
 - Linux: `scripts/linux-release.sh [aarch64|x86_64]` -> `dist/`; tests in the image: `docker run --rm -v "$PWD":/src -e TERM=xterm-256color -e USER=root ring-build:aarch64 cargo test` (369 on Linux: macOS-only tests are `#[cfg]`-gated); cross-check from the Mac: `RUSTC=~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc ~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo check --target x86_64-unknown-linux-gnu --target-dir target/linux-check` (Homebrew's cargo has no Linux std)
-- Test: `cargo test` (974 tests on macOS, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
+- Test: `cargo test` (1007 tests on macOS, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh` (ad-hoc signs the bundle: notifications need the bundle id in the signature); icon: `swift scripts/make_icon.swift assets/icon.png 1024`
 - Editor alone: `ring edit [file[:line[:col]]...]` (`--help` lists keys); viewer: `ring view <file> [page]`
@@ -288,6 +292,10 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 - Ligatures: rows are shaped with rustybuzz per run of ASCII cells of one style (cached by row content); a ligature glyph is drawn per cell, never under the cursor. Real italic/bold faces come from the family (JetBrains Mono bundles Italic/BoldItalic); synthetic slant/smear only as fallback.
 - Color emoji: pictograph blocks (U+1F000+) always in color; other emoji-capable symbols only if no text font has them.
 - Kitty images live in `Term.graphics`, anchored at absolute lines; scrollback eviction, ED 2/3, alt-screen exit, scroll regions and reflow update them. Replies only when the command has `i=`. The core turns file/temp-file transfers into direct data (`graphics::Inliner`) before its Term and the GUI see them: the core would delete a temp file before the GUI read it. Snapshots resend images (private key `N` keeps the image number) and placements.
+- SIXEL and iTerm2 images (`engine/inline.rs`, `docs/images.md`) are images and placements of `Term.graphics` with `inline = true`, one placement each, drawn one to one. Unlike kitty's they belong to their cells: printing and erasing go through `Term::wipe`, which clears those pixels (Yazi and others erase images with spaces), and the image is dropped with its last cell. A snapshot prints text over the placements, so it marks them inline only at its end (private action `a=N`). A new one that covers an older one takes it in: a film is one image. Dots that a sixel leaves out (P2 ≠ 1) are transparent over erased cells, so they follow the theme; xterm paints register 0 there. Aspect ratios count only from the raster attributes, not from P1 (as in xterm, which ignores both).
+- DA1 says 4 (sixel) unless a kitty query (`a=q`) came just before it (`Graphics.asked`, until something is printed): Yazi takes sixels when an unknown terminal has both.
+- `Image.serial` is unique over all terminals: panes share the renderer's picture cache, two anonymous images had the same key. Films: `IMAGE_CACHE_PIXELS` and `BIG_PIXELS` (metal, wgpu) drop old frames sooner.
+- Cell pixels go in through `Term::set_cell_px` (placements count their cells again), never a field.
 - Grapheme clusters: a cell stays one `char`; a cluster of several is interned (`grapheme::intern`) and the cell holds a stand-in from U+100000..U+10DFFF. Text out (copy, search, snapshot) expands it; the renderer draws emoji sequences through CTLine. Kitty's placeholder U+10EEEE is not a stand-in.
 - `clear_to_scrollback` (off): ED 2 at a prompt row moves the screen into scrollback. `scrollback_restore` (off): Quit writes each pane's `Term::history()` next to session.toml, restore feeds it to the new Term (`Run.history` for core panes).
 - Window restore: saved only on Quit (Cmd+Q), the session file is removed when read, so closing the last window leaves nothing to restore. `window_save_state` default "always"; "default" follows the macOS "Close windows when quitting an application" setting like Ghostty. Scrollback only with `scrollback_restore`.
