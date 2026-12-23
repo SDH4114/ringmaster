@@ -217,6 +217,7 @@ fn search(text: &str) -> String {
 }
 
 /// What the web view reports.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 pub enum Event {
     /// The address, title or loading state may have changed.
@@ -262,6 +263,7 @@ impl Live {
 }
 
 /// A message of Ringmaster's script in the page (`annotate.js`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 pub enum Script {
     Picked(Element),
@@ -271,6 +273,7 @@ pub enum Script {
     Moved,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Script {
     pub fn parse(json: &str) -> Option<Script> {
         #[derive(Deserialize)]
@@ -324,6 +327,7 @@ pub fn parts(pane: Rect, line: usize, row: bool, gap: usize) -> Parts {
 /// A rectangle of window pixels as a subview's frame in points (x, y,
 /// width, height). `flipped`: the parent view's y grows downward; else it
 /// is measured from the parent's bottom, `height` points high.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn frame_in_points(r: Rect, scale: f64, height: f64, flipped: bool) -> (f64, f64, f64, f64) {
     let s = if scale > 0.0 { scale } else { 1.0 };
     let (x, y) = (r.x as f64 / s, r.y as f64 / s);
