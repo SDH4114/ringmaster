@@ -52,6 +52,7 @@ pub fn file_menu(
     target: FileTarget,
     dir: bool,
     git: bool,
+    apps: &[String],
 ) -> (Menu, HashMap<MenuId, Command>) {
     use FileOp::*;
     let mut b = Builder {
@@ -121,14 +122,24 @@ pub fn file_menu(
             ("Blame", Review(R::Blame)),
         ]);
     }
+    let at = actions.iter().position(|(_, op)| *op == Reveal);
     let entries: Vec<_> = actions
         .into_iter()
         .map(|(label, op)| b.command(label, Command::File(target.clone(), op)))
         .collect();
-    let items: Vec<_> = entries
+    let mut items: Vec<_> = entries
         .iter()
         .map(|entry| entry as &dyn IsMenuItem)
         .collect();
+    let apps: Vec<_> = apps
+        .iter()
+        .map(|a| b.command(a, Command::OpenIn(a.clone(), target.path.clone())))
+        .collect();
+    let apps: Vec<_> = apps.iter().map(|a| a as &dyn IsMenuItem).collect();
+    let open_in = submenu("Open In", &apps);
+    if !apps.is_empty() {
+        items.insert(at.unwrap_or(0), &open_in);
+    }
     (
         Menu::with_items(&items).expect("valid file menu"),
         b.commands,
@@ -139,6 +150,8 @@ pub fn file_menu(
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     File(FileTarget, FileOp),
+    /// This path in the app with this name.
+    OpenIn(String, std::path::PathBuf),
     Action(Action),
     /// Switch theme for this session.
     Theme(String),
@@ -738,17 +751,27 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
     (menu, b.commands)
 }
 
-/// Right-click menu of a space in the sidebar. `repo`: its folder is in
-/// a git repo; `worktree`: it is a worktree checkout (can be deleted);
-/// `ports`: servers running in its terminals.
-pub fn space_menu(
-    keybinds: &Keybinds,
-    repo: bool,
-    worktree: bool,
-    preset: Option<(&str, bool)>,
-    muted: bool,
-    ports: &[u16],
-) -> (Menu, HashMap<MenuId, Command>) {
+/// What the menu of a space depends on.
+#[derive(Default)]
+pub struct SpaceFacts {
+    /// Its folder is in a Git repository.
+    pub repo: bool,
+    /// It is a worktree checkout, not the main one: it can be deleted.
+    pub worktree: bool,
+    /// The preset it is from, and whether that opens on launch.
+    pub preset: Option<(String, bool)>,
+    pub muted: bool,
+    /// Servers in its terminals.
+    pub ports: Vec<u16>,
+    /// Apps its folder opens in, and its pages on the web.
+    pub apps: Vec<String>,
+    pub links: Vec<(String, String)>,
+}
+
+/// Right-click menu of a space in the sidebar.
+pub fn space_menu(keybinds: &Keybinds, space: &SpaceFacts) -> (Menu, HashMap<MenuId, Command>) {
+    let (repo, worktree, muted) = (space.repo, space.worktree, space.muted);
+    let preset = space.preset.as_ref().map(|(n, on)| (n.as_str(), *on));
     let mut b = Builder {
         keybinds,
         commands: HashMap::new(),
@@ -803,14 +826,28 @@ pub fn space_menu(
     let note = b.action("Workspace Note…", Action::WorkspaceNote);
     let status = b.action("Workspace Status…", Action::WorkspaceStatus);
     let nested = b.action("Find Nested Repositories…", Action::FindRepositories);
-    let open: Vec<MenuItem> = ports
+    let mut open: Vec<MenuItem> = space
+        .ports
         .iter()
         .take(5)
         .map(|p| b.action(&format!("Open localhost:{p}"), Action::OpenPort(*p)))
         .collect();
+    for (name, link) in &space.links {
+        open.push(b.action(&format!("Open {name}"), Action::OpenLink(link.clone())));
+    }
+    let apps: Vec<MenuItem> = space
+        .apps
+        .iter()
+        .map(|a| b.action(a, Action::OpenIn(a.clone())))
+        .collect();
+    let apps: Vec<&dyn IsMenuItem> = apps.iter().map(|i| i as _).collect();
+    let open_in = submenu("Open In", &apps);
     let s0 = sep();
     let mut items: Vec<&dyn IsMenuItem> = open.iter().map(|i| i as _).collect();
-    if !open.is_empty() {
+    if !apps.is_empty() {
+        items.push(&open_in);
+    }
+    if !items.is_empty() {
         items.push(&s0);
     }
     items.extend([

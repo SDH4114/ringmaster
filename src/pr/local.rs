@@ -51,6 +51,22 @@ pub fn repo_of(url: &str) -> Option<(&str, &str)> {
     (!owner.is_empty() && owner.bytes().all(login)).then_some((owner, name))
 }
 
+/// The page of the repository at a remote's address.
+pub fn page_of(url: &str) -> Option<String> {
+    let (owner, name) = repo_of(url)?;
+    let url = without_login(url.trim());
+    let (scheme, rest) = url.split_once("://").unwrap_or(("ssh", &url));
+    let host = rest.split('/').next()?;
+    // `github.com:ana/shop`, `ssh://git@github.com:22/ana/shop`; a port of
+    // a web server stays.
+    let host = match scheme {
+        "http" | "https" => host,
+        _ => host.split(':').next()?,
+    };
+    host.contains('.')
+        .then(|| format!("https://{host}/{owner}/{name}"))
+}
+
 /// Whether the address is `repo`'s (OWNER/REPO). Only the owner counts: a
 /// renamed repository keeps its old addresses.
 fn is_of(url: &str, repo: &str) -> bool {
@@ -323,6 +339,27 @@ mod tests {
 
     fn run(t: &Temp, args: &[&str]) {
         git(&t.0, args, None).unwrap();
+    }
+
+    #[test]
+    fn a_repository_has_a_page() {
+        let page = |url: &str| page_of(url).unwrap_or_default();
+        for url in [
+            "git@github.com:ana/shop.git",
+            "ssh://git@github.com/ana/shop.git",
+            "ssh://git@github.com:22/ana/shop",
+            "https://ana:token@github.com/ana/shop.git/",
+        ] {
+            assert_eq!(page(url), "https://github.com/ana/shop", "{url}");
+        }
+        assert_eq!(
+            page("https://git.example.com:8443/ana/shop"),
+            "https://git.example.com:8443/ana/shop"
+        );
+        // A folder, a host of ~/.ssh/config.
+        for url in ["/srv/ana/shop.git", "../hub.git", "work:ana/shop.git", ""] {
+            assert_eq!(page(url), "", "{url}");
+        }
     }
 
     #[test]

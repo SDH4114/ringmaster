@@ -435,6 +435,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Close Space", "close_space"),
     ("Jump to Workspace…", "jump_space"),
     ("Find Nested Repositories…", "find_repositories"),
+    ("Open Space In Another App or on the Web…", "open_in"),
     ("Workspace Note…", "workspace_note"),
     ("Workspace Status…", "workspace_status"),
     (

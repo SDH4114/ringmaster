@@ -260,6 +260,11 @@ pub enum Action {
     /// What the terminals use (`ring top`): `resources`; their servers:
     /// `resources:ports`.
     Resources(bool),
+    /// Open the space's folder in another app: `open_in:Zed`; without a
+    /// name a menu of them, and of the space's pages on the web.
+    OpenIn(String),
+    /// Open a web address in the browser.
+    OpenLink(String),
     /// Open a local server in the browser: `open_port:5173`.
     OpenPort(u16),
     /// When the computer may not fall asleep (the setting `keep_awake`):
@@ -768,6 +773,13 @@ impl Action {
                 "ports" => Action::Resources(true),
                 p => return Err(format!("`{p}` in `{s}` is not `ports`")),
             },
+            "open_in" => Action::OpenIn(param.map(str::trim).unwrap_or_default().to_string()),
+            "open_link" => match param.map(str::trim).unwrap_or_default() {
+                l if l.starts_with("https://") || l.starts_with("http://") => {
+                    Action::OpenLink(l.to_string())
+                }
+                _ => return Err(format!("`{s}` needs a web address")),
+            },
             "open_port" => Action::OpenPort(
                 param
                     .and_then(|p| p.trim().parse().ok())
@@ -973,6 +985,12 @@ mod tests {
         assert!(Action::parse("resources:disk").is_err());
         assert_eq!(Action::parse("open_port:5173"), Ok(Action::OpenPort(5173)));
         assert!(Action::parse("open_port").is_err() && Action::parse("open_port:0").is_err());
+        assert_eq!(Action::parse("open_in"), Ok(Action::OpenIn("".into())));
+        let zed = Action::OpenIn("VS Code".into());
+        assert_eq!(Action::parse("open_in:VS Code"), Ok(zed));
+        let link = Action::OpenLink("https://example.com/a:b".into());
+        assert_eq!(Action::parse("open_link:https://example.com/a:b"), Ok(link));
+        assert!(Action::parse("open_link:file:///etc").is_err());
         assert_eq!(
             Action::parse("goto_terminal:t5"),
             Ok(Action::GotoTerminal("t5".into()))

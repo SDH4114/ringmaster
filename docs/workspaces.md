@@ -177,6 +177,14 @@ These commands query the core's live terminals. Screen-only notices detected in 
 
 The screen may still turn off and lock, and closing the lid still puts the computer to sleep. While it is held, the tab row says *awake* (the word `awake` in `tab_bar_status`). On Linux this needs systemd (`systemd-inhibit`). `pmset -g assertions` (macOS) and `systemd-inhibit --list` show it as "An agent is working" or "Ringmaster is open". `agents` needs terminals in the core (`core = true`, the default).
 
+## Open a space elsewhere
+
+*Open In* in the menu of a space, and in the menus of Files and Changes, opens the folder or the file in another app: the editors and Git tools found on this computer, and Finder. `open_in = ["My Editor"]` in `config.toml` adds others by name.
+
+The menu of a space also opens its pages on the web: the issue its branch was made for, its pull request, and the links in its note.
+
+The command *Open Space In Another App or on the Web…* (`open_in`, or `open_in:Zed` for one app) shows both in one menu; give it a key in Settings → Shortcuts.
+
 ## Workspace notes and repositories
 
 Right-click a local workspace for **Workspace Note…**, **Workspace Status…** or **Find Nested Repositories…**. Notes and status are searchable with **Spaces + → Jump to Workspace…**. Each folder has one current note and one status, stored locally in the state directory. Changing a field leaves the other intact. Empty text clears a note. The status picker offers **No status**.

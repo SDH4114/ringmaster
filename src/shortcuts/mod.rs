@@ -90,6 +90,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "next_space",
             "previous_space",
             "goto_space",
+            "open_in",
             "move_",
             "close_space",
             "rename_space",

@@ -40,6 +40,7 @@ src/activity.rs      bounded in-memory agent events and live attention/working f
 src/checkpoint.rs    ring checkpoint, local per-folder status/notes in checkpoints.json with a writer lock
 src/markdown.rs      ring markdown PATH, read-only terminal preview and plain-text output
 src/archive.rs       archived workspace presets; atomically saves settings without deleting checkouts (tested); the Spaces heading shows an Archived button while any exist (`sidebar::show_archived`, `archived_count` caches the file count 2 s)
+src/openin.rs        Open In: apps found on this computer or named in `open_in`, links in a space's note (tested)
 src/projectsetup.rs  trusted ringmaster.toml [workspace]: env, copied files, shared directories, setup (tested)
 src/filebrowser.rs   per-space directory history and safe file creation (tested)
 src/files_ui.rs      Files navigation, path/filter input, keyboard and file operations (included by main.rs)
@@ -172,7 +173,7 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 ## Commands (verified)
 - Run: `cargo run --release`
 - Linux: `scripts/linux-release.sh [aarch64|x86_64]` -> `dist/`; tests in the image: `docker run --rm -v "$PWD":/src -e TERM=xterm-256color -e USER=root ring-build:aarch64 cargo test` (369 on Linux: macOS-only tests are `#[cfg]`-gated); cross-check from the Mac: `RUSTC=~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc ~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo check --target x86_64-unknown-linux-gnu --target-dir target/linux-check` (Homebrew's cargo has no Linux std)
-- Test: `cargo test` (841 tests on macOS, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
+- Test: `cargo test` (844 tests on macOS, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh` (ad-hoc signs the bundle: notifications need the bundle id in the signature); icon: `swift scripts/make_icon.swift assets/icon.png 1024`
 - Editor alone: `ring edit [file[:line[:col]]...]` (`--help` lists keys); viewer: `ring view <file> [page]`

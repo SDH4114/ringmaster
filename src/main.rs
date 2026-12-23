@@ -38,6 +38,7 @@ mod motion;
 mod muda;
 // The platform: AppKit on macOS, freedesktop tools on Linux.
 mod notice;
+mod openin;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(not(target_os = "macos"), path = "linux/os.rs")]
 mod os;
@@ -8768,6 +8769,7 @@ impl App {
                 | Action::GotoTerminal(_)
                 | Action::Resources(_)
                 | Action::OpenPort(_)
+                | Action::OpenLink(_)
                 | Action::KeepAwake(_)
                 | Action::StopBackground
                 | Action::StartAgent(_)
@@ -8948,6 +8950,14 @@ impl App {
             }
             Action::Resources(ports) => {
                 self.resources(*ports);
+                return true;
+            }
+            Action::OpenIn(app) => {
+                self.open_in(app);
+                return true;
+            }
+            Action::OpenLink(link) => {
+                open_outside(link);
                 return true;
             }
             Action::OpenPort(port) => {
@@ -10240,6 +10250,8 @@ impl App {
             | Action::GotoTerminal(_)
             | Action::Resources(_)
             | Action::OpenPort(_)
+            | Action::OpenIn(_)
+            | Action::OpenLink(_)
             | Action::KeepAwake(_)
             | Action::OpenFolder(_)
             | Action::FolderGone(_)
@@ -11256,7 +11268,9 @@ impl App {
                     root,
                     path: row.path.clone(),
                 };
-                let (menu, commands) = menu::file_menu(&self.user.keybinds, target, row.dir, git);
+                let apps = self.open_in_apps();
+                let (menu, commands) =
+                    menu::file_menu(&self.user.keybinds, target, row.dir, git, &apps);
                 self.context_commands = commands;
                 menu::show_context_menu(&menu, &window);
                 return;
@@ -11284,15 +11298,19 @@ impl App {
                     let muted = win_ref!(self)
                         .and_then(|w| w.book.space(w.book.current_space()))
                         .is_some_and(|s| s.muted);
-                    let ports = self.ports_in(&self.space_panes());
-                    menu::space_menu(
-                        &self.user.keybinds,
-                        top.is_some(),
+                    let space = menu::SpaceFacts {
+                        repo: top.is_some(),
                         worktree,
-                        preset.as_ref().map(|(n, on)| (n.as_str(), *on)),
+                        preset,
                         muted,
-                        &ports,
-                    )
+                        ports: self.ports_in(&self.space_panes()),
+                        apps: match &folder {
+                            Some(_) => self.open_in_apps(),
+                            None => Vec::new(),
+                        },
+                        links: self.space_links(),
+                    };
+                    menu::space_menu(&self.user.keybinds, &space)
                 };
                 self.context_commands = commands;
                 if let Some(w) = win_ref!(self) {
@@ -11426,6 +11444,11 @@ impl App {
                 self.perform(event_loop, &Action::ToggleReadonly);
             }
             menu::Command::File(target, op) => self.file_command(target, op),
+            menu::Command::OpenIn(app, path) => {
+                if let Err(e) = openin::open(&app, &path, &self.user.config.open_in) {
+                    self.error_toast("Open In", &e);
+                }
+            }
             menu::Command::RenameTerminal => self.ask_title(false),
             menu::Command::RenameTab => self.ask_title(true),
             menu::Command::ToggleSecureInput => {

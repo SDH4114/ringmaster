@@ -195,6 +195,10 @@ continue_after_limit = true
 # the turn can be undone. They are in Ringmaster's state folder (also of files
 # that aren't in Git; not of ignored ones) for two to three weeks.
 chat_snapshots = true
+# More apps for "Open In" (menus of spaces and files), by name: on macOS as
+# in the Applications folder, on Linux the program. Known editors are found
+# by themselves.
+open_in = []
 # Keep the computer from falling asleep: "agents" = while an agent works,
 # "on" = while Ringmaster is open, "off" = never. The screen may still turn
 # off, and a closed lid still puts it to sleep.
@@ -360,6 +364,7 @@ pub struct Config {
     pub keep_awake: String,
     pub agent_approvals: String,
     pub agent_safe_commands: Vec<String>,
+    pub open_in: Vec<String>,
     pub agent_helpers_max: usize,
     pub usage_bar: bool,
     pub usage_claude: bool,
@@ -453,6 +458,7 @@ impl Default for Config {
             chat_snapshots: true,
             keep_awake: "off".into(),
             agent_approvals: "safe".into(),
+            open_in: Vec::new(),
             agent_safe_commands: [
                 "git status",
                 "git diff",

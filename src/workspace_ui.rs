@@ -169,6 +169,72 @@ impl App {
         ports
     }
 
+    /// Names of the apps a folder or a file here can open in.
+    fn open_in_apps(&self) -> Vec<String> {
+        let apps = openin::apps(&self.user.config.open_in).into_iter();
+        let mut names: Vec<String> = apps.map(|a| a.name).collect();
+        names.push(openin::FILES.into());
+        names
+    }
+
+    /// The space's folder in another app; "" = a menu of the apps and of
+    /// the space's pages on the web.
+    fn open_in(&mut self, app: &str) {
+        let sid = win_ref!(self).map(|w| w.book.current_space());
+        let folder = sid.ok_or("No window".into());
+        let folder = match folder.and_then(|s| self.checkpoint_folder(s)) {
+            Ok(f) => f,
+            Err(e) => return self.error_toast("Open In", &e),
+        };
+        if !app.is_empty() {
+            if let Err(e) = openin::open(app, &folder, &self.user.config.open_in) {
+                self.error_toast("Open In", &e);
+            }
+            return;
+        }
+        let mut entries = vec![popup::Entry::heading("Open the folder in")];
+        for a in self.open_in_apps() {
+            entries.push(popup::Entry::item(&a, Action::OpenIn(a.clone())));
+        }
+        let links = self.space_links();
+        if !links.is_empty() {
+            entries.push(popup::Entry::separator());
+            entries.push(popup::Entry::heading("On the web"));
+        }
+        for (name, link) in links {
+            entries.push(popup::Entry::item(&name, Action::OpenLink(link)));
+        }
+        self.place_popup(entries, false, None);
+    }
+
+    /// The space's pages on the web: the issue its branch is for, its pull
+    /// request as far as it is known, and what its note links to.
+    fn space_links(&self) -> Vec<(String, String)> {
+        let sid = win_ref!(self).map(|w| w.book.current_space());
+        let Some(folder) = sid.and_then(|s| self.checkpoint_folder(s).ok()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(root) = worktree::toplevel(&folder) {
+            let branch = sidebar::git_branch_cached(&root).unwrap_or_default();
+            if let Some((n, url)) = pr::source::issue_page(&root, &branch) {
+                out.push((format!("Issue #{n}"), url));
+            }
+            if self.user.config.pull_request_status
+                && let pr::brief::Found::Pr(b) = self.pr_brief(&root)
+            {
+                out.push((format!("Pull Request #{}", b.number), b.url));
+            }
+        }
+        let note = checkpoint::get(&folder).map(|r| r.note);
+        for link in openin::links(&note.unwrap_or_default()).into_iter().take(5) {
+            if !out.iter().any(|(_, l)| *l == link) {
+                out.push((openin::short(&link), link));
+            }
+        }
+        out
+    }
+
     /// Opens a local server in the browser, at the address its terminal
     /// shows.
     fn open_port(&mut self, port: u16) {

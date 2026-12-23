@@ -3837,6 +3837,7 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if has("reset settings") => "arrow.counterclockwise",
         _ if has("what's new") => "sparkles",
         _ if has("resources") => "cpu",
+        _ if has("another app") => "arrow.up.forward.app",
         _ if has("keep awake") => "cup.and.saucer",
         _ if has("listening ports") => "network",
         _ if has("welcome") => "hand.wave",

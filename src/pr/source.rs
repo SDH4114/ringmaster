@@ -395,6 +395,13 @@ pub fn closing(root: &Path, branch: &str) -> Option<String> {
     noted(root, branch, Note::Issue).map(|n| format!("Closes #{n}"))
 }
 
+/// The issue a branch was made for: its number and its page.
+pub fn issue_page(root: &Path, branch: &str) -> Option<(u64, String)> {
+    let n = noted(root, branch, Note::Issue)?;
+    let home = super::local::page_of(&super::local::origin(root))?;
+    Some((n, format!("{home}/issues/{n}")))
+}
+
 /// The number of the pull request a branch is a checkout of. `gh` finds it
 /// by the branch's name only, and a fork's gets another name here.
 pub fn pull_of(root: &Path, branch: &str) -> Option<String> {
@@ -724,6 +731,12 @@ mod tests {
         assert_eq!(pull_of(&t.0, "gone"), None);
         note(&t.0, "gone", Note::Issue, 12);
         assert_eq!(closing(&t.0, "gone").as_deref(), Some("Closes #12"));
+        // Its page is known once there is a repository on the web.
+        assert_eq!(issue_page(&t.0, "gone"), None);
+        let url = "git@github.com:ana/shop.git";
+        run(&t.0, &["remote", "set-url", "origin", url]);
+        let page = "https://github.com/ana/shop/issues/12".to_string();
+        assert_eq!(issue_page(&t.0, "gone"), Some((12, page)));
         // `gh pr checkout` without leave to push says it itself.
         run(&t.0, &["config", "branch.gone.merge", "refs/pull/3/head"]);
         assert_eq!(pull_of(&t.0, "gone").as_deref(), Some("3"));

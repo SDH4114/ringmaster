@@ -42,7 +42,8 @@ comments for an agent), `pull_request[:<number>]`, `start_chat:<agent>`,
 output, unsent), `add_machine`,
 `remove_machine:<target>`, `stop_terminal:<t>`, `peek_terminal:<t>`,
 `goto_terminal:<t>` (shows it), `stop_background`,
-`resources` (CPU and memory of the terminals), `resources:ports` (their
+`open_in` (a menu of apps for the space's folder, and its pages on the web;
+`open_in:Zed` for one), `resources` (CPU and memory of the terminals), `resources:ports` (their
 servers), `open_port:<number>` (in the browser),
 `keep_awake:off|agents|on` (when the computer may not sleep), `new_menu` (the "+" menu), `space_menu` (the SPACES "+" menu: new space, open or delete a saved one), `new_space_dialog`,
 `connect_agent:claude`,

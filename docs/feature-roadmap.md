@@ -20,7 +20,7 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 
 - [x] Shortcuts screen: search by name or key, taken keys, recording, built-in keys back.
 - [x] One picker over open tabs, files, sessions and agents (Go To).
-- [ ] Open a folder or file in another app; links to the issue and the pull request of a space.
+- [x] Open a folder or file in another app; links to the issue and the pull request of a space.
 
 ## Git and review
 
