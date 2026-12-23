@@ -628,6 +628,7 @@ impl MenuBar {
         let float = b.action("Float on Top", Action::ToggleWindowFloatOnTop);
         let schedules = b.action("Schedules…", Action::Schedules);
         let resources = b.action("Resources…", Action::Resources(false));
+        let spending = b.action("Spending…", Action::Spending);
         let window = submenu(
             "Window",
             &[
@@ -636,6 +637,7 @@ impl MenuBar {
                 &float,
                 &schedules,
                 &resources,
+                &spending,
                 &sep(),
                 &tab_items[0],
                 &tab_items[1],
@@ -1103,12 +1105,14 @@ pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId
         st.meters,
     );
     let docks = dock_items(&mut b, crate::dock::Block::Usage, st.at);
+    let history = b.action("Show History…", Action::Spending);
     let hide = b.command("Hide Usage Bar", set("usage_bar", "false".into()));
     let settings = b.action("Settings…", Action::Settings(String::new()));
     let (s1, s2, s3, s4) = (sep(), sep(), sep(), sep());
     let mut items: Vec<&dyn IsMenuItem> = agents.iter().map(|i| i as &dyn IsMenuItem).collect();
     items.extend([
         &how as &dyn IsMenuItem,
+        &history,
         &s1,
         &five,
         &week,

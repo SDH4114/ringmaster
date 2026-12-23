@@ -52,6 +52,7 @@ src/importer.rs      settings taken over from Ghostty and Kitty: reads their fil
 src/profiles.rs      agent profiles: agents.toml (a table named like an agent changes it, any other is one more agent), what the menus list, `ring agent exec` (tested)
 src/quickcmd.rs      quick commands: commands.toml (name, command, hotkey, dir, open = tab/split/current/background), hotkey -> keybind lines, Quick Command window model, hotkey recording (tested)
 src/shortcuts/       Settings > Shortcuts: every command with its keys, search (also by pressing a key), clashes, changes written to `keybinds` / commands.toml (mod.rs pure, view.rs draws it; tested)
+src/limit_ui.rs      "Go On With…" of a chat at its usage limit: who could, the new chat, telling the old one (included by main.rs)
 src/shortcuts_ui.rs  that section's keys, mouse and saving in the window (included by main.rs)
 src/presets.rs       space presets: parse/list ~/.config/ringmaster/spaces/*.toml (tested)
 src/icons.rs         agent/model logos (assets/agents/*.png) and program marks (assets/programs/*.png, whole command names only): name -> icon, decode, scaled draw, menu RGBA (tested)
@@ -125,6 +126,10 @@ src/schedules/       `ring schedules`: agents that get a prompt at a time
   store.rs           schedules.toml (config folder; a change keeps the rest of the file as written) and schedule-runs.json (state folder)
   runner.rs          runs them, in the core: a thread with `Host` = what it needs of the core (tested with a stand-in core)
   view.rs mod.rs     the screen without I/O; the program around it and the CLI
+src/spending/        `ring spending`: what chats used
+  store.rs           `Used` (tokens, and a cost only where the agent says one), spending.jsonl in the state folder: a line a turn, a lock, days instead of turns after 90 days (tested)
+  look.rs            sums by day, project, agent, model (pure, tested)
+  view.rs mod.rs     the screen without I/O; the program around it, `list [--json]`, `Book` (the chat's host writes with it)
 src/helpers/         `ring helpers`: agents that other agents started, their answers, what becomes of their work
   look.rs            the tree from the core's list, what is in a helper's checkout (`Work`); tested with real Git
   start.rs           `ring agent start`: the plan, starting it in a worktree, waiting for a place (`ring agent queued`); tested with real Git, a stand-in core
@@ -214,7 +219,7 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 ## Commands (verified)
 - Run: `cargo run --release`
 - Linux: `scripts/linux-release.sh [aarch64|x86_64]` -> `dist/`; tests in the image: `docker run --rm -v "$PWD":/src -e TERM=xterm-256color -e USER=root ring-build:aarch64 cargo test` (369 on Linux: macOS-only tests are `#[cfg]`-gated); cross-check from the Mac: `RUSTC=~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc ~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo check --target x86_64-unknown-linux-gnu --target-dir target/linux-check` (Homebrew's cargo has no Linux std)
-- Test: `cargo test` (1106 tests on macOS, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
+- Test: `cargo test` (1143 tests on macOS, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh` (ad-hoc signs the bundle: notifications need the bundle id in the signature); icon: `swift scripts/make_icon.swift assets/icon.png 1024`
 - Editor alone: `ring edit [file[:line[:col]]...]` (`--help` lists keys); viewer: `ring view <file> [page]`
@@ -227,6 +232,7 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 - Worktrees: `ring worktrees [--all]`; `ring worktrees list [--all] [--json]`
 - Browser pane: `ring browse [URL]` (other terminals and Linux: the system's browser)
 - Schedules: `ring schedules`; `ring schedules list|runs [--json]`, `add|set|on|off|run|rm` (`--help`)
+- Spending: `ring spending`; `ring spending list [--days N] [--json]`
 - Resources and ports: `ring top [--ports]`; `ring top list [--json]`
 - The interface as a picture without a screen recording: `RING_RENDERER=cpu RING_FRAME_PNG=/tmp/x.png` writes every frame there
 - Core in tests: `RING_SOCKET=/tmp/x/core.sock` (keep the path short: Unix socket paths max ~104 bytes); `ring core stop` waits until it's gone.
@@ -381,6 +387,8 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 - Questions the agent doesn't wait for (`Ask::Questions.meanwhile`; Codex's `request_user_input_async` arrives as an agent message with `delivery: async`) belong to the host, not the adapter: the answer is a steered message quoting the question (`host::answer_meanwhile`, the form Codex's own clients send), and any other message, Stop or the agent's end takes the card back (`let_go`). While the turn runs the chat reports `blocked`/`question`; once it is over, how it ended. `Chat::held_up` = a question that really stops the agent. Tried with a stand-in Codex: the tool is off by default in 0.179.
 - Chats keep the usage bar fresh: Claude's `rate_limit_event` is saved like the status line's report (`usage::save_claude`).
 - At the plan's usage limit (`Chat.limit`; the adapters set `Out.limit`: Claude from `rate_limit_event` + a failed result, Codex from `usageLimitExceeded` + `account/rateLimits/updated`) the host holds the queue and goes on 30 s after the reset by the wall clock (`Session::tick`, looked at every minute: time asleep isn't counted), if `continue_after_limit`. Reported as `working` with `kind=limit`, shown as "paused" (`Report::shown`), so `ring wait` keeps waiting; without going on by itself it is `error` with the same kind. Tried live only with a stand-in agent.
+- Going on with another account at a limit (`limit_ui.rs`): only a click in a menu (`Action::GoOnWith` has no text form, so `ring do` can't). A session file belongs to its account, so the new chat gets text (`agenttask::limit_prompt`: Hand Off's prompt and the waiting messages). The old chat is told not to go on before the new one starts, and who took over (`Input::WentOn` → `Limit.with`) only once it runs; a start that fails puts `auto` back. The window looks up who could go on (`glance_at_limits`, no timer) and gives the dock the names. No automatic switching: Haos decides that.
+- Spending history (`src/spending`, `spending_history`): only chats, written by the host when a turn ends (`Out.used`). Adapters report the difference of the agent's running totals, because Claude's `modelUsage`/`total_cost_usd` and Codex's `tokenUsage.total` grow over a session: `Start.counted` is where a resumed session's total stood (`history::counted`: Claude's `cost-state` line in its transcript, seen in real files but not documented; Codex tells `total` and `last` together, so what came before is their difference). Not known = only the turn's own `usage`, no cost. A total that fell counts anew. Never a price table of our own; ACP costs only in USD, and its draft `token_usage` update isn't read. Checked with stand-ins, not with real accounts.
 - Review: comments are kept outside the repository (`reviews/` in the state folder), keyed by the line's text and its neighbours, so they follow the code. Sending them pastes one message into a running agent or starts a new one. Discarding asks, and keeps the patch in `reviews/discarded`.
 - Conflicts (`src/conflicts`): sides are called by their branches (`State.ours/theirs`; in a rebase Git's "ours" is the branch underneath). A side is taken byte by byte in the file as it was shown (`Text`), else refused. Every step keeps the file and its index entries (`ls-files -u` → `update-index --index-info`), so `z` brings the conflict back exactly. `Go` acts only on the stop that was looked at (`State.run`), with `GIT_EDITOR=true`. The open screen looks at file times every 2 s and runs Git only when one changed. Rows marked `U` in Changes are all of Git's unmerged states.
 - Pull requests (Haos's call: take over what Orca has): only through `gh`, no tokens of our own. Whatever changes GitHub asks first. Text from GitHub reaches agents quoted, as data. Tests never call GitHub: `gh::tests::fake` stands in.

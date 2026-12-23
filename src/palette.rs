@@ -434,6 +434,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Clean Up Worktrees…", "clean_worktrees"),
     ("Helpers of Agents…", "helpers"),
     ("Schedules…", "schedules"),
+    ("Spending…", "spending"),
     ("Resources: CPU and Memory…", "resources"),
     ("Listening Ports…", "resources:ports"),
     #[cfg(target_os = "macos")]

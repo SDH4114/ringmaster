@@ -111,8 +111,20 @@ When a turn ends because the plan's usage limit is used up, the row above the me
 
 - **Don't** (or Esc) keeps it stopped, **Go On Now** doesn't wait, and a message of your own goes out at once.
 - Settings → Agents → *Go on after a usage limit* (`continue_after_limit`, on by default) decides it for every chat.
+- *Go On With…* is there when you have another account as an [agent profile](#agent-profiles) or another agent installed. Pick who takes over: a new chat opens in the same folder and gets the end of this conversation as text, with the messages that were waiting (those with pictures stay). Another account can't open the session itself. This chat stays, says who went on, and does nothing by itself after the reset; *Go On Now* still works. Ringmaster never switches accounts by itself. Profiles with the same environment are marked *likely the same limit*.
 - Claude Code and Codex say when their limits reset. When an agent doesn't, or the reset is more than a month away, the chat waits for you.
 - The chat has to stay open. A computer that sleeps through the reset goes on when it wakes up; see *Keep the computer awake* in [workspaces.md](workspaces.md).
+
+### What agents used
+
+**Window → Spending…**, *Show History…* in the menu of the usage bar, or `ring spending` shows what your chats used: today, in 7 or in 30 days, a bar for each day, and a table by project, agent or model. Click a heading to sort by it.
+
+- Every finished turn of a chat counts once, also after a resumed session. Agents in their own terminal interface aren't counted.
+- Costs are only what the agent itself reports. For Claude Code that is its own estimate at API prices, not a bill: a plan is paid separately. Codex reports none, so it has tokens and *no cost reported*. Ringmaster has no price list and computes no prices. `≥` stands before a sum when some of its turns had no cost.
+- After a session is resumed whose earlier total isn't known, the first turn has only tokens.
+- It stays on this computer, in `spending.jsonl` beside the session: time, agent, profile, model, folder and numbers, no text. After 90 days the turns of a day become one line.
+- *Clear History…* deletes it, after asking. Settings → Usage → *Spending history* (`spending_history`, on by default) turns it off.
+- For scripts: `ring spending list [--days N] [--json]`.
 
 ### Agent profiles
 

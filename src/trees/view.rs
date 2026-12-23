@@ -715,7 +715,14 @@ impl View {
                 [one] => one.name(),
                 l => many(l.len(), "worktree"),
             };
-            put_question(&mut ink, w, &format!("Remove {what}?"), "1;33", bg);
+            put_question(
+                &mut ink,
+                w,
+                &format!("Remove {what}?"),
+                "1;33",
+                bg,
+                &self.colors,
+            );
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {

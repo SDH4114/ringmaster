@@ -1430,7 +1430,7 @@ impl View {
         let bg = Some(mix(self.colors.bg, self.colors.fg, 0.07));
         let mut ink = Ink::new(w);
         if let Mode::Ask { text, .. } = &self.mode {
-            put_question(&mut ink, w, text, "1;33", bg);
+            put_question(&mut ink, w, text, "1;33", bg, &self.colors);
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {

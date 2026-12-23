@@ -568,6 +568,25 @@ pub fn handoff_prompt(from: &str, dir: &Path, transcript: &str) -> String {
     )
 }
 
+/// The first message of an agent that goes on for one that is at its
+/// plan's usage limit. `waiting`: what the person had written for that one
+/// and it never got.
+pub fn limit_prompt(from: &str, dir: &Path, transcript: &str, waiting: &[String]) -> String {
+    let mut text = handoff_prompt(from, dir, transcript);
+    text.push_str(
+        "\nIt stopped only because the usage limit of its account was reached. \
+         That limit isn't yours, and it won't go on itself.\n",
+    );
+    if !waiting.is_empty() {
+        text.push_str("\nThese messages were still waiting for it; do them after that work:\n");
+    }
+    for m in waiting {
+        let fence = fence_for(m);
+        text.push_str(&format!("\n{fence}text\n{}\n{fence}\n", m.trim()));
+    }
+    text
+}
+
 /// PATH as the user's login shell sets it (rc files included): an app
 /// started from the Dock only has launchd's short one.
 pub fn login_path(shell: &Path) -> Option<String> {
@@ -703,6 +722,17 @@ mod tests {
             let kept = tail.trim_start_matches("[earlier output left out]\n");
             assert!(text.ends_with(kept), "budget {budget}: {kept:?}");
         }
+    }
+
+    #[test]
+    fn going_on_for_another_brings_what_waited() {
+        let p = limit_prompt("Claude Code", Path::new("/repo"), "ran the tests", &[]);
+        assert!(p.contains("ran the tests") && p.contains("usage limit"));
+        assert!(!p.contains("still waiting"));
+        let two = ["Update the docs".to_string(), "Run ```x```".to_string()];
+        let p = limit_prompt("Claude Code", Path::new("/repo"), "ran the tests", &two);
+        assert!(p.contains("```text\nUpdate the docs\n```\n"));
+        assert!(p.ends_with("````text\nRun ```x```\n````\n"));
     }
 
     #[test]

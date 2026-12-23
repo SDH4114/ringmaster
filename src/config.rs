@@ -252,6 +252,9 @@ usage_opencode = false
 usage_agy = false
 usage_style = "bars"
 usage_resets = true
+# What each finished turn of a chat used (tokens, and the cost where the
+# agent reports one), on this computer only: `ring spending`.
+spending_history = true
 # Which limits each agent shows, and the agents' order left to right
 # (drag them in the bar to change it). Click the usage bar for these too.
 usage_five_hour = true
@@ -420,6 +423,7 @@ pub struct Config {
     pub usage_codex: bool,
     pub usage_opencode: bool,
     pub usage_agy: bool,
+    pub spending_history: bool,
     pub usage_style: String,
     /// Show when each window starts over.
     pub usage_resets: bool,
@@ -561,6 +565,7 @@ impl Default for Config {
             usage_codex: true,
             usage_opencode: false,
             usage_agy: false,
+            spending_history: true,
             usage_style: "bars".into(),
             usage_resets: true,
             usage_five_hour: true,

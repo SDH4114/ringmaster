@@ -4285,6 +4285,7 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if has("reset settings") => "arrow.counterclockwise",
         _ if has("what's new") => "sparkles",
         _ if has("schedules") => "calendar.badge.clock",
+        _ if has("spending") => "chart.bar",
         _ if has("helpers") => "person.2",
         _ if has("resources") => "cpu",
         _ if has("review conflicts") => CONFLICT_SYMBOL,
