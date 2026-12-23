@@ -126,12 +126,14 @@ cp -R target/release/Ringmaster.app /Applications/
 - Custom prompt for zsh and bash, without editing your dotfiles
 - Native macOS menu bar (Ringmaster, File, Edit, View, Window, Help) and right-click menu; shortcuts shown in menus follow your keybinds
 - Per-pane read-only mode, custom terminal titles, Secure Keyboard Entry, theme switching from the View menu, light/dark window (`set_window_theme`)
+- Settings taken over from Ghostty or Kitty: font, colors and theme, cursor, padding, shortcuts (Ringmaster > Import Settings; shows what changes first)
 - Ghostty's default macOS keybinds; works with non-Latin keyboard layouts
 
 ## Configuration
 Press **Cmd+,** to create and open `~/.config/ringmaster/`. **Cmd+Shift+,** reloads it.
 
 - `config.toml`: font, theme, colors, shell, working directory, prompt, splits, mouse, window size. `ring +show-config` prints every option with comments.
+- Coming from Ghostty or Kitty: **Ringmaster > Import Settings** (also in the palette) reads their files, lists what would change (old → new, and what stays behind) and writes it into `config.toml`, `themes/` and `keybinds` after you agree. Kitty's `map` lines have a syntax of their own and stay behind.
 - `themes/<name>.toml`: your own colors (see `themes/example.toml.txt`).
 - Sidebar rows: `sidebar_space_row = "name | branch machine"` and `sidebar_agent_row = "agent | place"` pick what a row shows (before `|` the text, after it the dim detail); tokens are listed in `ring +show-config`, `$key` shows a terminal's label (`ring label t3 task="fix login"`).
 - `commands.toml`: quick commands (name, command, hotkey, folder, where it runs: tab, split, current or background). Make them in **+ > New Command…**; run them from the + menu, the palette or their hotkey.

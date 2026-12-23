@@ -57,6 +57,7 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [ ] Remote core, reconnectable SSH sessions, remote file browsing and transfers.
 - [ ] Remote worktrees, isolated development environments, suspend and resume.
 - [ ] Device pairing, mobile notifications, review, approvals and replies.
-- [ ] Windows and WSL support, managed configuration, import and migration tools.
+- [x] Settings imported from Ghostty and Kitty.
+- [ ] Windows and WSL support, managed configuration, migration tools.
 
 Each item needs tests on the relevant platform. Remote access, external account connections and publishing require separate configuration.

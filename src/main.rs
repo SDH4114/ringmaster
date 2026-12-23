@@ -28,6 +28,7 @@ mod gitreview;
 mod glass;
 mod goto;
 mod icons;
+mod importer;
 mod machines;
 mod markdown;
 mod menu;
@@ -1984,6 +1985,8 @@ struct App {
     quick: Option<WindowId>,
     /// Running the close the user already confirmed (no second question).
     confirmed: bool,
+    /// What `import_settings` found and asked about.
+    importing: Option<importer::Plan>,
     /// toggle_background_opacity: show the window opaque for now.
     opaque_override: bool,
     /// Actions of the registered `global:` hotkeys.
@@ -2149,6 +2152,7 @@ impl App {
             global_actions: Vec::new(),
             opaque_override: false,
             confirmed: false,
+            importing: None,
             pending_keys: Vec::new(),
             key_at: None,
             press_at: None,
@@ -8834,6 +8838,7 @@ impl App {
                 | Action::KeybindHelp
                 | Action::OpenConfig
                 | Action::OpenAgents
+                | Action::ImportSettings(_)
                 | Action::ReloadConfig
                 | Action::SetWindowTheme(_)
                 | Action::CheckForUpdates
@@ -9469,6 +9474,7 @@ impl App {
                 self.open_editor(path);
                 return true;
             }
+            Action::ImportSettings(from) => return self.import_settings(*from),
             Action::ResetSettings => {
                 if !self.confirmed {
                     let (Some(wid), Some(w)) = (self.active, win_ref!(self)) else {
@@ -10316,6 +10322,7 @@ impl App {
             | Action::ChatHistory
             | Action::EditFile(_)
             | Action::ResetSettings
+            | Action::ImportSettings(_)
             | Action::RunCommand(_)
             | Action::NewCommand
             | Action::EditCommand(_)

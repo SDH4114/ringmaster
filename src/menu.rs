@@ -17,6 +17,7 @@ use muda::{
 use crate::engine::action::{Action, CloseTabMode, SplitTarget, TabTarget};
 use crate::engine::keybind::{KeyName, Keybinds, Trigger, mods};
 use crate::engine::layout::Direction;
+use crate::importer::Source;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FileOp {
@@ -412,6 +413,9 @@ impl MenuBar {
         let reload = b.action("Reload Configuration", Action::ReloadConfig);
         let open_file = b.action("Open Config File", Action::OpenConfig);
         let folder = b.command("Open Config Folder", Command::OpenConfigFolder);
+        let ghostty = b.action("From Ghostty…", Action::ImportSettings(Source::Ghostty));
+        let kitty = b.action("From Kitty…", Action::ImportSettings(Source::Kitty));
+        let import = submenu("Import Settings", &[&ghostty, &kitty]);
         let secure_input = b.check("Secure Keyboard Entry", Command::ToggleSecureInput, false);
         let install_cli = b.action("Install ring Command…", Action::InstallCli);
         let restart_core = b.action("Restart Core…", Action::RestartCore);
@@ -426,6 +430,7 @@ impl MenuBar {
                 &open_file,
                 &reload,
                 &folder,
+                &import,
                 &sep(),
                 &install_cli,
                 &restart_core,

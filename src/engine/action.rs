@@ -88,6 +88,8 @@ pub enum Action {
     OpenConfig,
     /// Opens agents.toml: how agents are started.
     OpenAgents,
+    /// Takes over the settings of another terminal (asks first).
+    ImportSettings(crate::importer::Source),
     ReloadConfig,
     ToggleFullscreen,
     NewSplit(Direction),
@@ -443,6 +445,10 @@ impl Action {
             "quit" => Action::Quit,
             "open_config" => Action::OpenConfig,
             "open_agents" => Action::OpenAgents,
+            "import_settings" => param
+                .and_then(|p| crate::importer::Source::parse(p.trim()))
+                .map(Action::ImportSettings)
+                .ok_or("import_settings needs ghostty or kitty")?,
             "reload_config" => Action::ReloadConfig,
             "reset_settings" => Action::ResetSettings,
             "toggle_fullscreen" => Action::ToggleFullscreen,
@@ -1112,6 +1118,12 @@ mod tests {
             Action::parse("inspector:toggle"),
             Ok(Action::Inspector(None))
         );
+        assert_eq!(
+            Action::parse("import_settings:kitty"),
+            Ok(Action::ImportSettings(crate::importer::Source::Kitty))
+        );
+        assert!(Action::parse("import_settings").is_err());
+        assert!(Action::parse("import_settings:xterm").is_err());
         assert_eq!(
             Action::parse("check_for_updates"),
             Ok(Action::CheckForUpdates)

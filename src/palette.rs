@@ -379,6 +379,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("New Tab", "new_tab"),
     ("Open File in Editor…", "edit_file"),
     ("Reset Settings to Defaults…", "reset_settings"),
+    ("Import Settings From Ghostty…", "import_settings:ghostty"),
+    ("Import Settings From Kitty…", "import_settings:kitty"),
     ("Connect Claude Code (agent status)", "connect_agent:claude"),
     ("Connect Codex (agent status)", "connect_agent:codex"),
     (

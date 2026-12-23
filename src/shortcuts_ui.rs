@@ -12,6 +12,67 @@ struct Shortcuts {
 }
 
 impl App {
+    /// Takes over the settings of another terminal: shows what would change,
+    /// and writes exactly that after a yes.
+    fn import_settings(&mut self, from: importer::Source) -> bool {
+        let name = from.name();
+        let dir = config::config_dir();
+        if self.confirmed {
+            let Some(plan) = self.importing.take() else {
+                return false;
+            };
+            let done = config::ensure_starter_files()
+                .map_err(|e| e.to_string())
+                .and_then(|_| plan.apply(from, &dir));
+            if let Err(e) = &done {
+                self.error_toast(&format!("Couldn't take over {name}'s settings"), e);
+            }
+            self.reload_config();
+            self.redraw_all();
+            if done.is_ok() {
+                let what = "They are in config.toml and keybinds now.".to_string();
+                self.push_toast(format!("Settings from {name}"), what, "done", None);
+            }
+            return done.is_ok();
+        }
+        let plan = match importer::look(from, &importer::Here::find(), &dir) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                let what = "It has no settings file on this computer.".to_string();
+                self.push_toast(format!("Nothing from {name}"), what, "idle", None);
+                return true;
+            }
+            Err(e) => {
+                self.error_toast(&format!("Couldn't read {name}'s settings"), &e);
+                return false;
+            }
+        };
+        if plan.is_empty() {
+            let mut what = "Everything Ringmaster can use is the same already.".to_string();
+            if !plan.skipped.is_empty() {
+                what = plan.text().trim_start().to_string();
+            }
+            self.push_toast(format!("Nothing new in {name}"), what, "idle", None);
+            return true;
+        }
+        let (Some(wid), Some(w)) = (self.active, win_ref!(self)) else {
+            return false;
+        };
+        let proxy = self.proxy.clone();
+        os::confirm_required(
+            &w.window,
+            &format!("Use {name}'s settings?"),
+            &plan.text(),
+            "Use Them",
+            move || {
+                let action = Action::ImportSettings(from);
+                let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action));
+            },
+        );
+        self.importing = Some(plan);
+        true
+    }
+
     /// Reads the keys once the section is shown (again after a reload).
     fn load_shortcuts(&mut self) {
         if self.shortcuts.is_some() {

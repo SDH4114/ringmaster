@@ -953,13 +953,20 @@ pub fn config_dir() -> PathBuf {
 pub fn load_theme(dir: &Path, name: &str) -> Result<Theme, String> {
     let path = dir.join("themes").join(format!("{name}.toml"));
     if let Ok(text) = fs::read_to_string(&path) {
-        let file: ThemeFile =
-            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        return Theme::ringmaster()
-            .apply(&file)
-            .map_err(|e| format!("{}: {e}", path.display()));
+        return theme_from(&text).map_err(|e| format!("{}: {e}", path.display()));
     }
     Theme::builtin(name).ok_or_else(|| format!("unknown theme `{name}` (try `ring +list-themes`)"))
+}
+
+/// The theme a file's `text` describes. Colors it leaves out are those of
+/// "ringmaster"; the accent is the computer's own then.
+pub fn theme_from(text: &str) -> Result<Theme, String> {
+    let file: ThemeFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    let base = Theme {
+        accent: None,
+        ..Theme::ringmaster()
+    };
+    base.apply(&file)
 }
 
 /// Built-in themes that come as a light and a dark version.
@@ -976,6 +983,11 @@ fn theme_pair(name: &str) -> Option<(&'static str, &'static str)> {
         .iter()
         .copied()
         .find(|(l, d)| *l == name || *d == name)
+}
+
+/// A built-in theme that comes as a light and a dark version.
+pub fn has_two_sides(name: &str) -> bool {
+    theme_pair(name).is_some()
 }
 
 /// The theme to use from a `theme` setting: a name, or Ghostty's
@@ -1153,6 +1165,15 @@ pub fn ensure_starter_files() -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_theme_file_without_an_accent_follows_the_computer() {
+        let theme = theme_from("background = \"#101010\"").unwrap();
+        assert_eq!((theme.background, theme.accent), (0x101010, None));
+        assert_eq!(theme.foreground, Theme::ringmaster().foreground);
+        let own = theme_from("accent = \"#0a84ff\"").unwrap();
+        assert_eq!(own.accent, Some(0x0a84ff));
+    }
 
     #[test]
     fn a_theme_can_follow_the_system_appearance() {
