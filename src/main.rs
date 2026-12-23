@@ -7,6 +7,7 @@ mod agenttask;
 mod archive;
 mod backend;
 mod branchname;
+mod browser;
 #[cfg(not(target_os = "macos"))]
 #[path = "linux/cg.rs"]
 mod cg;
@@ -81,6 +82,8 @@ mod uifont;
 mod update;
 mod usage;
 mod viewer;
+#[cfg_attr(not(target_os = "macos"), path = "linux/webview.rs")]
+mod webview;
 mod wgpu_gpu;
 mod workspace;
 mod worktree;
@@ -105,6 +108,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 include!("files_ui.rs");
 include!("workspace_ui.rs");
+include!("browser_ui.rs");
 include!("chat_ui.rs");
 include!("goto_ui.rs");
 include!("shortcuts_ui.rs");
@@ -246,6 +250,8 @@ enum UserEvent {
     DictationLanguages(Vec<dictation::Language>),
     /// A core terminal changed size (in order with its output).
     CoreResize(PaneId, usize, usize),
+    /// A web view has something to say.
+    Web,
     /// A menu item was chosen (menu bar or right-click menu).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Menu(muda::MenuId),
@@ -915,6 +921,8 @@ enum Ui {
     CmdFormClose,
     /// The find bar of a pane.
     Find(PaneId, chrome::FindHit),
+    /// A browser pane's toolbar, notes and page.
+    Web(PaneId, chrome::WebHit),
     FormClose,
     /// A floating pane's terminal (clicks go to the pane, not the
     /// interface under it).
@@ -1997,6 +2005,8 @@ struct App {
     /// The menu bar is built for a program that takes ⌘ keys (the focused
     /// pane set mode ?7502): only the shortcuts Ringmaster keeps.
     program_keys: bool,
+    /// Browser panes: the web view and what the window knows of each.
+    browsers: HashMap<PaneId, Browser>,
     /// The next pane is local whatever space is current (a new space or
     /// window being made).
     local_next: bool,
@@ -2203,6 +2213,7 @@ impl App {
             agents_found: Arc::new(std::sync::Mutex::new(None)),
             recording_key: false,
             program_keys: false,
+            browsers: HashMap::new(),
             local_next: false,
             env_next: None,
             workspace_retry: Default::default(),
@@ -2341,11 +2352,7 @@ impl App {
             spec.env.extend(env.clone());
         }
         let launch = presets::Launch {
-            command: chat
-                .as_ref()
-                .and_then(|a| a.first().map(String::as_str))
-                .map(|a| format!("ring chat {a}"))
-                .unwrap_or_default(),
+            command: chat.as_deref().map(program_command).unwrap_or_default(),
             cwd: machine
                 .is_none()
                 .then(|| spec.cwd.to_string_lossy().into_owned()),
@@ -4135,11 +4142,7 @@ impl App {
                     .get(&pid)
                     .and_then(|p| p.pty.core_id())
                     .map(String::from),
-                chat: w
-                    .panes
-                    .get(&pid)
-                    .and_then(|p| p.term.chat.as_ref())
-                    .map(|c| c.again()),
+                chat: w.panes.get(&pid).and_then(saved_program),
             };
             let mut tabs = Vec::new();
             let mut spaces = Vec::new();
@@ -4855,11 +4858,29 @@ impl App {
             .book
             .space(w.book.current_space())
             .is_none_or(|s| s.machine.is_none());
+        let browsers = &self.browsers;
+        // Clickable parts of browser panes, added after what is under them.
+        let web_hits = std::cell::RefCell::new(Vec::new());
         let draw_pane = |frame: &mut Frame, renderer: &mut Renderer, id: PaneId, rect: Rect| {
             let Some(pane) = w.panes.get(&id) else {
                 return;
             };
             let focused = id == w.focused;
+            if let Some(page) = &pane.term.web {
+                let mut p: chrome::Painter<'_, '_, Ui> = chrome::Painter {
+                    clip: None,
+                    r: renderer,
+                    frame,
+                    c: chrome::Colors::of(theme),
+                    hover: Some(mouse),
+                    tick,
+                    hits: Vec::new(),
+                    glass: false,
+                };
+                draw_browser(&mut p, rect, id, page, browsers.get(&id));
+                web_hits.borrow_mut().append(&mut p.hits);
+                return;
+            }
             if let Some(chat) = &pane.term.chat {
                 let mut p: chrome::Painter<'_, '_, Ui> = chrome::Painter {
                     clip: None,
@@ -5037,6 +5058,7 @@ impl App {
                 p.frame.set_layer(0);
             }
             pane_hits.append(&mut p.hits);
+            pane_hits.append(&mut web_hits.borrow_mut());
             drop(p);
             for (id, rect) in &floats {
                 // Its whole frame, header included: a soft shadow and an
@@ -5083,6 +5105,7 @@ impl App {
                 let line = p.c.line;
                 p.outline(whole, px, line);
                 pane_hits.append(&mut p.hits);
+                pane_hits.append(&mut web_hits.borrow_mut());
             }
         }
         let places = w.places;
@@ -8141,7 +8164,9 @@ impl App {
                         return presets::Launch::default();
                     };
                     let mut launch = p.launch.clone();
-                    if let Some(c) = &p.term.chat {
+                    if let Some(page) = &p.term.web {
+                        launch.command = format!("{}{}", browser::COMMAND, page.url);
+                    } else if let Some(c) = &p.term.chat {
                         let args = if sessions { c.again() } else { c.id().into() };
                         launch.command = format!("{CHAT_COMMAND}{args}");
                     } else if let Some(s) = p.status.as_ref()
@@ -8646,8 +8671,7 @@ impl App {
                             .map(worktree::expand)
                             .unwrap_or_else(|| folder.clone())
                     };
-                    let chat = launch.command.strip_prefix(CHAT_COMMAND);
-                    self.chat_next = chat.map(chat_words);
+                    self.chat_next = program_args(&launch.command);
                     let made = self.open_pane(cols, rows, cwd, None);
                     self.chat_next = None;
                     let (id, mut pane) = made?;
@@ -8694,8 +8718,8 @@ impl App {
         for (title, layout, panes, launches) in staged {
             let focused = panes[0].0;
             for ((id, pane), launch) in panes.into_iter().zip(launches) {
-                // A chat runs already.
-                if !launch.command.starts_with(CHAT_COMMAND) {
+                // A chat or a browser runs already.
+                if program_args(&launch.command).is_none() {
                     let line = match preset.machine {
                         Some(_) => launch.command,
                         None => profiles::shell_line(&own, &launch.command),
@@ -8778,6 +8802,9 @@ impl App {
             return;
         }
         if self.copy_mode_key(event) {
+            return;
+        }
+        if self.pending_keys.is_empty() && self.key_tables.is_empty() && self.browser_key(event) {
             return;
         }
         if self.pending_keys.is_empty() && self.key_tables.is_empty() && self.chat_key(event) {
@@ -9064,6 +9091,9 @@ impl App {
             // Whatever else is done ends it first.
             _ => self.settle_dictation(),
         }
+        if let Some(done) = self.browser_action(action) {
+            return done;
+        }
         if let Some(done) = self.chat_action(action) {
             return done;
         }
@@ -9131,6 +9161,7 @@ impl App {
                 | Action::Schedules
                 | Action::Helpers(_)
                 | Action::OpenPort(_)
+                | Action::OpenBrowser(_)
                 | Action::OpenLink(_)
                 | Action::KeepAwake(_)
                 | Action::StopBackground
@@ -10667,6 +10698,7 @@ impl App {
             | Action::Schedules
             | Action::Helpers(_)
             | Action::OpenPort(_)
+            | Action::OpenBrowser(_)
             | Action::OpenIn(_)
             | Action::OpenLink(_)
             | Action::KeepAwake(_)
@@ -10773,6 +10805,13 @@ impl App {
             Entry::separator(),
             Entry::heading("Start an agent"),
         ];
+        if cfg!(target_os = "macos") {
+            let browser = Entry {
+                symbol: Some("globe"),
+                ..item("Browser", Action::OpenBrowser(String::new()))
+            };
+            entries.insert(1, browser);
+        }
         let (own, bad) = profiles::load();
         for l in profiles::listed(&own, found.as_deref()) {
             let name = match l.there {
@@ -12625,6 +12664,11 @@ impl App {
         if id != w.focused {
             w.set_focus(id);
         }
+        // Around a page there is no text to select.
+        if w.panes.get(&id).is_some_and(|p| p.term.web.is_some()) {
+            w.window.request_redraw();
+            return;
+        }
         if w.panes.get(&id).is_some_and(|p| p.term.chat.is_some()) {
             self.chat_mouse_press(id);
             return;
@@ -13530,6 +13574,7 @@ impl App {
             Ui::Form(h) => self.form_click(event_loop, h),
             Ui::CmdForm(h) => self.cmd_form_click(event_loop, h),
             Ui::CmdFormClose => self.close_command_form(),
+            Ui::Web(id, h) => self.web_click(id, h),
             Ui::Find(id, h) => {
                 let Some(w) = win!(self) else { return };
                 if let Some(p) = w.panes.get_mut(&id) {
@@ -13601,6 +13646,15 @@ impl App {
                             ..entry
                         },
                     );
+                    if cfg!(target_os = "macos") {
+                        let label = format!("Open localhost:{port} in a Tab");
+                        let open = Action::OpenBrowser(format!("localhost:{port}"));
+                        let entry = popup::Entry {
+                            symbol: Some("globe"),
+                            ..popup::Entry::item(&label, open)
+                        };
+                        entries.insert(1, entry);
+                    }
                 }
                 self.place_popup(entries, false, Some(rect));
             }
@@ -16063,6 +16117,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::UpdateChecked(found, manual) => self.update_checked(found, manual),
+            // `about_to_wait` takes what the view heard.
+            UserEvent::Web => {}
             UserEvent::PullRequest => self.redraw_all(),
             UserEvent::BranchNamed(root, old, name) => self.on_branch_named(&root, &old, name),
             UserEvent::PullRepair(pane, found) => self.on_pull_repair(pane, found),
@@ -16352,13 +16408,17 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::RedrawRequested => {
+                self.draw();
+                self.sync_browsers();
+            }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_projects(false);
+        self.sync_browsers();
         // The window that recorded a key was closed or left: menus and
         // hotkeys work again.
         self.set_recording();
@@ -16689,6 +16749,9 @@ fn main() {
             editor::wait_for_key();
         }
         std::process::exit(code);
+    }
+    if args.first().map(String::as_str) == Some("browse") {
+        std::process::exit(browser::run(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("chat") {
         std::process::exit(chat::host::run(&args[1..]));

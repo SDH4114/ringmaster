@@ -42,6 +42,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Dictation turns what you say into text on this Mac. Nothing is recorded or sent.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Dictation turns what you say into text on this Mac. Nothing is recorded or sent.</string>
+  <!-- Browser panes load pages over http too (a server on this network). -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
 </dict>
 </plist>
 PLIST

@@ -287,6 +287,8 @@ pub enum Action {
     /// The setting `dictation_language`: `dictation_language:ru-RU`; without
     /// a code a menu.
     DictationLanguage(String),
+    /// A browser pane: `open_browser` or `open_browser:localhost:5173`.
+    OpenBrowser(String),
     /// When the computer may not fall asleep (the setting `keep_awake`):
     /// `keep_awake:off|agents|on`.
     KeepAwake(String),
@@ -812,6 +814,7 @@ impl Action {
                 }
                 _ => return Err(format!("`{s}` needs a web address")),
             },
+            "open_browser" => Action::OpenBrowser(param.unwrap_or_default().to_string()),
             "open_port" => Action::OpenPort(
                 param
                     .and_then(|p| p.trim().parse().ok())
@@ -1035,6 +1038,12 @@ mod tests {
         assert!(Action::parse("resources:disk").is_err());
         assert_eq!(Action::parse("open_port:5173"), Ok(Action::OpenPort(5173)));
         assert!(Action::parse("open_port").is_err() && Action::parse("open_port:0").is_err());
+        let open = |s: &str| Ok(Action::OpenBrowser(s.into()));
+        assert_eq!(Action::parse("open_browser"), open(""));
+        assert_eq!(
+            Action::parse("open_browser:localhost:5173"),
+            open("localhost:5173")
+        );
         assert_eq!(Action::parse("open_in"), Ok(Action::OpenIn("".into())));
         let zed = Action::OpenIn("VS Code".into());
         assert_eq!(Action::parse("open_in:VS Code"), Ok(zed));

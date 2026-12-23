@@ -64,6 +64,22 @@ fn bsd_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
     (n == size).then_some(info)
 }
 
+/// The program in front in the terminal where `pid` runs: what a person
+/// started last there, else the shell itself.
+#[cfg(target_os = "macos")]
+pub fn in_front(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let front = bsd_info(pid)?.e_tpgid as libc::pid_t;
+    (front > 0).then_some(front)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn in_front(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the name: state, parent, group, session, device, front group.
+    let front = stat.rsplit_once(')')?.1.split_whitespace().nth(5)?;
+    front.parse().ok().filter(|p| *p > 0)
+}
+
 /// The process that started it.
 #[cfg(target_os = "macos")]
 fn parent(pid: libc::pid_t) -> Option<libc::pid_t> {

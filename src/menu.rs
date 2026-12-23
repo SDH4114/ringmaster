@@ -848,6 +848,12 @@ pub fn space_menu(keybinds: &Keybinds, space: &SpaceFacts) -> (Menu, HashMap<Men
         .take(5)
         .map(|p| b.action(&format!("Open localhost:{p}"), Action::OpenPort(*p)))
         .collect();
+    if cfg!(target_os = "macos") {
+        for p in space.ports.iter().take(5) {
+            let open_tab = Action::OpenBrowser(format!("localhost:{p}"));
+            open.push(b.action(&format!("Open localhost:{p} in a Tab"), open_tab));
+        }
+    }
     for (name, link) in &space.links {
         open.push(b.action(&format!("Open {name}"), Action::OpenLink(link.clone())));
     }

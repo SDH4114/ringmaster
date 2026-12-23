@@ -246,6 +246,9 @@ pub struct Term {
     /// The chat `ring chat` sends (`chat/wire.rs`): the window draws it
     /// instead of the grid.
     pub chat: Option<Box<crate::chat::model::Chat>>,
+    /// The web page `ring browse` keeps (`browser/wire.rs`): the window
+    /// draws it instead of the grid.
+    pub web: Option<Box<crate::browser::view::Page>>,
     /// Cell size in pixels (for image sizes), set by the window.
     pub cell_px: (usize, usize),
     /// ED 2 at a shell prompt moves the screen into the scrollback
@@ -304,6 +307,7 @@ impl Term {
             responses: Vec::new(),
             graphics: Graphics::default(),
             chat: None,
+            web: None,
             cell_px: (10, 20),
             clear_to_scrollback: false,
         }
@@ -579,6 +583,13 @@ impl Term {
             out.extend(crate::chat::wire::encode(&crate::chat::model::Op::Reset {
                 chat: chat.clone(),
             }));
+        }
+        if let Some(page) = &self.web {
+            out.extend(crate::browser::wire::encode(
+                &crate::browser::wire::Op::Show {
+                    page: (**page).clone(),
+                },
+            ));
         }
         let mouse = match self.mouse_mode {
             MouseMode::Off => None,
@@ -2102,6 +2113,25 @@ impl Term {
     }
 }
 
+impl Term {
+    /// A browser's state, or the question whether pages are drawn here
+    /// (only the macOS window can).
+    fn web_apc(&mut self, body: &[u8]) {
+        use crate::browser::wire;
+        if body == b"?" {
+            if cfg!(target_os = "macos") {
+                self.responses.extend(wire::encode(&wire::Input::Hello));
+            }
+            return;
+        }
+        match crate::chat::wire::decode(body) {
+            Some(wire::Op::Show { page }) => self.web = Some(Box::new(page)),
+            Some(wire::Op::Close) => self.web = None,
+            None => {}
+        }
+    }
+}
+
 impl Perform for Term {
     fn print(&mut self, c: char) {
         if let Some((x, y)) = self.cluster_before_cursor()
@@ -2401,6 +2431,10 @@ impl Perform for Term {
             self.chat_apc(body);
             return;
         }
+        if let Some(body) = data.strip_prefix(crate::browser::wire::PREFIX.as_bytes()) {
+            self.web_apc(body);
+            return;
+        }
         let Some(data) = data.strip_prefix(b"G") else {
             return;
         };
@@ -2486,6 +2520,7 @@ impl Perform for Term {
                     self.named_keys.clear();
                     self.pixel_wheel = false;
                     self.chat = None;
+                    self.web = None;
                 }
                 if rest.starts_with('A') && !self.alt_active {
                     self.at_input = true;
@@ -2550,6 +2585,32 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+
+    #[test]
+    fn a_browsers_state_is_kept_and_snapshots_carry_it() {
+        use crate::browser::view::Page;
+        use crate::browser::wire::{self, Input, Op};
+        let mut term = term_with(20, 5, wire::QUERY.as_bytes());
+        let hello = wire::encode(&Input::Hello);
+        let drawn = if cfg!(target_os = "macos") {
+            hello
+        } else {
+            Vec::new()
+        };
+        assert_eq!(term.responses, drawn);
+        let page = Page::new("http://localhost:1/");
+        let show = wire::encode(&Op::Show { page: page.clone() });
+        Parser::new().advance(&mut term, &show);
+        assert_eq!(term.web.as_deref(), Some(&page));
+        let again = term_with(20, 5, &term.snapshot());
+        assert_eq!(again.web.as_deref(), Some(&page));
+        Parser::new().advance(&mut term, &wire::encode(&Op::Close));
+        assert_eq!(term.web, None);
+        // A shell's prompt takes over from a program that was killed.
+        let mut bytes = show;
+        bytes.extend(b"\x1b]133;A\x07");
+        assert_eq!(term_with(20, 5, &bytes).web, None);
     }
 
     #[test]

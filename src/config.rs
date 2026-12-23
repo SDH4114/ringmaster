@@ -177,6 +177,8 @@ pull_request_status = true
 # Hosts that run GitLab, as "git.example.com". gitlab.com is known, and so is
 # every host `glab` is signed in to (glab auth login --hostname HOST).
 gitlab_hosts = []
+# Safari's web inspector may look into pages of browser panes.
+web_inspector = false
 # SSH machines in the sidebar (user@host or a Host from ~/.ssh/config).
 # A space on a machine starts `ssh -t <machine>` for its tabs and splits.
 machines = []
@@ -372,6 +374,7 @@ pub struct Config {
     pub panel_width: u16,
     pub pull_request_status: bool,
     pub gitlab_hosts: Vec<String>,
+    pub web_inspector: bool,
     pub machines: Vec<String>,
     pub agent_toasts: bool,
     pub notify_finished: bool,
@@ -472,6 +475,7 @@ impl Default for Config {
             panel_width: 34,
             pull_request_status: true,
             gitlab_hosts: Vec::new(),
+            web_inspector: false,
             machines: Vec::new(),
             agent_toasts: true,
             notify_finished: true,
