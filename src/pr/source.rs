@@ -286,7 +286,7 @@ pub fn refresh(root: &Path, start: &str) {
     let mut fetch = std::process::Command::new("git");
     fetch
         .current_dir(root)
-        .args(["fetch", "--quiet", "--no-tags", remote, branch])
+        .args(["fetch", "--quiet", "--no-tags", "--", remote, branch])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -665,6 +665,11 @@ mod tests {
         assert_eq!(head(&t.0, "origin/main"), head(&hub.0, "main"));
         // Nothing to ask for, or nobody there.
         refresh(&t.0, "HEAD");
+        // A project's file may name the branch: never an option.
+        let made = t.0.join("made");
+        let name = format!("origin/--upload-pack=touch {};false", made.display());
+        refresh(&t.0, &name);
+        assert!(!made.exists());
         run(&t.0, &["remote", "set-url", "origin", "/nowhere"]);
         refresh(&t.0, "origin/main");
         assert_eq!(head(&t.0, "origin/main"), head(&hub.0, "main"));
