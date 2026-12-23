@@ -1555,7 +1555,7 @@ impl View {
             list.extend([
                 key("Filter", "/", '/'),
                 key("Look Again", "r", 'r'),
-                key("Keys", "?", '?'),
+                key("Help", "?", '?'),
                 key("Close", "q", 'q'),
             ]);
             (list, Some(Hit::Key('?')))

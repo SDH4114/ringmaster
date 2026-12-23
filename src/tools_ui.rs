@@ -176,7 +176,8 @@ impl App {
         });
         if click != w.side_current {
             w.side_current = click;
-            w.side_scroll.to = current;
+            w.side_scroll
+                .show(current, w.side_clicked.map(|t| t.elapsed()));
         }
         w.side_scroll.to = agent.or(w.side_scroll.to);
     }

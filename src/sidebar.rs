@@ -244,6 +244,20 @@ impl Scroll {
     }
 }
 
+/// How long after a click in the sidebar what came of it doesn't move the
+/// rows: the next one would be under the mouse.
+const CLICKED: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Scroll {
+    /// Another row is in front now. `clicked`: how long ago the mouse
+    /// clicked in the sidebar.
+    pub fn show(&mut self, row: Option<usize>, clicked: Option<std::time::Duration>) {
+        if clicked.is_none_or(|t| t > CLICKED) {
+            self.to = row;
+        }
+    }
+}
+
 /// The row of what is in front: the current space, terminal or pane.
 pub fn current<W, P>(rows: &[Row<W, P>]) -> Option<usize> {
     rows.iter().position(|r| r.tone == Tone::Current)
@@ -850,6 +864,20 @@ mod tests {
         let (at, total) = super::places(&rows, 20);
         assert_eq!(at, [(0, 30), (30, 30), (70, 30), (100, 50)]);
         assert_eq!(total, 150);
+    }
+
+    #[test]
+    fn a_click_leaves_the_rows_where_they_are() {
+        let ms = std::time::Duration::from_millis;
+        let mut s = Scroll::default();
+        // It opened a tab, whose row is out of sight.
+        s.show(Some(9), Some(ms(300)));
+        assert_eq!(s.to, None);
+        // By key, also long after a click.
+        s.show(Some(9), Some(ms(5000)));
+        assert_eq!(s.to, Some(9));
+        s.show(Some(4), None);
+        assert_eq!(s.to, Some(4));
     }
 
     #[test]

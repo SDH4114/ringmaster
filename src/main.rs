@@ -763,6 +763,7 @@ struct Win {
     side_scroll: sidebar::Scroll,
     side_current: Option<sidebar::Click<Spot, PaneId>>,
     side_agent: Option<PaneId>,
+    side_clicked: Option<Instant>,
     /// The first settings row shown, and how many fit.
     settings_top: usize,
     settings_fit: usize,
@@ -2865,6 +2866,7 @@ impl App {
             side_scroll: Default::default(),
             side_current: None,
             side_agent: None,
+            side_clicked: None,
             settings_top: 0,
             settings_fit: 0,
             side_slide: None,
@@ -7716,6 +7718,9 @@ impl App {
 
     /// Runs what a sidebar row does.
     fn sidebar_click(&mut self, event_loop: &ActiveEventLoop, click: sidebar::Click<Spot, PaneId>) {
+        if let Some(w) = win!(self) {
+            w.side_clicked = Some(Instant::now());
+        }
         use sidebar::Click;
         match click {
             Click::Window((w, tab)) => {

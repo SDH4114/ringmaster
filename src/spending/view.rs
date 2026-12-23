@@ -766,7 +766,7 @@ impl View {
         if !self.all().is_empty() {
             list.push(Button::new("Clear History…", "x", Hit::Key('x')).danger());
         }
-        list.push(Button::new("Keys", "?", Hit::Key('?')));
+        list.push(Button::new("Help", "?", Hit::Key('?')));
         list.push(Button::new("Close", "q", Hit::Key('q')));
         let found = put_buttons(&mut ink, &list, Some(Hit::Key('?')), &self.colors, bg);
         self.hits
