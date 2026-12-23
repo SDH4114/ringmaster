@@ -193,6 +193,9 @@ pub enum Action {
     WorkspaceFrom(String),
     /// Mutes or unmutes agent notifications for the current space.
     ToggleSpaceMute,
+    /// Puts the space to sleep (its programs end, its tabs are kept), or
+    /// wakes it.
+    ToggleSpaceSleep,
     /// The current space with its tabs to another window (`ns_id`), or a
     /// new one (None): `move_space_to_new_window`.
     MoveSpaceToWindow(Option<usize>),
@@ -619,6 +622,7 @@ impl Action {
             "pull_request" => Action::PullRequest(param.unwrap_or_default().to_string()),
             "workspace_from" => Action::WorkspaceFrom(param.unwrap_or_default().to_string()),
             "toggle_space_mute" => Action::ToggleSpaceMute,
+            "toggle_space_sleep" => Action::ToggleSpaceSleep,
             "move_to_space" => Action::MoveToSpace(None),
             "offer_to_agent" => match param.and_then(|p| p.split_once('\n')) {
                 Some((name, text)) if !text.trim().is_empty() => {

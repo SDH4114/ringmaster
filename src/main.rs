@@ -1647,6 +1647,7 @@ impl Win {
                     dir: dir.to_string_lossy().into_owned(),
                     machine: s.machine.clone(),
                     preset: s.preset.clone(),
+                    asleep: s.asleep.clone(),
                 })
             })
             .collect()
@@ -1668,6 +1669,12 @@ impl Win {
     /// The shown tab is a space's placeholder (not the empty window).
     fn shown_ghost(&self) -> bool {
         !self.empty && self.peek.is_none() && self.is_ghost(self.book.current)
+    }
+
+    /// The space being looked at was put to sleep.
+    fn asleep(&self) -> bool {
+        let space = self.book.space(self.book.current_space());
+        !self.empty && space.is_some_and(|s| s.asleep.is_some())
     }
 
     /// Drops space `sid`'s placeholder tabs once it has a real one.
@@ -3767,6 +3774,7 @@ impl App {
                 sp.dir = Some(PathBuf::from(&p.dir));
                 sp.machine = p.machine.clone();
                 sp.preset = p.preset.clone();
+                sp.asleep = p.asleep.clone();
                 sp.env = p.env.clone();
             }
         }
@@ -4031,6 +4039,7 @@ impl App {
                     dir: space.dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
                     collapsed: space.collapsed,
                     muted: space.muted,
+                    asleep: space.asleep.clone(),
                 });
                 for tid in w.book.tabs_of(space.id) {
                     let (layout, focused, title) = if tid == w.book.current {
@@ -4166,6 +4175,7 @@ impl App {
                             sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                             sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
                             sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
+                            sp.asleep = saved.spaces.get(tab.space).and_then(|s| s.asleep.clone());
                         }
                         sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
                         sp.env = saved_env.clone();
@@ -4209,6 +4219,7 @@ impl App {
                         sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                         sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
                         sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
+                        sp.asleep = saved.spaces.get(tab.space).and_then(|s| s.asleep.clone());
                         // Older sessions kept no folder: the first
                         // terminal's is the space's from now on (its name).
                         sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
@@ -4524,6 +4535,7 @@ impl App {
         let focused_rect = w.rect_of(w.focused);
         let side_rect = w.sidebar_rect();
         let ghost_shown = w.shown_ghost();
+        let asleep = w.asleep();
         let usage_rect = w.usage_rect();
         let bar_rect = w.tab_bar_rect();
         type BarTab = (
@@ -5278,7 +5290,19 @@ impl App {
                     &mut p,
                     pane_area,
                     "No terminals open",
+                    chrome::OPEN_HERE,
                     &[("New Terminal", Ui::Act(Action::NewTab))],
+                );
+            } else if ghost_shown && asleep {
+                chrome::empty_screen(
+                    &mut p,
+                    pane_area,
+                    "This space is asleep",
+                    "Its tabs open again, agents go on with their conversations.",
+                    &[
+                        ("Wake Up", Ui::Act(Action::ToggleSpaceSleep)),
+                        ("Close Space", Ui::Act(Action::CloseSpace)),
+                    ],
                 );
             } else if ghost_shown {
                 // A space with no terminals stays (a project folder).
@@ -5286,6 +5310,7 @@ impl App {
                     &mut p,
                     pane_area,
                     "No terminals in this space",
+                    chrome::OPEN_HERE,
                     &[
                         ("New Terminal", Ui::Act(Action::NewTab)),
                         ("Start Agent", Ui::NewMenu),
@@ -6798,6 +6823,9 @@ impl App {
                 if space.muted {
                     fields.push(("muted".into(), "muted".into()));
                 }
+                if space.asleep.is_some() {
+                    fields.push(("asleep".into(), "asleep".into()));
+                }
                 if wants_ports {
                     let ports = self.glance.ports.iter();
                     let ports = ports.filter(|(id, _)| all.contains(id));
@@ -7872,6 +7900,14 @@ impl App {
     fn capture_space_preset(&self, name: &str, sessions: bool) -> Result<presets::Preset, String> {
         let w = win_ref!(self).ok_or("no window")?;
         let sid = w.book.current_space();
+        if let Some(id) = w.book.space(sid).and_then(|s| s.asleep.as_ref()) {
+            if !sessions {
+                return Err("the space is asleep: wake it first".into());
+            }
+            let mut preset = archive::find_in(&archive::sleeping(), id)?.preset;
+            preset.name = name.to_string();
+            return Ok(preset);
+        }
         let dir = w.space_cwd(sid).ok_or("this space has no folder")?;
         let home = dirs::home_dir().unwrap_or_default();
         let dir_text = match dir.strip_prefix(&home) {
@@ -7917,7 +7953,12 @@ impl App {
                             .as_ref()
                             .map(|s| s.app.clone())
                             .filter(|s| !s.is_empty())
-                            .or_else(|| p.pty.running_program())
+                            // Its name alone doesn't bring a program back
+                            // (`node server.js` is `node` here).
+                            .or_else(|| {
+                                let name = p.pty.running_program();
+                                name.filter(|n| !sessions || agents::is_agent(n))
+                            })
                             .unwrap_or_default();
                     }
                     if w.book.space(sid).is_some_and(|s| s.machine.is_none()) {
@@ -8271,6 +8312,16 @@ impl App {
     }
 
     fn open_space_from(&mut self, preset: &presets::Preset, saved: Option<&str>) -> bool {
+        self.open_tabs_from(preset, saved, None)
+    }
+
+    /// The tabs of `preset`: in the space `into`, else in a new one.
+    fn open_tabs_from(
+        &mut self,
+        preset: &presets::Preset,
+        saved: Option<&str>,
+        into: Option<workspace::SpaceId>,
+    ) -> bool {
         let folder = preset.folder();
         if preset.machine.is_none() && !folder.is_dir() {
             self.error_toast(
@@ -8365,7 +8416,7 @@ impl App {
                 return false;
             }
         };
-        let mut space = None;
+        let mut space = into;
         let mut first = None;
         let mut commands = Vec::new();
         let Some(w) = win!(self) else { return false };
@@ -8901,6 +8952,11 @@ impl App {
             }
             Action::Crash => panic!("crash action"),
             Action::NewWindow => return self.new_window(event_loop, false),
+            // A terminal in a space that sleeps: its own come back.
+            Action::NewTab if win_ref!(self).is_some_and(|w| w.asleep() && w.shown_ghost()) => {
+                self.wake_space();
+                return true;
+            }
             Action::NewTab | Action::NewSpace => {
                 if win_ref!(self).is_none() || self.active == self.quick {
                     // No window (or the quick terminal): a new window.
@@ -9283,6 +9339,13 @@ impl App {
                 self.push_toast(title.into(), label, "done", None);
                 return true;
             }
+            Action::ToggleSpaceSleep => {
+                match win_ref!(self).is_some_and(Win::asleep) {
+                    true => self.wake_space(),
+                    false => self.sleep_space(event_loop),
+                }
+                return true;
+            }
             Action::ResolveConflicts(agent) => {
                 self.resolve_conflicts(agent.as_deref());
                 return true;
@@ -9565,6 +9628,9 @@ impl App {
                 let Some(sid) = win_ref!(self).map(|w| w.book.current_space()) else {
                     return false;
                 };
+                if !self.confirmed && self.ask_close_asleep() {
+                    return true;
+                }
                 self.close_space(event_loop, wid, sid, true);
                 return true;
             }
@@ -10249,6 +10315,7 @@ impl App {
             | Action::WorkspaceFrom(_)
             | Action::ResolveConflicts(_)
             | Action::ToggleSpaceMute
+            | Action::ToggleSpaceSleep
             | Action::MoveToSpace(_)
             | Action::CopyLastOutput
             | Action::SendToAgent(..)
@@ -11330,6 +11397,7 @@ impl App {
                         worktree,
                         preset,
                         muted,
+                        asleep: win_ref!(self).is_some_and(Win::asleep),
                         ports: self.ports_in(&self.space_panes()),
                         apps: match &folder {
                             Some(_) => self.open_in_apps(),
@@ -11891,12 +11959,15 @@ impl App {
         sid: workspace::SpaceId,
         undoable: bool,
     ) {
-        let tabs = self
-            .wins
-            .get(&wid)
-            .map(|w| w.book.tabs_of(sid))
-            .unwrap_or_default();
-        for t in tabs {
+        let Some(w) = self.wins.get_mut(&wid) else {
+            return;
+        };
+        if let Some(id) = w.book.space_mut(sid).and_then(|s| s.asleep.take())
+            && let Err(e) = archive::remove_in(&archive::sleeping(), &id)
+        {
+            eprintln!("ring: {e}");
+        }
+        for t in w.book.tabs_of(sid) {
             self.close_tab(event_loop, wid, t, undoable, false);
         }
         self.redraw_all();

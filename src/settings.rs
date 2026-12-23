@@ -359,6 +359,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Bool,
                 ),
                 item(
+                    "chat_idle_stop",
+                    "Stop idle chat agents",
+                    "After this many minutes; the next message starts it again (0 = never)",
+                    num(15.0, 0.0, 1440.0),
+                ),
+                item(
                     "chat_snapshots",
                     "Undo for chats",
                     "Keeps the project's files before and after each turn (not ignored ones)",
@@ -664,6 +670,7 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "command_notify_after" => n(cfg.command_notify_after as f64),
         "agent_view" => cfg.agent_view.clone(),
         "continue_after_limit" => b(cfg.continue_after_limit),
+        "chat_idle_stop" => n(cfg.chat_idle_stop as f64),
         "chat_snapshots" => b(cfg.chat_snapshots),
         "worktree_teardown" => cfg.worktree_teardown.clone(),
         "keep_awake" => cfg.keep_awake.clone(),

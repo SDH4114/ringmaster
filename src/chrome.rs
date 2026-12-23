@@ -1026,6 +1026,7 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
                 if !placeholder {
                     let open = row.fold.as_ref().is_some_and(|(o, _)| *o);
                     let sym = match row.kind {
+                        Kind::Space if row.asleep => "moon.zzz",
                         Kind::Space if machine => "server.rack",
                         Kind::Space if current || open => "folder.fill",
                         Kind::Space => "folder",
@@ -1306,10 +1307,13 @@ pub fn sidebar<W: Clone, P: Clone, H: Clone>(
 /// The screen of a window or space with nothing open, like an empty
 /// state in a macOS app: a large symbol, a title, a line of help, and
 /// capsule buttons (the first one the default, in the accent color).
+pub const OPEN_HERE: &str = "Open a terminal here, or start an agent in this folder.";
+
 pub fn empty_screen<H: Clone>(
     p: &mut Painter<'_, '_, H>,
     area: Rect,
     text: &str,
+    sub: &str,
     buttons: &[(&str, H)],
 ) {
     let c = p.c;
@@ -1343,7 +1347,6 @@ pub fn empty_screen<H: Clone>(
         area.w,
     );
     y += title_h;
-    let sub = "Open a terminal here, or start an agent in this folder.";
     let sw = p.label_w(sub, Style::Body).min(area.w);
     p.label(
         cx.saturating_sub(sw / 2),
@@ -3835,6 +3838,7 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if has("what's new") => "sparkles",
         _ if has("resources") => "cpu",
         _ if has("another app") => "arrow.up.forward.app",
+        _ if has("to sleep") => "moon.zzz",
         _ if has("keep awake") => "cup.and.saucer",
         _ if has("listening ports") => "network",
         _ if has("welcome") => "hand.wave",
@@ -6692,6 +6696,7 @@ pub mod tests {
             &mut p,
             Rect { x: 0, y: 0, w, h },
             "No terminals open",
+            OPEN_HERE,
             &[("New Terminal", T::New)],
         );
         let b = p.hits.iter().find(|h| h.1 == T::New).expect("button").0;

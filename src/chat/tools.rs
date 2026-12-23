@@ -83,6 +83,12 @@ pub fn quiet(t: &Tool) -> bool {
     t.name == "ToolSearch" && t.status != super::model::Status::Failed
 }
 
+/// Calls after which the agent goes on by itself some time: only as long as
+/// its program runs.
+pub fn plans_ahead(name: &str) -> bool {
+    matches!(name, "ScheduleWakeup" | "CronCreate" | "Monitor")
+}
+
 /// Claude Code's own note of a plan, which the chat shows as the plan.
 pub fn is_plan_file(path: &str) -> bool {
     path.contains("/.claude/plans/") || path.starts_with("~/.claude/plans/")

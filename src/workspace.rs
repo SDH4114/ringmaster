@@ -28,6 +28,9 @@ pub struct Space {
     /// Its agents' news makes no notification, toast or sound (the
     /// activity list and badges still show it).
     pub muted: bool,
+    /// Put to sleep: the record of its tabs (`archive::sleeping`), which
+    /// open again when it wakes.
+    pub asleep: Option<String>,
     pub env: std::collections::BTreeMap<String, String>,
 }
 
@@ -69,6 +72,7 @@ impl<T> Book<T> {
                 dir: None,
                 collapsed: false,
                 muted: false,
+                asleep: None,
                 env: Default::default(),
             }],
             tabs: vec![Tab {
@@ -194,6 +198,7 @@ impl<T> Book<T> {
                 dir: None,
                 collapsed: false,
                 muted: false,
+                asleep: None,
                 env: Default::default(),
             },
         );
@@ -230,6 +235,7 @@ impl<T> Book<T> {
                 dir: None,
                 collapsed: false,
                 muted: false,
+                asleep: None,
                 env: Default::default(),
             },
         );

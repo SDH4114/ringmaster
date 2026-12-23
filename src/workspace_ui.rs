@@ -800,7 +800,8 @@ impl App {
         };
         let sid = w.book.current_space();
         let name = w.space_label(sid);
-        let empty = w.book.tabs_of(sid).iter().all(|t| w.is_ghost(*t));
+        // A sleeping space has tabs to bring back.
+        let empty = !w.asleep() && w.book.tabs_of(sid).iter().all(|t| w.is_ghost(*t));
         let preset = match self.capture_space_preset(&name, true) {
             Ok(preset) => Box::new(preset),
             Err(e) => {
@@ -856,6 +857,121 @@ impl App {
             "done",
             None,
         );
+    }
+
+    /// Puts the space being looked at to sleep: its tabs are written down
+    /// and everything in them ends. It stays in the sidebar.
+    fn sleep_space(&mut self, event_loop: &ActiveEventLoop) {
+        const TITLE: &str = "Couldn't put the space to sleep";
+        let Some(wid) = self.active.filter(|w| Some(*w) != self.quick) else {
+            return;
+        };
+        let Some(w) = self.wins.get(&wid).filter(|w| !w.empty) else {
+            return;
+        };
+        let sid = w.book.current_space();
+        let name = w.space_label(sid);
+        let tabs = w.book.tabs_of(sid);
+        if tabs.iter().all(|t| w.is_ghost(*t)) {
+            return self.error_toast(TITLE, "Nothing runs in it");
+        }
+        if !self.confirmed {
+            let panes = tabs.iter().flat_map(|t| w.panes_of_tab(*t));
+            let panes = panes.filter_map(|p| w.panes.get(&p));
+            let busy: Vec<String> = panes.filter_map(what_sleep_ends).collect();
+            if !busy.is_empty() {
+                let proxy = self.proxy.clone();
+                os::confirm_sheet(
+                    &w.window,
+                    &format!("Put {name} to sleep?"),
+                    &format!(
+                        "{}.\n\nAgents go on with their conversations when you wake it, \
+                         other programs have to be started again.",
+                        busy.join(", ")
+                    ),
+                    "Put to Sleep",
+                    move || {
+                        let action = Action::ToggleSpaceSleep;
+                        let _ = proxy.send_event(UserEvent::ConfirmClose(wid, action));
+                    },
+                );
+                return;
+            }
+        }
+        let record = self
+            .capture_space_preset(&name, true)
+            .and_then(|preset| archive::save_in(&archive::sleeping(), &preset, false));
+        let record = match record {
+            Ok(r) => r,
+            Err(e) => return self.error_toast(TITLE, &e),
+        };
+        for t in tabs {
+            self.close_tab(event_loop, wid, t, false, true);
+        }
+        if let Some(space) = win!(self).and_then(|w| w.book.space_mut(sid)) {
+            space.asleep = Some(record.id);
+        }
+        self.sync_projects(true);
+        self.redraw_all();
+    }
+
+    /// Opens the tabs of the sleeping space being looked at again.
+    fn wake_space(&mut self) {
+        let Some(w) = win_ref!(self) else { return };
+        let sid = w.book.current_space();
+        let Some(id) = w.book.space(sid).and_then(|s| s.asleep.clone()) else {
+            return;
+        };
+        let folder = archive::sleeping();
+        let record = match archive::find_in(&folder, &id) {
+            Ok(r) => r,
+            Err(e) => {
+                // Nothing to wake it with: an ordinary space without
+                // terminals from here on.
+                if let Some(s) = win!(self).and_then(|w| w.book.space_mut(sid)) {
+                    s.asleep = None;
+                }
+                return self.error_toast("Its tabs can't be opened again", &e);
+            }
+        };
+        if !self.open_tabs_from(&record.preset, None, Some(sid)) {
+            return;
+        }
+        if let Some(w) = win!(self) {
+            w.drop_ghosts(sid);
+            if let Some(s) = w.book.space_mut(sid) {
+                s.asleep = None;
+                s.collapsed = false;
+            }
+        }
+        self.sync_projects(true);
+        if let Err(e) = archive::remove_in(&folder, &id) {
+            eprintln!("ring: {e}");
+        }
+        self.redraw_all();
+    }
+
+    /// Closing a sleeping space forgets its tabs: asks. False: it doesn't
+    /// sleep.
+    fn ask_close_asleep(&self) -> bool {
+        let (Some(wid), Some(w)) = (self.active, win_ref!(self)) else {
+            return false;
+        };
+        if !w.asleep() {
+            return false;
+        }
+        let name = w.space_label(w.book.current_space());
+        let proxy = self.proxy.clone();
+        os::confirm_sheet(
+            &w.window,
+            &format!("Close {name}?"),
+            "It is asleep: its tabs are forgotten. The folder and the agents' conversations stay.",
+            "Close Space",
+            move || {
+                let _ = proxy.send_event(UserEvent::ConfirmClose(wid, Action::CloseSpace));
+            },
+        );
+        true
     }
 
     /// The archived spaces as a menu: under `under` (the sidebar's
@@ -951,6 +1067,23 @@ impl App {
             self.redraw_all();
         }
     }
+}
+
+/// What putting a pane to sleep cuts off: an agent at work, a program.
+fn what_sleep_ends(p: &Pane) -> Option<String> {
+    let works = |name: &str| Some(format!("{} is working", agents::display_name(name)));
+    let status = p.status.as_ref();
+    let busy = status.filter(|s| ["working", "blocked"].contains(&s.state.as_str()));
+    if let Some(c) = &p.term.chat {
+        // Tasks and waiting messages outlive a turn.
+        let busy = busy.is_some() || !c.tasks.is_empty() || !c.queue.is_empty();
+        return if busy { works(&c.agent) } else { None };
+    }
+    if let Some(s) = busy {
+        return works(&s.app);
+    }
+    let program = p.pty.running_program()?;
+    (!agents::is_agent(&program)).then(|| format!("{program} is running"))
 }
 
 impl App {
@@ -1333,6 +1466,8 @@ impl App {
                 (target, new, tabs[1..].to_vec())
             }
         };
+        let from = self.wins.get_mut(&here);
+        let asleep = from.and_then(|w| w.book.space_mut(sid)?.asleep.take());
         if let Some(space) = self
             .wins
             .get_mut(&target)
@@ -1346,6 +1481,7 @@ impl App {
             space.collapsed = collapsed;
             space.muted = muted;
             space.env = env;
+            space.asleep = asleep;
         }
         for t in rest {
             self.active = Some(here);

@@ -12,6 +12,7 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Move to Trash with confirmation.
 - [x] Safe worktree cleanup: what is merged, what would be lost, the Trash for files that are nowhere else.
 - [x] CPU, memory and ports of every terminal; servers in the sidebar, opened from there; leftovers of closed terminals.
+- [x] Put a space to sleep and wake it; idle chat agents end by themselves.
 - [ ] Sparse checkout controls.
 - [x] Workspace status and notes, nested repository discovery and opening folders as child spaces.
 - [ ] Coordinated multi-repository worktrees, unified Changes and project import.

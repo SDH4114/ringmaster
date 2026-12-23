@@ -120,6 +120,8 @@ pub struct Row<W, P> {
     pub add: Option<Click<W, P>>,
     /// A heading's text button left of its "+" (Spaces: Archived).
     pub extra: Option<(String, Click<W, P>)>,
+    /// A space that was put to sleep.
+    pub asleep: bool,
 }
 
 impl<W, P> Row<W, P> {
@@ -140,6 +142,7 @@ impl<W, P> Row<W, P> {
             fold: None,
             add: None,
             extra: None,
+            asleep: false,
         }
     }
 }
@@ -171,7 +174,7 @@ pub struct RowLayout {
     pub detail: Vec<String>,
 }
 
-pub const SPACE_ROW: &str = "name | branch sync machine ports muted";
+pub const SPACE_ROW: &str = "name | branch sync machine ports muted asleep";
 pub const AGENT_ROW: &str = "agent | place";
 
 impl RowLayout {
@@ -355,6 +358,7 @@ pub fn build<W: Clone, P: Clone + PartialEq>(
             row.tone = Tone::Current;
         }
         row.detail = RowLayout::render(&layouts.space.detail, &fields);
+        row.asleep = space.fields.iter().any(|(k, _)| k == "asleep");
         row.indent = usize::from(space.child);
         row.click = Some(Click::Window(space.at.clone()));
         row.drag = Some(Drag::Space(space.at.clone()));
@@ -941,6 +945,32 @@ mod tests {
         let rows = build(&spaces, &agents, &bg, &machines, &layouts);
         assert_eq!(rows[1].text, "ring");
         assert_eq!(rows[1].detail, "main");
+    }
+
+    #[test]
+    fn a_sleeping_space_says_so() {
+        let space = |asleep: bool| SpaceInfo::<u32, u64> {
+            name: "web".into(),
+            fields: match asleep {
+                true => vec![("asleep".into(), "asleep".into())],
+                false => vec![],
+            },
+            at: 1,
+            current: false,
+            mark: None,
+            tabs: vec![],
+            expanded: true,
+            child: false,
+        };
+        let rows = build(
+            &[space(true), space(false)],
+            &[],
+            &[],
+            &[],
+            &Layouts::default(),
+        );
+        assert_eq!((rows[1].asleep, rows[1].detail.as_str()), (true, "asleep"));
+        assert_eq!((rows[2].asleep, rows[2].detail.as_str()), (false, ""));
     }
 
     #[test]

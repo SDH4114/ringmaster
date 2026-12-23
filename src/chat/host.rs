@@ -44,6 +44,8 @@ into the running turn, Esc stops it. /side <question> asks beside the chat,
 
 At the plan's usage limit the chat waits and goes on by itself when it
 resets (continue_after_limit in config.toml; Esc: don't).
+An agent with nothing to do for half an hour ends; the next message starts it
+again with the same conversation (chat_idle_stop, in minutes; 0 = never).
 ";
 
 /// Streaming text is sent at most this often.
@@ -271,6 +273,13 @@ struct Session {
     names_it: bool,
     exit: bool,
     fatal: Option<String>,
+    /// Its program was ended because nobody needed it (`rest`): the next
+    /// message starts it again.
+    resting: bool,
+    /// Since when there is nothing to do.
+    idle: Option<Instant>,
+    /// What it is told as soon as it runs again.
+    waiting: Vec<Input>,
     /// Something was done here: a session that was only loaded has news
     /// for nobody.
     worked: bool,
@@ -313,6 +322,9 @@ impl Session {
             names_it: false,
             exit: false,
             fatal: None,
+            resting: false,
+            idle: None,
+            waiting: Vec::new(),
             worked: false,
             wanted,
             usage: None,
@@ -392,6 +404,41 @@ impl Session {
         if out.turn_over || out.ready {
             self.go_on();
         }
+        if out.ready {
+            for i in std::mem::take(&mut self.waiting) {
+                self.input(i);
+            }
+        }
+    }
+
+    /// Whether nobody would miss the agent's program: nothing runs, waits
+    /// or is planned, and the conversation is saved.
+    fn could_rest(&self) -> bool {
+        let c = &self.chat;
+        let calm = self.ready && c.state == State::Idle && !c.limit.hit;
+        let nothing = c.queue.is_empty() && c.tasks.is_empty() && c.asking().is_none();
+        let files = self.files.turn.is_none() && !self.files.busy && !self.files.going_back;
+        let planned = |i: &Item| matches!(&i.kind, Kind::Tool(t) if tools::plans_ahead(&t.name));
+        let saved = c.origin.is_none() && self.adapter.comes_back();
+        calm && nothing && files && saved && !c.items.iter().any(planned)
+    }
+
+    /// How long until the agent's program should end because nothing
+    /// happened for `after`; none left = now.
+    fn rests_in(&mut self, after: Option<Duration>) -> Option<Duration> {
+        if !self.could_rest() {
+            self.idle = None;
+            return None;
+        }
+        let since = *self.idle.get_or_insert_with(Instant::now);
+        Some(after?.saturating_sub(since.elapsed()))
+    }
+
+    /// Its program ends; the chat looks as before.
+    fn rest(&mut self) {
+        self.ready = false;
+        self.resting = true;
+        self.idle = None;
     }
 
     /// Everything of the copied chat is there: says that it is one.
@@ -609,6 +656,10 @@ impl Session {
                 self.enqueue(text, images, false);
             }
             State::Idle if self.ready && !self.files.going_back => self.begin(&text, &images),
+            State::Idle if self.resting => {
+                self.start_again();
+                self.enqueue(text, images, false);
+            }
             State::Working if steer => self.steer_turn(&text, images),
             _ => self.enqueue(text, images, false),
         }
@@ -617,7 +668,11 @@ impl Session {
     /// Its program ended: starts it where it was.
     fn start_again(&mut self) {
         let id = self.chat.session.clone();
-        self.restart = Some(match (&self.chat.origin, id.is_empty()) {
+        self.resting = false;
+        // A session nobody wrote in was never saved.
+        let said = |i: &Item| matches!(i.kind, Kind::User { .. });
+        let new = id.is_empty() || !self.chat.items.iter().any(said);
+        self.restart = Some(match (&self.chat.origin, new) {
             (Some(o), _) => Again::Copy(o.clone()),
             (None, true) => Again::New,
             (None, false) => Again::Same(id),
@@ -726,6 +781,11 @@ impl Session {
             self.notice("Compact when the turn is over", true);
             return;
         }
+        if self.resting {
+            self.start_again();
+            self.waiting.push(Input::Compact);
+            return;
+        }
         self.set(Patch {
             state: Some(State::Working),
             since: Some(now_ms()),
@@ -740,6 +800,11 @@ impl Session {
             title: Some(title.to_string()),
             ..Patch::default()
         });
+        if self.resting {
+            let title = title.to_string();
+            self.waiting.push(Input::Rename { title });
+            return;
+        }
         self.with(|a, out| a.rename(title, out));
     }
 
@@ -1478,6 +1543,13 @@ pub fn run(args: &[String]) -> i32 {
     code
 }
 
+/// `chat_idle_stop`: after how long without anything to do an agent's
+/// program ends.
+fn rest_setting() -> Option<Duration> {
+    let minutes = crate::config::UserLayer::load().config.chat_idle_stop;
+    (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
+}
+
 fn read_typing(tx: Sender<Event>) {
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 64 * 1024];
@@ -1552,6 +1624,7 @@ fn talk(args: Args) -> i32 {
     );
     s.files.jobs.insert(0, Job::Warm);
     let mut held: Option<Instant> = None;
+    let mut rest_after = rest_setting();
     let mut agent = begin(&mut s, &mut run);
     // The first picture of the chat is whole.
     s.out = vec![Op::Reset {
@@ -1594,6 +1667,19 @@ fn talk(args: Args) -> i32 {
         if s.exit {
             break;
         }
+        match s.rests_in(rest_after) {
+            Some(Duration::ZERO) => {
+                // The setting may be another one by now.
+                rest_after = rest_setting();
+                if s.rests_in(rest_after) == Some(Duration::ZERO) {
+                    drop(agent.take());
+                    s.rest();
+                }
+                continue;
+            }
+            Some(left) => idle = idle.min(left),
+            None => {}
+        }
         if let Some(again) = s.restart.take() {
             // The same settings go on in the new session.
             wanted = s
@@ -1624,6 +1710,7 @@ fn talk(args: Args) -> i32 {
                 break;
             };
             next.chat.queue = std::mem::take(&mut s.chat.queue);
+            next.waiting = std::mem::take(&mut s.waiting);
             next.files = Files {
                 turn: None,
                 held: false,
@@ -1633,6 +1720,10 @@ fn talk(args: Args) -> i32 {
                 next.chat.items = std::mem::take(&mut s.chat.items);
                 next.chat.title = std::mem::take(&mut s.chat.title);
                 next.chat.limit = s.chat.limit;
+                // Until the agent says so itself.
+                next.chat.settings = std::mem::take(&mut s.chat.settings);
+                next.chat.commands = std::mem::take(&mut s.chat.commands);
+                (next.chat.used, next.chat.max) = (s.chat.used, s.chat.max);
             }
             s = next;
             agent = begin(&mut s, &mut run);
@@ -1988,6 +2079,59 @@ mod tests {
         ask_meanwhile(&mut s, "d");
         s.ended("");
         assert!(s.chat.asking().is_none(), "nobody is there any more");
+    }
+
+    #[test]
+    fn an_idle_agent_ends_and_comes_back_with_the_next_message() {
+        let mut s = session();
+        let hour = Some(Duration::from_secs(3600));
+        assert!(s.rests_in(hour).is_some(), "nobody wrote yet");
+        s.send("one", vec![], false);
+        s.chat.session = "abc".into();
+        assert_eq!(s.rests_in(hour), None, "it works");
+        s.with(|a, out| a.line(&json!("over"), 1, out));
+        s.files.turn = None;
+        assert!(s.rests_in(hour) > Some(Duration::from_secs(3590)));
+        assert_eq!(s.rests_in(Some(Duration::ZERO)), Some(Duration::ZERO));
+        assert_eq!(s.rests_in(None), None, "never");
+        lines(&mut s);
+        s.rest();
+        assert_eq!(s.chat.state, State::Idle, "the chat looks as before");
+        assert_eq!(s.rests_in(hour), None, "it rests already");
+        s.rename("A name");
+        assert!(lines(&mut s).is_empty());
+        assert_eq!(s.restart, None, "a name doesn't need it");
+        s.send("two", vec![], false);
+        assert_eq!(s.restart, Some(Again::Same("abc".into())));
+        assert_eq!(s.chat.queue[0].text, "two");
+        assert!(matches!(&s.waiting[..], [Input::Rename { title }] if title == "A name"));
+    }
+
+    #[test]
+    fn an_agent_with_plans_does_not_rest() {
+        let mut s = session();
+        assert!(s.could_rest());
+        ask_meanwhile(&mut s, "a");
+        assert!(!s.could_rest(), "it asked something");
+        s.let_go();
+        s.set(Patch {
+            tasks: Some(vec![Default::default()]),
+            ..Patch::default()
+        });
+        assert!(!s.could_rest(), "something runs in the background");
+        s.set(Patch {
+            tasks: Some(vec![]),
+            ..Patch::default()
+        });
+        assert!(s.could_rest());
+        let tool = super::super::model::Tool {
+            name: "ScheduleWakeup".into(),
+            ..Default::default()
+        };
+        s.op(Op::Put {
+            item: Item::new("t", Kind::Tool(tool)),
+        });
+        assert!(!s.could_rest(), "it wants to go on later");
     }
 
     #[test]

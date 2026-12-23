@@ -814,6 +814,10 @@ impl Adapter for Acp {
         });
     }
 
+    fn comes_back(&self) -> bool {
+        self.can_load
+    }
+
     fn compact(&mut self, out: &mut Out) {
         self.send("/compact", &[], false, out);
     }

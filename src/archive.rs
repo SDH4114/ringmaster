@@ -21,6 +21,21 @@ pub fn dir() -> PathBuf {
     crate::session::state_dir().join("archived-spaces")
 }
 
+/// The same records of spaces that are asleep: they stay in the sidebar.
+pub fn sleeping() -> PathBuf {
+    crate::session::state_dir().join("sleeping-spaces")
+}
+
+/// The record `id` of `folder`.
+pub fn find_in(folder: &Path, id: &str) -> Result<Record, String> {
+    let (records, broken) = list_in(folder)?;
+    let found = records.into_iter().find(|r| r.id == id);
+    found.ok_or_else(|| match broken.iter().find(|b| b.contains(id)) {
+        Some(b) => b.clone(),
+        None => "its saved tabs are gone".to_string(),
+    })
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
@@ -152,6 +167,8 @@ mod tests {
         let (records, _) = list_in(&dir).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records.iter().find(|r| r.id == a.id).unwrap(), &a);
+        assert_eq!(find_in(&dir, &a.id).unwrap(), a);
+        assert!(find_in(&dir, "1-2-3").unwrap_err().contains("gone"));
         assert_eq!(a.preset.machine.as_deref(), Some("host"));
         assert!(a.preset.tabs[0].layout.is_some());
         assert!(remove_in(&dir, "../elsewhere").is_err());

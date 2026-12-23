@@ -106,7 +106,15 @@ For scripts and agents: `ring top list [--json]`. It names programs without the 
 
 **Save as Preset** stores the space's nested layout, split sizes, floating panes, host, environment and known launch commands including their arguments. You can edit per-pane `launches` in the preset TOML. Commands launched through Ringmaster are recorded; arbitrary commands typed manually into a terminal are not reconstructed from the shell's process list. Old presets remain supported.
 
-**Archive Space…** asks before stopping programs, saves the space and removes it from the open spaces. It never deletes the checkout or its files. A preset's auto-open is disabled when its space is archived. The **Archived** button on the Spaces heading (shown while anything is archived; also Spaces + → Archived Spaces…) lists them; picking one restores the layout and recorded launch commands; it does not resume the old processes or their agent conversations. An empty archived space restores without starting a terminal. Close an already-open space with the same folder and host before restoring its archive.
+**Archive Space…** asks before stopping programs, saves the space and removes it from the open spaces. It never deletes the checkout or its files. A preset's auto-open is disabled when its space is archived. The **Archived** button on the Spaces heading (shown while anything is archived; also Spaces + → Archived Spaces…) lists them; picking one restores the layout and recorded launch commands. Agents and chats go on with their last conversation; the old processes are gone. An empty archived space restores without starting a terminal. Close an already-open space with the same folder and host before restoring its archive.
+
+### Put a space to sleep
+
+**Put Space to Sleep** (a space's right-click menu, or `toggle_space_sleep` in the palette) ends everything that runs in it and frees its memory. The space stays where it is in the sidebar, with a moon.
+
+- A click on it wakes it: its tabs, splits and folders open again, and agents and chats go on with their conversations. It also sleeps through a relaunch.
+- Ringmaster asks first only when an agent works or a program runs there, and names them. Other programs aren't started again, except those Ringmaster itself started. The text that was in the terminals is gone.
+- Closing a sleeping space forgets its tabs, so that asks too. Archiving one keeps them.
 
 ## Files
 

@@ -81,6 +81,14 @@ When a turn ends because the plan's usage limit is used up, the row above the me
 - Claude Code and Codex say when their limits reset. When an agent doesn't, or the reset is more than a month away, the chat waits for you.
 - The chat has to stay open. A computer that sleeps through the reset goes on when it wakes up; see *Keep the computer awake* in [workspaces.md](workspaces.md).
 
+### When nobody writes
+
+An agent that waits for a message still takes memory. After 30 minutes without one its program ends; the chat stays as it is, and your next message starts it again with the same conversation and settings.
+
+- Settings → Agents → *Stop idle chat agents* (`chat_idle_stop`, in minutes) changes the time; 0 keeps them running.
+- An agent that still has something to do stays: a background task, a question, a queued message, or a chat where it planned to wake itself up (Claude Code's timers and monitors). So does one that can't load a saved conversation.
+- To free a whole space, put it to sleep: [workspaces.md](workspaces.md).
+
 ### From a shell
 
 ```sh

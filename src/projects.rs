@@ -22,12 +22,16 @@ pub struct Project {
     /// The space preset it was opened from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    /// The record of its tabs while it is asleep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asleep: Option<String>,
 }
 
 impl Project {
-    /// Two spaces are the same project when folder and machine match.
+    /// Two spaces are the same project when folder and machine match. One
+    /// that sleeps is only itself: its tabs are kept nowhere else.
     pub fn same(&self, other: &Project) -> bool {
-        self.dir == other.dir && self.machine == other.machine
+        self.dir == other.dir && self.machine == other.machine && self.asleep == other.asleep
     }
 }
 
@@ -96,6 +100,7 @@ mod tests {
             dir: dir.into(),
             machine: machine.map(String::from),
             preset: None,
+            asleep: None,
         }
     }
 
@@ -107,6 +112,7 @@ mod tests {
         let list = vec![
             Project {
                 name: Some("web".into()),
+                asleep: Some("1-2-3".into()),
                 ..p("/code/web", None)
             },
             p("/srv", Some("box")),
@@ -132,6 +138,17 @@ mod tests {
             missing(&[p("/a", None), p("/b", None)], &[p("/a", None)]),
             [p("/b", None)]
         );
+    }
+
+    #[test]
+    fn a_sleeping_space_is_not_lost_beside_one_of_the_same_folder() {
+        let asleep = Project {
+            asleep: Some("1-2-3".into()),
+            ..p("/a", None)
+        };
+        let both = vec![p("/a", None), asleep.clone()];
+        assert_eq!(dedup(both.clone()), both);
+        assert_eq!(missing(&both, &[p("/a", None)]), [asleep]);
     }
 }
 

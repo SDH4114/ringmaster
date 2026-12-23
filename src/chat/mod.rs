@@ -117,6 +117,11 @@ pub trait Adapter {
     fn try_again(&mut self, _why: &str) -> bool {
         false
     }
+    /// Whether it can end now and be started again later with the same
+    /// conversation.
+    fn comes_back(&self) -> bool {
+        true
+    }
     fn stop_task(&mut self, _id: &str, _out: &mut Out) {}
     fn rename(&mut self, _title: &str, _out: &mut Out) {}
 }

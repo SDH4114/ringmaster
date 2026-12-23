@@ -149,7 +149,7 @@ sidebar_width = 30
 # tabs, muted.
 # Agent cards: agent, state, place, space, tab, folder, title, terminal,
 # and $<key> for a terminal's label (`ring label t3 task="fix login"`).
-sidebar_space_row = "name | branch sync machine ports muted"
+sidebar_space_row = "name | branch sync machine ports muted asleep"
 sidebar_agent_row = "agent | place"
 # The tab row above the panes: "always", "auto" (only when the space has
 # more than one tab) or "never".
@@ -191,6 +191,10 @@ agent_view = "chat"
 # A chat that hit the plan's usage limit goes on by itself when it resets
 # (the row over its composer says when, and can turn it off for that chat).
 continue_after_limit = true
+# An agent whose chat had nothing to do for this many minutes ends, to free
+# its memory. The chat stays; the next message starts the agent again with the
+# same conversation. 0 = never. Agents with something planned stay.
+chat_idle_stop = 30
 # Chats keep a snapshot of the project's files before and after each turn, so
 # the turn can be undone. They are in Ringmaster's state folder (also of files
 # that aren't in Git; not of ignored ones) for two to three weeks.
@@ -364,6 +368,7 @@ pub struct Config {
     pub notify_needs_you: bool,
     pub agent_view: String,
     pub continue_after_limit: bool,
+    pub chat_idle_stop: u32,
     pub chat_snapshots: bool,
     pub keep_awake: String,
     pub agent_approvals: String,
@@ -460,6 +465,7 @@ impl Default for Config {
             notify_needs_you: true,
             agent_view: "chat".into(),
             continue_after_limit: true,
+            chat_idle_stop: 30,
             chat_snapshots: true,
             keep_awake: "off".into(),
             agent_approvals: "safe".into(),

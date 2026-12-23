@@ -761,6 +761,7 @@ pub struct SpaceFacts {
     /// The preset it is from, and whether that opens on launch.
     pub preset: Option<(String, bool)>,
     pub muted: bool,
+    pub asleep: bool,
     /// Servers in its terminals.
     pub ports: Vec<u16>,
     /// Apps its folder opens in, and its pages on the web.
@@ -801,6 +802,8 @@ pub fn space_menu(keybinds: &Keybinds, space: &SpaceFacts) -> (Menu, HashMap<Men
     let new_space = b.action("New Space", Action::NewSpace);
     let close = b.action("Close Space", Action::CloseSpace);
     let to_window = b.action("Move Space to Window…", Action::MoveSpacePicker);
+    let sleep = ["Put Space to Sleep", "Wake Space"][usize::from(space.asleep)];
+    let sleep = b.action(sleep, Action::ToggleSpaceSleep);
     let archive = b.action("Archive Space…", Action::ArchiveSpace);
     let archived = b.action("Archived Spaces…", Action::ArchivedSpaces);
     let save = b.action(
@@ -882,6 +885,7 @@ pub fn space_menu(keybinds: &Keybinds, space: &SpaceFacts) -> (Menu, HashMap<Men
         &s3,
         &new_space,
         &to_window,
+        &sleep,
         &archive,
         &archived,
         &close,
