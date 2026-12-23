@@ -6,10 +6,11 @@
 //! way when its turn comes. So there is no list to keep, and nothing that
 //! could start twice.
 
-use super::look::{QUEUED, TASK};
+use super::look::{AGENT, QUEUED, TASK};
 use crate::config::UserLayer;
 use crate::daemon::proto::{ErrorBody, Info, Op, Run};
 use crate::daemon::{self, Client, templates};
+use crate::engine::shell::SpawnSpec;
 use crate::engine::status::Report;
 use crate::projectsetup::{self, Teardown};
 use crate::{profiles, worktree};
@@ -26,10 +27,10 @@ const ORDER: &str = "RING_HELPER_ORDER";
 /// Settings change without a word from the core.
 const LOOK: Duration = Duration::from_secs(30);
 
-type Call<'a> = &'a dyn Fn(Op) -> Result<Value, ErrorBody>;
+pub(super) type Call<'a> = &'a dyn Fn(Op) -> Result<Value, ErrorBody>;
 type Say<'a> = &'a dyn Fn(String);
 
-fn bad(message: impl Into<String>) -> ErrorBody {
+pub(super) fn bad(message: impl Into<String>) -> ErrorBody {
     ErrorBody {
         kind: "bad_request".into(),
         message: message.into(),
@@ -256,22 +257,15 @@ impl Plan {
             }
         };
         let spec = (self.setup.is_some() || self.chat).then(|| {
-            let mut spec = daemon::server::default_spec(user, &argv, dir.clone());
-            let mut env = Vec::new();
-            if self.chat {
-                // Itself, not through a shell; it finds the agent where the
-                // caller would.
-                spec.program = argv[0].clone().into();
-                spec.argv = argv.clone();
-                env.extend(path());
-            }
+            let mut spec = match self.chat {
+                true => own_spec(user, &argv, &dir),
+                false => daemon::server::default_spec(user, &argv, dir.clone()),
+            };
             if let Some(config) = &self.setup {
-                env.retain(|(key, _)| !config.env.contains_key(key));
-                env.extend(config.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                spec.env.retain(|(key, _)| !config.env.contains_key(key));
+                let env = config.env.iter().map(|(k, v)| (k.clone(), v.clone()));
+                spec.env.extend(env);
             }
-            spec.env
-                .retain(|(key, _)| !env.iter().any(|(k, _)| k == key));
-            spec.env.extend(env);
             spec
         });
         let template = self.template.as_ref();
@@ -302,6 +296,7 @@ impl Plan {
             }
         };
         let teardown = self.teardown.map(|t| t.command);
+        let template = template.is_some();
         for (key, value) in [
             ("worktree", dir.to_string_lossy().into_owned()),
             ("branch", branch.clone()),
@@ -309,6 +304,15 @@ impl Plan {
             // What the person said yes to, for `finish`.
             ("teardown", teardown.unwrap_or_default()),
             (TASK, short(task)),
+            // A template's name says nothing to others.
+            (
+                AGENT,
+                if template {
+                    self.agent.clone()
+                } else {
+                    what.clone()
+                },
+            ),
         ] {
             if !value.is_empty() {
                 label(core, &id, key, &value)?;
@@ -338,10 +342,7 @@ impl Plan {
         }
         let argv = crate::tui::window::ring(&["agent", "queued"]).map_err(bad)?;
         let order = serde_json::to_string(&self.order).map_err(|e| bad(e.to_string()))?;
-        let mut spec = daemon::server::default_spec(user, &argv, self.order.here.clone());
-        spec.program = argv[0].clone().into();
-        spec.argv = argv.clone();
-        spec.env.extend(path());
+        let mut spec = own_spec(user, &argv, &self.order.here);
         spec.env.push((ORDER.into(), order));
         let labels = [(QUEUED, "waits".into()), (TASK, short(&self.order.task))];
         let info = run_it(
@@ -372,20 +373,29 @@ impl Plan {
     }
 }
 
-fn path() -> Option<(String, String)> {
-    std::env::var("PATH").ok().map(|p| ("PATH".into(), p))
+/// How this program is started in the core: itself, not through a shell; it
+/// finds the agent where the caller would.
+pub(super) fn own_spec(user: &UserLayer, argv: &[String], dir: &Path) -> SpawnSpec {
+    let mut spec = daemon::server::default_spec(user, argv, dir.into());
+    spec.program = argv[0].clone().into();
+    spec.argv = argv.to_vec();
+    if let Ok(path) = std::env::var("PATH") {
+        spec.env.retain(|(key, _)| key != "PATH");
+        spec.env.push(("PATH".into(), path));
+    }
+    spec
 }
 
 fn short(task: &str) -> String {
     crate::chat::model::shorten_to(task, 2000)
 }
 
-fn run_it(core: Call, run: Run) -> Result<Info, ErrorBody> {
+pub(super) fn run_it(core: Call, run: Run) -> Result<Info, ErrorBody> {
     let v = core(Op::Run(run))?;
     serde_json::from_value(v).map_err(|e| bad(e.to_string()))
 }
 
-fn label(core: Call, id: &str, key: &str, value: &str) -> Result<(), ErrorBody> {
+pub(super) fn label(core: Call, id: &str, key: &str, value: &str) -> Result<(), ErrorBody> {
     let label = Op::Label {
         t: id.into(),
         key: key.into(),
@@ -645,7 +655,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels, ["worktree", "branch", "origin", TASK]);
+        assert_eq!(labels, ["worktree", "branch", "origin", TASK, AGENT]);
         assert!(matches!(told.last(), Some(Op::Do { t: Some(t), .. }) if t == "t2"));
     }
 

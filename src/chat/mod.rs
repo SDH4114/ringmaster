@@ -96,6 +96,8 @@ pub struct Start {
     pub run: u32,
     /// Settings by id ("model", "effort", "mode").
     pub settings: Vec<(String, String)>,
+    /// It may look and run things, but edit nothing (`only_reads`).
+    pub read_only: bool,
 }
 
 /// One agent's protocol. Pure: lines in, changes and lines out; the host
@@ -148,6 +150,13 @@ pub fn adapter(agent: &str, start: Start) -> Option<Box<dyn Adapter>> {
 /// Whether `agent` (a command) has a chat.
 pub fn supports(agent: &str) -> bool {
     matches!(agent, "claude" | "codex") || acp::command(agent).is_some()
+}
+
+/// Whether this agent can be started so that it edits no files: Claude Code
+/// without its editing tools, Codex in its read-only sandbox. Both still ask
+/// before a command that isn't a harmless one.
+pub fn only_reads(agent: &str) -> bool {
+    matches!(agent, "claude" | "codex")
 }
 
 /// The string at `key`, or "".

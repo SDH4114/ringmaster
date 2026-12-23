@@ -2,7 +2,7 @@
 //! rows and commands out.
 
 use super::finish::How;
-use super::look::{Item, QUEUED, TASK, Work};
+use super::look::{Item, QUEUED, REVIEWS, TASK, Work};
 use crate::chat::field::Field;
 use crate::daemon::proto::Info;
 use crate::editor::keys::{K, Key, MouseKind, m};
@@ -140,6 +140,11 @@ fn at_work(i: &Info) -> bool {
 /// It hasn't started: it waits for a place, or couldn't.
 fn queued(i: &Info) -> bool {
     i.labels.contains_key(QUEUED)
+}
+
+/// It only looks at the work of another one.
+fn reviewer(i: &Info) -> bool {
+    i.labels.contains_key(REVIEWS)
 }
 
 /// What it made, in a few words.
@@ -336,6 +341,14 @@ impl View {
                 return self.say("It hasn't started: d takes it back", false);
             }
             let text = format!("Take {} back? It hasn't started", name(i));
+            let end = Cmd::Finish(Box::new(i.clone()), How::Drop, Box::default());
+            return self.mode = Mode::Ask(text, end);
+        }
+        if reviewer(i) {
+            if c != 'd' {
+                return self.say("A reviewer has no work of its own: d closes it", false);
+            }
+            let text = format!("Close {}? It only reads, nothing gets lost", name(i));
             let end = Cmd::Finish(Box::new(i.clone()), How::Drop, Box::default());
             return self.mode = Mode::Ask(text, end);
         }
@@ -621,6 +634,13 @@ impl View {
                 ("d", "take back"),
                 ("?", "keys"),
             ],
+            _ if self.at().is_some_and(|i| reviewer(&i.info)) => &[
+                ("↩", "show"),
+                ("Space", "answer"),
+                ("w", "write"),
+                ("d", "close"),
+                ("?", "keys"),
+            ],
             _ => &[
                 ("↩", "show"),
                 ("Space", "answer"),
@@ -879,6 +899,7 @@ impl<'a> Page<'a> {
             ("Show", '\n', live),
             ("Take back", 'd', queued(i)),
             ("Write", 'w', live && !queued(i)),
+            ("Close", 'd', reviewer(i)),
             ("Stop", 's', at_work(i)),
             ("Review", 'r', has),
             ("Merge", 'm', has),
@@ -1033,6 +1054,30 @@ mod tests {
         assert!(!b.rows()[row].contains("Write"));
         assert!(b.click(row, "Take back").is_empty());
         b.shows("Take later back? It hasn't started");
+        let cmds = b.press("y");
+        assert!(matches!(&cmds[..], [Cmd::Finish(i, How::Drop, _)] if i.id == "t7"));
+    }
+
+    #[test]
+    fn a_reviewer_has_nothing_to_merge() {
+        let mut b = Bench::new();
+        let mut i = info("t7", Some("t2"), "done");
+        i.name = Some("api-review".into());
+        i.answer = "Needs work\n- `a.rs:3` loses the last row".into();
+        label(&mut i, REVIEWS, "t5");
+        label(&mut i, TASK, "Review ring/api");
+        b.all.push(i);
+        b.set();
+        b.v.show("t7");
+        b.shows("Space answer  w write  d close");
+        b.shows("loses the last row");
+        for k in ["m", "c", "r"] {
+            assert!(b.press(k).is_empty());
+            b.shows("no work of its own: d closes it");
+        }
+        let row = b.shows(" Show   Write   Close");
+        assert!(b.click(row, "Close").is_empty());
+        b.shows("Close api-review? It only reads");
         let cmds = b.press("y");
         assert!(matches!(&cmds[..], [Cmd::Finish(i, How::Drop, _)] if i.id == "t7"));
     }

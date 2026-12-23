@@ -2,11 +2,13 @@
 //! how it gets on, what came of it, and what becomes of its work.
 //!
 //! look.rs makes the tree and looks into the checkouts; start.rs starts one
-//! or lets it wait for a place (`ring agent start`); finish.rs merges, keeps
+//! or lets it wait for a place (`ring agent start`); review.rs has its work
+//! looked at by another one (`ring agent review`); finish.rs merges, keeps
 //! or drops (also for `ring agent finish`); view.rs is the screen (no I/O).
 
 pub mod finish;
 pub mod look;
+pub mod review;
 pub mod start;
 pub mod view;
 

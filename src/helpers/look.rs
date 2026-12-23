@@ -15,6 +15,13 @@ pub const TASK: &str = "task";
 /// or `failed` when it couldn't.
 pub const QUEUED: &str = "queued";
 
+/// The label of a reviewer: the terminal of the helper whose work it looks
+/// at (review.rs).
+pub const REVIEWS: &str = "reviews";
+
+/// The label with the agent or profile that runs there.
+pub const AGENT: &str = "agent";
+
 /// An agent in the tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {

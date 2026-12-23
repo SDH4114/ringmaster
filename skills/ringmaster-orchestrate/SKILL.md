@@ -59,6 +59,15 @@ tab in your space, and reports to you. You stay responsible for the result.
    - Look at its work: `git -C <worktree> log --oneline main..` and
      `git -C <worktree> diff main...` (`ring agent list` shows worktrees).
      Run its tests yourself.
+   - For work that matters, a second pair of eyes:
+     `ring agent review t5` (or `ring agent review t5 codex`: another kind
+     of agent sees other things). It reads the commits in the helper's
+     checkout and sends you `Ready to merge` or `Needs work` with findings,
+     like a helper's answer. Judge them yourself, send the helper what is
+     right (`ring send t5 "..."`), and when it is done run the same command
+     again: the same reviewer looks at what is new. It can't edit files;
+     when it asks to run something, answer as in step 4. It ends when you
+     finish the helper.
    - Good: `ring agent finish t5 --merge`. Its branch is merged into the
      main checkout, then the worktree and branch go. It must have
      committed. A conflict stops the merge and changes nothing; the

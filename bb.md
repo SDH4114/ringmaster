@@ -28,7 +28,10 @@ an error.
    ends them all, takes back what waits (planned was that it survives that;
    nobody would be left to hear its answer).
 4. **A reviewer**: `ring agent review <t> [agent]` looks at a helper's
-   commits read-only and its findings go to the same agent.
+   commits read-only and its findings go to the same agent. Done. Only
+   Claude Code and Codex can be held to reading, so only they review; it
+   works in the helper's own checkout (the project is set up there), when
+   the helper isn't in the middle of a turn, so nobody writes meanwhile.
 5. Warm worktrees only if measuring shows that starting is slow.
 
 Not now: browser notes, MCP, a plugin catalog, remote access, phones

@@ -1,7 +1,8 @@
 //! What becomes of a helper's work when it is done, for the agent that
 //! started it (`ring agent finish`) and for a person (`ring helpers`).
 
-use super::look::{self, QUEUED, Work};
+use super::look::{self, QUEUED, REVIEWS, Work};
+use super::review::reviews;
 use crate::daemon::proto::{ErrorBody, Info, Op};
 use crate::worktree;
 use serde_json::Value;
@@ -55,7 +56,17 @@ pub fn finish(
             t: info.id.clone(),
             from: from.clone(),
             note: person.then_some(note),
-        })
+        })?;
+        // Its reviewers work in its checkout and have nothing left to do.
+        let all = core(Op::Ls { all: false })?;
+        let all: Vec<Info> = serde_json::from_value(all).unwrap_or_default();
+        for r in all.iter().filter(|r| reviews(r, &info.id)) {
+            core(Op::Rm {
+                t: r.id.clone(),
+                from: from.clone(),
+            })?;
+        }
+        Ok(())
     };
     let forget = || {
         core(Op::Rm {
@@ -73,6 +84,17 @@ pub fn finish(
         end(format!("the user took back {who}: it never started"))?;
         let _ = forget();
         return Ok("taken back, it never started".into());
+    }
+    if info.labels.contains_key(REVIEWS) {
+        if how != How::Drop {
+            return Err(bad(format!(
+                "{} is a reviewer, it has no work of its own: --drop closes it",
+                info.id
+            )));
+        }
+        end(format!("the user closed the reviewer {who}"))?;
+        let _ = forget();
+        return Ok("closed, it only read".into());
     }
     let (Some(wt), Some(branch)) = (info.labels.get("worktree"), info.labels.get("branch")) else {
         return Err(bad(format!(
@@ -228,6 +250,17 @@ mod tests {
     fn go(i: &Info, how: How, by: &By) -> (Result<String, String>, Vec<String>) {
         let told = RefCell::new(Vec::new());
         let core = |op: Op| {
+            if let Op::Ls { .. } = op {
+                // Reviewers of this one, of another one, and one that ended.
+                let r = |id: &str, of: &str| {
+                    let mut r = look::tests::info(id, Some("t2"), "done");
+                    look::tests::label(&mut r, REVIEWS, of);
+                    r
+                };
+                let mut old = r("t23", "t5");
+                old.state = "finished".into();
+                return Ok(json!([r("t21", "t5"), r("t22", "t6"), old]));
+            }
             told.borrow_mut().push(match op {
                 Op::Kill { t, from, note } => format!("kill {t} {from:?} {note:?}"),
                 Op::Rm { t, from } => format!("rm {t} {from:?}"),
@@ -271,6 +304,8 @@ mod tests {
         );
         let want = [
             format!("kill t5 None {:?}", Some(note)),
+            // Its reviewer.
+            "rm t21 None".into(),
             "rm t5 None".into(),
         ];
         assert_eq!(told, want);
@@ -286,7 +321,9 @@ mod tests {
         let (r, told) = go(&i, How::Drop, &agent());
         assert!(r.unwrap().starts_with("dropped finish-agent and "));
         assert_eq!(there(&t, &i), (false, false, false));
-        assert_eq!(told, ["kill t5 Some(\"t2\") None", "rm t5 Some(\"t2\")"]);
+        let rm = |t: &str| format!("rm {t} Some(\"t2\")");
+        let kill = "kill t5 Some(\"t2\") None".to_string();
+        assert_eq!(told, [kill, rm("t21"), rm("t5")]);
     }
 
     #[test]
@@ -320,6 +357,19 @@ mod tests {
         let by = By::Person(Box::default(), trash);
         let (_, told) = go(&i, How::Drop, &by);
         assert!(told[0].contains("the user took back t8: it never started"));
+    }
+
+    #[test]
+    fn a_reviewer_is_only_closed() {
+        let mut i = look::tests::info("t21", Some("t2"), "done");
+        look::tests::label(&mut i, REVIEWS, "t5");
+        for how in [How::Merge, How::Keep] {
+            let (r, told) = go(&i, how, &agent());
+            assert!(r.unwrap_err().contains("no work of its own") && told.is_empty());
+        }
+        let (r, told) = go(&i, How::Drop, &agent());
+        assert_eq!(r.unwrap(), "closed, it only read");
+        assert_eq!(told, ["kill t21 Some(\"t2\") None", "rm t21 Some(\"t2\")"]);
     }
 
     #[test]

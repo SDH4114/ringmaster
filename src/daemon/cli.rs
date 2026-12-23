@@ -84,6 +84,11 @@ Agents directing helper agents (from inside a Ringmaster terminal):
                          <agent> may be a table of agents.toml
   ring agent exec <name> [arguments]
                          become the agent of that table, here
+  ring agent review <t> [agent]
+                         another agent (claude or codex; default: the
+                         helper's own kind) reads the helper's work and
+                         sends you what it finds. Once more: it looks at
+                         what is new. It goes when <t> is finished
   ring agent list        your helpers: state, branch, worktree
   ring agent finish <t> --merge|--keep|--drop
                          end a helper: merge its branch into the main
@@ -838,6 +843,7 @@ fn core_cmd(rest: &[String]) -> Res {
 
 /// `ring agent start|list|finish`: helpers in their own worktrees.
 fn agent_cmd(rest: &[String]) -> Res {
+    use crate::helpers::look;
     if let [exec, id, args @ ..] = rest
         && exec == "exec"
     {
@@ -858,12 +864,21 @@ fn agent_cmd(rest: &[String]) -> Res {
         Ok(list
             .into_iter()
             .filter(|i| {
-                let queued =
-                    i.state == "live" && i.labels.contains_key(crate::helpers::look::QUEUED);
+                // Those have no work that would wait for a decision.
+                let live = [look::QUEUED, look::REVIEWS];
+                let live = i.state == "live" && live.iter().any(|l| i.labels.contains_key(*l));
                 i.parent.as_deref() == Some(me.as_str())
-                    && (queued || i.labels.contains_key("worktree"))
+                    && (live || i.labels.contains_key("worktree"))
             })
             .collect())
+    };
+    let own = |c: &Client, t: String| -> Result<Info, proto::ErrorBody> {
+        let info: Info =
+            serde_json::from_value(c.call(Op::Get { t })?).map_err(|e| bad(e.to_string()))?;
+        match info.parent.as_deref() == Some(me.as_str()) {
+            true => Ok(info),
+            false => Err(bad(format!("{} isn't your helper", info.id))),
+        }
     };
     match sub {
         Some("start") => {
@@ -929,6 +944,35 @@ fn agent_cmd(rest: &[String]) -> Res {
             }
             Ok(0)
         }
+        Some("review") => {
+            let t = a.pos.get(1).cloned();
+            let t = t.ok_or_else(|| bad("usage: ring agent review <t> [agent]"))?;
+            let info = own(&c, t)?;
+            let all: Vec<Info> =
+                serde_json::from_value(c.call(Op::Ls { all: false })?).unwrap_or_default();
+            let user = crate::config::UserLayer::load();
+            let what = a.pos.get(2).map(String::as_str);
+            let agent = |what: &str| crate::profiles::resolve(what).map(|p| p.agent);
+            let core = |op| c.call(op);
+            let r = crate::helpers::review::ask(&core, &me, &info, what, &all, &user, &agent)?;
+            if json_out(&a) {
+                let out = json!({
+                    "t": r.id, "name": r.name, "reviews": info.id, "commits": r.commits,
+                    "again": r.again,
+                });
+                println!("{}", pretty(&out));
+            } else {
+                println!(
+                    "{} {}: looks at {} ({} commits){}. What it finds comes to you as a message",
+                    r.id,
+                    r.name,
+                    r.branch,
+                    r.commits,
+                    if r.again { " once more" } else { "" }
+                );
+            }
+            Ok(0)
+        }
         Some("list") | None => {
             let list = helpers(&c, true)?;
             if json_out(&a) {
@@ -938,6 +982,11 @@ fn agent_cmd(rest: &[String]) -> Res {
             } else {
                 for i in list {
                     let state = i.status.as_ref().map_or("running", |s| s.shown());
+                    if let Some(of) = i.labels.get(look::REVIEWS) {
+                        let name = i.name.clone().unwrap_or_default();
+                        println!("{} {name:<14} {state:<10} reviews {of}", i.id);
+                        continue;
+                    }
                     println!(
                         "{} {:<14} {:<10} {} ({})",
                         i.id,
@@ -966,17 +1015,15 @@ fn agent_cmd(rest: &[String]) -> Res {
                 .into_iter()
                 .find(|(h, _)| a.has(h))
                 .ok_or_else(|| bad("say what happens to its work: --merge, --keep or --drop"))?;
-            let info: Info = serde_json::from_value(c.call(Op::Get { t: t.clone() })?)
-                .map_err(|e| bad(e.to_string()))?;
-            if info.parent.as_deref() != Some(me.as_str()) {
-                return Err(bad(format!("{} isn't your helper", info.id)));
-            }
+            let info = own(&c, t)?;
             let say = |text: String| eprintln!("{text}");
             let said = finish(&|op| c.call(op), &info, how, &By::Agent(me), &say)?;
             println!("{}: {said}", info.id);
             Ok(0)
         }
-        Some(other) => Err(bad(format!("ring agent {other}? (start, list, finish)"))),
+        Some(other) => Err(bad(format!(
+            "ring agent {other}? (start, review, list, finish)"
+        ))),
     }
 }
 
