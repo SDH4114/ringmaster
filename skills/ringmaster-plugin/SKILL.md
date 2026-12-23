@@ -45,10 +45,11 @@ listed as broken or its command fails.
    the foreground with its output. For hooks, run the script by hand with
    the environment set (`RING_PLUGIN_EVENT=agent.done ./on-done.sh`), then
    read what real events did with `"$RING_BIN_PATH" plugin log <id>`.
-5. **Hand over**: tell the user to reload Ringmaster's config (Cmd+Shift+,)
-   so the palette (Cmd+Shift+P) shows new actions and panes. Event and
-   startup hooks are read fresh for each event; startup runs when the core
-   starts.
+5. **Hand over**: a plugin you made or linked is off until the user turns
+   it on: Window > MCP, Skills and Plugins… (`ring extensions plugins`). It
+   shows them every command the plugin runs. Say what each one is for; don't
+   turn it on yourself. Then the palette (Cmd+Shift+P) has its actions and
+   panes and its hooks run; startup commands run when the core starts.
 
 `plugin list` shows every plugin with its actions, panes and hooks, and
 broken ones with the error. `plugin unlink <id>` removes a linked one.

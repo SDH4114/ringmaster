@@ -435,6 +435,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Helpers of Agents…", "helpers"),
     ("Schedules…", "schedules"),
     ("Spending…", "spending"),
+    ("MCP, Skills and Plugins…", "extensions"),
     ("Resources: CPU and Memory…", "resources"),
     ("Listening Ports…", "resources:ports"),
     #[cfg(target_os = "macos")]

@@ -204,6 +204,14 @@ impl App {
         self.open_tool(argv, "Schedules".into(), here);
     }
 
+    /// `ring extensions`: MCP servers, skills and plugins.
+    fn extensions(&mut self, tab: extensions::view::Tab) {
+        let argv = ["ring", "extensions", tab.id()].map(String::from).to_vec();
+        let here = self.space_folder();
+        let here = here.unwrap_or_else(|| self.user.config.start_dir());
+        self.open_tool(argv, "Extensions".into(), here);
+    }
+
     /// `ring helpers`: what agents started other agents for; at one of them.
     fn helpers(&mut self, at: Option<&str>) {
         let mut argv = vec!["ring".to_string(), "helpers".to_string()];

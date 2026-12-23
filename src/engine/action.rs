@@ -276,6 +276,9 @@ pub enum Action {
     Schedules,
     /// What agents used, day by day (`ring spending`): `spending`.
     Spending,
+    /// MCP servers, skills and plugins (`ring extensions`): `extensions`,
+    /// at one of them: `extensions:skills`.
+    Extensions(crate::extensions::view::Tab),
     /// Agents that other agents started (`ring helpers`): `helpers`, at one
     /// of them: `helpers:t5`.
     Helpers(Option<String>),
@@ -804,6 +807,13 @@ impl Action {
             ),
             "schedules" => Action::Schedules,
             "spending" => Action::Spending,
+            "extensions" => match param.map(str::trim).unwrap_or_default() {
+                "" => Action::Extensions(Default::default()),
+                p => Action::Extensions(
+                    crate::extensions::view::Tab::parse(p)
+                        .ok_or_else(|| format!("`{p}` in `{s}` is not mcp, skills or plugins"))?,
+                ),
+            },
             "helpers" => {
                 let at = param.map(str::trim).filter(|p| !p.is_empty());
                 Action::Helpers(at.map(String::from))
@@ -1033,6 +1043,16 @@ mod tests {
         assert_eq!(Action::parse("resources"), Ok(Action::Resources(false)));
         assert_eq!(Action::parse("schedules"), Ok(Action::Schedules));
         assert_eq!(Action::parse("spending"), Ok(Action::Spending));
+        use crate::extensions::view::Tab;
+        assert_eq!(
+            Action::parse("extensions"),
+            Ok(Action::Extensions(Tab::Mcp))
+        );
+        assert_eq!(
+            Action::parse("extensions:plugins"),
+            Ok(Action::Extensions(Tab::Plugins))
+        );
+        assert!(Action::parse("extensions:x").is_err());
         assert_eq!(Action::parse("helpers"), Ok(Action::Helpers(None)));
         assert_eq!(
             Action::parse("helpers:t5"),

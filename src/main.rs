@@ -22,6 +22,7 @@ mod dictation;
 mod dock;
 mod editor;
 mod engine;
+mod extensions;
 #[cfg(not(target_os = "macos"))]
 #[path = "linux/fc.rs"]
 mod fc;
@@ -5939,15 +5940,20 @@ impl App {
                 hits: std::mem::take(&mut w.hits),
                 glass: glass_on,
             };
-            let file = match titles.get(section).is_some_and(|t| *t == settings::AGENTS) {
+            let agents = titles.get(section).is_some_and(|t| *t == settings::AGENTS);
+            let file = match agents {
                 true => ("Open Agents File", Ui::Act(Action::OpenAgents)),
                 false => ("Open Config File", Ui::Act(Action::OpenConfig)),
             };
-            let footer = [
+            let mut footer = vec![
                 ("Reset to Defaults…", Ui::Act(Action::ResetSettings)),
                 file,
                 ("Done", Ui::SettingsClose),
             ];
+            if agents {
+                let more = Ui::Act(Action::Extensions(Default::default()));
+                footer.insert(2, ("MCP, Skills, Plugins…", more));
+            }
             let keys_file = Ui::Set(chrome::SetHit::Keys(shortcuts::view::Hit::OpenFile));
             let keys_footer = [
                 ("Open Keybinds File", keys_file),
@@ -9111,6 +9117,10 @@ impl App {
         if let Some(done) = self.chat_action(action) {
             return done;
         }
+        // Plugins may have been turned on or off since it was filled.
+        if matches!(action, Action::ToggleCommandPalette) {
+            self.palette_entries = palette::with_plugins();
+        }
         // A new window/tab/space while an empty window exists (shown or
         // hidden by its red button) fills that window instead.
         if matches!(
@@ -9174,6 +9184,7 @@ impl App {
                 | Action::Resources(_)
                 | Action::Schedules
                 | Action::Spending
+                | Action::Extensions(_)
                 | Action::Helpers(_)
                 | Action::OpenPort(_)
                 | Action::OpenBrowser(_)
@@ -9367,6 +9378,10 @@ impl App {
             }
             Action::Spending => {
                 self.spending();
+                return true;
+            }
+            Action::Extensions(tab) => {
+                self.extensions(*tab);
                 return true;
             }
             Action::Helpers(at) => {
@@ -10721,6 +10736,7 @@ impl App {
             | Action::Resources(_)
             | Action::Schedules
             | Action::Spending
+            | Action::Extensions(_)
             | Action::Helpers(_)
             | Action::OpenPort(_)
             | Action::OpenBrowser(_)
@@ -16771,6 +16787,7 @@ fn main() {
         Some("top") => Some(top::run),
         Some("schedules") => Some(schedules::run),
         Some("spending") => Some(spending::run),
+        Some("extensions") => Some(extensions::run),
         Some("helpers") => Some(helpers::run),
         Some("pr") => Some(pr::run),
         _ => None,

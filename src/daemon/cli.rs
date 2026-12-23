@@ -48,6 +48,8 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
                          it; list, add, run... (ring schedules --help)
   ring spending          what agents used: tokens and reported costs by day,
                          project, agent, model; ring spending list
+  ring extensions        MCP servers and skills of your agents, Ringmaster's
+                         plugins; ring extensions list (--help)
   ring markdown PATH     preview Markdown in the terminal
   ring checkpoint [--dir DIR] [--note TEXT] [--status STATUS] [--json]
                          read or update the worktree note and status
@@ -175,13 +177,14 @@ fn plugin_cmd(rest: &[String]) -> Res {
     let arg = rest.get(1).map(String::as_str);
     match (rest.first().map(String::as_str), arg) {
         (Some("list") | None, _) => {
-            let (found, broken) = plugins::discover();
+            let (found, broken) = plugins::all();
             if found.is_empty() && broken.is_empty() {
                 println!("no plugins in {}", plugins::dir().display());
             }
             for p in found {
                 let m = &p.manifest;
-                println!("{} {}  {}", m.id, m.version, m.description);
+                let off = if p.on { "" } else { " (off)" };
+                println!("{} {}{off}  {}", m.id, m.version, m.description);
                 for a in &m.actions {
                     println!("  action {}.{}  {}", m.id, a.id, a.title);
                 }
@@ -199,7 +202,8 @@ fn plugin_cmd(rest: &[String]) -> Res {
         }
         // In the foreground, with its output here: for trying actions out.
         (Some("run"), Some(name)) => {
-            let (p, action) = plugins::find_action(name)
+            // Also of one that is off: this is how somebody tries it first.
+            let (p, action) = plugins::action_in(plugins::all().0, name)
                 .ok_or_else(|| not_found(format!("no plugin action {name}")))?;
             let mut extra = vec![("RING_PLUGIN_ACTION_ID", name.to_string())];
             if let Ok(t) = std::env::var("RING_TERMINAL_ID") {
@@ -226,8 +230,16 @@ fn plugin_cmd(rest: &[String]) -> Res {
             if link.exists() || link.is_symlink() {
                 return Err(bad(format!("{} exists already", link.display())));
             }
+            // What an agent brings waits for a person's yes.
+            let agent = crate::extensions::by_agent();
+            if agent {
+                plugins::turn(&plugins::dir(), &m.id, false).map_err(bad)?;
+            }
             std::os::unix::fs::symlink(&folder, &link).map_err(|e| bad(e.to_string()))?;
             println!("linked {} -> {}", m.id, folder.display());
+            if agent {
+                println!("it is off: a person turns it on in `ring extensions plugins`");
+            }
             Ok(0)
         }
         // A working plugin to start from.
@@ -238,8 +250,15 @@ fn plugin_cmd(rest: &[String]) -> Res {
                 ),
                 None => plugins::dir().join(id),
             };
+            let agent = folder == plugins::dir().join(id) && crate::extensions::by_agent();
+            if agent && !folder.exists() && plugins::valid_id(id, true) {
+                plugins::turn(&plugins::dir(), id, false).map_err(bad)?;
+            }
             plugins::scaffold(&folder, id).map_err(bad)?;
             println!("made {}", folder.display());
+            if agent {
+                println!("it is off: a person turns it on in `ring extensions plugins`");
+            }
             if !folder.starts_with(plugins::dir()) {
                 println!("install it with: ring plugin link {}", folder.display());
             }
@@ -263,7 +282,7 @@ fn plugin_cmd(rest: &[String]) -> Res {
         }
         // What its event and startup hooks printed.
         (Some("log"), Some(id)) => {
-            let (found, _) = plugins::discover();
+            let (found, _) = plugins::all();
             let p = found
                 .into_iter()
                 .find(|p| p.manifest.id == id)
