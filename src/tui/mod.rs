@@ -43,10 +43,10 @@ fn rgb(s: &str) -> Option<(u8, u8, u8)> {
 }
 
 /// Asks for the theme's colors; the answers come as `Event::Osc`.
-const ASK_COLORS: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+pub const ASK_COLORS: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
 
 /// `11;rgb:...` -> the background.
-fn learn_color(answer: &str, colors: &mut Colors) {
+pub fn learn_color(answer: &str, colors: &mut Colors) {
     let Some((what, c)) = answer
         .split_once(';')
         .and_then(|(what, c)| Some((what, rgb(c)?)))

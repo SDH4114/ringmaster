@@ -355,6 +355,7 @@ fn event_loop(ed: &mut Editor) -> i32 {
     let _ = out.write_all(ENTER.as_bytes());
     // Focus in and out, for autosave.
     let _ = out.write_all(b"\x1b[?1004h");
+    let _ = out.write_all(crate::tui::ASK_COLORS);
     let mut settings = saving::PrefsFile::default();
     if let Some(p) = settings.fresh() {
         ed.saving.take(p);
@@ -431,15 +432,15 @@ fn event_loop(ed: &mut Editor) -> i32 {
             match e {
                 Event::Key(k) => ed.key(&k),
                 Event::Paste(t) => ed.paste_event(&t),
-                Event::Focus(on) => {
-                    if !on {
-                        ed.left();
-                    }
-                }
+                Event::Focus(false) => ed.left(),
+                // The theme may be another one now.
+                Event::Focus(true) => drop(out.write_all(crate::tui::ASK_COLORS)),
                 Event::Osc(s) => {
                     if let Some(place) = crate::tui::tool::place(&s) {
                         let (path, at) = split_place(place);
                         ed.show(&path, at);
+                    } else {
+                        crate::tui::learn_color(&s, &mut ed.colors);
                     }
                 }
                 Event::Mouse {

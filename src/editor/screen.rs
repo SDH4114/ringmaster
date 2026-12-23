@@ -413,20 +413,32 @@ fn status_row(ed: &mut Editor, w: usize) -> String {
     let room = w - info_w(&info) - buttons_w(shown);
     let text = match width(&name) + width(&said) <= room {
         true => format!("{name}{said}"),
-        // The message rather than the end of a long name.
-        false => {
-            let keep = room.saturating_sub(width(&said)).max(room.min(24));
-            format!("{}{said}", cut(&name, keep))
+        // The message rather than the name: the tab has that one too.
+        false if !said.is_empty() => {
+            let said = said.trim_start();
+            match width(said) + 2 <= room {
+                true => format!(" {said}"),
+                false => format!(" {}…", cut(said, room.saturating_sub(3))),
+            }
         }
+        false => cut(&name, room),
     };
     info.reverse();
-    let mut row = format!("\x1b[0;7m{}{}", fit(&text, room), info.concat());
+    // Like the other screens' bars. Both colors are said: a terminal that
+    // doesn't tell its own ones still gets a row that can be read.
+    let on = |bg: crate::tui::Rgb| {
+        let ((r, g, b), f) = (bg, ed.colors.fg);
+        format!("0;38;2;{};{};{};48;2;{r};{g};{b}", f.0, f.1, f.2)
+    };
+    let bar = on(crate::tui::mix(ed.colors.bg, ed.colors.fg, 0.08));
+    let chip = on(ed.colors.chip());
+    let mut row = format!("\x1b[{bar}m{}{}", fit(&text, room), info.concat());
     let mut at = room + info_w(&info);
     for b in &list[..shown] {
         let cells = width(b.label) + 2;
-        // Save stands out, the others look like keys on the bar.
-        let look = if b.id == "save" { "0;1;30;43" } else { "0" };
-        row.push_str(&format!("\x1b[{look}m {} \x1b[0;7m ", b.label));
+        // Save stands out.
+        let look = if b.id == "save" { "0;1;30;43" } else { &chip };
+        row.push_str(&format!("\x1b[{look}m {} \x1b[{bar}m ", b.label));
         ed.buttons.push((at..at + cells, b.id));
         at += cells + 1;
     }
@@ -615,6 +627,45 @@ mod tests {
         };
         let hits = ed.buttons.iter().map(on).collect();
         (text, hits)
+    }
+
+    #[test]
+    fn a_message_is_read_whole_in_a_usual_pane() {
+        let doc = Doc::new(Some("/tmp/longer_name.rs".into()), "x");
+        let mut ed = Editor::new(vec![doc], "/tmp".into(), Box::new(NoClip));
+        for (id, says) in [
+            ("autosave", "Saves when you leave the file or pane"),
+            ("autosave", "Saves a second after you stop typing"),
+            ("autosave", "Autosave is off: ⌘S saves"),
+        ] {
+            ed.run_command(id);
+            let (text, hits) = row(&mut ed, 80);
+            assert!(text.contains(says) && hits.len() == 2, "{text}");
+        }
+        // Too narrow for both: the message, and it says that it goes on.
+        ed.say("A message that says more than this pane has room for, by far");
+        let (text, _) = row(&mut ed, 60);
+        assert!(
+            text.starts_with(" A message") && text.contains('…'),
+            "{text}"
+        );
+        assert!(!text.contains("longer_name"), "{text}");
+    }
+
+    #[test]
+    fn the_row_and_its_buttons_take_the_themes_colors() {
+        let doc = Doc::new(Some("/tmp/a.rs".into()), "x");
+        let mut ed = Editor::new(vec![doc], "/tmp".into(), Box::new(NoClip));
+        crate::tui::learn_color("11;rgb:f0/f0/f0", &mut ed.colors);
+        crate::tui::learn_color("10;rgb:10/10/10", &mut ed.colors);
+        let row = status_row(&mut ed, 90);
+        let (r, g, b) = ed.colors.chip();
+        assert!(r < 0xf0, "{r}");
+        assert!(
+            row.contains(&format!("48;2;{r};{g};{b}m Format ")),
+            "{row:?}"
+        );
+        assert!(!row.contains("[0;7m"), "{row:?}");
     }
 
     #[test]

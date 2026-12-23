@@ -55,8 +55,8 @@ impl Autosave {
     fn words(self) -> &'static str {
         match self {
             Autosave::Off => "Autosave is off: ⌘S saves",
-            Autosave::Focus => "Autosave: when you leave the file or the pane",
-            Autosave::Delay => "Autosave: a second after you stop typing",
+            Autosave::Focus => "Saves when you leave the file or pane",
+            Autosave::Delay => "Saves a second after you stop typing",
         }
     }
 }
@@ -312,9 +312,7 @@ impl Editor {
         if fit.known && !self.saving.prefs.format_on_save {
             if !self.saving.armed.is_some_and(|at| at.elapsed() < ARMED) {
                 self.saving.armed = Some(Instant::now());
-                self.say(format!(
-                    "Format again turns on Format on Save and runs {name}"
-                ));
+                self.say(format!("Again turns on Format on Save ({name})"));
                 return;
             }
             self.set_format_on_save(true);

@@ -1981,6 +1981,8 @@ pub struct Editor {
     pub quit: bool,
     /// Autosave and formatters (saving.rs).
     pub saving: super::saving::Saving,
+    /// The theme's colors, for the status row.
+    pub colors: crate::tui::Colors,
     /// The status row's buttons (set by the screen): columns and command.
     pub buttons: Vec<(std::ops::Range<usize>, &'static str)>,
     /// Ctrl+Q once with unsaved changes arms it; again quits.
@@ -2029,6 +2031,7 @@ impl Editor {
             ask: None,
             quit: false,
             saving: Default::default(),
+            colors: Default::default(),
             buttons: Vec::new(),
             quit_armed: false,
             close_armed: false,
