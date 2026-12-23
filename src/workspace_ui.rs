@@ -81,16 +81,17 @@ fn check_out(
     branch: &str,
     root: &std::path::Path,
     start: &Option<String>,
+    only: &[String],
     why: &Why,
 ) -> Result<PathBuf, String> {
     if let Why::Work(w) = why {
         if let Some(n) = w.pull {
             let gh = pr::gh::Gh::new(source);
-            return pr::source::check_out(&gh, source, n, branch, root);
+            return pr::source::check_out(&gh, source, n, branch, root, only);
         }
         pr::source::refresh(source, start.as_deref().unwrap_or_default());
     }
-    worktree::add_from(source, branch, root, start.as_deref())
+    worktree::add_from(source, branch, root, start.as_deref(), only)
 }
 
 impl App {

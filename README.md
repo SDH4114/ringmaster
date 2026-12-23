@@ -63,6 +63,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Conflicts of a merge or rebase in a pane (`ring conflicts`, the row in Changes): take a side by a key, decide on deleted files, continue, abort, or give them to an agent
 - The branch's pull request in a pane (Cmd+Option+P, `ring pr`, needs `gh`): checks with their logs, comments, merging, a form that opens one; an agent fixes the failed checks. New worktrees from an issue, a pull request or a branch (Cmd+Option+B)
 - `ring worktrees` says which checkouts can go and what is only in them; files that are nowhere else go to the Trash, not away
+- A worktree with only some folders of a large repository (a Git sparse checkout), picked in the New Worktree window
 - A worktree without a name is named after your first message to the agent; a project's `teardown` runs before a worktree is deleted
 - Agent profiles (`agents.toml`): the same agent with another account, model, program or arguments, as an agent of its own in every menu ([docs](docs/chat-and-review.md#agent-profiles))
 - Put a space to sleep to free its memory; a click wakes it, with its tabs and its agents' conversations. Agents of chats nobody writes to end after a while and come back with the next message

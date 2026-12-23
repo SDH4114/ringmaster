@@ -8,9 +8,23 @@ Open **Spaces + → New Worktree…**, or right-click a project's space.
 - **Name:** the workspace's display name.
 - **Branch:** a new branch or an existing local branch; blank uses Name. With both blank and an agent that opens as a chat, the branch starts as `task-1` and is named after your first message (see below).
 - **Start from:** HEAD, a local/remote ref, tag or commit. The arrows cycle through known branches. No network fetch happens automatically. Existing local branches use their existing history; leave Start from at HEAD for those. A new branch doesn't follow the one it starts from, so `git push` never offers to push into `main`; it follows only the remote's branch of the same name.
+- **Only folders:** check out only these folders of a large repository, `web, docs/api`, and leave the rest out (see below). Blank checks out everything.
 - Choose the agent, panels and tabs, then **Create**.
 
 Creation runs in the background. New worktrees appear under their source project's space when it is open. The worktree location still follows `worktree_dir` in Ringmaster's config.
+
+### Only some folders
+
+A worktree with **Only folders** is a Git sparse checkout: it has the folders you name, and the files right in the folders above them. The other files are still in Git, they just aren't on the disk; Git doesn't see them as deleted, commits and merges work as always. A folder that isn't in the commit it starts from is refused. **Files** says above the list which folders are there.
+
+A project can offer sets of folders in its `ringmaster.toml`; the arrows go through them:
+
+```toml
+[workspace]
+folder_sets = [["web", "docs/api"], ["server"]]
+```
+
+`git sparse-checkout add shared` in the worktree brings in one more folder, `git sparse-checkout disable` everything. Git keeps these settings for each worktree by itself, for which it turns on `extensions.worktreeConfig` in the repository. A worktree made from a sparse one with the field blank gets the same folders.
 
 ### A branch named after its task
 

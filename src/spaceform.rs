@@ -28,6 +28,7 @@ pub enum Field {
     Worktree,
     Branch,
     Start,
+    Only,
     Agent,
     Layout,
     Tabs,
@@ -46,6 +47,7 @@ const ORDER: &[Field] = &[
     Field::Worktree,
     Field::Branch,
     Field::Start,
+    Field::Only,
     Field::Agent,
     Field::Layout,
     Field::Tabs,
@@ -64,6 +66,10 @@ pub struct SpaceForm {
     pub start: Palette,
     pub refs: Vec<String>,
     pub start_at: Option<usize>,
+    /// The folders to check out (`web, docs/api`), blank for all.
+    pub only: Palette,
+    /// Those the project's ringmaster.toml offers.
+    pub sets: Vec<String>,
     /// (name, command); the first is "None" with an empty command.
     pub agents: Vec<(String, String)>,
     pub agent: usize,
@@ -127,6 +133,17 @@ fn field(text: &str) -> Palette {
     p
 }
 
+/// The sets of folders the project of `dir` offers.
+fn folder_sets(dir: &Path) -> Vec<String> {
+    let config = crate::worktree::toplevel(dir)
+        .and_then(|top| crate::projectsetup::load(&top))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let sets = config.folder_sets.iter().map(|s| s.join(", "));
+    sets.filter(|s| !s.is_empty()).collect()
+}
+
 /// `~/x` for a folder under home.
 pub fn tilde(path: &Path, home: &Path) -> String {
     match path.strip_prefix(home) {
@@ -148,6 +165,8 @@ impl SpaceForm {
             start: field("HEAD"),
             refs: Vec::new(),
             start_at: None,
+            only: field(""),
+            sets: Vec::new(),
             agents: all,
             agent: 0,
             layout: 0,
@@ -191,6 +210,7 @@ impl SpaceForm {
     /// The folder is another one now: its branches are, too.
     pub fn moved(&mut self) {
         self.refs.clear();
+        self.sets.clear();
         self.start_at = None;
         if self.work.take().is_some() && self.start.query.is_empty() {
             self.start = field("HEAD");
@@ -209,7 +229,7 @@ impl SpaceForm {
         match f {
             Field::Every => self.agent > 0 && LAYOUTS[self.layout].1 > 1,
             Field::Recent => !self.recent.is_empty(),
-            Field::Branch => self.worktree,
+            Field::Branch | Field::Only => self.worktree,
             // A pull request, or a branch that is there already.
             Field::Start => self.worktree && self.work.as_ref().is_none_or(|w| !w.start.is_empty()),
             _ => true,
@@ -230,6 +250,7 @@ impl SpaceForm {
             Field::Folder => Some(&mut self.folder),
             Field::Branch => Some(&mut self.branch),
             Field::Start => Some(&mut self.start),
+            Field::Only => Some(&mut self.only),
             _ => None,
         }
     }
@@ -255,6 +276,13 @@ impl SpaceForm {
                 self.start_at = Some(i);
                 self.start.query = self.refs[i].clone();
                 self.start.cursor = self.start.query.len();
+            }
+            Field::Only if !self.sets.is_empty() => {
+                // All of them (blank) is one of the choices.
+                let n = self.sets.len() + 1;
+                let at = self.sets.iter().position(|s| *s == self.only.query);
+                let i = wrap(at.map_or(0, |i| i + 1), n);
+                self.only = field(i.checked_sub(1).map_or("", |i| self.sets[i].as_str()));
             }
             Field::Tabs => {
                 self.tabs = (self.tabs as i32 + delta).clamp(1, MAX_TABS as i32) as usize
@@ -301,6 +329,10 @@ impl SpaceForm {
             Vec::new()
         };
         self.start_at = self.refs.iter().position(|r| r == &self.start.query);
+        self.sets = match self.worktree {
+            true => folder_sets(&self.folder_path()),
+            false => Vec::new(),
+        };
     }
 
     /// Why Create can't work yet, if it can't.
@@ -318,7 +350,15 @@ impl SpaceForm {
                 false => "Enter a branch name".into(),
             })
         } else {
-            None
+            self.only_folders().err()
+        }
+    }
+
+    /// The folders a new worktree is limited to.
+    pub fn only_folders(&self) -> Result<Vec<String>, String> {
+        match self.worktree {
+            true => crate::worktree::folders(&self.only.query),
+            false => Ok(Vec::new()),
         }
     }
 
@@ -422,6 +462,32 @@ mod tests {
         assert_eq!(f.start.query, "main");
         f.step(Field::Start, 1);
         assert_eq!(f.start.query, "origin/main");
+    }
+
+    #[test]
+    fn a_worktree_with_only_some_folders() {
+        let mut f = form();
+        assert!(!f.shows(Field::Only));
+        f.worktree = true;
+        f.name.query = "x".into();
+        assert!(f.shows(Field::Only) && f.only_folders().unwrap().is_empty());
+        f.step(Field::Only, 1);
+        assert_eq!(f.only.query, "", "nothing to choose from");
+        f.sets = vec!["web, docs".into(), "server".into()];
+        f.step(Field::Only, 1);
+        assert_eq!(f.only_folders().unwrap(), ["web", "docs"]);
+        f.step(Field::Only, 1);
+        assert_eq!(f.only.query, "server");
+        f.step(Field::Only, 1);
+        assert_eq!(f.only.query, "", "all of them");
+        f.step(Field::Only, -1);
+        assert_eq!(f.only.query, "server");
+        f.focus = Field::Only;
+        f.text_mut().unwrap().insert("/../..");
+        assert!(f.problem().unwrap().contains("inside the repository"));
+        // An ordinary space takes the folder as it is.
+        f.worktree = false;
+        assert!(f.problem().is_none() && f.only_folders().unwrap().is_empty());
     }
 
     #[test]

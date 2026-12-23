@@ -2156,6 +2156,7 @@ pub fn space_form<H: Clone>(
         Field::Worktree,
         Field::Branch,
         Field::Start,
+        Field::Only,
         Field::Agent,
         Field::Layout,
         Field::Tabs,
@@ -2273,6 +2274,7 @@ pub fn space_form<H: Clone>(
             Field::Worktree => "New worktree",
             Field::Branch => "Branch",
             Field::Start => "Start from",
+            Field::Only => "Only folders",
             Field::Every => "Agent runs in",
             Field::Save => "Save as preset",
             _ => "",
@@ -2298,18 +2300,16 @@ pub fn space_form<H: Clone>(
                 };
                 text_field(p, cx, y, cwide, &f.branch, focused, hint);
             }
-            Field::Start => {
-                let buttons = 6 * cw;
-                text_field(
-                    p,
-                    cx,
-                    y,
-                    cwide.saturating_sub(buttons),
-                    &f.start,
-                    focused,
-                    "HEAD, main, origin/main or commit",
-                );
-                for (offset, label, delta) in [(cw, "‹", -1), (4 * cw, "›", 1)] {
+            Field::Start | Field::Only => {
+                let (text, hint, steps) = match row {
+                    Field::Start => (&f.start, "HEAD, main, origin/main or commit", true),
+                    _ => (&f.only, "blank: all, or web, docs/api", !f.sets.is_empty()),
+                };
+                let buttons = if steps { 6 * cw } else { 0 };
+                let w = cwide.saturating_sub(buttons);
+                text_field(p, cx, y, w, text, focused, hint);
+                let arrows = [(cw, "‹", -1), (4 * cw, "›", 1)];
+                for (offset, label, delta) in arrows.into_iter().filter(|_| steps) {
                     let b = Rect {
                         x: cx + cwide.saturating_sub(buttons) + offset,
                         y,
@@ -2317,7 +2317,7 @@ pub fn space_form<H: Clone>(
                         h: row_h,
                     };
                     p.label(b.x, b.y, b.h, label, c.fg, Style::Body, b.w);
-                    p.hit(b, hit(FormHit::Step(Field::Start, delta)));
+                    p.hit(b, hit(FormHit::Step(*row, delta)));
                 }
             }
             Field::Folder => {
@@ -3185,11 +3185,13 @@ pub fn tab_bar<H: Clone>(
 pub const FILES_SYMBOL: &str = "sidebar.right";
 pub const CHANGES_SYMBOL: &str = "arrow.triangle.branch";
 pub const PULL_SYMBOL: &str = "arrow.triangle.pull";
+/// Only some folders are checked out.
+pub const ONLY_SYMBOL: &str = "line.3.horizontal.decrease";
 pub const CONFLICT_SYMBOL: &str = "exclamationmark.triangle";
 
 /// Something above the changes (the branch's pull request, a merge that
 /// stopped): what it is about, how it stands (`word`, in `color`). A click
-/// opens it.
+/// opens it, if there is something to open.
 pub fn panel_row<H: Clone>(
     p: &mut Painter<H>,
     area: Rect,
@@ -3197,7 +3199,7 @@ pub fn panel_row<H: Clone>(
     text: &str,
     word: &str,
     color: u32,
-    hit: H,
+    hit: Option<H>,
 ) -> Rect {
     let (cw, ch) = (p.cw(), p.ch());
     let height = ch * 3 / 2;
@@ -3206,7 +3208,7 @@ pub fn panel_row<H: Clone>(
     }
     let r = Rect { h: height, ..area };
     p.fill(r, p.c.chrome);
-    if p.hovered(r) {
+    if hit.is_some() && p.hovered(r) {
         let (c, rad) = (p.c.hover, p.radius());
         p.round(r, rad, c);
     }
@@ -3229,7 +3231,9 @@ pub fn panel_row<H: Clone>(
         false => p.text_right(right, y, word, color, area.w / cw / 2),
     };
     p.text(x, y, text, p.c.fg, false, left.saturating_sub(x + cw) / cw);
-    p.hit(r, hit);
+    if let Some(hit) = hit {
+        p.hit(r, hit);
+    }
     Rect {
         y: area.y + height,
         h: area.h - height,
@@ -5822,7 +5826,7 @@ pub mod tests {
                 let list = changes_toolbar(p, area, actions);
                 p.hits.clear();
                 let color = p.c.tint;
-                let rest = panel_row(p, list, PULL_SYMBOL, text, word, color, T::New);
+                let rest = panel_row(p, list, PULL_SYMBOL, text, word, color, Some(T::New));
                 let (r, hit) = &p.hits[0];
                 assert_eq!((hit, p.hits.len()), (&T::New, 1));
                 assert_eq!((r.y, r.w, rest.y), (list.y, area.w, r.y + r.h));
@@ -5833,7 +5837,7 @@ pub mod tests {
                     h: r_low(p),
                     ..list
                 };
-                let same = panel_row(p, low, PULL_SYMBOL, text, word, color, T::New);
+                let same = panel_row(p, low, PULL_SYMBOL, text, word, color, Some(T::New));
                 assert_eq!(same, low);
                 assert!(p.hits.is_empty());
             })

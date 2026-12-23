@@ -6,6 +6,7 @@
 //! shared_dirs = ["node_modules"]
 //! setup = "npm run prepare"
 //! teardown = "docker compose down"
+//! folder_sets = [["web", "docs"], ["server"]]
 //! [workspace.env]
 //! APP_MODE = "development"
 //! ```
@@ -23,6 +24,8 @@ pub struct Config {
     pub setup: Option<String>,
     /// Runs in a worktree before it is deleted.
     pub teardown: Option<String>,
+    /// What New Worktree offers under "Only folders".
+    pub folder_sets: Vec<Vec<String>>,
 }
 
 /// What `worktree_teardown` may say.

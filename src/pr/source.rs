@@ -348,8 +348,9 @@ pub fn check_out(
     pull: u64,
     branch: &str,
     root: &Path,
+    only: &[String],
 ) -> Result<PathBuf, String> {
-    let path = worktree::add_detached(dir, branch, root)?;
+    let path = worktree::add_detached(dir, branch, root, only)?;
     if let Err(e) = gh.within(&path).checkout(pull, branch) {
         // Made a moment ago, nothing is in it.
         let _ = worktree::remove(dir, &path, true);
@@ -675,13 +676,13 @@ mod tests {
         let d = g::temp("source-checkout");
         let gh = g::fake(&d);
         let root = t.0.join("trees");
-        let p = check_out(&gh, &t.0, 7, "pr-7", &root).unwrap();
+        let p = check_out(&gh, &t.0, 7, "pr-7", &root, &[]).unwrap();
         assert!(p.join("a.txt").is_file() && p.ends_with("pr-7"));
         let calls = std::fs::read_to_string(d.join("calls")).unwrap();
         assert_eq!(calls, "pr checkout 7 --branch pr-7 \n");
         assert_eq!(pull_of(&t.0, "pr-7").as_deref(), Some("7"));
         std::fs::write(d.join("pr-checkout.err"), "no such pull request").unwrap();
-        let e = check_out(&gh, &t.0, 8, "pr-8", &root).unwrap_err();
+        let e = check_out(&gh, &t.0, 8, "pr-8", &root, &[]).unwrap_err();
         assert_eq!(e, "no such pull request");
         assert!(
             !root
@@ -691,7 +692,7 @@ mod tests {
                 .any(|r| r.path().join("pr-8").exists())
         );
         // The same folder twice: refused, the first one stays.
-        assert!(check_out(&gh, &t.0, 7, "pr-7", &root).is_err() && p.join("a.txt").is_file());
+        assert!(check_out(&gh, &t.0, 7, "pr-7", &root, &[]).is_err() && p.join("a.txt").is_file());
         let _ = std::fs::remove_dir_all(d);
     }
 

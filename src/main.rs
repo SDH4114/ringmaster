@@ -310,6 +310,14 @@ struct ForkTask {
     transcript: String,
 }
 
+/// The worktree a new workspace gets.
+struct NewTree {
+    /// Blank: named after its first message.
+    branch: String,
+    start: Option<String>,
+    only: Vec<String>,
+}
+
 /// What a new workspace is made for.
 #[derive(Clone, Default)]
 enum Why {
@@ -327,6 +335,8 @@ struct WorkspaceCreation {
     source: PathBuf,
     branch: Option<String>,
     start: Option<String>,
+    /// The folders to check out, if not all.
+    only: Vec<String>,
     save: bool,
     parent: Option<workspace::SpaceId>,
     config: Option<projectsetup::Config>,
@@ -734,6 +744,8 @@ struct PanelView {
     root: Option<PathBuf>,
     /// The merge that waits there (Changes).
     stopped: Option<panels::Stopped>,
+    /// The folders its checkout is limited to (Files).
+    only: Option<Vec<String>>,
     note: String,
     /// Folders expanded (Files).
     open: std::collections::HashSet<PathBuf>,
@@ -1153,6 +1165,7 @@ impl Win {
                         continue;
                     }
                     let root = browser.current().unwrap().to_path_buf();
+                    v.only = worktree::only_at(&root);
                     if v.root.as_ref() != Some(&root) {
                         v.open.clear();
                         v.scroll = 0;
@@ -5190,7 +5203,7 @@ impl App {
                     Some((text, word, color)) => {
                         let open = Ui::Act(Action::PullRequest(String::new()));
                         let symbol = chrome::PULL_SYMBOL;
-                        chrome::panel_row(p, rect, symbol, &text, word, color, open)
+                        chrome::panel_row(p, rect, symbol, &text, word, color, Some(open))
                     }
                     None => rect,
                 };
@@ -5200,7 +5213,20 @@ impl App {
                         let color = if s.left > 0 { pal[9] } else { pal[10] };
                         let open = Ui::Act(Action::ReviewConflicts);
                         let symbol = chrome::CONFLICT_SYMBOL;
-                        chrome::panel_row(p, rect, symbol, &s.title(), &s.word(), color, open)
+                        let (title, word) = (s.title(), s.word());
+                        chrome::panel_row(p, rect, symbol, &title, &word, color, Some(open))
+                    }
+                    None => rect,
+                };
+                let only = view.only.as_ref().filter(|_| view.root.is_some());
+                let rect = match only.filter(|_| kind == panels::Kind::Files) {
+                    Some(only) => {
+                        let text = match only.is_empty() {
+                            true => "Not everything is checked out".into(),
+                            false => format!("Only {}", only.join(", ")),
+                        };
+                        let (symbol, color) = (chrome::ONLY_SYMBOL, p.c.dim);
+                        chrome::panel_row(p, rect, symbol, &text, "", color, None)
                     }
                     None => rect,
                 };
@@ -8181,11 +8207,14 @@ impl App {
         &mut self,
         preset: presets::Preset,
         source: PathBuf,
-        branch: Option<String>,
-        start: Option<String>,
+        tree: Option<NewTree>,
         save: bool,
         why: Why,
     ) {
+        let (branch, start, only) = match tree {
+            Some(t) => (Some(t.branch), t.start, t.only),
+            None => (None, None, Vec::new()),
+        };
         let Some(wid) = self.active else { return };
         if self.workspace_busy.contains(&wid) {
             self.error_toast(
@@ -8228,6 +8257,7 @@ impl App {
             source,
             branch,
             start,
+            only,
             save,
             parent,
             config,
@@ -8282,15 +8312,17 @@ impl App {
                     None => match &request.branch {
                         Some(none) if none.is_empty() => {
                             let name = branchname::stand_in(&request.source, &root)?;
-                            let start = request.start.as_deref();
-                            let path = worktree::add_from(&request.source, &name, &root, start)?;
+                            let (start, only) = (request.start.as_deref(), &request.only);
+                            let source = &request.source;
+                            let path = worktree::add_from(source, &name, &root, start, only)?;
                             branchname::mark(&path, &name);
                             request.preset.name = name.clone();
                             request.branch = Some(name);
                             path
                         }
                         Some(branch) => {
-                            check_out(&request.source, branch, &root, &request.start, &request.why)?
+                            let (start, only) = (&request.start, &request.only);
+                            check_out(&request.source, branch, &root, start, only, &request.why)?
                         }
                         None => request.source.clone(),
                     },
@@ -11177,10 +11209,13 @@ impl App {
         };
         let (save, make_worktree) = (f.save, f.worktree);
         let folder = f.folder_path();
-        let branch = make_worktree.then(|| f.branch_name().to_string());
-        let start = make_worktree
-            .then(|| f.start.query.trim().to_string())
-            .filter(|s| !s.is_empty() && s != "HEAD");
+        let start = Some(f.start.query.trim().to_string());
+        let tree = make_worktree.then(|| NewTree {
+            branch: f.branch_name().to_string(),
+            start: start.filter(|s| !s.is_empty() && s != "HEAD"),
+            // `to_preset` has checked them.
+            only: f.only_folders().unwrap_or_default(),
+        });
         let typed = f.folder.query.trim().to_string();
         let why = match f.work.clone().filter(|_| make_worktree) {
             Some(work) => Why::Work(work),
@@ -11195,7 +11230,7 @@ impl App {
                 *cmd = format!("{CHAT_COMMAND}{cmd}");
             }
         }
-        self.create_workspace(preset, folder, branch, start, save, why);
+        self.create_workspace(preset, folder, tree, save, why);
     }
 
     /// Keys in the New Space window: Tab/arrows move, ←→ change, Space
@@ -11286,7 +11321,7 @@ impl App {
         };
         let on_text = matches!(
             f.focus,
-            Field::Name | Field::Folder | Field::Branch | Field::Start
+            Field::Name | Field::Folder | Field::Branch | Field::Start | Field::Only
         );
         match named {
             Some(NamedKey::Escape) => w.space_form = None,

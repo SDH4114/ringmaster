@@ -1292,6 +1292,28 @@ pub mod tests {
     }
 
     #[test]
+    fn what_a_sparse_checkout_leaves_out_is_not_gone() {
+        let (s, t) = (state("sparse"), repo("snap-sparse"));
+        write(&t, "web/a", "1\n");
+        write(&t, "server/b", "1\n");
+        commit(&t);
+        sh(&t, &["sparse-checkout", "init", "--cone"]);
+        sh(&t, &["sparse-checkout", "set", "--", "web"]);
+        assert_eq!(read(&t, "server/b"), "(none)");
+        let f = open(&s, &t);
+        let from = take(&f);
+        write(&t, "web/a", "2\n");
+        let turn = step(from, take(&f));
+        assert_eq!(paths(&f, &turn), ["web/a"]);
+        f.take_back(&[turn], LONG).unwrap();
+        assert_eq!(
+            (read(&t, "web/a"), read(&t, "server/b")),
+            ("1\n".into(), "(none)".into())
+        );
+        assert_eq!(sh(&t, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
     fn keeps_every_byte_and_leaves_the_project_alone() {
         let (s, t) = (state("bytes"), repo("snap-bytes"));
         write(

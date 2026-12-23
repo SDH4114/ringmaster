@@ -1017,7 +1017,12 @@ impl App {
             base: base.clone(),
             transcript,
         };
-        self.create_workspace(preset, root, Some(branch), Some(base), false, Why::Fork(fork));
+        let tree = NewTree {
+            branch,
+            start: Some(base),
+            only: Vec::new(),
+        };
+        self.create_workspace(preset, root, Some(tree), false, Why::Fork(fork));
     }
 
     /// Another agent takes over in this space's folder (a new tab); with
