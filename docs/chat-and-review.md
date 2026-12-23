@@ -147,6 +147,10 @@ ring send t5 "Also update the docs"
 
 `ring send`, `ring read`, `ring wait`, `ring asks` and `ring approve` work with chats as with terminals. In a terminal that can't draw chats `ring chat` prints plain text.
 
+## Buttons on these screens
+
+Helpers, the review, conflicts and pull requests, and also Schedules, Resources and Worktrees, can be worked with the mouse alone. The last row has a button for everything that applies to the row under the cursor, with its key behind the name; a question there takes a click on **yes**. When the pane is narrow the keys go first, then the last buttons move behind **More…**, which opens the list of keys. A click on a line of that list (`?`) does what it says. A message, such as "Copied", stands in the last row for a few seconds, until the next key or click.
+
 ## Review changes
 
 **Changes → Review**, ⌘⌥V (Linux: Ctrl+Shift+Alt+V) or `ring review` shows the diff of the repository. A click on a file in Changes shows only that file. **Review** on the card of changed files at the end of an agent's answer shows only that turn (`Tab` goes on to all changes). A review that is open in the space is shown again instead of a second one; so are the pull request, Resources, Worktrees and a file in the editor.

@@ -242,7 +242,7 @@ These commands query the core's live terminals. Screen-only notices detected in 
 
 ## Schedules
 
-**Window → Schedules…**, `schedules` or `ring schedules` gives an agent a prompt at a time. **n** makes a schedule: a name, when, which agent or profile, the folder and the prompt.
+**Window → Schedules…**, `schedules` or `ring schedules` gives an agent a prompt at a time. **New Schedule** (**n**) makes one: a name, when, which agent or profile, the folder and the prompt. A screen without schedules also offers examples that open the form filled in; nothing is saved before **Save**. In the form, **When** has the choices Every Day, Weekdays, Weekly, Hourly and Custom (the text can still be edited), ‹ › go through the agents, the switches are clicked, and **Save** and **Cancel** are buttons.
 
 | When | |
 |---|---|
@@ -258,7 +258,7 @@ The line below the field says what was understood and when it is next. At that t
 - **Late**: a run whose time passed while the computer slept or Ringmaster was closed still starts within that many minutes (60), else it is listed as missed. Several missed times make one run.
 - A run doesn't start while the one before is at work.
 
-Enter on a schedule shows its runs with how they ended and what the agent said last; Enter on a run opens its conversation, also when its terminal is closed (from the agent's saved session; agents without one say so). **r** runs it now, Space turns it on or off, **e** changes it, **d** deletes it. The terminals of the last three runs stay open, and older ones you went on in. Worktrees stay until you remove them (`ring worktrees`).
+Enter on a schedule shows its runs with how they ended and what the agent said last; Enter on a run opens its conversation, also when its terminal is closed (from the agent's saved session; agents without one say so). **r** runs it now, Space turns it on or off, **e** changes it, **d** deletes it. Each row has an **● On** / **○ Off** switch that can be clicked, and the schedule under the cursor has buttons for Run Now, Edit and Delete. The terminals of the last three runs stay open, and older ones you went on in. Worktrees stay until you remove them (`ring worktrees`).
 
 Schedules run while Ringmaster's core runs, also when no window is open; they don't wake the computer. They are in `~/.config/ringmaster/schedules.toml`, which you can edit (**f** opens it); `ring schedules` or a reload takes the changes over. The runs are beside the session, at most 50 of each schedule.
 
