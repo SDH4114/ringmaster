@@ -2,7 +2,7 @@
 //! rows and commands out.
 
 use super::finish::How;
-use super::look::{Item, TASK, Work};
+use super::look::{Item, QUEUED, TASK, Work};
 use crate::chat::field::Field;
 use crate::daemon::proto::Info;
 use crate::editor::keys::{K, Key, MouseKind, m};
@@ -135,6 +135,11 @@ fn name(i: &Info) -> String {
 fn at_work(i: &Info) -> bool {
     let state = i.status.as_ref().map(|s| s.state.as_str());
     i.state == "live" && matches!(state, Some("working" | "blocked"))
+}
+
+/// It hasn't started: it waits for a place, or couldn't.
+fn queued(i: &Info) -> bool {
+    i.labels.contains_key(QUEUED)
 }
 
 /// What it made, in a few words.
@@ -315,6 +320,7 @@ impl View {
             'w' if i.status.as_ref().is_some_and(|s| s.state == "blocked") => {
                 self.say("It asks something: ↩ goes there to answer", false);
             }
+            'w' if queued(&i) => self.say("It hasn't started: nobody reads it yet", false),
             'w' => self.mode = Mode::Write(i.id, Field::default()),
             's' if at_work(&i) => self.cmds.push(Cmd::Stop(i.id)),
             's' => self.say("It isn't at work", false),
@@ -325,6 +331,14 @@ impl View {
 
     /// Something about its checkout.
     fn decide(&mut self, i: &Info, c: char) {
+        if queued(i) {
+            if c != 'd' {
+                return self.say("It hasn't started: d takes it back", false);
+            }
+            let text = format!("Take {} back? It hasn't started", name(i));
+            let end = Cmd::Finish(Box::new(i.clone()), How::Drop, Box::default());
+            return self.mode = Mode::Ask(text, end);
+        }
         let Some(at) = i.labels.get("worktree") else {
             return self.say("It works in no worktree of its own", false);
         };
@@ -601,6 +615,12 @@ impl View {
         let keys: &[(&str, &str)] = match &self.mode {
             Mode::Write(..) => &[("↩", "send"), ("⇧↩", "new line"), ("Esc", "cancel")],
             _ if self.at().is_none() => &[("q", "close")],
+            _ if self.at().is_some_and(|i| queued(&i.info)) => &[
+                ("↩", "show"),
+                ("Space", "task"),
+                ("d", "take back"),
+                ("?", "keys"),
+            ],
             _ => &[
                 ("↩", "show"),
                 ("Space", "answer"),
@@ -767,7 +787,7 @@ impl<'a> Page<'a> {
         let has = i.labels.contains_key("worktree");
         let made = match self.v.works.get(&i.id) {
             Some(w) => made(w),
-            None if has => "…".into(),
+            None if has && !queued(i) => "…".into(),
             None => String::new(),
         };
         let mut ink = Ink::new(self.w);
@@ -857,7 +877,8 @@ impl<'a> Page<'a> {
         let has = i.labels.contains_key("worktree");
         let all = [
             ("Show", '\n', live),
-            ("Write", 'w', live),
+            ("Take back", 'd', queued(i)),
+            ("Write", 'w', live && !queued(i)),
             ("Stop", 's', at_work(i)),
             ("Review", 'r', has),
             ("Merge", 'm', has),
@@ -986,6 +1007,34 @@ mod tests {
             self.v.mouse(MouseKind::Press, col, row);
             std::mem::take(&mut self.v.cmds)
         }
+    }
+
+    #[test]
+    fn one_that_waits_for_a_place() {
+        let mut b = Bench::new();
+        let mut i = info("t7", Some("t2"), "idle");
+        i.name = Some("later".into());
+        i.status.as_mut().unwrap().kind = Some("queue".into());
+        label(&mut i, QUEUED, "waits");
+        label(&mut i, TASK, "Write the changelog");
+        b.all.push(i);
+        b.set();
+        b.v.show("t7");
+        let row = b.shows("▾ later · Claude Code");
+        let rows = b.rows();
+        assert!(rows[row].ends_with("queued"), "{}", rows[row]);
+        assert!(rows[row + 1].ends_with("Write the changelog"));
+        b.shows("Space task  d take back");
+        for k in ["w", "m", "c", "r", "s"] {
+            assert!(b.press(k).is_empty());
+            assert!(matches!(b.v.mode, Mode::Browse));
+        }
+        let row = b.shows(" Show   Take back");
+        assert!(!b.rows()[row].contains("Write"));
+        assert!(b.click(row, "Take back").is_empty());
+        b.shows("Take later back? It hasn't started");
+        let cmds = b.press("y");
+        assert!(matches!(&cmds[..], [Cmd::Finish(i, How::Drop, _)] if i.id == "t7"));
     }
 
     #[test]

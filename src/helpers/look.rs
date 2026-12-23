@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 /// The label with a helper's task (`ring agent start`).
 pub const TASK: &str = "task";
 
+/// The label of one that waits for a place (start.rs): `waits`, `starts`,
+/// or `failed` when it couldn't.
+pub const QUEUED: &str = "queued";
+
 /// An agent in the tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {

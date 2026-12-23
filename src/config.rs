@@ -216,7 +216,7 @@ keep_awake = "off"
 # on agent_safe_commands (and refusals), "all" = anything, "off" = only you.
 agent_approvals = "safe"
 agent_safe_commands = ["git status", "git diff", "git log", "git show", "ls", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "cargo test", "cargo check", "cargo build", "cargo clippy", "cargo fmt --check", "npm test", "npm run test", "npm run lint", "npm run build", "pnpm test", "yarn test", "pytest", "python -m pytest", "go test", "go build", "go vet", "make test", "ruff check", "mypy"]
-# Most helpers one agent runs at once.
+# Most helpers one agent has at once; more wait until one is finished.
 agent_helpers_max = 4
 sound_done = "Glass"
 sound_blocked = "Ping"

@@ -24,6 +24,13 @@ tab in your space, and reports to you. You stay responsible for the result.
 
    Each gets branch `ring/<name>` in its own worktree (`--worktree BRANCH`
    picks the branch). A template name works too (`ring templates`).
+
+   One too many isn't an error: it waits for a place (`"queued": true`) and
+   starts by itself, from the state the repo has then. A helper that is done
+   keeps its place until you finish it (step 6), so don't wait for the
+   others before you do. While it waits it can't be messaged. It gets
+   another id when it starts, its name stays: use the name.
+   `ring agent finish <name> --drop` takes it back.
 3. **Wait** instead of polling. Either way you hear each thing once:
    - `ring wait --children any --timeout 600` returns when a helper stops
      working, exits or gets stuck. `reports` in its JSON has what came of

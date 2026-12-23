@@ -17,7 +17,8 @@ pub const QUERY_REPLY: &str = "\x1b]7501;?:states=idle,working,done,blocked,erro
 pub struct Report {
     pub state: String,
     /// permission, question or auth (when blocked), limit (at its plan's
-    /// usage limit: working = goes on by itself when it resets).
+    /// usage limit: working = goes on by itself when it resets), queue (a
+    /// helper that waits for a place, idle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,10 +39,11 @@ pub struct Report {
 
 impl Report {
     /// The state for people: "paused" is an agent that waits for its usage
-    /// limit to reset, and needs nobody.
+    /// limit to reset, and needs nobody; "queued" one that hasn't started.
     pub fn shown(&self) -> &str {
         match (self.state.as_str(), self.kind.as_deref()) {
             ("working", Some("limit")) => "paused",
+            ("idle", Some("queue")) => "queued",
             (state, _) => state,
         }
     }

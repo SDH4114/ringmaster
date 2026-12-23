@@ -114,12 +114,14 @@ pub fn load(project: &Path) -> Result<Option<Config>, String> {
 /// The setup of `project` and what its file says, to be sure later that a
 /// person approved just this. None: there is nothing to approve.
 pub fn to_approve(project: &Path) -> Result<Option<(String, Config)>, String> {
+    Ok(hashed(project)?.filter(|(_, c)| !c.is_empty()))
+}
+
+/// The same, also when it has only a teardown.
+pub fn hashed(project: &Path) -> Result<Option<(String, Config)>, String> {
     let Some((text, Some(config))) = load_text(project)? else {
         return Ok(None);
     };
-    if config.is_empty() {
-        return Ok(None);
-    }
     use std::io::Write;
     use std::process::{Command, Stdio};
     // Git is there where worktrees are made, and its hash can't be met by

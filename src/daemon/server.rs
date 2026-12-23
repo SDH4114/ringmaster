@@ -21,6 +21,7 @@ use crate::engine::parser::Parser;
 use crate::engine::pty::Pty;
 use crate::engine::shell::{self, ShellOptions, SpawnSpec};
 use crate::engine::status::Report;
+use crate::helpers::look::QUEUED;
 use crate::schedules::runner;
 
 /// Size of a terminal nobody looks at yet.
@@ -209,6 +210,15 @@ struct PeerAsk {
 /// Most held messages kept (the oldest go first).
 const PEER_ASKS_MAX: usize = 20;
 
+/// A question to a person about a project's setup.
+struct TrustQuery {
+    conn: ConnId,
+    /// The caller's request.
+    id: u64,
+    /// What to keep of a yes: the folder and the file's hash.
+    keep: Option<(String, String)>,
+}
+
 struct Core {
     terms: BTreeMap<u32, Terminal>,
     next_id: u32,
@@ -221,7 +231,10 @@ struct Core {
     /// `ring window` callers waiting for a window app: query -> (conn, request id).
     window_queries: HashMap<u64, (ConnId, u64)>,
     /// `ring agent start` callers waiting for a person to trust project setup.
-    trust_queries: HashMap<u64, (ConnId, u64)>,
+    trust_queries: HashMap<u64, TrustQuery>,
+    /// Setups (folder, hash of its file) a person said yes to for a helper
+    /// that waits for a place: one yes, one start.
+    agreed: Vec<(String, String)>,
     user: UserLayer,
     socket: PathBuf,
     /// Lifecycle events for plugin hooks (run on their own thread).
@@ -408,6 +421,7 @@ pub fn run() -> Result<(), String> {
             next_waiter: 1,
             window_queries: HashMap::new(),
             trust_queries: HashMap::new(),
+            agreed: Vec::new(),
             user: UserLayer::load(),
             socket,
             hooks: Some(start_plugins()),
@@ -598,12 +612,12 @@ fn serve(shared: Arc<Shared>, conn: ConnId, stream: UnixStream) {
     core.apps.remove(&conn);
     // Its own trust questions go; with no window left, nobody can answer
     // the others: refuse them now instead of after the timeout.
-    core.trust_queries.retain(|_, (caller, _)| *caller != conn);
+    core.trust_queries.retain(|_, q| q.conn != conn);
     if core.apps.is_empty() {
-        let waiting: Vec<(ConnId, u64)> = core.trust_queries.drain().map(|(_, w)| w).collect();
-        for (caller, id) in waiting {
+        let waiting: Vec<TrustQuery> = core.trust_queries.drain().map(|(_, w)| w).collect();
+        for q in waiting {
             let e = err("not_found", "the Ringmaster window closed before answering");
-            core.send_to(caller, json!({"id": id, "err": e}).to_string());
+            core.send_to(q.conn, json!({"id": q.id, "err": e}).to_string());
         }
     }
     for t in core.terms.values_mut() {
@@ -1025,7 +1039,19 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             dir,
             summary,
             schedule,
+            hash,
+            later,
         } => {
+            let this = (dir.clone(), hash.clone());
+            // Only for one that waited: whoever starts at once is asked about.
+            let starts =
+                |t: &Terminal| t.live() && t.labels.get(QUEUED).is_some_and(|q| q == "starts");
+            let waited = !later && schedule.is_none() && core.terms.values().any(starts);
+            let agreed = core.agreed.iter().position(|a| *a == this);
+            if let Some(n) = agreed.filter(|_| waited) {
+                core.agreed.remove(n);
+                return Reply::Now(Ok(json!({"allow": true})));
+            }
             if core.apps.is_empty() {
                 return Reply::Now(Err(err(
                     "not_found",
@@ -1034,8 +1060,13 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             }
             let q = core.next_waiter;
             core.next_waiter += 1;
-            core.trust_queries.insert(q, (conn, req_id));
-            let ev = json!({"ev": "trust", "q": q, "dir": dir, "summary": summary, "schedule": schedule});
+            let query = TrustQuery {
+                conn,
+                id: req_id,
+                keep: Some(this).filter(|a| later && !a.1.is_empty()),
+            };
+            core.trust_queries.insert(q, query);
+            let ev = json!({"ev": "trust", "q": q, "dir": dir, "summary": summary, "schedule": schedule, "hash": hash});
             let line = ev.to_string();
             for app in core.apps.iter().copied() {
                 core.send_to(app, line.clone());
@@ -1045,9 +1076,9 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             thread::spawn(move || {
                 thread::sleep(TRUST_TIMEOUT);
                 let mut core = shared.lock();
-                if let Some((conn, id)) = core.trust_queries.remove(&q) {
+                if let Some(q) = core.trust_queries.remove(&q) {
                     let e = err("timeout", "nobody approved the project setup in time");
-                    core.send_to(conn, json!({"id": id, "err": e}).to_string());
+                    core.send_to(q.conn, json!({"id": q.id, "err": e}).to_string());
                 }
             });
             return Reply::Later;
@@ -1057,11 +1088,10 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             if !core.apps.contains(&conn) {
                 Err(err("not_allowed", "only a Ringmaster window answers this"))
             } else {
-                if let Some((caller, id)) = core.trust_queries.remove(&q) {
-                    core.send_to(
-                        caller,
-                        json!({"id": id, "ok": {"allow": allow}}).to_string(),
-                    );
+                if let Some(q) = core.trust_queries.remove(&q) {
+                    core.agreed.extend(q.keep.filter(|_| allow));
+                    let ok = json!({"id": q.id, "ok": {"allow": allow}});
+                    core.send_to(q.conn, ok.to_string());
                 }
                 Ok(json!(true))
             }
@@ -1245,6 +1275,10 @@ fn send(
     let t = core.term(target)?;
     if !t.live() {
         return Err(err("finished", format!("{} has exited", t.tid())));
+    }
+    if t.labels.contains_key(QUEUED) {
+        let what = "hasn't started, it waits for a place: nobody reads this yet";
+        return Err(err("queued", format!("{} {what}", t.tid())));
     }
     if !force && t.status.as_ref().is_some_and(|s| s.state == "blocked") {
         return Err(err(
@@ -1679,7 +1713,7 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         rm: run.rm,
         notify: run.notify,
         window: run.window,
-        labels: BTreeMap::new(),
+        labels: run.labels,
         created: now(),
         viewers: HashSet::new(),
         display: Display {
@@ -1788,6 +1822,10 @@ pub fn default_spec(user: &UserLayer, argv: &[String], cwd: PathBuf) -> SpawnSpe
 /// A child's state changed (it was `was`): the agent that started it hears
 /// that it is stuck, or what came of its turn.
 fn note_parent(core: &mut Core, id: u32, was: Option<&str>) {
+    let above = core.terms.get(&id).and_then(|t| t.parent);
+    let waits = |t: &&Terminal| t.live() && t.labels.get(QUEUED).is_some_and(|q| q == "waits");
+    let others = core.terms.values().filter(|t| t.parent == above);
+    let waiting = others.filter(waits).count();
     let Some(t) = core.terms.get_mut(&id) else {
         return;
     };
@@ -1809,7 +1847,13 @@ fn note_parent(core: &mut Core, id: u32, was: Option<&str>) {
         ("error", false) => format!("reported an error: {msg}"),
         _ if over => {
             let place = t.labels.get("branch").zip(t.labels.get("worktree"));
-            let place = place.map(|(b, dir)| format!("\n\n(branch {b}, in {dir})"));
+            let mut place = place.map(|(b, dir)| format!("\n\n(branch {b}, in {dir})"));
+            if let Some(p) = place.as_mut().filter(|_| waiting > 0) {
+                // Else it might wait for them to start by themselves.
+                p.push_str(&format!(
+                    "\n(waiting for a place: {waiting}. Finish this helper and the next one starts)"
+                ));
+            }
             // An agent that isn't a chat has no other word for the end of a
             // turn than idle.
             let finished = state == "done" || t.term.chat.is_none();
@@ -2136,7 +2180,10 @@ fn exited(shared: &Shared, id: u32, code: i32) {
     let note = core.terms.get(&id).filter(|t| t.notify).map(|t| Note {
         about: Some(id),
         who: t.who(),
-        text: format!("exited with code {code}"),
+        text: match t.labels.contains_key(QUEUED) {
+            true => "was closed before it started".into(),
+            false => format!("exited with code {code}"),
+        },
         result: false,
     });
     let parent = core.terms.get(&id).and_then(|t| t.parent);
@@ -2285,6 +2332,7 @@ mod tests {
 #[cfg(test)]
 mod live {
     use super::super::{Client, proto::Op, proto::Run};
+    use super::QUEUED;
     use serde_json::Value;
     use std::time::Duration;
 
@@ -2516,6 +2564,8 @@ mod live {
                 dir: "/project".into(),
                 summary: String::new(),
                 schedule: None,
+                hash: String::new(),
+                later: false,
             })
             .unwrap_err();
         assert_eq!(err.kind, "not_found", "project trust needs a window app");
@@ -2578,11 +2628,13 @@ mod live {
 
         // Project trust: needs a window app; only a window app answers, and
         // its answer reaches the waiting caller.
-        let trust = |c: &Client| {
+        let trust = |c: &Client, hash: &str, later: bool| {
             c.call(Op::TrustProject {
                 dir: "/project".into(),
                 summary: "Setup: make".into(),
                 schedule: None,
+                hash: hash.into(),
+                later,
             })
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2615,8 +2667,40 @@ mod live {
             let refused = other.call(Op::TrustAnswer { q, allow: true });
             assert_eq!(refused.unwrap_err().kind, "not_allowed");
             answer.call(Op::TrustAnswer { q, allow: false }).unwrap();
+            // For helpers that wait for a place: a no, then a yes. One that
+            // starts without having waited, with another file or a second
+            // time is asked about again.
+            for (hash, allow) in [
+                ("abc", false),
+                ("abc", true),
+                ("abc", false),
+                ("new", false),
+                ("abc", false),
+            ] {
+                let ev = rx.recv_timeout(Duration::from_secs(2)).expect("a query");
+                assert_eq!(ev["hash"], hash);
+                let q = ev["q"].as_u64().unwrap();
+                answer.call(Op::TrustAnswer { q, allow }).unwrap();
+            }
         });
-        assert_eq!(trust(c).unwrap()["allow"], false);
+        let says = |hash, later| trust(c, hash, later).unwrap()["allow"] == true;
+        assert!(!says("", false));
+        assert!(!says("abc", true) && says("abc", true));
+        assert!(!says("abc", false));
+        c.call(Op::Run(Run {
+            argv: vec!["/bin/cat".into()],
+            name: Some("starts".into()),
+            labels: [(QUEUED.to_string(), "starts".to_string())].into(),
+            ..Run::default()
+        }))
+        .unwrap();
+        assert!(!says("new", false));
+        assert!(says("abc", false) && !says("abc", false));
+        let rm = Op::Rm {
+            t: "starts".into(),
+            from: None,
+        };
+        c.call(rm).unwrap();
         responder.join().unwrap();
         drop(app);
 
@@ -2851,6 +2935,46 @@ mod live {
         .unwrap();
         says("manager", "done", "");
 
+        // One that waits for a place: it is idle, nobody reads there yet,
+        // and one that is done says what the next one needs.
+        let queued = |name: &str| {
+            c.call(Op::Run(Run {
+                argv: vec!["/bin/cat".into()],
+                cwd: Some("/tmp".into()),
+                name: Some(name.into()),
+                parent: Some("manager".into()),
+                notify: true,
+                labels: [(QUEUED.to_string(), "waits".to_string())].into(),
+                ..Run::default()
+            }))
+            .unwrap()
+        };
+        assert_eq!(queued("later")["labels"][QUEUED], "waits");
+        says("later", "idle", "");
+        let send = c.call(Op::Send {
+            t: "later".into(),
+            text: "faster".into(),
+            no_enter: false,
+            force: true,
+            from: Some("manager".into()),
+        });
+        assert_eq!(send.unwrap_err().kind, "queued");
+        assert_eq!(wait("manager", "all")["reason"], "done");
+        child("place", "manager");
+        for (key, value) in [("branch", "ring/place"), ("worktree", "/trees/place")] {
+            c.call(Op::Label {
+                t: "place".into(),
+                key: key.into(),
+                value: Some(value.into()),
+            })
+            .unwrap();
+        }
+        says("place", "working", "");
+        says("place", "done", "Placed");
+        shows("manager", "waiting for a place: 1. Finish this helper");
+        kill("later", None, None).unwrap();
+        shows("manager", "later\">was closed before it started");
+
         // A question that is only on the screen.
         let script = "stty -echo; printf 'Do you want to proceed?\\n\u{276f} 1. Yes\\n  2. No\\n'; \
                       read x; printf '\\033[2J\\033[Hanswer=[%s]\\n' \"$x\"; cat";
@@ -2870,7 +2994,7 @@ mod live {
         shows("asking", "answer=[n]");
         shows("asking", "Ready");
         assert!(!screen("manager").contains("Too late"));
-        for name in ["docs", "manager", "asker", "asking"] {
+        for name in ["docs", "place", "later", "manager", "asker", "asking"] {
             let rm = Op::Rm {
                 t: name.into(),
                 from: None,

@@ -393,7 +393,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "agent_helpers_max",
                     "Helpers per agent",
-                    "Most helper agents one agent runs at once (ring agent start)",
+                    "Most helper agents one agent has at once; more wait for a place",
                     num(1.0, 1.0, 16.0),
                 ),
             ],

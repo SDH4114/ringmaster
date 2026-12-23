@@ -1,7 +1,7 @@
 //! What becomes of a helper's work when it is done, for the agent that
 //! started it (`ring agent finish`) and for a person (`ring helpers`).
 
-use super::look::{self, Work};
+use super::look::{self, QUEUED, Work};
 use crate::daemon::proto::{ErrorBody, Info, Op};
 use crate::worktree;
 use serde_json::Value;
@@ -40,12 +40,6 @@ pub fn finish(
     by: &By,
     say: &dyn Fn(String),
 ) -> Result<String, ErrorBody> {
-    let (Some(wt), Some(branch)) = (info.labels.get("worktree"), info.labels.get("branch")) else {
-        return Err(bad(format!(
-            "{} wasn't started by ring agent start",
-            info.id
-        )));
-    };
     let from = match by {
         By::Agent(me) => Some(me.clone()),
         By::Person(..) => None,
@@ -68,6 +62,23 @@ pub fn finish(
             t: info.id.clone(),
             from: from.clone(),
         })
+    };
+    if info.labels.contains_key(QUEUED) {
+        if how != How::Drop {
+            return Err(bad(format!(
+                "{} hasn't started, it waits for a place: --drop takes it back",
+                info.id
+            )));
+        }
+        end(format!("the user took back {who}: it never started"))?;
+        let _ = forget();
+        return Ok("taken back, it never started".into());
+    }
+    let (Some(wt), Some(branch)) = (info.labels.get("worktree"), info.labels.get("branch")) else {
+        return Err(bad(format!(
+            "{} wasn't started by ring agent start",
+            info.id
+        )));
     };
     let wt = PathBuf::from(wt);
     if how == How::Keep {
@@ -295,6 +306,20 @@ mod tests {
         assert_eq!(there(&t, &i), (false, false, false));
         let trashed = Path::new(&i.labels["worktree"]).with_extension("trashed");
         assert!(trashed.join("open.txt").exists());
+    }
+
+    #[test]
+    fn one_that_waits_is_taken_back() {
+        let mut i = crate::helpers::look::tests::info("t8", Some("t2"), "idle");
+        i.labels.insert(QUEUED.into(), "waits".into());
+        let (r, told) = go(&i, How::Merge, &agent());
+        assert!(r.unwrap_err().contains("hasn't started") && told.is_empty());
+        let (r, told) = go(&i, How::Drop, &agent());
+        assert!(r.unwrap().contains("never started"));
+        assert_eq!(told, ["kill t8 Some(\"t2\") None", "rm t8 Some(\"t2\")"]);
+        let by = By::Person(Box::default(), trash);
+        let (_, told) = go(&i, How::Drop, &by);
+        assert!(told[0].contains("the user took back t8: it never started"));
     }
 
     #[test]

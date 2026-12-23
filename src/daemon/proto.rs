@@ -189,6 +189,13 @@ pub enum Op {
         /// The schedule it is for; none: a helper agent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule: Option<String>,
+        /// The hash of the file it is in.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        hash: String,
+        /// The helper waits for a place: a yes is kept until it starts and
+        /// asks again, about the same file.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        later: bool,
     },
     /// A window app's answer to a `trust` query (`q` from the event).
     TrustAnswer {
@@ -295,6 +302,9 @@ pub struct Run {
     /// a restored window pane whose terminal was gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
+    /// Labels it has from the start.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 fn yes() -> bool {

@@ -392,6 +392,8 @@ fn approve(s: &mut Schedule) -> Result<Option<String>, String> {
             dir: top.display().to_string(),
             summary: setup.trust_summary(),
             schedule: Some(s.name.clone()),
+            hash: String::new(),
+            later: false,
         };
         c.call(ask).map_err(|e| e.message)
     });

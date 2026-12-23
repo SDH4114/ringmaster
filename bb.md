@@ -23,8 +23,10 @@ an error.
    tree with task, state, result, branch; open, message, stop, review, merge,
    keep, drop, for the person too, not only for the agent. Done.
 3. **A queue instead of an error**: over `agent_helpers_max` a helper waits
-   for a place, says so, and can be taken back. It starts once, also after a
-   restart of the core.
+   for a place, says so, and can be taken back. It starts once. Done. It is
+   a terminal of its agent and ends with it, so a restart of the core, which
+   ends them all, takes back what waits (planned was that it survives that;
+   nobody would be left to hear its answer).
 4. **A reviewer**: `ring agent review <t> [agent]` looks at a helper's
    commits read-only and its findings go to the same agent.
 5. Warm worktrees only if measuring shows that starting is slow.

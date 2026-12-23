@@ -80,7 +80,7 @@ Agents directing helper agents (from inside a Ringmaster terminal):
                          default ring/<name>), as a tab in your space; it
                          gets T as its first message, and its answer
                          comes back to you as a message. At most
-                         agent_helpers_max (config) helpers at once
+                         agent_helpers_max (config) helpers at once, more wait
                          <agent> may be a table of agents.toml
   ring agent exec <name> [arguments]
                          become the agent of that table, here
@@ -843,6 +843,9 @@ fn agent_cmd(rest: &[String]) -> Res {
     {
         return Err(bad(crate::profiles::exec(id, args)));
     }
+    if rest == ["queued"] {
+        return Ok(crate::helpers::start::wait());
+    }
     let a = Args::parse(rest, &["task", "worktree", "name"]);
     let sub = a.pos.first().map(String::as_str);
     let me = me()
@@ -855,12 +858,16 @@ fn agent_cmd(rest: &[String]) -> Res {
         Ok(list
             .into_iter()
             .filter(|i| {
-                i.parent.as_deref() == Some(me.as_str()) && i.labels.contains_key("worktree")
+                let queued =
+                    i.state == "live" && i.labels.contains_key(crate::helpers::look::QUEUED);
+                i.parent.as_deref() == Some(me.as_str())
+                    && (queued || i.labels.contains_key("worktree"))
             })
             .collect())
     };
     match sub {
         Some("start") => {
+            use crate::helpers::start::{self, Order, Plan};
             let what = a
                 .pos
                 .get(1)
@@ -871,198 +878,54 @@ fn agent_cmd(rest: &[String]) -> Res {
                 .or_else(|| Some(a.pos[2..].join(" ")).filter(|t| !t.is_empty()))
                 .ok_or_else(|| bad("a helper needs a task: --task \"...\""))?;
             let user = crate::config::UserLayer::load();
-            let cfg = &user.config;
-            let running = helpers(&c, false)?;
-            if running.len() >= cfg.agent_helpers_max {
-                return Err(proto::ErrorBody {
-                    kind: "too_many".into(),
-                    message: format!(
-                        "{} helpers already run (agent_helpers_max = {}): finish one first",
-                        running.len(),
-                        cfg.agent_helpers_max
-                    ),
-                });
-            }
+            let max = user.config.agent_helpers_max;
+            let core = |op| c.call(op);
+            let say = |text: String| eprintln!("ring agent: {text}");
+            let all: Vec<Info> =
+                serde_json::from_value(c.call(Op::Ls { all: false })?).unwrap_or_default();
             let here = std::env::current_dir().map_err(|e| bad(e.to_string()))?;
-            let source = crate::worktree::toplevel(&here).map_err(bad)?;
-            let setup = crate::projectsetup::load(&source).map_err(bad)?;
-            // The caller is an agent, so a flag it passes can't be the
-            // person's consent: the person approves in the window. Older
-            // callers may still pass --trust-project; it changes nothing.
-            let teardown = setup
-                .clone()
-                .and_then(|c| c.teardown())
-                .filter(|_| cfg.worktree_teardown != "skip");
-            let asks = |s: &&crate::projectsetup::Config| !s.is_empty() || teardown.is_some();
-            if let Some(config) = setup.as_ref().filter(asks) {
-                eprintln!(
-                    "ring agent: {} has workspace setup; waiting for approval in the Ringmaster window…",
-                    source.display()
-                );
-                let answer = c.call(Op::TrustProject {
-                    dir: source.display().to_string(),
-                    summary: config.trust_summary(),
-                    schedule: None,
-                })?;
-                if answer["allow"] != true {
-                    return Err(bad(
-                        "The project setup in ringmaster.toml was not approved.",
-                    ));
+            let root = crate::worktree::expand(&user.config.worktree_dir);
+            let name = start::name(a.get("name"), what, &here, &root, &all, &me)?;
+            let order = Order {
+                what: what.clone(),
+                task,
+                name: name.clone(),
+                branch: a.get("worktree").map(String::from),
+                here,
+            };
+            let plan = Plan::of(order, &user)?;
+            let later = start::full(&all, &me, max);
+            plan.agree(&core, later, &say)?;
+            if later {
+                let info = plan.queue(&core, &me, &user, &all)?;
+                if json_out(&a) {
+                    let out = json!({"t": info.id, "name": name, "queued": true});
+                    println!("{}", pretty(&out));
+                } else {
+                    println!(
+                        "{} {name}: waits for a place (agent_helpers_max = {max}). It starts by \
+                         itself when you finish a helper; ring agent finish {name} --drop takes \
+                         it back",
+                        info.id
+                    );
                 }
+                return Ok(0);
             }
-            // A broken template stops here, before anything is made.
-            let template = match super::templates::load(what) {
-                Some(Ok(t)) => Some(t),
-                Some(Err(e)) => return Err(bad(format!("template {what}: {e}"))),
-                None => None,
-            };
-            // As the menus open it: a chat, where its kind of agent has
-            // one. Only a chat's answer reaches the caller word for word.
-            let chat = match template {
-                None => {
-                    let agent = crate::profiles::resolve(what).map_err(bad)?.agent;
-                    cfg.agent_view == "chat" && crate::chat::supports(&agent)
-                }
-                Some(_) => false,
-            };
-            let base = what.rsplit('/').next().unwrap_or(what);
-            let root = crate::worktree::expand(&cfg.worktree_dir);
-            let taken = |name: &str| {
-                crate::worktree::branch_exists(&here, &format!("ring/{name}"))
-                    || crate::worktree::path_for(&here, &format!("ring/{name}"), &root)
-                        .is_some_and(|p| p.exists())
-            };
-            let name = match a.get("name") {
-                Some(n) => n.to_string(),
-                None => (1..)
-                    .map(|n| format!("{base}-{n}"))
-                    .find(|n| !taken(n))
-                    .expect("a free name"),
-            };
-            let branch = a
-                .get("worktree")
-                .map(String::from)
-                .unwrap_or_else(|| format!("ring/{name}"));
-            let new_branch = !crate::worktree::branch_exists(&here, &branch);
-            let dir = crate::worktree::add(&here, &branch, &root).map_err(bad)?;
-            if let Some(cfg) = &setup
-                && let Err(e) = crate::projectsetup::prepare(&source, &dir, cfg)
-                    .map(|skipped| {
-                        if !skipped.is_empty() {
-                            eprintln!(
-                                "ring agent: not shared yet (missing in the source checkout): {}",
-                                skipped.join(", ")
-                            );
-                        }
-                    })
-                    .and_then(|()| crate::projectsetup::run_setup(&source, &dir, &name, cfg, None))
-            {
-                return Err(bad(format!(
-                    "Workspace preparation failed; checkout kept at {}: {e}",
-                    dir.display()
-                )));
-            }
-            let (argv, first) = match &template {
-                Some(t) => (
-                    vec![t.command.clone()],
-                    super::templates::first_message(t, &task),
-                ),
-                None if chat => {
-                    let argv = crate::tui::window::ring(&["chat", what]).map_err(bad)?;
-                    (argv, task.clone())
-                }
-                None => {
-                    let own = crate::profiles::load().0.iter().any(|p| p.id == *what);
-                    let argv = match own {
-                        true => crate::profiles::exec_words(what),
-                        false => vec![what.clone()],
-                    };
-                    (argv, task.clone())
-                }
-            };
-            let spec = (setup.is_some() || chat).then(|| {
-                let mut spec = super::server::default_spec(&user, &argv, dir.clone());
-                let mut env = Vec::new();
-                if chat {
-                    // Itself, not through a shell; it finds the agent where
-                    // the caller would.
-                    spec.program = argv[0].clone().into();
-                    spec.argv = argv.clone();
-                    env.extend(std::env::var("PATH").ok().map(|p| ("PATH".to_string(), p)));
-                }
-                if let Some(config) = &setup {
-                    env.retain(|(key, _)| !config.env.contains_key(key));
-                    env.extend(config.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
-                spec.env
-                    .retain(|(key, _)| !env.iter().any(|(k, _)| k == key));
-                spec.env.extend(env);
-                spec
-            });
-            let run = Run {
-                spec,
-                argv,
-                task: Some(first),
-                // A chat says when it is up.
-                ready_quiet: !chat && template.as_ref().is_none_or(|t| t.ready_quiet),
-                submit: template
-                    .as_ref()
-                    .map(|t| t.submit.clone())
-                    .unwrap_or_default(),
-                paste_gap_ms: template.as_ref().and_then(|t| t.paste_gap_ms),
-                answer_now: true,
-                cwd: Some(dir.to_string_lossy().into_owned()),
-                name: Some(name.clone()),
-                parent: Some(me.clone()),
-                notify: true,
-                ..Run::default()
-            };
-            let started = c
-                .call(Op::Run(run))
-                .and_then(|v| serde_json::from_value::<Info>(v).map_err(|e| bad(e.to_string())));
-            let info = match started {
-                Ok(info) => info,
-                Err(e) => {
-                    // Nothing runs in it: take back the new worktree and branch.
-                    let _ = crate::worktree::remove(&here, &dir, true);
-                    if new_branch {
-                        let _ = crate::worktree::delete_branch(&here, &branch, true);
-                    }
-                    return Err(e);
-                }
-            };
-            for (k, v) in [
-                ("worktree", dir.to_string_lossy().into_owned()),
-                ("branch", branch.clone()),
-                ("origin", source.to_string_lossy().into_owned()),
-                // What the person said yes to, for `finish`.
-                ("teardown", teardown.map(|t| t.command).unwrap_or_default()),
-                (
-                    crate::helpers::look::TASK,
-                    crate::chat::model::shorten_to(&task, 2000),
-                ),
-            ] {
-                if v.is_empty() {
-                    continue;
-                }
-                c.call(Op::Label {
-                    t: info.id.clone(),
-                    key: k.into(),
-                    value: Some(v),
-                })?;
-            }
-            // A tab in the window, in the space of the agent that started it.
-            let _ = c.call(Op::Do {
-                action: format!("open_terminal:{}", info.id),
-                t: Some(me.clone()),
-            });
+            let s = plan.start(&core, &me, &user, &say)?;
             if json_out(&a) {
                 println!(
                     "{}",
-                    pretty(&json!({"t": info.id, "name": name, "branch": branch, "worktree": dir}))
+                    pretty(
+                        &json!({"t": s.id, "name": name, "branch": s.branch, "worktree": s.dir})
+                    )
                 );
             } else {
-                println!("{} {name}: branch {branch} in {}", info.id, dir.display());
+                println!(
+                    "{} {name}: branch {} in {}",
+                    s.id,
+                    s.branch,
+                    s.dir.display()
+                );
             }
             Ok(0)
         }
@@ -1074,7 +937,7 @@ fn agent_cmd(rest: &[String]) -> Res {
                 println!("no helpers (ring agent start <agent> --task T)");
             } else {
                 for i in list {
-                    let state = i.status.as_ref().map_or("running", |s| s.state.as_str());
+                    let state = i.status.as_ref().map_or("running", |s| s.shown());
                     println!(
                         "{} {:<14} {:<10} {} ({})",
                         i.id,
