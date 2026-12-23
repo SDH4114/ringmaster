@@ -6,8 +6,9 @@ use crate::agenttask::{GitOp, conflict_prompt};
 use crate::editor::keys::{K, Key, MouseKind, m};
 use crate::tui::agents::{Choice, Menu, Picked, To};
 use crate::tui::{
-    ACCENT, Colors, DIM, Entry, GREEN, Ink, Rgb, Spot, Title, cells, head, is_yes, latin, mix,
-    overlay, prose, put_keys, put_message, put_question, tail,
+    ACCENT, Button, Colors, DIM, GREEN, HelpLine, Ink, Presses, Rgb, Spot, Title, cells, head,
+    is_yes, latin, light, mix, overlay, press, prose, put_buttons, put_help, put_message,
+    put_question, tail,
 };
 use std::ops::Range;
 use std::path::PathBuf;
@@ -54,6 +55,10 @@ enum Hit {
     Take(At, Side),
     Key(char),
     Choice(usize),
+    /// Yes to the question.
+    Yes,
+    /// A line of the list of keys.
+    Help(char),
 }
 
 pub struct View {
@@ -78,6 +83,10 @@ pub struct View {
     follow: bool,
     size: (usize, usize),
     hits: Vec<Spot<Hit>>,
+    /// Where the mouse is.
+    pointer: Option<(usize, usize)>,
+    presses: Presses,
+    help_top: usize,
 }
 
 const NOTE_FOR: Duration = Duration::from_secs(8);
@@ -149,6 +158,9 @@ impl View {
             follow: true,
             size: (80, 24),
             hits: Vec::new(),
+            pointer: None,
+            presses: Presses::default(),
+            help_top: 0,
         }
     }
 
@@ -544,27 +556,38 @@ impl View {
 
     pub fn mouse(&mut self, kind: MouseKind, col: usize, row: usize) {
         match kind {
-            MouseKind::WheelDown => return self.scroll(3),
-            MouseKind::WheelUp => return self.scroll(-3),
+            MouseKind::WheelDown => return self.wheel(3),
+            MouseKind::WheelUp => return self.wheel(-3),
             MouseKind::Press => {}
+            // Moving, with a button or without one.
+            MouseKind::Drag => return self.pointer = Some((col, row)),
             _ => return,
         }
         self.message = None;
+        let twice = self.presses.again(col, row);
         let hit = self
             .hits
             .iter()
             .rev()
             .find(|(r, c, _)| *r == row && c.contains(&col))
             .map(|h| h.2);
-        if let (Mode::Agents(menu), Some(Hit::Choice(i))) = (&self.mode, hit) {
-            let picked = menu.pick(i);
-            return self.picked(picked);
-        }
-        if !matches!(self.mode, Mode::Browse) {
-            return self.mode = Mode::Browse;
+        match (&self.mode, hit) {
+            (Mode::Browse, _) => {}
+            (Mode::Agents(menu), Some(Hit::Choice(i))) => {
+                let picked = menu.pick(i);
+                return self.picked(picked);
+            }
+            (Mode::Help, Some(Hit::Help(c))) => {
+                self.mode = Mode::Browse;
+                return self.key(&press(c));
+            }
+            // A double click on what asked is no answer.
+            (Mode::Ask(..), _) if twice => return,
+            (Mode::Ask(..), Some(Hit::Yes)) => return self.key(&press('y')),
+            _ => return self.mode = Mode::Browse,
         }
         match hit {
-            Some(Hit::Key(c)) => self.letter(c),
+            Some(Hit::Key(c)) => self.key(&press(c)),
             Some(Hit::At(a)) => {
                 self.at = a;
                 self.follow = true;
@@ -573,7 +596,14 @@ impl View {
                 self.at = a;
                 self.letter(if side == Side::Ours { '1' } else { '2' });
             }
-            Some(Hit::Choice(_)) | None => {}
+            Some(Hit::Choice(_) | Hit::Yes | Hit::Help(_)) | None => {}
+        }
+    }
+
+    fn wheel(&mut self, by: isize) {
+        match self.mode {
+            Mode::Help => self.help_top = self.help_top.saturating_add_signed(by.signum()),
+            _ => self.scroll(by),
         }
     }
 
@@ -612,7 +642,8 @@ impl View {
         }
         self.scroll(0);
         if lines.is_empty() {
-            rows.extend(self.draw_empty(w, body));
+            let at = rows.len();
+            rows.extend(self.draw_empty(w, body, at));
         }
         for line in lines.into_iter().skip(self.top).take(body) {
             let row = rows.len();
@@ -623,24 +654,58 @@ impl View {
         rows.resize_with(h - 1, || Ink::new(w).done(None));
         rows.push(self.draw_foot(w, h - 1));
         self.draw_overlay(&mut rows, w);
+        let browse = matches!(self.mode, Mode::Browse);
+        let menu = matches!(self.mode, Mode::Agents(_));
+        light(
+            &mut rows,
+            &self.hits,
+            self.pointer,
+            &self.colors,
+            |h| match h {
+                Hit::Help(_) | Hit::Yes => true,
+                Hit::Choice(_) => menu,
+                _ => browse,
+            },
+        );
         (rows, None)
     }
 
-    fn draw_empty(&self, w: usize, n: usize) -> Vec<String> {
+    /// What there is to say without a conflict; `at`: the screen's row it
+    /// starts on.
+    fn draw_empty(&mut self, w: usize, n: usize, at: usize) -> Vec<String> {
         let text = match (&self.problem, &self.state) {
-            (Some(e), _) => e.as_str(),
-            (_, None) => "Looking for conflicts…",
-            _ => "Nothing conflicts here",
+            (Some(e), _) => e.clone(),
+            (_, None) => "Looking for conflicts…".into(),
+            _ => "Nothing conflicts here".into(),
         };
-        let wide = prose(text, w.saturating_sub(4).min(70));
-        let from = (n / 2).saturating_sub(wide.len() / 2);
+        let cols = w.saturating_sub(4).min(70);
+        let mut lines: Vec<(String, &str)> = prose(&text, cols)
+            .into_iter()
+            .map(|r| (text[r].trim_end().to_string(), DIM))
+            .collect();
+        let looked = self.problem.is_some() || self.state.is_some();
+        if looked && self.problem.is_none() {
+            let what = "When a merge or a rebase stops on files changed on both sides, \
+                        they are settled here.";
+            lines.push((String::new(), ""));
+            let wide = prose(what, cols).into_iter();
+            lines.extend(wide.map(|r| (what[r].trim_end().to_string(), DIM)));
+        }
+        let tall = lines.len() + if looked { 2 } else { 0 };
+        let from = n.saturating_sub(tall) / 2;
         (0..n)
             .map(|r| {
                 let mut ink = Ink::new(w);
-                if let Some(t) = r.checked_sub(from).and_then(|i| wide.get(i)) {
-                    let t = text[t.clone()].trim_end();
+                let i = r.checked_sub(from);
+                if let Some((t, code)) = i.and_then(|i| lines.get(i)) {
                     ink.to(w.saturating_sub(cells(t)) / 2, None);
-                    ink.put(t, DIM, None);
+                    ink.put(t, code, None);
+                } else if looked && i == Some(lines.len() + 1) {
+                    let again = Button::new("Look Again", "r", Hit::Key('r')).main();
+                    ink.to(w.saturating_sub(17) / 2, None);
+                    let hits = put_buttons(&mut ink, &[again], None, &self.colors, None);
+                    self.hits
+                        .extend(hits.into_iter().map(|(c, h)| (at + r, c, h)));
                 }
                 ink.done(None)
             })
@@ -689,7 +754,8 @@ impl View {
         let bg = Some(mix(self.colors.bg, self.colors.fg, 0.07));
         let mut ink = Ink::new(w);
         if let Mode::Ask(q, _) = &self.mode {
-            put_question(&mut ink, w, q, "1;33", bg, &self.colors);
+            let (yes, _) = put_question(&mut ink, w, q, "1;33", bg, &self.colors);
+            self.hits.push((row, yes, Hit::Yes));
             return ink.done(bg);
         }
         if let Some(b) = &self.busy {
@@ -701,38 +767,68 @@ impl View {
             put_message(&mut ink, w, text, code, bg);
             return ink.done(bg);
         }
-        let mut keys: Vec<(&str, &str)> = Vec::new();
-        let (mut one, mut two) = (String::new(), String::new());
+        let more = Some(Hit::Key('?'));
+        let hits = put_buttons(&mut ink, &self.buttons(), more, &self.colors, bg);
+        self.hits.extend(hits.into_iter().map(|(c, h)| (row, c, h)));
+        ink.done(bg)
+    }
+
+    /// What can be done at the cursor, the most wanted first.
+    fn buttons(&self) -> Vec<Button<Hit>> {
+        let key = |label: &str, key, c| Button::new(label, key, Hit::Key(c));
+        let mut all = Vec::new();
         if let Some(s) = &self.state {
-            (one, two) = (head(&s.ours, 20), head(&s.theirs, 20));
-            match self.file() {
-                Some(f) if f.whole() => keys.extend([("1", &one[..]), ("2", &two)]),
-                Some(f) if !f.places().is_empty() => {
-                    keys.extend([("1", &one[..]), ("2", &two), ("3", "both"), ("↩", "edit")]);
-                }
-                Some(_) => keys.extend([("s", "resolved"), ("↩", "edit")]),
-                None => {}
+            let ready = s.files.iter().all(File::looks_done);
+            if s.op.is_some() && ready {
+                all.push(key("Continue", "c", 'c').main());
             }
-            if s.op.is_some() {
-                keys.extend([("c", "continue"), ("x", "abort")]);
+            if let Some(f) = self.file() {
+                let places = !f.places().is_empty();
+                if f.body != Body::Submodule && (f.whole() || places) {
+                    let take = |side| format!("Take {}", head(s.side(side), 16));
+                    all.push(key(&take(Side::Ours), "1", '1'));
+                    all.push(key(&take(Side::Theirs), "2", '2'));
+                    if !f.whole() {
+                        all.push(key("Take Both", "3", '3'));
+                    }
+                }
+                // With one side gone, 1 or 2 is the answer.
+                if f.ours == f.theirs {
+                    all.push(key("Mark Resolved", "s", 's'));
+                }
+                if f.body != Body::Gone {
+                    all.push(key("Edit", "↩", '\n'));
+                }
+            }
+            if self.items().iter().filter(|a| a.place.is_some()).count() > 1 {
+                all.push(key("Next Conflict", "n", 'n'));
+                all.push(key("Previous Conflict", "p", 'p'));
+            }
+            if let Some(op) = s.op {
+                all.push(key("Give to Agent", "a", 'a'));
+                if op != GitOp::Merge {
+                    all.push(key("Skip Commit", "⇧S", 'S'));
+                }
+                all.push(key("Abort", "x", 'x').danger());
+            }
+            all.push(key("Take Back", "z", 'z'));
+            if self.file().is_some() {
+                all.push(key("Copy Path", "y", 'y'));
             }
         }
-        keys.extend([("z", "take back"), ("?", "keys")]);
-        put_keys(&mut ink, &keys, bg);
-        drop((one, two));
-        self.hits.push((row, 0..w, Hit::Key('?')));
-        ink.done(bg)
+        all.push(key("Look Again", "r", 'r'));
+        all.push(key("Help", "?", '?'));
+        all.push(key("Close", "q", 'q'));
+        all
     }
 
     fn draw_overlay(&mut self, rows: &mut [String], w: usize) {
         match &self.mode {
-            Mode::Browse | Mode::Ask(..) => {}
+            Mode::Browse | Mode::Ask(..) => self.help_top = 0,
             Mode::Help => {
-                let l = KEYS.iter().map(|(k, t)| Entry {
-                    left: format!("{k:<10}{t}"),
-                    ..Entry::default()
-                });
-                overlay(rows, w, &self.colors, Title::Text("Keys"), l.collect());
+                let hits = put_help(rows, w, &self.colors, KEYS, &mut self.help_top);
+                let hits = hits.into_iter().map(|(r, c, k)| (r, c, Hit::Help(k)));
+                self.hits.extend(hits);
             }
             Mode::Agents(menu) => {
                 let title = Title::Text("Give the conflicts to");
@@ -744,19 +840,26 @@ impl View {
     }
 }
 
-const KEYS: &[(&str, &str)] = &[
-    ("↑ ↓  j k", "down, up"),
-    ("n p", "next, previous conflict"),
-    ("⇧N ⇧P", "next, previous file"),
-    ("1 2 3", "take the first side, the second, both"),
-    ("", "(on a file's name: in all of it)"),
-    ("↩  e", "open the file in the editor, at the conflict"),
-    ("s", "the file is resolved as it is now"),
-    ("z", "take the last step back"),
-    ("a", "give the conflicts to an agent"),
-    ("c", "continue the merge, rebase, cherry-pick"),
-    ("⇧S   x", "leave this commit out, abort all of it"),
-    ("y   r   q", "copy the path, look again, close"),
+const KEYS: &[HelpLine] = &[
+    ("↑ ↓  j k", "down, up", '\0'),
+    ("n", "the next conflict", 'n'),
+    ("p", "the previous conflict", 'p'),
+    ("⇧N", "the next file", 'N'),
+    ("⇧P", "the previous file", 'P'),
+    ("1", "take the first side", '1'),
+    ("2", "take the second side", '2'),
+    ("3", "take both", '3'),
+    ("", "(on a file's name: in all of it)", '\0'),
+    ("↩  e", "open the file in the editor, at the conflict", 'e'),
+    ("s", "the file is resolved as it is now", 's'),
+    ("z", "take the last step back", 'z'),
+    ("a", "give the conflicts to an agent", 'a'),
+    ("c", "continue the merge, rebase, cherry-pick", 'c'),
+    ("⇧S", "leave this commit out", 'S'),
+    ("x", "abort all of it", 'x'),
+    ("y", "copy the path", 'y'),
+    ("r", "look again", 'r'),
+    ("q", "close", 'q'),
 ];
 
 // ── The page ────────────────────────────────────────────────────────────
@@ -1077,6 +1180,40 @@ mod tests {
         }
     }
 
+    /// Clicks a button of the last row.
+    fn button(b: &mut Bench, what: &str) -> Vec<Cmd> {
+        let line = b.foot().to_string();
+        let at = line
+            .find(what)
+            .unwrap_or_else(|| panic!("no {what}: {line}"));
+        let (w, h) = b.v.size;
+        b.v.mouse(MouseKind::Press, cells(&line[..at]), h - 1);
+        b.draw(w, h);
+        std::mem::take(&mut b.v.cmds)
+    }
+
+    #[test]
+    fn buttons_do_what_their_keys_do() {
+        let mut b = Bench::new(all());
+        b.draw(300, 40);
+        for (what, key) in [("Take main", "1"), ("Take Both", "3"), ("Edit  ↩", "e")] {
+            let clicked = button(&mut b, what);
+            assert!(!clicked.is_empty(), "{what}");
+            assert_eq!(clicked, b.typed(key), "{what}");
+        }
+        assert_eq!(button(&mut b, "Abort  x"), []);
+        assert!(b.foot().contains("Abort the merge?"), "{}", b.foot());
+        assert_eq!(button(&mut b, "other key no"), []);
+        button(&mut b, "Abort  x");
+        assert!(matches!(
+            &button(&mut b, "y or ↩ yes")[..],
+            [Cmd::Go(Go::Abort, _, _)]
+        ));
+        b.draw(20, 40);
+        button(&mut b, "More…");
+        assert!(b.has("Keys"));
+    }
+
     #[test]
     fn shows_every_file_with_its_conflicts() {
         let b = Bench::new(all());
@@ -1106,7 +1243,7 @@ mod tests {
         assert!(!b.has("<<<<") && !b.has("===="));
         assert!(b.cursor().contains("  1  fn a() {"), "{}", b.cursor());
         assert!(
-            b.foot().contains("1 main") && b.foot().contains("3 both"),
+            b.foot().contains("Take main") && b.foot().contains("Take Both"),
             "{}",
             b.foot()
         );
