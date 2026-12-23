@@ -150,7 +150,7 @@ impl Decoder {
                     let good = match std::str::from_utf8(&rest[..end]) {
                         Ok(s) => s.len(),
                         // A character cut in half by the read waits.
-                        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                        Err(e) if e.error_len().is_none() && end == rest.len() => e.valid_up_to(),
                         Err(e) => e.valid_up_to().max(1),
                     };
                     if good == 0 {
@@ -220,6 +220,10 @@ mod tests {
         let b = "ж".as_bytes();
         assert_eq!(d.feed(&b[..1], true), vec![]);
         assert_eq!(d.feed(&b[1..], true), vec![Typed::Echo("ж".into())]);
+        // Its other half never comes: typing goes on.
+        let line = d.feed(b"\xd0\r", true);
+        assert_eq!(line, vec![Typed::Line("ж\u{fffd}".into())]);
+        assert_eq!(d.feed(b"\r", true), vec![Typed::Enter]);
     }
 
     #[test]
