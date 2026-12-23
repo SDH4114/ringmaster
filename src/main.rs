@@ -18,6 +18,7 @@ mod config;
 mod conflicts;
 mod cut;
 mod daemon;
+mod diagram;
 mod dictation;
 mod dock;
 mod editor;
@@ -4939,6 +4940,7 @@ impl App {
                 };
                 let mut view = pane.chat_view.borrow_mut();
                 view.dock.speech.mic = mic_of(self.dictation.as_ref(), id);
+                view.diagrams = cfg.chat_diagrams;
                 let active = focused && w.has_focus;
                 let now = chat::host::now_ms();
                 view.draw(&mut p, rect, chat, theme, active, chat_local, now);
@@ -11265,7 +11267,8 @@ impl App {
             || w.palette.take().is_some()
             || w.space_form.take().is_some()
             || w.notice.take().is_some()
-            || w.settings.take().is_some();
+            || w.settings.take().is_some()
+            || (w.panes.get(&w.focused)).is_some_and(|p| p.chat_view.borrow_mut().close_larger());
         if closed {
             w.window.request_redraw();
         }

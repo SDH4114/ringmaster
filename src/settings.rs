@@ -384,6 +384,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     Kind::Bool,
                 ),
                 item(
+                    "chat_diagrams",
+                    "Diagrams in chats",
+                    "Draws Mermaid diagrams and charts in answers; off shows their code",
+                    Kind::Bool,
+                ),
+                item(
                     "keep_awake",
                     "Keep the computer awake",
                     "agents: while one works · on: while Ringmaster is open",
@@ -751,6 +757,7 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "chat_idle_stop" => n(cfg.chat_idle_stop as f64),
         "chat_snapshots" => b(cfg.chat_snapshots),
         "branch_prefix" => cfg.branch_prefix.clone(),
+        "chat_diagrams" => b(cfg.chat_diagrams),
         "worktree_teardown" => cfg.worktree_teardown.clone(),
         "worktree_cleanup" => cfg.worktree_cleanup.clone(),
         "worktree_cleanup_days" => n(cfg.worktree_cleanup_days as f64),

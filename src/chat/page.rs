@@ -2,6 +2,7 @@
 //! `Block` per row of the transcript. No drawing here, so a block can be
 //! kept until its content, the width or the colors change.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use super::md;
@@ -11,6 +12,7 @@ use super::text::{self, Join, Look, Row, Run};
 use super::tools;
 use crate::chrome::Colors;
 use crate::config::Theme;
+use crate::diagram::{self, Ink, Picture};
 use crate::editor::syntax::{self, Tok};
 use crate::engine::render::mix;
 use crate::pr::brief::{Found, Tone};
@@ -58,6 +60,8 @@ pub enum Act {
     /// What keeps the pull request at this address from being merged is
     /// put beside the next message.
     Fix(Rc<str>),
+    /// A diagram over the whole chat: its language, its code.
+    Larger(Rc<str>, Rc<str>),
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +75,23 @@ pub enum Shape {
     },
     /// A thin or wide bar without corners.
     Bar { at: Area, color: u32 },
+    /// A diagram; when it is wider than its place, `pan` says how far it
+    /// was moved.
+    Drawing {
+        at: Area,
+        picture: Rc<Picture>,
+        pan: Rc<Cell<f32>>,
+    },
+}
+
+/// How a message's diagrams are shown.
+pub struct Drawn<'a> {
+    /// The message, for the names of its parts.
+    pub key: &'a str,
+    /// Whether the code of this part is shown instead.
+    pub code: &'a dyn Fn(&str) -> bool,
+    /// So many diagrams came before.
+    pub count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +119,8 @@ pub struct Line {
     pub cell: bool,
     /// Part of the text one can select (labels aren't).
     pub real: bool,
+    /// Not drawn, a picture stands for it: selected and copied as a whole.
+    pub cover: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -275,6 +298,8 @@ pub struct Builder<'a> {
     pub cwd: &'a str,
     /// The files are on this machine.
     pub local: bool,
+    /// None: diagrams are code.
+    pub drawn: Option<Drawn<'a>>,
 }
 
 impl<'a> Builder<'a> {
@@ -286,6 +311,7 @@ impl<'a> Builder<'a> {
             out: Block::default(),
             cwd,
             local,
+            drawn: None,
         }
     }
 
@@ -325,6 +351,7 @@ impl<'a> Builder<'a> {
                 gap: i == 0 && real,
                 cell: false,
                 real,
+                cover: false,
             });
             self.y += h;
         }
@@ -355,6 +382,7 @@ impl<'a> Builder<'a> {
             gap: false,
             cell: false,
             real: false,
+            cover: false,
         });
         width
     }
@@ -504,7 +532,11 @@ impl<'a> Builder<'a> {
                     let h = self.pt(size * 1.5);
                     self.lines(&runs, x, room, h, true);
                 }
-                md::Kind::Code { lang, text } => self.code(lang, text, x, room),
+                md::Kind::Code { lang, text, closed } => {
+                    if !*closed || !self.drawing(lang, text, x, room) {
+                        self.code(lang, text, x, room);
+                    }
+                }
                 md::Kind::Table { head, rows, align } => {
                     self.table(head, rows, align, x, room, color)
                 }
@@ -568,6 +600,103 @@ impl<'a> Builder<'a> {
             glow: true,
             words: "",
         });
+    }
+
+    /// A diagram with its buttons, or its code with a button back to the
+    /// picture. False: it is no diagram.
+    fn drawing(&mut self, lang: &str, text: &str, x: f32, w: f32) -> bool {
+        let Some(d) = &mut self.drawn else {
+            return false;
+        };
+        if !diagram::is_drawn(lang) {
+            return false;
+        }
+        let part = format!("{}/d{}", d.key, d.count);
+        d.count += 1;
+        let as_code = (d.code)(&part);
+        let pad = self.pt(16.0);
+        let room = w - 2.0 * pad;
+        let ink = Ink::new(self.s.theme, self.s.card(), self.s.c.tint, self.s.u);
+        let Some(picture) = diagram::picture(lang, text, ink, room) else {
+            return false;
+        };
+        let copy: Rc<str> = text.into();
+        if as_code {
+            self.code(lang, text, x, w);
+        } else {
+            let top = self.y;
+            let at = Area::new(x, top, w, picture.h + 2.0 * pad);
+            self.out.shapes.push(Shape::Box {
+                at,
+                radius: self.pt(8.0),
+                fill: self.s.card(),
+                edge: Some(self.s.edge()),
+            });
+            let (inner, start) = match picture.w <= room {
+                true => (room, ((room - picture.w) / 2.0).round()),
+                // To the card's edges: one sees that it goes on.
+                false => (w - 2.0, pad),
+            };
+            let from = if picture.w <= room { x + pad } else { x + 1.0 };
+            self.out.shapes.push(Shape::Drawing {
+                at: Area::new(from, top + pad, inner, picture.h),
+                picture,
+                pan: Rc::new(Cell::new(start)),
+            });
+            // Selecting over it takes its code along.
+            let look = self.s.look(12.0, self.s.c.fg);
+            let seg = text::Seg {
+                x: 0.0,
+                w,
+                text: text.into(),
+                look,
+            };
+            self.out.lines.push(Line {
+                row: Row {
+                    segs: vec![seg],
+                    w,
+                    join: Join::Break,
+                },
+                x,
+                y: top,
+                h: at.h,
+                gap: true,
+                cell: false,
+                real: true,
+                cover: true,
+            });
+            self.y += at.h;
+        }
+        let other = if as_code { "Show Diagram" } else { "Show Code" };
+        let large = Act::Larger(lang.into(), copy.clone());
+        self.y += self.pt(6.0);
+        self.buttons(
+            x,
+            w,
+            &[
+                (other, Act::Toggle(part)),
+                ("Copy Code", Act::Copy(copy)),
+                ("Open Larger", large),
+            ],
+        );
+        true
+    }
+
+    /// Small buttons from the left, in as many rows as they need.
+    fn buttons(&mut self, x: f32, w: f32, all: &[(&str, Act)]) {
+        let look = self.s.look(11.5, self.s.c.fg);
+        let (high, gap) = (self.pt(23.0), self.pt(6.0));
+        let mut at = x;
+        for (words, act) in all {
+            let wide = text::width(words, &look) + 2.0 * self.pt(9.0);
+            if at > x && at + wide > x + w {
+                self.y += high;
+                at = x;
+            }
+            self.button(at + wide, self.y, high, words, act.clone());
+            at += wide + gap;
+        }
+        self.y += high;
     }
 
     /// A code block: its language, a copy button, the colored text.
