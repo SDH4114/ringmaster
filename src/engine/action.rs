@@ -188,6 +188,8 @@ pub enum Action {
     DraftCommit,
     /// `review_changes[:options]`: the diff with comments (`ring review`).
     ReviewChanges(String),
+    /// The conflicts of a stopped merge or rebase (`ring conflicts`).
+    ReviewConflicts,
     /// `pull_request[:number]`: the branch's pull request (`ring pr`).
     PullRequest(String),
     /// A new worktree for something there is already: `workspace_from`
@@ -628,6 +630,7 @@ impl Action {
             "git_commit" => Action::GitCommit,
             "draft_commit" => Action::DraftCommit,
             "review_changes" => Action::ReviewChanges(param.unwrap_or_default().to_string()),
+            "review_conflicts" => Action::ReviewConflicts,
             "pull_request" => Action::PullRequest(param.unwrap_or_default().to_string()),
             "workspace_from" => Action::WorkspaceFrom(param.unwrap_or_default().to_string()),
             "toggle_space_mute" => Action::ToggleSpaceMute,
@@ -984,6 +987,10 @@ mod tests {
             Ok(Action::WorkspaceFrom(
                 "https://github.com/o/r/pull/3".into()
             ))
+        );
+        assert_eq!(
+            Action::parse("review_conflicts"),
+            Ok(Action::ReviewConflicts)
         );
         assert_eq!(
             Action::parse("resolve_conflicts"),

@@ -685,24 +685,24 @@ pub fn git_sync_cached(dir: &std::path::Path) -> Option<String> {
     entry.1.clone()
 }
 
+/// Git's folder of the checkout `top`: `.git`, or where a worktree's
+/// `.git` file says.
+pub fn git_dir(top: &std::path::Path) -> Option<std::path::PathBuf> {
+    let git = top.join(".git");
+    if git.is_dir() {
+        return Some(git);
+    }
+    let text = std::fs::read_to_string(&git).ok()?;
+    Some(top.join(text.strip_prefix("gitdir:")?.trim()))
+}
+
 /// The git branch checked out in `dir` or a parent (reads `.git/HEAD`,
 /// following a worktree's `.git` file). None outside a repo; a short
 /// commit id when detached.
 pub fn git_branch(dir: &std::path::Path) -> Option<String> {
     let mut d = Some(dir);
     while let Some(here) = d {
-        let git = here.join(".git");
-        let head = if git.is_dir() {
-            std::fs::read_to_string(git.join("HEAD")).ok()
-        } else if git.is_file() {
-            // A worktree: "gitdir: <path>".
-            let text = std::fs::read_to_string(&git).ok()?;
-            let gitdir = text.strip_prefix("gitdir:")?.trim();
-            let gitdir = here.join(gitdir);
-            std::fs::read_to_string(gitdir.join("HEAD")).ok()
-        } else {
-            None
-        };
+        let head = git_dir(here).and_then(|g| std::fs::read_to_string(g.join("HEAD")).ok());
         if let Some(head) = head {
             let head = head.trim();
             return Some(match head.strip_prefix("ref: refs/heads/") {

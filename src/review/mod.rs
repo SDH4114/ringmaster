@@ -71,7 +71,7 @@ fn place(s: &str) -> (&str, u32, u32) {
 }
 
 /// A path given on the command line, from the repository's folder.
-fn from_root(root: &Path, cwd: &Path, path: &str) -> String {
+pub fn from_root(root: &Path, cwd: &Path, path: &str) -> String {
     let full = cwd.join(path);
     // A deleted file has no real path; its folder may.
     let real = full.canonicalize().ok().or_else(|| {

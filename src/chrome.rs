@@ -3184,12 +3184,16 @@ pub fn tab_bar<H: Clone>(
 /// SF Symbols of the Files and Changes lists (toolbar buttons, titles).
 pub const FILES_SYMBOL: &str = "sidebar.right";
 pub const CHANGES_SYMBOL: &str = "arrow.triangle.branch";
+pub const PULL_SYMBOL: &str = "arrow.triangle.pull";
+pub const CONFLICT_SYMBOL: &str = "exclamationmark.triangle";
 
-/// The branch's pull request above the changes: what it is about, how it
-/// stands (`word`, in `color`). A click opens it.
-pub fn pull_request_row<H: Clone>(
+/// Something above the changes (the branch's pull request, a merge that
+/// stopped): what it is about, how it stands (`word`, in `color`). A click
+/// opens it.
+pub fn panel_row<H: Clone>(
     p: &mut Painter<H>,
     area: Rect,
+    symbol: &'static str,
     text: &str,
     word: &str,
     color: u32,
@@ -3210,7 +3214,7 @@ pub fn pull_request_row<H: Clone>(
     let size = p.symbol_px().min(ch);
     let mut x = area.x + cw;
     if p.symbol(
-        "arrow.triangle.pull",
+        symbol,
         x,
         area.y + (height - size) / 2,
         size,
@@ -3818,7 +3822,7 @@ pub enum PaletteMode {
 fn source_symbol(detail: &str) -> &'static str {
     match detail.split([' ', ',']).next() {
         Some("issue") => "smallcircle.filled.circle",
-        Some("PR") => "arrow.triangle.pull",
+        Some("PR") => PULL_SYMBOL,
         Some("branch") => "arrow.triangle.branch",
         _ => "magnifyingglass",
     }
@@ -3837,6 +3841,7 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if has("reset settings") => "arrow.counterclockwise",
         _ if has("what's new") => "sparkles",
         _ if has("resources") => "cpu",
+        _ if has("review conflicts") => CONFLICT_SYMBOL,
         _ if has("another app") => "arrow.up.forward.app",
         _ if has("to sleep") => "moon.zzz",
         _ if has("keep awake") => "cup.and.saucer",
@@ -5817,7 +5822,7 @@ pub mod tests {
                 let list = changes_toolbar(p, area, actions);
                 p.hits.clear();
                 let color = p.c.tint;
-                let rest = pull_request_row(p, list, text, word, color, T::New);
+                let rest = panel_row(p, list, PULL_SYMBOL, text, word, color, T::New);
                 let (r, hit) = &p.hits[0];
                 assert_eq!((hit, p.hits.len()), (&T::New, 1));
                 assert_eq!((r.y, r.w, rest.y), (list.y, area.w, r.y + r.h));
@@ -5828,7 +5833,8 @@ pub mod tests {
                     h: r_low(p),
                     ..list
                 };
-                assert_eq!(pull_request_row(p, low, text, word, color, T::New), low);
+                let same = panel_row(p, low, PULL_SYMBOL, text, word, color, T::New);
+                assert_eq!(same, low);
                 assert!(p.hits.is_empty());
             })
         };

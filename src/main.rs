@@ -14,6 +14,7 @@ mod chat;
 mod checkpoint;
 mod chrome;
 mod config;
+mod conflicts;
 mod cut;
 mod daemon;
 mod dock;
@@ -731,6 +732,8 @@ struct PanelView {
     rows: Vec<panels::Row>,
     /// Its folder (repo top for Changes), or why it shows nothing.
     root: Option<PathBuf>,
+    /// The merge that waits there (Changes).
+    stopped: Option<panels::Stopped>,
     note: String,
     /// Folders expanded (Files).
     open: std::collections::HashSet<PathBuf>,
@@ -1114,12 +1117,14 @@ impl Win {
                         } else {
                             String::new()
                         };
+                        v.stopped = panels::Stopped::of(&top, &rows);
                         v.root = Some(top);
                         v.rows = rows;
                     }
                     Err(e) => {
                         v.note = e;
                         v.root = None;
+                        v.stopped = None;
                         v.rows.clear();
                     }
                 },
@@ -5109,7 +5114,7 @@ impl App {
                         mark_color: match r.mark.trim_end_matches(['✓', '±']) {
                             "M" | "R" => pal[11],
                             "A" | "??" => pal[10],
-                            "D" => pal[9],
+                            "D" | "U" => pal[9],
                             _ => theme.foreground,
                         },
                         icon: Some(if r.dir {
@@ -5184,7 +5189,18 @@ impl App {
                 let rect = match row.filter(|_| view.root.is_some()) {
                     Some((text, word, color)) => {
                         let open = Ui::Act(Action::PullRequest(String::new()));
-                        chrome::pull_request_row(p, rect, &text, word, color, open)
+                        let symbol = chrome::PULL_SYMBOL;
+                        chrome::panel_row(p, rect, symbol, &text, word, color, open)
+                    }
+                    None => rect,
+                };
+                let stopped = view.stopped.as_ref().filter(|_| view.root.is_some());
+                let rect = match stopped.filter(|_| kind == panels::Kind::Changes) {
+                    Some(s) => {
+                        let color = if s.left > 0 { pal[9] } else { pal[10] };
+                        let open = Ui::Act(Action::ReviewConflicts);
+                        let symbol = chrome::CONFLICT_SYMBOL;
+                        chrome::panel_row(p, rect, symbol, &s.title(), &s.word(), color, open)
                     }
                     None => rect,
                 };
@@ -9367,6 +9383,10 @@ impl App {
                 }
                 return true;
             }
+            Action::ReviewConflicts => {
+                self.review_conflicts(None);
+                return true;
+            }
             Action::ResolveConflicts(agent) => {
                 self.resolve_conflicts(agent.as_deref());
                 return true;
@@ -10352,6 +10372,7 @@ impl App {
             | Action::ReviewChanges(_)
             | Action::PullRequest(_)
             | Action::WorkspaceFrom(_)
+            | Action::ReviewConflicts
             | Action::ResolveConflicts(_)
             | Action::ToggleSpaceMute
             | Action::ToggleSpaceSleep
@@ -10618,7 +10639,7 @@ impl App {
             let mut from = item(
                 "New Worktree From…",
                 "issue, pull request, branch",
-                "arrow.triangle.pull",
+                chrome::PULL_SYMBOL,
                 Action::WorkspaceFrom(String::new()),
             );
             from.enabled = repo;
@@ -12585,6 +12606,9 @@ impl App {
             self.open_editor_at(&row.path.to_string_lossy(), row.line);
             return;
         }
+        if row.mark == "U" {
+            return self.review_conflicts(Some(&row.path));
+        }
         if let Err(e) = self.review("", Some(&row.path), cwd, true) {
             self.error_toast("Couldn't show it", &e);
         }
@@ -13306,6 +13330,7 @@ impl App {
                                 | Action::DraftCommit
                                 | Action::ReviewChanges(_)
                                 | Action::PullRequest(_)
+                                | Action::ReviewConflicts
                                 | Action::ResolveConflicts(None)
                         )
                     })
@@ -16325,6 +16350,7 @@ fn main() {
     let screen: Option<fn(&[String]) -> i32> = match args.first().map(String::as_str) {
         Some("view") => Some(viewer::run),
         Some("review") => Some(review::run),
+        Some("conflicts") => Some(conflicts::run),
         Some("worktrees") => Some(trees::run),
         Some("top") => Some(top::run),
         Some("pr") => Some(pr::run),

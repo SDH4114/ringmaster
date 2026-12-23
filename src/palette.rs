@@ -457,6 +457,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Git: Pull Request…", "pull_request"),
     ("Git: Commit Staged Changes…", "git_commit"),
     ("Git: Draft Commit Message With Agent…", "draft_commit"),
+    ("Git: Review Conflicts…", "review_conflicts"),
     ("Git: Resolve Conflicts With Agent…", "resolve_conflicts"),
     ("Git: Fetch Origin…", "git_fetch"),
     ("Git: Pull Fast-Forward Only…", "git_pull"),

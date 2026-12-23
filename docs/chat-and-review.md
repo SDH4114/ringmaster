@@ -155,6 +155,27 @@ ring review add src/main.rs:120-124 "This can overflow"
 ring review done 3
 ```
 
+## Conflicts
+
+When a merge, rebase, cherry-pick, revert or stash stops at conflicts, a row above **Changes** says so. A click on it, on a file marked **U**, `review_conflicts` or `ring conflicts` shows every conflicted file with its conflicts and what each side has. The sides have the names of their branches, also in a rebase, where Git's "ours" is the branch yours is put on.
+
+| Key | |
+|---|---|
+| ↑ ↓, n p, ⇧N ⇧P | up and down; next, previous conflict; next, previous file |
+| 1, 2, 3 | take the first side, the second, both; on a file's name: in all of it |
+| Enter | open the file in the editor at the conflict |
+| s | the file is resolved as it is now |
+| z | take the last step back |
+| a | give all conflicts to an agent |
+| c | continue |
+| ⇧S, x | leave this commit out, abort all of it |
+| ? | all keys |
+
+- A file that one side deleted and the other changed is a decision: 1 or 2 keeps it or deletes it. Pictures and other files that aren't text are taken from one side.
+- `c` marks the files without conflicts as resolved, after a question. A file with a conflict marker left in it is never marked without asking.
+- Nothing is written over a file that changed since it was shown. What an editor or an agent does to the files shows by itself.
+- With `git config merge.conflictStyle zdiff3` you also see what the lines were before both changes.
+
 ## Pull requests
 
 ⌘⌥P (Linux: Ctrl+Shift+Alt+U), the row above **Changes** or `ring pr` shows the pull request of the branch that is checked out: its checks with their logs, reviews and comments, and what stands before the merge. A branch without one gets a form that opens it. This needs [`gh`](https://cli.github.com), GitHub's command line tool, signed in (`gh auth login`); Ringmaster asks it and keeps no token of its own.

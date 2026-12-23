@@ -608,6 +608,22 @@ impl App {
         }
     }
 
+    /// `ring conflicts`: what a merge or rebase stopped at, at this file.
+    fn review_conflicts(&mut self, file: Option<&std::path::Path>) {
+        let root = match self.git_root(None) {
+            Ok(root) => root,
+            Err(e) => return self.error_toast("Conflicts", &e),
+        };
+        let mut argv = vec!["ring".to_string(), "conflicts".to_string()];
+        if let Some(f) = file {
+            let Some(f) = f.to_str() else {
+                return self.error_toast("Conflicts", "File name is not UTF-8");
+            };
+            argv.extend(["--".to_string(), f.to_string()]);
+        }
+        self.open_tool(argv, "Conflicts".into(), root);
+    }
+
     /// `ring pr`: the branch's pull request, or the one with this number.
     fn pull_request(&mut self, number: &str) {
         match self.git_root(None) {

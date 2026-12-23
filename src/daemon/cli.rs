@@ -35,6 +35,8 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
                          lines for an agent (ring review --help)
   ring pr [NUMBER]       the branch's pull request: checks, comments, merge, or
                          a form that opens one; ring pr status (ring pr --help)
+  ring conflicts [FILE]  settle what a merge or rebase stopped at: take a
+                         side, decide on files, continue or abort
   ring worktrees [--all] which worktrees can go, and removing them safely;
                          ring worktrees list (ring worktrees --help)
   ring top [--ports]     CPU and memory of every terminal, who listens on

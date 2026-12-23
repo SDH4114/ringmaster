@@ -31,7 +31,7 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Hand a paused merge, rebase or cherry-pick to an agent; draft commit subjects with an agent; ahead/behind in the sidebar.
 - [x] Move tabs, panes and spaces between spaces and windows from menus; shells follow the space's folder; fork an agent into a new worktree; hand off to another agent; copy the last command output.
 - [x] Pull requests: opening, checks with logs, comments and failed checks handed to an agent, merging; worktrees from issues, pull requests and branches.
-- [ ] Conflict review view.
+- [x] Conflict review view.
 - [x] Review agent changes by task, with a baseline and selective restore (chats: every turn).
 
 ## Editor and browser

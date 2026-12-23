@@ -167,7 +167,7 @@ The sidebar's `sync` token (on by default in `sidebar_space_row`) shows `↑ahea
 
 Reviewing a diff with comments for an agent (**Changes → Review**, `review_changes`) and the branch's pull request (`pull_request[:number]`) are described in `docs/chat-and-review.md`.
 
-Bindable actions include `jump_space`, `find_project_files`, `search_project_text`, `git_history`, `git_staged`, `git_unstaged`, `git_commit`, `draft_commit`, `resolve_conflicts[:agent]`, `git_fetch`, `git_pull` and `git_push`.
+Bindable actions include `jump_space`, `find_project_files`, `search_project_text`, `git_history`, `git_staged`, `git_unstaged`, `git_commit`, `draft_commit`, `review_conflicts`, `resolve_conflicts[:agent]`, `git_fetch`, `git_pull` and `git_push`.
 
 ## Moving terminals and agents
 

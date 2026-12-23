@@ -25,6 +25,7 @@ fn name(command: &str) -> String {
             }
             kept.join(" ")
         }
+        Some("conflicts") => "ring conflicts".into(),
         Some("edit") => crate::editor::place_suffix(&command).0.to_string(),
         _ => command,
     }
@@ -48,6 +49,7 @@ pub fn go_to(asked: &[String]) -> Option<String> {
                 (None, f) => f.cloned(),
             }
         }
+        Some("conflicts") => words.skip_while(|w| *w != "--").nth(1).cloned(),
         Some("edit") => words.next_back().filter(|w| !w.starts_with("--")).cloned(),
         _ => None,
     }?;
@@ -84,6 +86,10 @@ mod tests {
         ] {
             assert_eq!(is_open(open, &review), same, "{open}");
         }
+        let conflicts = argv("ring|conflicts|--|/r/a b.rs");
+        assert!(is_open("ring conflicts --hold-errors", &conflicts));
+        assert!(is_open("ring conflicts -- /r/c.rs", &conflicts));
+        assert!(!is_open("ring review -- /r/a b.rs", &conflicts));
         let edit = argv("ring|edit|--hold-errors|/r/a b.rs:12:1");
         assert!(is_open("ring edit --hold-errors /r/a b.rs", &edit));
         assert!(is_open("ring edit --hold-errors /r/a b.rs:3:1", &edit));
@@ -105,6 +111,8 @@ mod tests {
         assert_eq!(told("ring|review|--|/r/ä b.rs").unwrap(), "/r/ä b.rs");
         let turn = "ring|review|--turn|a..b|--|/r/b.rs";
         assert_eq!(told(turn).unwrap(), "--turn a..b -- /r/b.rs");
+        assert_eq!(told("ring|conflicts|--|/r/b.rs").unwrap(), "/r/b.rs");
+        assert_eq!(told("ring|conflicts"), None);
         let edit = "ring|edit|--hold-errors|/r/a.rs:12:1";
         assert_eq!(told(edit).unwrap(), "/r/a.rs:12:1");
         for none in [

@@ -118,6 +118,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "draft_commit",
             "review_changes",
             "pull_request",
+            "review_conflicts",
             "resolve_conflicts",
             "toggle_panel",
             "find_",

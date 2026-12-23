@@ -24,6 +24,44 @@ pub struct Row {
     pub line: Option<usize>,
 }
 
+/// What Git calls files with conflicts; their mark is `U`.
+const UNMERGED: [&str; 7] = ["DD", "AU", "UD", "UA", "DU", "AA", "UU"];
+
+/// A merge or rebase that stopped, or files in conflict without one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stopped {
+    pub op: Option<crate::agenttask::GitOp>,
+    /// Files with conflicts.
+    pub left: usize,
+}
+
+impl Stopped {
+    pub fn of(top: &Path, rows: &[Row]) -> Option<Stopped> {
+        let git = crate::sidebar::git_dir(top);
+        let op = git.and_then(|g| crate::agenttask::paused_op(&g));
+        let left = rows.iter().filter(|r| r.mark == "U").count();
+        (op.is_some() || left > 0).then_some(Stopped { op, left })
+    }
+
+    pub fn title(&self) -> String {
+        match self.op {
+            Some(op) => {
+                let name = op.name();
+                format!("{}{} stopped", name[..1].to_uppercase(), &name[1..])
+            }
+            None => "Conflicts".into(),
+        }
+    }
+
+    pub fn word(&self) -> String {
+        match self.left {
+            0 => "to continue".into(),
+            1 => "1 file".into(),
+            n => format!("{n} files"),
+        }
+    }
+}
+
 /// Parses `git status --porcelain=v1 -z` into (code, path) pairs; a rename
 /// keeps the new path.
 #[cfg(test)]
@@ -49,6 +87,7 @@ fn parse_status_bytes(z: &[u8]) -> Vec<(String, &[u8])> {
         let xy = xy.trim();
         let code = match xy {
             "??" => "??".to_string(),
+            _ if UNMERGED.contains(&xy) => "U".to_string(),
             _ => {
                 // Index status if staged, else the worktree's.
                 let mut c = xy.chars().filter(|c| *c != ' ');
@@ -59,10 +98,7 @@ fn parse_status_bytes(z: &[u8]) -> Vec<(String, &[u8])> {
             // -z puts the old path in the next field.
             parts.next();
         }
-        let mark = if staged
-            && xy != "??"
-            && !matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
-        {
+        let mark = if staged && xy != "??" && !UNMERGED.contains(&xy) {
             format!("{}{}", code, if xy.len() == 1 { "✓" } else { "±" })
         } else {
             code
@@ -320,6 +356,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["M✓", "M±", "M", "U"]
         );
+    }
+
+    #[test]
+    fn a_stopped_merge_is_named_with_its_files() {
+        let all = "UU a\0AA b\0DU c\0UD d\0AU e\0UA f\0DD g\0A  h\0";
+        let marks: Vec<String> = parse_status(all).into_iter().map(|p| p.0).collect();
+        assert_eq!(marks.iter().filter(|m| *m == "U").count(), 7);
+        assert_eq!(marks[7], "A✓");
+
+        let t = crate::conflicts::look::tests::both("panel-stopped");
+        let of = || {
+            let (top, rows) = changes(&t.0).unwrap();
+            Stopped::of(&top, &rows)
+        };
+        assert_eq!(of(), None);
+        let git = |args: &[&str]| crate::worktree::git(&t.0, args);
+        assert!(git(&["merge", "-q", "feat/x"]).is_err());
+        let s = of().unwrap();
+        assert_eq!(
+            (s.title().as_str(), s.word().as_str()),
+            ("Merge stopped", "4 files")
+        );
+        git(&["checkout", "-q", "--ours", "a.txt", "pic.bin"]).unwrap();
+        git(&["add", "-A"]).unwrap();
+        assert_eq!(of().unwrap().word(), "to continue");
+        git(&["merge", "--abort"]).unwrap();
+        assert_eq!(of(), None);
     }
 
     #[test]
