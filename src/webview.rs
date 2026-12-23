@@ -561,3 +561,18 @@ impl Drop for View {
         self.view.removeFromSuperview();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::ClassType;
+
+    /// Registering a class checks its methods against what WebKit's
+    /// protocols and the superclass declare (in debug builds): a wrong one
+    /// would otherwise panic when the first page opens.
+    #[test]
+    fn the_classes_fit_webkit() {
+        assert_eq!(Delegate::class().name(), c"RingmasterWebDelegate");
+        assert_eq!(PageView::class().name(), c"RingmasterWebView");
+    }
+}

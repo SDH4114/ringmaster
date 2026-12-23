@@ -77,6 +77,9 @@ pub fn run(args: &[String]) -> i32 {
 
 /// Whether the terminal draws pages.
 fn asks(decoder: &mut wire::Decoder) -> bool {
+    // The alternate screen: putting the terminal back leaves it, so the
+    // shell's own screen returns as it was.
+    write(b"\x1b[?1049h");
     write(wire::QUERY.as_bytes());
     let until = Instant::now() + HELLO;
     let mut buf = [0u8; 256];
