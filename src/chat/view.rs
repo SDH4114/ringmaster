@@ -2916,6 +2916,52 @@ mod tests {
         assert!(pick(&v, "u2", &|a| matches!(a, Act::Link(_))).is_some());
     }
 
+    #[test]
+    fn merge_requests_are_called_so() {
+        use crate::pr::brief::{Brief, Tone};
+        let mut c = two_turns();
+        let url = "https://gitlab.com/tools/web/shop/-/merge_requests/12";
+        let push = "To gitlab.com:tools/web/shop.git\n   1a2b3c4..5d6e7f8  fold -> fold\n";
+        let runs = [
+            ("e1", "glab mr create --fill", url),
+            ("e2", "git push", push),
+        ];
+        for (end, command, output) in runs {
+            let at = c.items.iter().position(|i| i.id == end).unwrap();
+            let t = tool("Bash", command, Status::Done, output);
+            c.items
+                .insert(at, Item::new(format!("run-{end}"), Kind::Tool(t)));
+        }
+        let mut v = View::default();
+        let theme = Theme::ringmaster();
+        shot_in(&mut v, &c, "", &theme, W, None, true);
+        let [opened, pushed] = &v.asks.clone()[..] else {
+            panic!("{:?}", v.asks);
+        };
+        v.pulls.insert(pushed.clone(), Found::CanOpenMerge);
+        let brief = Brief {
+            number: 12,
+            title: "Fold the summary of a long cart into one line".into(),
+            url: url.into(),
+            word: "1 failed".into(),
+            tone: Tone::Bad,
+            failed: 1,
+            over: 3,
+            broken: true,
+            ..Brief::default()
+        };
+        v.pulls.insert(opened.clone(), Found::Pr(brief));
+        shot_in(&mut v, &c, "chat-merge-request", &theme, W, None, true);
+        let words = |turn: &str| {
+            let key = format!("pulls:{turn}");
+            let row = v.placed.iter().find(|b| *b.key == *key).unwrap();
+            let lines = row.block.lines.iter().map(|l| l.row.text());
+            lines.collect::<Vec<_>>().join("|")
+        };
+        assert!(words("u1").contains("!12|"), "{}", words("u1"));
+        assert!(words("u2").contains("fold|no merge request yet"));
+    }
+
     /// What the turn that ended with `id` did to the files.
     fn did(c: &mut Chat, id: &str, new: Changes) {
         let mut item = c.items.iter().find(|i| i.id == id).unwrap().clone();

@@ -90,7 +90,7 @@ impl App {
         if local {
             let from = Action::WorkspaceFrom(String::new());
             out.push(place("Continue a Session…", "", Action::ChatHistory, None));
-            out.push(place("New Worktree From Issue, Pull Request or Branch…", "", from, None));
+            out.push(place("New Worktree From Issue, Pull/Merge Request or Branch…", "", from, None));
         }
         out
     }

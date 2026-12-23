@@ -422,7 +422,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Change Keyboard Shortcuts…", "settings:shortcuts"),
     ("New Worktree…", "new_worktree"),
     (
-        "New Worktree From Issue, Pull Request or Branch…",
+        "New Worktree From Issue, Pull/Merge Request or Branch…",
         "workspace_from",
     ),
     ("Retry Workspace Setup", "retry_workspace_setup"),
@@ -456,7 +456,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Find Files in Project…", "find_project_files"),
     ("Search Text in Project…", "search_project_text"),
     ("Git: Review Changes and Comment…", "review_changes"),
-    ("Git: Pull Request…", "pull_request"),
+    ("Git: Pull/Merge Request…", "pull_request"),
     ("Git: Commit Staged Changes…", "git_commit"),
     ("Git: Draft Commit Message With Agent…", "draft_commit"),
     ("Git: Review Conflicts…", "review_conflicts"),

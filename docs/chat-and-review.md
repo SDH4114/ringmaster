@@ -92,7 +92,7 @@ When a turn opened a pull request (`gh pr create`) or pushed a branch, a row und
 - **Fix**, when checks failed or it conflicts with its base: the ends of the logs go beside your next message. You send it.
 - **Create…** stands there when the pushed branch has no pull request yet.
 - When its checks are over and you are somewhere else, a notification says how they ended. It follows the same switches as the news of agents, also a muted space.
-- Ringmaster asks through your `gh`. Settings → Layout → *Pull request status* (`pull_request_status`, on by default) turns that off; the row then has the number and the links.
+- Ringmaster asks through your `gh`, for a merge request on GitLab through `glab`. Settings → Layout → *Pull request status* (`pull_request_status`, on by default) turns that off; the row then has the number and the links.
 
 ### At the usage limit
 
@@ -223,4 +223,16 @@ When a merge, rebase, cherry-pick, revert or stash stops at conflicts, a row abo
 
 `ring pr` also takes the address of a pull request. `ring pr status [NUMBER] [--json]` says the same in a few lines, for scripts and agents.
 
-Work can also start from GitHub: see *Start from an issue, a pull request or a branch* in `docs/workspaces.md`.
+### GitLab
+
+In a repository on GitLab the same places are about its merge requests, called `!12`; issues stay `#12`. The row in Changes says *Create Merge Request…*, `ring pr` shows the merge request with the jobs of its pipeline as checks, and the card in a chat appears after `glab mr create`, a push, or `git push -o merge_request.create`.
+
+- It needs [`glab`](https://gitlab.com/gitlab-org/cli), GitLab's command line tool, signed in: `brew install glab`, then `glab auth login --hostname gitlab.com` (or your own host). Without it the screen says so. Ringmaster asks `glab` for everything and reads no token.
+- Which service a repository is on is read from `origin`, else the first remote. gitlab.com is known, and so is every host `glab` is signed in to. A host behind another name goes into `gitlab_hosts` in config.toml: `gitlab_hosts = ["git.example.com"]`.
+- From a fork the merge request goes to the project it was made from, unless the fork's settings say it stays there.
+- `r` retries the failed jobs of the pipeline. A job that may fail doesn't count as failed; its line says so. `f` gives an agent the ends of the logs.
+- When the target branch must come in first, `u` rebases the source branch on GitLab. That writes its commits anew, so the question says that this folder keeps the old ones.
+- Merging offers what the project allows: a squash, a merge commit, or no merge commit.
+- A comment in GitLab's review that isn't published yet isn't shown. The log of a pipeline that another one started is on its page (`o`).
+
+Work can also start from GitHub or GitLab: see *Start from an issue, a pull request or a branch* in `docs/workspaces.md`.
