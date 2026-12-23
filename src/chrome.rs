@@ -477,8 +477,7 @@ impl<H: Clone> Painter<'_, '_, H> {
     /// The interface font's size in pixels: a bit under the terminal's
     /// (13 pt next to a 14 pt terminal font), like a native sidebar.
     pub fn ui_px(&self) -> f64 {
-        let pt = (self.r.font_size() as f64 * 0.93).clamp(11.0, 22.0);
-        pt * self.r.scale() as f64
+        self.r.ui_px()
     }
 
     /// Text in `style`, vertically centered in the line box `[y, y +

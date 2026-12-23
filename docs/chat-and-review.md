@@ -1,10 +1,21 @@
 # Chats, reviews and pull requests
 
+## One interface, or the terminal
+
+**Settings → General → Interface** (`interface`) decides how everything of Ringmaster's looks:
+
+- **app** (default): agents open as chats, and the review, conflicts, pull requests, schedules, helpers, worktrees, resources, spending, extensions and the editor are drawn like the rest of the window, with buttons, cards and switches.
+- **terminal**: agents open in their own interface, and those screens are text, as in any other terminal. Over SSH and in other terminals they always are.
+
+Screens that are open change at once; a chat that is open stays one (**…** → *Show as Terminal*). Settings → Agents → *Agents open as* can differ from it: `auto` follows Interface.
+
+**Text size in chats and screens** (`view_text_size`, in percent of the interface's text) and **Width of chats** (`chat_width`: `full` or `column`) are beside it.
+
 ## Chats with agents
 
 Claude Code, Codex, OpenCode, Antigravity and other agents that speak the Agent Client Protocol open as a chat that Ringmaster draws, instead of their own terminal interface. The agent is the same program with the same account, settings and permissions; Ringmaster runs it in its structured mode and shows what it reports.
 
-- **Start one:** the **+** menu. The small button at the end of an agent's row opens its other view (terminal or chat). Settings → Agents → *Agents open as* (`agent_view`) picks the usual one.
+- **Start one:** the **+** menu. The small button at the end of an agent's row opens its other view (terminal or chat). Settings → General → *Interface* picks the usual one.
 - **Switch:** the pane's **…** menu → *Show as Terminal* / *Show as Chat* (`toggle_chat`). The conversation goes on in the other view. A turn that is running ends; Ringmaster asks first.
 - **Continue:** **+** → *Continue a Session…* (`chat_history`) lists the saved sessions of every installed agent in this folder.
 - **Relaunch, presets, archives:** chats come back with their conversation. Presets start a new one.

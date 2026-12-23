@@ -75,6 +75,24 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
             title: "General",
             items: vec![
                 item(
+                    "interface",
+                    "Interface",
+                    "app: chats and buttons · terminal: all as text",
+                    choice(&["app", "terminal"]),
+                ),
+                item(
+                    "view_text_size",
+                    "Text size in chats and screens",
+                    "In percent of the interface's text",
+                    num(10.0, 70.0, 250.0),
+                ),
+                item(
+                    "chat_width",
+                    "Width of chats",
+                    "full: the whole pane · column: a column in the middle",
+                    choice(&["full", "column"]),
+                ),
+                item(
                     "window_save_state",
                     "Reopen windows",
                     "After quitting with Cmd+Q",
@@ -365,8 +383,8 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "agent_view",
                     "Agents open as",
-                    "chat: drawn by Ringmaster · terminal: the agent's own interface",
-                    choice(&["chat", "terminal"]),
+                    "auto: as General > Interface · chat · terminal: the agent's own",
+                    choice(&["auto", "chat", "terminal"]),
                 ),
                 item(
                     "continue_after_limit",
@@ -806,6 +824,9 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "pull_request_status" => b(cfg.pull_request_status),
         "command_notify_after" => n(cfg.command_notify_after as f64),
         "agent_view" => cfg.agent_view.clone(),
+        "interface" => cfg.interface.clone(),
+        "view_text_size" => n(cfg.view_text_size as f64),
+        "chat_width" => cfg.chat_width.clone(),
         "continue_after_limit" => b(cfg.continue_after_limit),
         "chat_idle_stop" => n(cfg.chat_idle_stop as f64),
         "chat_snapshots" => b(cfg.chat_snapshots),

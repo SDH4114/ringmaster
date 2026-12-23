@@ -220,6 +220,10 @@ pub struct View {
     pub reading: String,
     /// Diagrams are drawn, not shown as code.
     pub diagrams: bool,
+    /// Its text against the interface's (`view_text_size`).
+    pub zoom: f64,
+    /// As wide as the pane, not a column in its middle (`chat_width`).
+    pub wide: bool,
     /// The diagram that is open over the chat.
     larger: Option<Larger>,
     /// The wide diagram the mouse moves: how far it was, where the mouse
@@ -254,6 +258,8 @@ impl Default for View {
             asks: Vec::new(),
             reading: String::new(),
             diagrams: true,
+            zoom: 1.0,
+            wide: false,
             larger: None,
             panning: None,
         }
@@ -1207,7 +1213,7 @@ impl View {
         let s = Style {
             c: Colors::of(theme),
             theme,
-            u: (p.ui_px() / 13.0) as f32,
+            u: (p.ui_px() * self.zoom / 13.0) as f32,
         };
         let was = p.clip.replace(area);
         if let Some(l) = &mut self.larger {
@@ -1221,10 +1227,8 @@ impl View {
         }
         p.fill(area, s.c.bg);
         let side = s.pt(18.0).min(area.w as f32 / 16.0);
-        let w = (area.w as f32 - 2.0 * side)
-            .min(s.pt(780.0))
-            .max(1.0)
-            .floor();
+        let most = if self.wide { f32::MAX } else { s.pt(780.0) };
+        let w = (area.w as f32 - 2.0 * side).min(most).max(1.0).floor();
         self.left = (area.x as f32 + (area.w as f32 - w) / 2.0).floor();
         self.alive = false;
         if self.copied.as_ref().is_some_and(|(_, t)| now > t + 1500) {
@@ -2823,6 +2827,21 @@ mod tests {
         v.draw(&mut p, area, c, theme, true, local, 1_012_000);
         crate::chrome::tests::snapshot(name, &buf, w, H);
         buf
+    }
+
+    #[test]
+    fn a_chat_takes_the_whole_pane_and_a_bigger_text() {
+        let dark = Theme::ringmaster();
+        let mut column = View::default();
+        shot(&mut column, &finished(), "chat-column", &dark, 2560);
+        let mut full = View {
+            zoom: 1.2,
+            wide: true,
+            ..View::default()
+        };
+        shot(&mut full, &finished(), "chat-full", &dark, 2560);
+        assert!(column.left > 400.0, "{}", column.left);
+        assert!(full.left < 60.0, "{}", full.left);
     }
 
     #[test]

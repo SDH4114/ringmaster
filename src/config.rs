@@ -16,6 +16,17 @@ pub const EDITOR_AUTOSAVE: [&str; 3] = ["off", "focus", "delay"];
 pub const DEFAULT_CONFIG: &str = r##"# Ringmaster config. Every line is optional: delete what you don't change.
 # Reload with Cmd+Shift+, (open this file with Cmd+,).
 
+# --- Interface -------------------------------------------------------
+# "app" = agents open as chats, and Ringmaster's own screens (review, pull
+# request, schedules, editor...) have buttons, cards and roomy rows.
+# "terminal" = agents open in their own interface and the screens are drawn
+# as text, like any program in a terminal.
+interface = "app"
+# Text of chats and screens, in percent of the interface's text.
+view_text_size = 120
+# Chats: "full" = as wide as the pane, "column" = a column in the middle.
+chat_width = "full"
+
 # --- Font ------------------------------------------------------------
 # Built in: "JetBrains Mono", "Fira Code". Or any installed monospace
 # font ("Menlo", "SF Mono", "Monaco"...), or a path to a .ttf/.otf/.ttc.
@@ -209,7 +220,8 @@ notify_needs_you = true
 # How agents you start open: "chat" = Ringmaster draws the conversation
 # (Claude Code, Codex, OpenCode, Antigravity...), "terminal" = the agent's
 # own interface. Chat ⇄ Terminal in the pane's … menu switches one.
-agent_view = "chat"
+# "auto" = as `interface` says.
+agent_view = "auto"
 # A chat that hit the plan's usage limit goes on by itself when it resets
 # (the row over its composer says when, and can turn it off for that chat).
 continue_after_limit = true
@@ -429,6 +441,9 @@ pub struct Config {
     pub move_follows_folder: bool,
     pub notify_needs_you: bool,
     pub agent_view: String,
+    pub interface: String,
+    pub view_text_size: u32,
+    pub chat_width: String,
     pub continue_after_limit: bool,
     pub chat_idle_stop: u32,
     pub chat_snapshots: bool,
@@ -540,7 +555,10 @@ impl Default for Config {
             notify_finished: true,
             move_follows_folder: true,
             notify_needs_you: true,
-            agent_view: "chat".into(),
+            agent_view: "auto".into(),
+            interface: "app".into(),
+            view_text_size: 120,
+            chat_width: "full".into(),
             continue_after_limit: true,
             chat_idle_stop: 30,
             chat_snapshots: true,
@@ -626,6 +644,25 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Ringmaster's own screens are drawn as interface, not as terminals.
+    pub fn app_look(&self) -> bool {
+        self.interface != "terminal"
+    }
+
+    /// How big the text of chats and screens is, against the interface's.
+    pub fn view_zoom(&self) -> f64 {
+        f64::from(self.view_text_size.clamp(70, 250)) / 100.0
+    }
+
+    /// Whether agents that can be a chat open as one.
+    pub fn opens_chats(&self) -> bool {
+        match self.agent_view.as_str() {
+            "chat" => true,
+            "terminal" => false,
+            _ => self.app_look(),
+        }
+    }
+
     pub fn cursor_shape(&self) -> CursorShape {
         match self.cursor_style.as_str() {
             "bar" => CursorShape::Bar,
@@ -1252,6 +1289,17 @@ pub fn ensure_starter_files() -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_setting_decides_the_interface() {
+        let mut c = Config::default();
+        assert!(c.app_look() && c.opens_chats());
+        c.interface = "terminal".into();
+        assert!(!c.app_look() && !c.opens_chats());
+        // Unless agents have a setting of their own.
+        c.agent_view = "chat".into();
+        assert!(!c.app_look() && c.opens_chats());
+    }
 
     #[test]
     fn a_theme_file_without_an_accent_follows_the_computer() {

@@ -4,6 +4,7 @@
 mod activity;
 mod agents;
 mod agenttask;
+mod appview;
 mod archive;
 mod backend;
 mod branchname;
@@ -1547,10 +1548,13 @@ impl Win {
     fn relayout(&mut self) {
         self.layout.divider = self.renderer.scale().round().max(1.0) as usize;
         for (id, rect) in self.rects() {
-            let (cols, rows) = self.renderer.grid_size(rect.w, rect.h);
-            let cell = (self.renderer.cell_w, self.renderer.cell_h);
+            let Some(term) = self.panes.get(&id).map(|p| &p.term) else {
+                continue;
+            };
+            let (cols, rows) = self.renderer.grid_of(term, rect.w, rect.h);
+            let (cw, ch, _) = self.renderer.cell_of(term);
             if let Some(p) = self.panes.get_mut(&id) {
-                p.term.set_cell_px(cell);
+                p.term.set_cell_px((cw, ch));
             }
             if let Some(p) = self.panes.get_mut(&id)
                 && (cols, rows) != (p.term.cols(), p.term.rows())
@@ -1560,12 +1564,7 @@ impl Win {
                 if p.pty.answers_queries() {
                     p.term.resize(cols, rows);
                 }
-                p.pty.resize(
-                    cols as u16,
-                    rows as u16,
-                    self.renderer.cell_w as u16,
-                    self.renderer.cell_h as u16,
-                );
+                p.pty.resize(cols as u16, rows as u16, cw as u16, ch as u16);
             }
         }
         self.window.request_redraw();
@@ -4865,9 +4864,9 @@ impl App {
             })
             .copied()
             .collect();
-        let cell = (w.renderer.cell_w, w.renderer.cell_h);
         for p in w.panes.values_mut() {
-            p.term.set_cell_px(cell);
+            let (cw, ch, _) = w.renderer.cell_of(&p.term);
+            p.term.set_cell_px((cw, ch));
             if p.term.chat.is_some() {
                 let query = p.search.as_ref().map_or("", |s| &s.query);
                 p.chat_view.borrow_mut().find(query);
@@ -4975,6 +4974,8 @@ impl App {
                 let mut view = pane.chat_view.borrow_mut();
                 view.dock.speech.mic = mic_of(self.dictation.as_ref(), id);
                 view.diagrams = cfg.chat_diagrams;
+                view.zoom = cfg.view_zoom();
+                view.wide = cfg.chat_width != "column";
                 let active = focused && w.has_focus;
                 let now = chat::host::now_ms();
                 view.draw(&mut p, rect, chat, theme, active, chat_local, now);
@@ -5009,7 +5010,37 @@ impl App {
                     .filter(|(p, _, _)| *p == id)
                     .map(|(_, span, _)| *span),
             };
-            renderer.draw(frame, rect, &pane.term, &opts);
+            if let Some((m, px)) = renderer.app_metrics(&pane.term) {
+                let mut p: chrome::Painter<'_, '_, Ui> = chrome::Painter {
+                    clip: None,
+                    r: renderer,
+                    frame,
+                    c: chrome::Colors::of(theme),
+                    hover: None,
+                    tick,
+                    hits: Vec::new(),
+                    glass: false,
+                };
+                let found = |at: Point| {
+                    let hit = search::match_at(opts.matches, at).is_some();
+                    hit.then(|| opts.current_match.is_some_and(|c| c.contains(at)))
+                };
+                let look = appview::Opts {
+                    theme,
+                    focused: opts.focused,
+                    cursor: !(opts.focused && opts.cursor_blink_off),
+                    bold_is_bright: opts.bold_is_bright,
+                    found: &found,
+                };
+                appview::draw(&mut p, rect, &pane.term, m, px, &look);
+                if opts.opacity < 1.0 {
+                    let alpha = ((1.0 - opts.opacity.clamp(0.0, 1.0)) * 255.0) as u8;
+                    let Rect { x, y, w, h } = rect;
+                    frame.shade(rect, x, y, w, h, theme.background, alpha);
+                }
+            } else {
+                renderer.draw(frame, rect, &pane.term, &opts);
+            }
             if let Some(copy) = &pane.copy {
                 let top = pane.term.view_to_line(0);
                 if let Some(row) = copy.cursor.line.checked_sub(top)
@@ -6282,7 +6313,16 @@ impl App {
         let Some(p) = w.panes.get_mut(&id) else {
             return;
         };
+        let was = w.renderer.cell_of(&p.term);
         p.parser.advance(&mut p.term, bytes);
+        // One of Ringmaster's screens came or went: its cells have another
+        // size.
+        if w.renderer.cell_of(&p.term) != was {
+            w.relayout();
+        }
+        let Some(p) = w.panes.get_mut(&id) else {
+            return;
+        };
         self.glance.printed(Instant::now());
         // OSC 133 says this is a shell prompt, not an agent dialog.
         // Don't inspect the foreground process on each output chunk; the
@@ -11599,7 +11639,7 @@ impl App {
         let folder = taskfolder::read(&folder).map_or(folder, |t| t.from);
         let form = spaceform::SpaceForm::new(&spaceform::tilde(&folder, &home), agents)
             .with_recent(spaceform::load_recent(&recent_folders_path()));
-        let chats = self.user.config.agent_view != "terminal";
+        let chats = self.user.config.opens_chats();
         let form = spaceform::SpaceForm {
             chats,
             prefix: self.user.config.branch_prefix.trim().to_string(),
@@ -11705,7 +11745,7 @@ impl App {
         let (all, _) = profiles::load();
         for cmd in preset.tabs.iter_mut().flat_map(|t| &mut t.panes) {
             let agent = profiles::agent_of(&all, cmd);
-            if self.user.config.agent_view != "terminal" && chat::supports(&agent) {
+            if self.user.config.opens_chats() && chat::supports(&agent) {
                 *cmd = format!("{CHAT_COMMAND}{cmd}");
             }
         }
@@ -12730,12 +12770,12 @@ impl App {
         let w = win_ref!(self)?;
         let rect = w.rect_of(pane)?;
         let p = w.panes.get(&pane)?;
-        Some(w.renderer.cell_at(
-            self.mouse.x - rect.x as f64,
-            self.mouse.y - rect.y as f64,
-            p.term.cols(),
-            p.term.rows(),
-        ))
+        let (x, y) = (self.mouse.x - rect.x as f64, self.mouse.y - rect.y as f64);
+        let (cols, rows) = (p.term.cols(), p.term.rows());
+        Some(match w.renderer.app_metrics(&p.term) {
+            Some((m, _)) => m.cell_at(x, y, cols, rows),
+            None => w.renderer.cell_at(x, y, cols, rows),
+        })
     }
 
     /// The link under the mouse: pane, where it is, URL.
@@ -12975,8 +13015,8 @@ impl App {
         let rect = w.rect_of(pane)?;
         let p = w.panes.get(&pane)?;
         let (cols, rows) = (p.term.cols(), p.term.rows());
-        let pad = w.renderer.padding_px() as f64;
-        let (cw, ch) = (w.renderer.cell_w as f64, w.renderer.cell_h as f64);
+        let (cw, ch, pad) = w.renderer.cell_of(&p.term);
+        let (cw, ch, pad) = (cw as f64, ch as f64, pad as f64);
         let x = (self.mouse.x - rect.x as f64 - pad) / cw;
         let y = (self.mouse.y - rect.y as f64 - pad) / ch;
         let dir = if y < 0.0 {
@@ -15354,6 +15394,7 @@ fn make_renderer(cfg: &config::Config, scale: f32) -> Result<Renderer, String> {
         adjust("adjust_cell_width", &cfg.adjust_cell_width),
         adjust("adjust_cell_height", &cfg.adjust_cell_height),
     );
+    r.app_zoom = cfg.app_look().then(|| cfg.view_zoom());
     Ok(r)
 }
 

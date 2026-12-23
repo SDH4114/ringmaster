@@ -2913,6 +2913,7 @@ mod tests {
 
         fn screen(&mut self) -> Vec<String> {
             let (rows, _) = self.v.draw(self.w, 60);
+            crate::appview::tests::keep(&rows, self.w);
             assert_eq!(rows.len(), 60);
             for r in &rows {
                 let p = plain(r);

@@ -1144,6 +1144,7 @@ mod tests {
 
         fn draw(&mut self, w: usize, h: usize) {
             let (rows, _) = self.v.draw(w, h);
+            crate::appview::tests::keep(&rows, w);
             assert_eq!(rows.len(), h);
             self.rows = rows.iter().map(|r| plain(r)).collect();
         }

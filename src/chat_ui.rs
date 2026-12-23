@@ -796,7 +796,7 @@ impl App {
     /// Whether `cmd` opens as a chat: the setting, an agent Ringmaster can
     /// talk to, started plainly, here (a machine has no `ring`).
     fn opens_as_chat(&self, cmd: &str) -> bool {
-        self.user.config.agent_view != "terminal"
+        self.user.config.opens_chats()
             && chat::supports(&profiles::agent_of(&profiles::load().0, cmd))
             && self.spawn_machine().is_none()
     }

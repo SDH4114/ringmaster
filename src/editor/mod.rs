@@ -145,9 +145,8 @@ pub(crate) struct Restore {
 }
 
 pub(crate) const ENTER: &str =
-    "\x1b[?1049h\x1b[>29u\x1b[?7502h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[6 q\x1b[2J";
-pub(crate) const LEAVE: &str =
-    "\x1b[?1004l\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?7502l\x1b[<u\x1b[0 q\x1b[?25h\x1b[?1049l";
+    "\x1b[?1049h\x1b[?7505h\x1b[>29u\x1b[?7502h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[6 q\x1b[2J";
+pub(crate) const LEAVE: &str = "\x1b[?1004l\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?7502l\x1b[?7505l\x1b[<u\x1b[0 q\x1b[?25h\x1b[?1049l";
 
 impl Drop for Restore {
     fn drop(&mut self) {

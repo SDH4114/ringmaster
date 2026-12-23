@@ -137,12 +137,11 @@ impl App {
         let w = win_ref!(self)?;
         let p = w.panes.get(&w.focused)?;
         let (_, r) = w.rects().into_iter().find(|(id, _)| *id == w.focused)?;
-        let (cw, ch) = (w.renderer.cell_w, w.renderer.cell_h);
+        let (cw, ch, pad) = w.renderer.cell_of(&p.term);
         let row = match p.term.chat.is_some() {
             true => p.term.rows(),
             false => p.term.row_in_mind(),
         };
-        let pad = w.renderer.padding_px();
         let y = (r.y + pad + row * ch).min(r.y + r.h.saturating_sub(ch));
         Some(Rect {
             x: r.x + pad + cw * 2,

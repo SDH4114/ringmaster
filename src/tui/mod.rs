@@ -20,8 +20,8 @@ pub type Rgb = (u8, u8, u8);
 
 // 1003: the mouse is reported also without a button, to light what is under it.
 const ENTER: &str =
-    "\x1b[?1049h\x1b[>29u\x1b[?2004h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[6 q\x1b[2J";
-const LEAVE: &str = "\x1b[?1003l\x1b[?1004l";
+    "\x1b[?1049h\x1b[?7505h\x1b[>29u\x1b[?2004h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[6 q\x1b[2J";
+const LEAVE: &str = "\x1b[?1003l\x1b[?1004l\x1b[?7505l";
 
 /// The ⌘ keys of a screen with text fields. A screen names the ones it
 /// takes; the others stay Ringmaster's, so its palette, splits and other

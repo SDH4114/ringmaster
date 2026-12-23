@@ -4,6 +4,7 @@
 [[release]]
 version = "1.7.0"
 items = [
+  { symbol = "macwindow", title = "One interface", text = "Settings → General: chats and screens with buttons everywhere, or all as text." },
   { symbol = "sidebar.left", title = "Tools in the sidebar", text = "Every screen is a click away now, and each has buttons for all it does." },
   { symbol = "bubble.left.and.bubble.right", title = "Agents as chats", text = "Cards for questions, plans and changed files, with Undo. Diagrams and charts are drawn." },
   { symbol = "text.magnifyingglass", title = "Review and conflicts", text = "⌘⌥V: comment on lines and send it all to an agent. Conflicts of a merge open in a pane too." },

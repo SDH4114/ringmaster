@@ -185,7 +185,7 @@ pub fn send(root: &Path, to: &To, text: &str) -> Result<String, String> {
         }
         To::New(agent) => {
             let user = crate::config::UserLayer::load();
-            let chat = user.config.agent_view != "terminal" && crate::chat::supports(agent);
+            let chat = user.config.opens_chats() && crate::chat::supports(agent);
             let argv = match chat {
                 true => ring(&["chat", agent, text])?,
                 false => vec![agent.clone()],

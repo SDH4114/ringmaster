@@ -1063,6 +1063,7 @@ mod tests {
 
         fn rows(&mut self) -> Vec<String> {
             let (rows, caret) = self.v.draw(self.w, 40);
+            crate::appview::tests::keep(&rows, self.w);
             assert_eq!(rows.len(), 40);
             for r in &rows {
                 assert!(cells(&plain(r)) <= self.w, "{r}");

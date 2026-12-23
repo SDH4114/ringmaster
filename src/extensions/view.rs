@@ -2307,6 +2307,7 @@ mod tests {
 
         fn rows(&mut self) -> Vec<String> {
             let (rows, caret) = self.v.draw(self.w, self.h);
+            crate::appview::tests::keep(&rows, self.w);
             assert_eq!(rows.len(), self.h);
             assert!(caret.is_none_or(|(x, y)| x <= self.w && y < self.h));
             rows.iter().map(|r| plain(r)).collect()

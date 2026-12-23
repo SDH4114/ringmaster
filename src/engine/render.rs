@@ -196,6 +196,9 @@ pub struct Renderer {
     /// The interface's cell (`fonts::reference_cell`): like the terminal's,
     /// but the same for every font family.
     pub ui_w: usize,
+    /// Ringmaster's own screens are drawn as interface, their text this
+    /// many times the interface's (None: as terminals; appview.rs).
+    pub app_zoom: Option<f64>,
     pub ui_h: usize,
     /// Interface text's baseline in its cell (the reference font's).
     ui_baseline: usize,
@@ -369,6 +372,7 @@ impl Renderer {
             cell_w: 1,
             cell_h: 1,
             ui_w: 1,
+            app_zoom: None,
             ui_h: 1,
             ui_baseline: 1,
             baseline: 1,
@@ -459,6 +463,38 @@ impl Renderer {
 
     pub fn padding_px(&self) -> usize {
         (self.padding * self.scale).round() as usize
+    }
+
+    /// The interface font's size in pixels: a bit under the terminal's
+    /// (13 pt next to a 14 pt terminal font), like a native sidebar.
+    pub fn ui_px(&self) -> f64 {
+        (self.font_size as f64 * 0.93).clamp(11.0, 22.0) * self.scale as f64
+    }
+
+    /// How a terminal that is drawn as interface lies in its pane, and its
+    /// text size; None: one that is drawn as a terminal.
+    pub fn app_metrics(&self, term: &Term) -> Option<(crate::appview::Metrics, f64)> {
+        let zoom = self
+            .app_zoom
+            .filter(|_| term.app_screen && term.alt_active())?;
+        let px = self.ui_px() * zoom;
+        Some(crate::appview::metrics(px, self.scale as f64))
+    }
+
+    /// The cell of a pane in pixels and the space around its cells.
+    pub fn cell_of(&self, term: &Term) -> (usize, usize, usize) {
+        match self.app_metrics(term) {
+            Some((m, _)) => (m.cw, m.ch, m.pad),
+            None => (self.cell_w, self.cell_h, self.padding_px()),
+        }
+    }
+
+    /// `grid_size` for what this terminal shows now.
+    pub fn grid_of(&self, term: &Term, width: usize, height: usize) -> (usize, usize) {
+        match self.app_metrics(term) {
+            Some((m, _)) => m.grid(width, height),
+            None => self.grid_size(width, height),
+        }
     }
 
     /// How many columns and rows fit in an area of this pixel size.
@@ -1271,6 +1307,11 @@ impl Renderer {
     }
 }
 
+/// Whether `draw_special` draws it.
+pub fn is_special(c: char) -> bool {
+    box_lines(c).is_some() || matches!(c, '▀'..='▐' | '░'..='▓' | '▔' | '▕')
+}
+
 /// Line weights (up, down, left, right) for box-drawing characters:
 /// 0 = none, 1 = light, 2 = heavy. Rounded corners are drawn square and
 /// dashed lines solid. Double lines are left to the font.
@@ -1310,7 +1351,7 @@ fn box_lines(c: char) -> Option<[u8; 4]> {
 /// connect without gaps (font glyphs don't fill the line height).
 /// Returns false if `c` isn't one of them.
 #[allow(clippy::too_many_arguments)]
-fn draw_special(
+pub fn draw_special(
     frame: &mut Frame,
     clip: Rect,
     c: char,
@@ -1408,7 +1449,7 @@ fn resolve(color: Color, default: u32, theme: &Theme) -> u32 {
     }
 }
 
-fn resolve_colors(cell: &Cell, theme: &Theme, bold_is_bright: bool) -> (u32, u32) {
+pub fn resolve_colors(cell: &Cell, theme: &Theme, bold_is_bright: bool) -> (u32, u32) {
     let fg_color = match cell.fg {
         Color::Indexed(i) if bold_is_bright && i < 8 && cell.flags & flags::BOLD != 0 => {
             Color::Indexed(i + 8)

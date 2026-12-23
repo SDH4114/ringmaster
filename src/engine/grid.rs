@@ -205,6 +205,9 @@ pub struct Term {
     /// Wheel reports carry the distance in pixels (private mode 7503,
     /// Ringmaster's own: `ring view` scrolls smoothly with it).
     pub pixel_wheel: bool,
+    /// One of Ringmaster's own screens (private mode 7505): the window may
+    /// draw it as interface (appview.rs).
+    pub app_screen: bool,
     pub cursor_visible: bool,
     /// Shape requested by the app (DECSCUSR); None = use the config.
     pub cursor_shape: Option<CursorShape>,
@@ -291,6 +294,7 @@ impl Term {
             program_keys: false,
             named_keys: Vec::new(),
             pixel_wheel: false,
+            app_screen: false,
             cursor_visible: true,
             cursor_shape: None,
             cursor_blink: None,
@@ -586,6 +590,9 @@ impl Term {
         }
         if self.pixel_wheel {
             modes.push_str("\x1b[?7503h");
+        }
+        if self.app_screen {
+            modes.push_str("\x1b[?7505h");
         }
         if let Some(chat) = &self.chat {
             out.extend(crate::chat::wire::encode(&crate::chat::model::Op::Reset {
@@ -1692,6 +1699,7 @@ impl Term {
                 self.named_keys.clear();
             }
             7503 => self.pixel_wheel = on,
+            7505 => self.app_screen = on,
             80 => self.inline.display = on,
             8452 => self.inline.right = on,
             9 | 1000 | 1002 | 1003 => {
@@ -2557,6 +2565,7 @@ impl Perform for Term {
                     self.program_keys = false;
                     self.named_keys.clear();
                     self.pixel_wheel = false;
+                    self.app_screen = false;
                     self.chat = None;
                     self.web = None;
                 }
@@ -3085,12 +3094,12 @@ mod tests {
     fn a_prompt_takes_cmd_keys_back_from_a_killed_program() {
         let mut t = Term::new(10, 3, 100);
         let mut p = crate::engine::parser::Parser::new();
-        p.advance(&mut t, b"\x1b[?1049h\x1b[?7502h\x1b[?7503h");
+        p.advance(&mut t, b"\x1b[?1049h\x1b[?7502h\x1b[?7503h\x1b[?7505h");
         assert!(t.takes_cmd_keys());
-        assert!(t.pixel_wheel);
+        assert!(t.pixel_wheel && t.app_screen);
         p.advance(&mut t, b"\x1b]133;A\x07");
         assert!(!t.takes_cmd_keys());
-        assert!(!t.pixel_wheel);
+        assert!(!t.pixel_wheel && !t.app_screen);
     }
 
     #[test]

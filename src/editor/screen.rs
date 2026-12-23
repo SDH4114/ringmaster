@@ -128,7 +128,7 @@ impl Screen {
             }
             let l = top + r;
             if l >= doc.buf.line_count() {
-                rows.push(format!("\x1b[0;90m{:>digits$}\x1b[0m\x1b[K", "~"));
+                rows.push("\x1b[0m\x1b[K".into());
                 continue;
             }
             let state = doc.state_at(l);

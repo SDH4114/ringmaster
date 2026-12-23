@@ -1381,6 +1381,7 @@ mod tests {
 
         fn rows(&mut self) -> Vec<String> {
             let (rows, _) = self.v.draw(self.w, 40);
+            crate::appview::tests::keep(&rows, self.w);
             for r in &rows {
                 assert!(cells(&plain(r)) <= self.w, "{r}");
             }
@@ -1425,6 +1426,16 @@ mod tests {
         fn did(&mut self) -> Vec<Cmd> {
             std::mem::take(&mut self.v.cmds)
         }
+    }
+
+    #[test]
+    fn pictures_as_interface() {
+        let mut b = Bench::full();
+        let (rows, _) = b.v.draw(110, 26);
+        crate::appview::tests::picture("app-schedules", &rows, 110);
+        b.v.mode = Mode::Help;
+        let (rows, _) = b.v.draw(110, 26);
+        crate::appview::tests::picture("app-schedules-keys", &rows, 110);
     }
 
     #[test]

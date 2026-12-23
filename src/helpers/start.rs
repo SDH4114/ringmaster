@@ -161,7 +161,7 @@ impl Plan {
             }
             None => {
                 let agent = profiles::resolve(&order.what).map_err(bad)?.agent;
-                let chat = cfg.agent_view == "chat" && crate::chat::supports(&agent);
+                let chat = cfg.opens_chats() && crate::chat::supports(&agent);
                 (agent, chat)
             }
         };

@@ -429,7 +429,7 @@ fn launch(
     let agent = s.agent.trim();
     let own = agents.0.iter().any(|p| p.id == agent);
     let profile = profiles::pick(agents, agent).map_err(failed)?;
-    let chat = cfg.agent_view == "chat" && crate::chat::supports(&profile.agent);
+    let chat = cfg.opens_chats() && crate::chat::supports(&profile.agent);
     let argv = if chat {
         let words = ["chat", agent, "--", s.prompt.trim()];
         crate::tui::window::ring(&words).map_err(failed)?

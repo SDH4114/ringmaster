@@ -1306,6 +1306,7 @@ mod tests {
 
         fn screen(&mut self) -> Vec<String> {
             let (rows, _) = self.v.draw(self.w, self.h);
+            crate::appview::tests::keep(&rows, self.w);
             assert_eq!(rows.len(), self.h);
             let rows: Vec<String> = rows.iter().map(|r| plain(r)).collect();
             let long = rows.iter().map(|r| cells(r)).max().unwrap();
