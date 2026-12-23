@@ -606,6 +606,7 @@ impl Claude {
         let ask = match name {
             "AskUserQuestion" => Ask::Questions {
                 questions: questions(&input),
+                meanwhile: false,
             },
             "ExitPlanMode" => Ask::Plan {
                 text: s(&input, "plan").to_string(),
@@ -1285,7 +1286,7 @@ impl Adapter for Claude {
         let mut words = String::new();
         let mut refused = false;
         let reply = match (&p.ask, a.choice.as_str()) {
-            (Ask::Questions { questions }, _) => {
+            (Ask::Questions { questions, .. }, _) => {
                 let mut answers = serde_json::Map::new();
                 for (id, picked) in &a.answers {
                     let many = questions.iter().any(|q| q.id == *id && q.many);

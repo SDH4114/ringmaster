@@ -172,7 +172,13 @@ pub enum Ask {
         choices: Vec<Choice>,
     },
     /// Questions with choices (free text is always allowed).
-    Questions { questions: Vec<Question> },
+    Questions {
+        questions: Vec<Question>,
+        /// The agent works on while they are open, and the answer reaches
+        /// it as a message.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        meanwhile: bool,
+    },
     /// A plan to approve.
     Plan { text: String, choices: Vec<Choice> },
 }
@@ -607,20 +613,43 @@ pub enum Input {
     },
 }
 
+impl Ask {
+    pub fn meanwhile(&self) -> bool {
+        matches!(self, Ask::Questions { meanwhile, .. } if *meanwhile)
+    }
+}
+
 impl Chat {
     fn item_mut(&mut self, id: &str) -> Option<&mut Item> {
         // Changes are nearly always at the end.
         self.items.iter_mut().rev().find(|i| i.id == id)
     }
 
-    /// What the agent waits for: the oldest question without an answer.
+    /// What the agent wants to know: the oldest question without an answer,
+    /// one that holds it up before one it asked while working on.
     pub fn asking(&self) -> Option<(&str, &Ask)> {
-        self.items.iter().find_map(|i| match &i.kind {
-            Kind::Ask {
-                ask, answer: None, ..
-            } => Some((i.id.as_str(), ask)),
-            _ => None,
-        })
+        let open = |i: &'_ Item| matches!(i.kind, Kind::Ask { answer: None, .. });
+        let mut first = None;
+        for i in self.items.iter().filter(|i| open(i)) {
+            let Kind::Ask { ask, .. } = &i.kind else {
+                continue;
+            };
+            if !ask.meanwhile() {
+                return Some((&i.id, ask));
+            }
+            first = first.or(Some((i.id.as_str(), ask)));
+        }
+        first
+    }
+
+    /// A turn runs and isn't held up by a question.
+    pub fn at_work(&self) -> bool {
+        self.state == State::Working && !self.held_up()
+    }
+
+    /// Whether the agent can't go on without an answer.
+    pub fn held_up(&self) -> bool {
+        self.asking().is_some_and(|(_, ask)| !ask.meanwhile())
     }
 
     /// A yes or no from outside the chat (a notification, `ring approve`)
@@ -1121,6 +1150,7 @@ mod tests {
                         many: true,
                         ..Question::default()
                     }],
+                    meanwhile: false,
                 },
                 answer: Some("A".into()),
                 refused: false,
@@ -1190,6 +1220,31 @@ mod tests {
             });
         }
         assert_eq!(c.asking().map(|a| a.0), Some("2"));
+    }
+
+    #[test]
+    fn what_holds_the_agent_up_is_asked_first() {
+        let mut c = Chat::default();
+        let mut put = |id: &str, meanwhile| {
+            let ask = Ask::Questions {
+                questions: vec![],
+                meanwhile,
+            };
+            c.apply(Op::Put {
+                item: Item::new(
+                    id,
+                    Kind::Ask {
+                        ask,
+                        answer: None,
+                        refused: false,
+                    },
+                ),
+            });
+            (c.asking().unwrap().0.to_string(), c.held_up())
+        };
+        assert_eq!(put("a", true), ("a".to_string(), false));
+        assert_eq!(put("b", true), ("a".to_string(), false));
+        assert_eq!(put("c", false), ("c".to_string(), true));
     }
 
     #[test]

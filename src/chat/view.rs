@@ -538,7 +538,7 @@ impl View {
                     refused,
                 } => (14.0, What::Plan(text, answer.as_deref(), *refused)),
                 Kind::Ask {
-                    ask: Ask::Questions { questions },
+                    ask: Ask::Questions { questions, .. },
                     answer: Some(a),
                     refused,
                 } => {
@@ -1220,7 +1220,7 @@ impl View {
             self.editing = editing.to_string();
         }
         self.order = rows.iter().map(|r| r.key.clone()).collect();
-        let working = chat.state == State::Working && chat.asking().is_none();
+        let working = chat.at_work();
         let tail = if working { s.pt(34.0) } else { 0.0 };
         let (above, all) = self.arrange(&rows, s, w, chat, local, tail);
         self.asks.clear();
@@ -2682,12 +2682,27 @@ mod tests {
                         ],
                         many: false,
                     }],
+                    meanwhile: false,
                 },
                 answer: None,
                 refused: false,
             },
         );
         shot(&mut View::default(), &c, "chat-question", &dark, W);
+        let Kind::Ask { ask, .. } = &mut c.items.last_mut().unwrap().kind else {
+            panic!("the question");
+        };
+        if let Ask::Questions { meanwhile, .. } = ask {
+            *meanwhile = true;
+        }
+        shot(
+            &mut View::default(),
+            &c,
+            "chat-question-meanwhile",
+            &dark,
+            W,
+        );
+        shot(&mut View::default(), &c, "chat-question-narrow", &dark, 620);
     }
 
     #[test]
@@ -3450,5 +3465,47 @@ mod tests {
         v.dock.key(Press::Up, m, &c);
         v.dock.key(Press::Text("no pushes".into()), m, &c);
         assert_eq!(v.dock.key(Press::Enter, m, &c), answer("deny", "no pushes"));
+    }
+
+    #[test]
+    fn a_question_that_comes_while_one_writes() {
+        let m = Mods::default();
+        let mut c = working();
+        let mut v = View::default();
+        v.dock.key(Press::Text("next: tests".into()), m, &c);
+        let question = super::super::model::Question {
+            id: "0".into(),
+            header: String::new(),
+            text: "Which one?".into(),
+            choices: vec![choice("Red", "Red", "", false)],
+            many: false,
+        };
+        let ask = Ask::Questions {
+            questions: vec![question],
+            meanwhile: true,
+        };
+        put_item(
+            &mut c,
+            "ask",
+            Kind::Ask {
+                ask,
+                answer: None,
+                refused: false,
+            },
+        );
+        // What was being written is no answer to it.
+        let sent = v.dock.key(Press::Enter, m, &c).unwrap();
+        assert!(
+            matches!(&sent[..], [Effect::Send(Input::Send { text, .. })] if text == "next: tests"),
+            "{sent:?}"
+        );
+        // What is written from here on is.
+        v.dock.key(Press::Text("Green".into()), m, &c);
+        let sent = v.dock.key(Press::Enter, m, &c).unwrap();
+        let [Effect::Send(Input::Answer { id, answers, .. })] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(id, "ask");
+        assert_eq!(answers[..], [("0".to_string(), vec!["Green".to_string()])]);
     }
 }

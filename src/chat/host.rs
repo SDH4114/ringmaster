@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use super::files::{self, Done, Files, Job};
 use super::model::{
-    Ask, Changes, Chat, Input, Item, Kind, Limit, Op, Origin, Patch, Queued, State, Status,
-    ToolKind,
+    Ask, Changes, Chat, Input, Item, Kind, Limit, Op, Origin, Patch, Question, Queued, State,
+    Status, ToolKind,
 };
 use super::said::{self, Piece};
 use super::wire::{self, Decoder, Typed};
@@ -256,6 +256,8 @@ struct Session {
     ready: bool,
     /// Stop was pressed: queued messages wait for the person.
     hold: bool,
+    /// What is sent now answers a question: the others stay open.
+    answering: bool,
     counter: u64,
     /// Changes not sent to the terminal yet.
     out: Vec<Op>,
@@ -302,6 +304,7 @@ impl Session {
             chat,
             ready: false,
             hold: false,
+            answering: false,
             counter: 0,
             out: Vec::new(),
             lines: Vec::new(),
@@ -512,7 +515,37 @@ impl Session {
         }
     }
 
+    /// Takes back the questions the agent asked while working on: they
+    /// have an answer, or the person went on without one.
+    fn let_go(&mut self) {
+        let items = self.chat.items.iter();
+        let open = items.filter(|i| matches!(&i.kind, Kind::Ask { ask, .. } if ask.meanwhile()));
+        let ids: Vec<String> = open.map(|i| i.id.clone()).collect();
+        for id in ids {
+            self.op(Op::Remove { id });
+        }
+    }
+
+    /// The answer to a question the agent didn't wait for: a message that
+    /// quotes it, as Codex's own clients do. Without one it is just gone.
+    fn answer_meanwhile(&mut self, questions: &[Question], a: &Answer) {
+        self.op(Op::Remove { id: a.id.clone() });
+        let said = questions.iter().filter_map(|q| {
+            let (_, picked) = a.answers.iter().find(|(id, _)| *id == q.id)?;
+            let picked = picked.join(", ");
+            let line = q.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!picked.trim().is_empty()).then(|| format!("> {line}\n\n{picked}"))
+        });
+        let text = said.collect::<Vec<_>>().join("\n\n");
+        self.answering = true;
+        self.send(&text, Vec::new(), true);
+        self.answering = false;
+    }
+
     fn put_user(&mut self, text: &str, images: &[String], steer: bool) {
+        if !self.answering {
+            self.let_go();
+        }
         let id = self.fresh("u");
         self.op(Op::Put {
             item: Item::new(
@@ -713,6 +746,7 @@ impl Session {
     fn stop(&mut self) {
         if self.chat.state == State::Working {
             self.hold = true;
+            self.let_go();
             self.with(|a, out| a.stop(out));
         } else {
             self.after_limit(false);
@@ -758,7 +792,18 @@ impl Session {
                     note,
                     answers,
                 };
-                self.with(|x, out| x.answer(&a, out));
+                let item = self.chat.items.iter().find(|i| i.id == a.id);
+                match item.map(|i| &i.kind) {
+                    Some(Kind::Ask {
+                        ask:
+                            Ask::Questions {
+                                questions,
+                                meanwhile: true,
+                            },
+                        ..
+                    }) => self.answer_meanwhile(&questions.clone(), &a),
+                    _ => self.with(|x, out| x.answer(&a, out)),
+                }
             }
             Input::Set { id, value } => self.change(&id, &value),
             Input::Unqueue { id } => {
@@ -1041,7 +1086,7 @@ impl Session {
                 note: String::new(),
                 answers: Vec::new(),
             }),
-            (Typed::Line(l), Some((id, Ask::Questions { questions }))) => {
+            (Typed::Line(l), Some((id, Ask::Questions { questions, .. }))) => {
                 // One line answers the first question.
                 let answers = questions
                     .first()
@@ -1076,6 +1121,7 @@ impl Session {
             (None, false) => format!("{} ended\n{why}", self.chat.name),
         };
         self.notice(text, true);
+        self.let_go();
         // Nothing runs or waits any more.
         let open: Vec<Item> = self
             .chat
@@ -1110,7 +1156,10 @@ impl Session {
 
     /// What `ring status` would say: (state, kind, message).
     fn status(&self) -> (&'static str, &'static str, String) {
-        if let Some((_, ask)) = self.chat.asking() {
+        let working = self.chat.state == State::Working;
+        // One it didn't wait for doesn't hide that the turn is over.
+        let asking = self.chat.asking().filter(|a| working || !a.1.meanwhile());
+        if let Some((_, ask)) = asking {
             return match ask {
                 Ask::Permission {
                     title,
@@ -1125,7 +1174,7 @@ impl Session {
                     };
                     ("blocked", "permission", msg)
                 }
-                Ask::Questions { questions } => (
+                Ask::Questions { questions, .. } => (
                     "blocked",
                     "question",
                     questions
@@ -1218,7 +1267,7 @@ impl Plain {
                     Ask::Plan { text, .. } => {
                         format!("\n{text}\n\n? Start?\n  Enter: start · Esc: keep planning\n")
                     }
-                    Ask::Questions { questions } => questions
+                    Ask::Questions { questions, .. } => questions
                         .iter()
                         .map(|q| {
                             let list = q.choices.iter().enumerate();
@@ -1675,6 +1724,7 @@ fn talk(args: Args) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::model::Choice;
     use super::*;
     use serde_json::json;
 
@@ -1843,6 +1893,101 @@ mod tests {
         // Just over by this clock, but refused: again in a while.
         let s = at_limit(NOW - MINUTE, true, NOW);
         assert_eq!(s.chat.limit.resets, NOW + 5 * MINUTE);
+    }
+
+    /// A question with two choices and one without, not waited for.
+    fn ask_meanwhile(s: &mut Session, id: &str) {
+        let question = |id: &str, text: &str, choices: &[&str]| Question {
+            id: id.into(),
+            header: String::new(),
+            text: text.into(),
+            choices: choices
+                .iter()
+                .map(|c| Choice {
+                    id: c.to_string(),
+                    label: c.to_string(),
+                    detail: String::new(),
+                    no: false,
+                })
+                .collect(),
+            many: false,
+        };
+        let questions = vec![
+            question("0", "Which\none?", &["Red", "Blue"]),
+            question("1", "Why?", &[]),
+        ];
+        s.op(Op::Put {
+            item: Item::new(
+                id,
+                Kind::Ask {
+                    ask: Ask::Questions {
+                        questions,
+                        meanwhile: true,
+                    },
+                    answer: None,
+                    refused: false,
+                },
+            ),
+        });
+    }
+
+    fn reply(id: &str, answers: &[(&str, &str)]) -> Input {
+        Input::Answer {
+            id: id.into(),
+            choice: String::new(),
+            note: String::new(),
+            answers: answers
+                .iter()
+                .map(|(q, a)| (q.to_string(), vec![a.to_string()]))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_answer_it_did_not_wait_for_is_a_message() {
+        let mut s = session();
+        s.send("go", vec![], false);
+        lines(&mut s);
+        ask_meanwhile(&mut s, "a");
+        ask_meanwhile(&mut s, "b");
+        assert_eq!(s.status(), ("blocked", "question", "Which\none?".into()));
+        s.input(reply("a", &[("0", "Blue"), ("1", "It's calm")]));
+        let text = "> Which one?\n\nBlue\n\n> Why?\n\nIt's calm";
+        assert_eq!(lines(&mut s), [json!({"send": text, "steer": true})]);
+        assert_eq!(s.chat.asking().unwrap().0, "b", "the other one stays");
+        // Dismissed: the agent isn't told anything.
+        s.input(reply("b", &[]));
+        assert!(lines(&mut s).is_empty());
+        assert!(s.chat.asking().is_none());
+        assert_eq!(s.status().0, "working");
+    }
+
+    #[test]
+    fn a_question_it_did_not_wait_for_ends_with_the_next_message() {
+        let mut s = session();
+        s.send("go", vec![], false);
+        ask_meanwhile(&mut s, "a");
+        // It waits in the queue, so the question does, too.
+        s.send("later", vec![], false);
+        assert!(s.chat.asking().is_some());
+        s.with(|a, out| a.line(&json!("over"), 1, out));
+        assert!(s.chat.asking().is_none(), "sent");
+        // The turn is over: that is the news, not the question.
+        ask_meanwhile(&mut s, "b");
+        s.with(|a, out| a.line(&json!("over"), 1, out));
+        assert!(s.chat.asking().is_some());
+        assert_eq!(s.status().0, "idle");
+        lines(&mut s);
+        // An answer then starts a turn.
+        s.input(reply("b", &[("0", "Red")]));
+        let text = "> Which one?\n\nRed";
+        assert_eq!(lines(&mut s), [json!({"send": text, "steer": false})]);
+        ask_meanwhile(&mut s, "c");
+        s.input(Input::Stop);
+        assert!(s.chat.asking().is_none(), "stopped");
+        ask_meanwhile(&mut s, "d");
+        s.ended("");
+        assert!(s.chat.asking().is_none(), "nobody is there any more");
     }
 
     #[test]

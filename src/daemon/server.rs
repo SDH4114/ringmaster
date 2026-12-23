@@ -403,6 +403,8 @@ fn keep_awake(shared: &Shared) {
                 match &t.term.chat {
                     // It waits for its limit to reset.
                     Some(c) if c.limit.hit => c.limit.soon(crate::chat::host::now_ms()),
+                    // It asked something, but doesn't wait for the answer.
+                    Some(c) if c.at_work() => true,
                     chat => at_work(&reports, chat.is_some(), quiet),
                 }
             });

@@ -149,6 +149,9 @@ pub struct Dock {
     /// highlight.
     ask: String,
     asked: u64,
+    /// What the composer holds was begun before the question came: Enter
+    /// sends it as a message, not as the answer.
+    drafting: bool,
     row: usize,
     ask_all: bool,
     /// Questions: the current one, and the answers so far.
@@ -184,6 +187,7 @@ impl Default for Dock {
             loading: None,
             ask: String::new(),
             asked: 0,
+            drafting: false,
             row: 0,
             ask_all: false,
             at: 0,
@@ -260,12 +264,15 @@ impl Dock {
             self.asked = super::host::now_ms();
             (self.row, self.at, self.ask_all) = (0, 0, false);
             self.answers.clear();
+            // It came while something else was being written.
+            self.drafting = chat.asking().is_some_and(|(_, ask)| ask.meanwhile());
         }
+        self.drafting &= !self.field.text().trim().is_empty();
     }
 
     fn question<'a>(&self, chat: &'a Chat) -> Option<(&'a Question, usize)> {
         match chat.asking()?.1 {
-            Ask::Questions { questions } => {
+            Ask::Questions { questions, .. } => {
                 let at = self.at.min(questions.len().saturating_sub(1));
                 Some((questions.get(at)?, questions.len()))
             }
@@ -715,27 +722,27 @@ impl Dock {
             Ask::Plan { .. } => ("checklist", "☰", "Start with this plan?".into()),
         };
         symbol(p, icon, mark, x + pad, at + pt(3.0), pt(14.0), s.c.tint);
-        let look = s.look(13.0, s.c.fg).bold();
-        put(
-            p,
-            x + pad + pt(22.0),
-            at,
-            pt(20.0),
-            &title,
-            &look,
-            w - pt(120.0),
-        );
+        let title_look = s.look(13.0, s.c.fg).bold();
+        let mut room = w - pt(120.0);
         // How many wait behind this one.
         let open = chat
             .items
             .iter()
             .filter(|i| matches!(i.kind, Kind::Ask { answer: None, .. }))
             .count();
-        if open > 1 {
-            let t = format!("{} more", open - 1);
+        let goes_on = ask.meanwhile() && chat.state == State::Working && self.at == 0;
+        if open > 1 || goes_on {
+            let t = match open {
+                1 => format!("{} works on meanwhile", chat.name),
+                _ => format!("{} more", open - 1),
+            };
             let look = s.look(11.5, s.c.dim);
             let tw = text::width(&t, &look);
-            put(p, x + w - pad - tw, at, pt(20.0), &t, &look, tw + 1.0);
+            let left = w - 2.0 * pad - pt(22.0) - tw - pt(10.0);
+            if left >= text::width(&title, &title_look) {
+                room = left;
+                put(p, x + w - pad - tw, at, pt(20.0), &t, &look, tw + 1.0);
+            }
         } else if self.at > 0 {
             let bx = x + w - pad - pt(20.0);
             self.icon(
@@ -749,6 +756,15 @@ impl Dock {
                 Do::Back,
             );
         }
+        put(
+            p,
+            x + pad + pt(22.0),
+            at,
+            pt(20.0),
+            &title,
+            &title_look,
+            room,
+        );
         at += pt(26.0);
         let options = self.options(chat);
         let rows: f32 = options
@@ -1506,7 +1522,7 @@ impl Dock {
 
     /// The next question, or all answers when it was the last.
     fn next_question(&mut self, chat: &Chat) -> Vec<Effect> {
-        let Some((id, Ask::Questions { questions })) = chat.asking() else {
+        let Some((id, Ask::Questions { questions, .. })) = chat.asking() else {
             return Vec::new();
         };
         self.answers_at();
@@ -1726,7 +1742,7 @@ impl Dock {
             && !m.cmd
         {
             if let Ask::Questions { .. } = ask {
-                if !empty {
+                if !empty && !self.drafting {
                     // An answer of one's own.
                     let own = self.take_text();
                     let many = self.question(chat).is_some_and(|(q, _)| q.many);

@@ -29,6 +29,8 @@ A queued message can be edited, moved, sent at once or removed. The bar under th
 
 Questions (permissions, plans, choices) show as cards above the message with the answers the agent offers. A refusal may carry words for the agent. Notifications and `ring approve` / `ring deny` answer the same card.
 
+Codex can ask something and work on meanwhile; the card then says so. Your answer goes into the running turn as a message that quotes the question. Esc puts the card away without telling the agent, and your next message does the same. What you were already writing when the question came stays a message of its own.
+
 ### Sending text to an agent
 
 ⌘L (Linux: Ctrl+Shift+L), *Send to Agent…* in a terminal's right-click and … menus, or `send_to_agent` takes what you most likely mean and asks who gets it:

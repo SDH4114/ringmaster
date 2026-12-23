@@ -424,9 +424,13 @@ impl Codex {
             "agentMessage" | "plan" => {
                 let text = s(i, "text").to_string();
                 if over && text.trim().is_empty() {
-                    out.ops.push(Op::Remove { id });
+                    out.ops.push(Op::Remove { id: id.clone() });
                 } else {
-                    out.put(Item::new(id, Kind::Text { text, live: !over }));
+                    out.put(Item::new(id.as_str(), Kind::Text { text, live: !over }));
+                }
+                // One from an earlier run is history: nobody waits for it.
+                if over && s(i, "delivery") == "async" && self.turn.is_some() {
+                    self.asked_meanwhile(&id, &i["questions"], out);
                 }
             }
             "reasoning" => {
@@ -541,6 +545,47 @@ impl Codex {
             }
             _ => {}
         }
+    }
+
+    /// A message with questions the turn doesn't wait for.
+    fn asked_meanwhile(&mut self, id: &str, questions: &Value, out: &mut Out) {
+        let list = questions.as_array().into_iter().flatten();
+        let questions: Vec<Question> = list
+            .filter(|q| !s(q, "title").trim().is_empty())
+            .enumerate()
+            .map(|(n, q)| Question {
+                id: n.to_string(),
+                header: String::new(),
+                text: s(q, "title").to_string(),
+                choices: q["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|o| Choice {
+                        id: o.to_string(),
+                        label: o.to_string(),
+                        detail: String::new(),
+                        no: false,
+                    })
+                    .collect(),
+                many: false,
+            })
+            .collect();
+        if questions.is_empty() {
+            return;
+        }
+        out.put(Item::new(
+            format!("{id}:ask"),
+            Kind::Ask {
+                ask: Ask::Questions {
+                    questions,
+                    meanwhile: true,
+                },
+                answer: None,
+                refused: false,
+            },
+        ));
     }
 
     /// The running turn is over.
@@ -821,6 +866,7 @@ impl Codex {
                         many: false,
                     })
                     .collect(),
+                meanwhile: false,
             },
             "mcpServer/elicitation/request" => {
                 out.lines
@@ -1443,6 +1489,41 @@ mod tests {
         let mut other = news("something/new", json!({}));
         other["id"] = json!(4);
         assert_eq!(t.line(other)[0]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn a_question_it_does_not_wait_for() {
+        let mut t = ready(Start::default(), "workspaceWrite");
+        let ask = |id: &str| {
+            item(
+                true,
+                json!({"id": id, "type": "agentMessage", "text": "Which one?",
+                    "delivery": "async", "questions": [
+                        {"title": "Which one?", "options": ["Red", "Blue"]},
+                        {"title": "Why?", "options": null}]}),
+            )
+        };
+        // From before this run: nobody waits for an answer.
+        t.line(ask("old"));
+        assert!(t.chat.asking().is_none());
+        t.send("go", false);
+        t.line(news("turn/started", json!({"turn": {"id": "tu"}})));
+        assert!(t.line(ask("m")).is_empty(), "nothing to reply to");
+        assert_eq!(
+            t.show()[1..],
+            [
+                "says: Which one?",
+                "question: Which one? Red | Blue; question: Why? "
+            ]
+        );
+        assert!(!t.chat.held_up());
+        // One without questions is a message like any other.
+        t.line(item(
+            true,
+            json!({"id": "n", "type": "agentMessage", "text": "By the way",
+                "delivery": "async", "questions": null}),
+        ));
+        assert_eq!(t.show().len(), 4);
     }
 
     #[test]

@@ -154,7 +154,7 @@ fn show(k: &Kind) -> String {
                     ..
                 } => format!("asks: {title} {target} ({why}) {}", labels(choices)),
                 Ask::Plan { text, choices } => format!("plan: {text} {}", labels(choices)),
-                Ask::Questions { questions } => questions
+                Ask::Questions { questions, .. } => questions
                     .iter()
                     .map(|q| format!("question: {} {}", q.text, labels(&q.choices)))
                     .collect::<Vec<_>>()
