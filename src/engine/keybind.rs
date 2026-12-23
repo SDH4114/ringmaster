@@ -490,6 +490,12 @@ impl Keybinds {
         out
     }
 
+    /// The keys that do something, or begin a sequence, outside key tables.
+    pub fn first_keys(&self) -> std::collections::HashSet<Trigger> {
+        let begin = self.sequences.keys().filter_map(|k| k.first());
+        self.map.keys().chain(begin).cloned().collect()
+    }
+
     /// Every binding outside key tables, the simplest keys first.
     pub fn list(&self) -> Vec<Bound> {
         let single = self.map.keys().map(std::slice::from_ref);

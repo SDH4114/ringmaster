@@ -12,6 +12,8 @@ pub enum View {}
 #[derive(Clone, Copy)]
 pub enum Edit {
     Copy,
+    #[allow(dead_code)]
+    Cut,
     Paste,
     SelectAll,
 }
@@ -62,6 +64,22 @@ impl View {
     }
 
     pub fn has_keys(&self) -> bool {
+        match *self {}
+    }
+
+    pub fn keys(
+        &self,
+        _: bool,
+        _: &std::rc::Rc<std::collections::HashSet<crate::engine::keybind::Trigger>>,
+    ) {
+        match *self {}
+    }
+
+    pub fn take_keys(&self) {
+        match *self {}
+    }
+
+    pub fn undo(&self, _: bool) -> bool {
         match *self {}
     }
 

@@ -70,6 +70,42 @@ pub fn trigger_for(key: &Key, mods: u8) -> Option<Trigger> {
     Some(Trigger { mods, key })
 }
 
+/// The same for a key press winit didn't see: `plain` is what the key types
+/// without modifiers. The layout's key first, then the physical (US) one.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn triggers_at(physical: PhysicalKey, plain: &str, mods: u8) -> Vec<Trigger> {
+    use KeyCode as K;
+    let named = match physical {
+        PhysicalKey::Code(c) => match c {
+            K::Enter => Some(NamedKey::Enter),
+            K::Tab => Some(NamedKey::Tab),
+            K::Backspace => Some(NamedKey::Backspace),
+            K::Escape => Some(NamedKey::Escape),
+            K::Delete => Some(NamedKey::Delete),
+            K::Home => Some(NamedKey::Home),
+            K::End => Some(NamedKey::End),
+            K::PageUp => Some(NamedKey::PageUp),
+            K::PageDown => Some(NamedKey::PageDown),
+            K::ArrowUp => Some(NamedKey::ArrowUp),
+            K::ArrowDown => Some(NamedKey::ArrowDown),
+            K::ArrowLeft => Some(NamedKey::ArrowLeft),
+            K::ArrowRight => Some(NamedKey::ArrowRight),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(n) = named {
+        return trigger_for(&Key::Named(n), mods).into_iter().collect();
+    }
+    let us = physical_char(physical).map(|c| c.to_string());
+    [Some(plain.to_string()), us]
+        .into_iter()
+        .flatten()
+        .filter(|c| !c.chars().any(char::is_control))
+        .filter_map(|c| trigger_for(&Key::Character(c.as_str().into()), mods))
+        .collect()
+}
+
 /// Control-key byte for `c` (Ctrl+A = 0x01 ...), if there is one.
 fn ctrl_byte(c: char) -> Option<u8> {
     Some(match c.to_ascii_lowercase() {

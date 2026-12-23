@@ -1,31 +1,40 @@
 //! The page of a browser pane: a `WKWebView` over the pane, below its
 //! toolbar. It loads http, https and the blank page only, asks for nothing
 //! (camera, microphone, location are refused), downloads nothing and opens
-//! no windows. The page can't reach Ringmaster: the only message handler
+//! no windows. Its dialogs and its file fields are sheets of the window, only
+//! while the page is shown. The page can't reach Ringmaster: the only message handler
 //! lives in a content world of our own script (`browser/annotate.js`).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
-use block2::DynBlock;
+use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSView, NSWindow};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSControlStateValueOn, NSEvent,
+    NSEventModifierFlags, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSView,
+};
 use objc2_foundation::{
-    NSError, NSHTTPURLResponse, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
+    NSArray, NSError, NSHTTPURLResponse, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
 };
 use objc2_web_kit::{
     WKContentWorld, WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction,
     WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKPermissionDecision, WKScriptMessage, WKScriptMessageHandler,
-    WKSecurityOrigin, WKUIDelegate, WKUserContentController, WKUserScript,
+    WKNavigationResponsePolicy, WKOpenPanelParameters, WKPermissionDecision, WKScriptMessage,
+    WKScriptMessageHandler, WKSecurityOrigin, WKUIDelegate, WKUserContentController, WKUserScript,
     WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use crate::browser::view::{self, Event, Live, Script};
+use crate::browser::view::{self, Event, For, Live, Script};
+use crate::engine::input;
+use crate::engine::keybind::{Trigger, mods};
 use crate::engine::layout::Rect;
 
 const HANDLER: &str = "ringweb";
@@ -40,6 +49,7 @@ Object.defineProperty(Geolocation.prototype, 'watchPosition', { value: no }); }"
 #[derive(Clone, Copy)]
 pub enum Edit {
     Copy,
+    Cut,
     Paste,
     SelectAll,
 }
@@ -49,6 +59,47 @@ struct Heard {
     events: RefCell<Vec<Event>>,
     /// Wakes the window's event loop.
     wake: Box<dyn Fn()>,
+    /// Dialogs of this page so far, and whether the person wants no more.
+    dialogs: Cell<u32>,
+    no_dialogs: Rc<Cell<bool>>,
+}
+
+/// A page's `alert` or `confirm` as a sheet; `done` hears the answer, always
+/// and once. Nothing is asked for a page that isn't shown, or one that was
+/// told to stop asking.
+fn dialog(heard: &Heard, web: &WKWebView, text: &NSString, asks: bool, done: Box<dyn Fn(bool)>) {
+    let mtm = MainThreadMarker::from(web);
+    let window = web.window().filter(|_| !web.isHiddenOrHasHiddenAncestor());
+    let Some(window) = window.filter(|_| !heard.no_dialogs.get()) else {
+        return done(false);
+    };
+    let alert = NSAlert::new(mtm);
+    // SAFETY: reading the page's address on the main thread.
+    let host = unsafe { web.URL() }.and_then(|u| u.host());
+    let host = host.map_or_else(|| "This page".into(), |h| h.to_string());
+    alert.setMessageText(&NSString::from_str(&format!("{host} says")));
+    let text: String = text.to_string().chars().take(2000).collect();
+    alert.setInformativeText(&NSString::from_str(&text));
+    alert.addButtonWithTitle(&NSString::from_str("OK"));
+    if asks {
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    }
+    heard.dialogs.set(heard.dialogs.get() + 1);
+    if heard.dialogs.get() > 1 {
+        alert.setShowsSuppressionButton(true);
+        if let Some(b) = alert.suppressionButton() {
+            b.setTitle(&NSString::from_str("No more dialogs from this page"));
+        }
+    }
+    let (asked, quiet) = (alert.clone(), heard.no_dialogs.clone());
+    let answer = RcBlock::new(move |r: NSModalResponse| {
+        let stop = asked.suppressionButton();
+        if stop.is_some_and(|b| b.state() == NSControlStateValueOn) {
+            quiet.set(true);
+        }
+        done(r == NSAlertFirstButtonReturn);
+    });
+    alert.beginSheetModalForWindow_completionHandler(&window, Some(&answer));
 }
 
 impl Heard {
@@ -171,6 +222,9 @@ define_class!(
 
         #[unsafe(method(webView:didCommitNavigation:))]
         fn committed(&self, _: &WKWebView, _: Option<&WKNavigation>) {
+            // Another page may ask again.
+            self.ivars().dialogs.set(0);
+            self.ivars().no_dialogs.set(false);
             self.ivars().push(Event::Changed);
         }
 
@@ -197,6 +251,54 @@ define_class!(
     }
 
     unsafe impl WKUIDelegate for Delegate {
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn alert(&self, web: &WKWebView, text: &NSString, _: &WKFrameInfo, done: &DynBlock<dyn Fn()>) {
+            let done = done.copy();
+            dialog(self.ivars(), web, text, false, Box::new(move |_| done.call(())));
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn confirm(
+            &self,
+            web: &WKWebView,
+            text: &NSString,
+            _: &WKFrameInfo,
+            done: &DynBlock<dyn Fn(Bool)>,
+        ) {
+            let done = done.copy();
+            let answer = move |yes: bool| done.call((Bool::new(yes),));
+            dialog(self.ivars(), web, text, true, Box::new(answer));
+        }
+
+        /// A file field: the person picks the files.
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn files(
+            &self,
+            web: &WKWebView,
+            wants: &WKOpenPanelParameters,
+            _: &WKFrameInfo,
+            done: &DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            let window = web.window().filter(|_| !web.isHiddenOrHasHiddenAncestor());
+            let Some(window) = window else {
+                return done.call((std::ptr::null_mut(),));
+            };
+            let panel = NSOpenPanel::openPanel(MainThreadMarker::from(self));
+            // SAFETY: plain reads on the main thread.
+            let (many, folders) =
+                unsafe { (wants.allowsMultipleSelection(), wants.allowsDirectories()) };
+            panel.setAllowsMultipleSelection(many);
+            panel.setCanChooseDirectories(folders);
+            panel.setCanChooseFiles(true);
+            let (picked, done) = (panel.clone(), done.copy());
+            let answer = RcBlock::new(move |r: NSModalResponse| {
+                let urls = (r == NSModalResponseOK).then(|| picked.URLs());
+                let urls = urls.as_ref().map_or(std::ptr::null(), Retained::as_ptr);
+                done.call((urls.cast_mut(),));
+            });
+            panel.beginSheetModalForWindow_completionHandler(&window, &answer);
+        }
+
         /// A link for a new window opens here; no window is made.
         #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         fn new_window(
@@ -247,8 +349,13 @@ define_class!(
 
 #[derive(Default)]
 struct Place {
-    /// Set when the page takes the keyboard (a click in it).
+    /// Set when a click in the page takes the keyboard.
     clicked: Cell<bool>,
+    /// Whether the page may take the keyboard by itself (a field with
+    /// autofocus): never from another pane or a field of Ringmaster's.
+    may_take: Cell<bool>,
+    /// The keys Ringmaster has something on.
+    bound: RefCell<Rc<HashSet<Trigger>>>,
     /// Parts of the parent view where Ringmaster draws over the page:
     /// clicks there are its own.
     over: RefCell<Vec<NSRect>>,
@@ -281,12 +388,89 @@ define_class!(
 
         #[unsafe(method(becomeFirstResponder))]
         fn first_responder(&self) -> bool {
-            self.ivars().clicked.set(true);
+            let now = NSApplication::sharedApplication(self.mtm()).currentEvent();
+            let click = now.is_some_and(|e| {
+                use objc2_app_kit::NSEventType as T;
+                matches!(e.r#type(), T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown)
+            });
+            let may = click || self.ivars().may_take.get();
+            self.ivars().clicked.set(click);
             // SAFETY: the superclass's method.
-            unsafe { msg_send![super(self), becomeFirstResponder] }
+            may && unsafe { msg_send![super(self), becomeFirstResponder] }
+        }
+
+        /// Ringmaster's shortcuts work from a page too (`view::is_for`).
+        /// ⌘X is in none of its menus, and WebKit leaves it to one.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn shortcut(&self, event: &NSEvent) -> Bool {
+            // SAFETY: the superclass's method with its own argument.
+            let page = || unsafe { msg_send![super(self), performKeyEquivalent: event] };
+            if !self.has_keys() {
+                return page();
+            }
+            let flags = event.modifierFlags();
+            let mut held = 0;
+            for (flag, bit) in [
+                (NSEventModifierFlags::Shift, mods::SHIFT),
+                (NSEventModifierFlags::Control, mods::CTRL),
+                (NSEventModifierFlags::Option, mods::ALT),
+                (NSEventModifierFlags::Command, mods::SUPER),
+            ] {
+                if flags.contains(flag) {
+                    held |= bit;
+                }
+            }
+            let physical = PhysicalKey::from_scancode(u32::from(event.keyCode()));
+            let plain = event.charactersIgnoringModifiers();
+            let plain = plain.map(|s| s.to_string()).unwrap_or_default();
+            let keys = input::triggers_at(physical, &plain, held);
+            let bound = self.ivars().bound.borrow().clone();
+            match view::is_for(&keys, &bound) {
+                For::Page => page(),
+                For::Window => {
+                    // SAFETY: reading the superview on the main thread.
+                    if let Some(window) = unsafe { self.superview() } {
+                        window.keyDown(event);
+                    }
+                    Bool::YES
+                }
+                For::Anyone if held == mods::SUPER && physical == PhysicalKey::Code(KeyCode::KeyX) => {
+                    self.edit(Edit::Cut);
+                    Bool::YES
+                }
+                For::Anyone => {
+                    let app = NSApplication::sharedApplication(self.mtm());
+                    match app.mainMenu().is_some_and(|m| m.performKeyEquivalent(event)) {
+                        true => Bool::YES,
+                        false => page(),
+                    }
+                }
+            }
         }
     }
 );
+
+impl PageView {
+    fn has_keys(&self) -> bool {
+        let first = self.window().and_then(|w| w.firstResponder());
+        first
+            .and_then(|r| r.downcast::<NSView>().ok())
+            .is_some_and(|v| v.isDescendantOf(self))
+    }
+
+    fn edit(&self, what: Edit) {
+        let none: Option<&AnyObject> = None;
+        // SAFETY: the standard editing actions, which WKWebView implements.
+        unsafe {
+            let _: () = match what {
+                Edit::Copy => msg_send![self, copy: none],
+                Edit::Cut => msg_send![self, cut: none],
+                Edit::Paste => msg_send![self, paste: none],
+                Edit::SelectAll => msg_send![self, selectAll: none],
+            };
+        }
+    }
+}
 
 pub struct View {
     view: Retained<PageView>,
@@ -320,6 +504,8 @@ impl View {
         let heard = Rc::new(Heard {
             events: RefCell::new(Vec::new()),
             wake: Box::new(wake),
+            dialogs: Cell::new(0),
+            no_dialogs: Rc::default(),
         });
         let delegate = Delegate::alloc(mtm).set_ivars(heard.clone());
         // SAFETY: NSObject's init.
@@ -509,13 +695,37 @@ impl View {
 
     /// Whether keys go to the page now.
     pub fn has_keys(&self) -> bool {
-        let first = self
-            .view
-            .window()
-            .and_then(|w: Retained<NSWindow>| w.firstResponder());
-        first
-            .and_then(|r| r.downcast::<NSView>().ok())
-            .is_some_and(|v| v.isDescendantOf(&self.view))
+        self.view.has_keys()
+    }
+
+    /// Keys go to the page again, as after a click in it.
+    pub fn take_keys(&self) {
+        if let Some(w) = self.view.window()
+            && !self.has_keys()
+        {
+            w.makeFirstResponder(Some(&self.view));
+        }
+    }
+
+    /// Whether the page may take the keyboard by itself now, and the keys
+    /// that stay Ringmaster's.
+    pub fn keys(&self, may_take: bool, bound: &Rc<HashSet<Trigger>>) {
+        self.view.ivars().may_take.set(may_take);
+        *self.view.ivars().bound.borrow_mut() = bound.clone();
+    }
+
+    /// Takes back (or does again) what was typed into the page; false:
+    /// nothing to take back there.
+    pub fn undo(&self, redo: bool) -> bool {
+        let Some(m) = self.view.undoManager() else {
+            return false;
+        };
+        match redo {
+            false if m.canUndo() => m.undo(),
+            true if m.canRedo() => m.redo(),
+            _ => return false,
+        }
+        true
     }
 
     pub fn give_keys_back(&self, window: &Window) {
@@ -528,15 +738,7 @@ impl View {
     }
 
     pub fn edit(&self, what: Edit) {
-        let none: Option<&AnyObject> = None;
-        // SAFETY: the standard editing actions, which WKWebView implements.
-        unsafe {
-            let _: () = match what {
-                Edit::Copy => msg_send![&*self.view, copy: none],
-                Edit::Paste => msg_send![&*self.view, paste: none],
-                Edit::SelectAll => msg_send![&*self.view, selectAll: none],
-            };
-        }
+        self.view.edit(what);
     }
 }
 
