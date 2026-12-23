@@ -2,20 +2,13 @@
 # (src/notice.rs). Newest first. `symbol` is an SF Symbol name.
 
 [[release]]
-version = "1.8.0"
-items = [
-  { symbol = "person.3", title = "Helpers in one place", text = "Helpers of Agents… in the palette: what each agent's helpers do, their answers and commits. Write, review, merge or drop." },
-  { symbol = "arrowshape.turn.up.left", title = "Answers come back", text = "A helper's answer reaches the agent that started it. One helper too many waits for a place." },
-  { symbol = "checkmark.seal", title = "A second pair of eyes", text = "With ring agent review another agent reads a helper's work before it is merged, without changing it." },
-]
-
-[[release]]
 version = "1.7.0"
 items = [
   { symbol = "bubble.left.and.bubble.right", title = "Agents as chats", text = "Cards for questions, plans and changed files, with Undo. The … menu goes back to the terminal." },
   { symbol = "text.magnifyingglass", title = "Review and conflicts", text = "⌘⌥V: comment on lines and send it all to an agent. Conflicts of a merge open in a pane too." },
   { symbol = "arrow.triangle.pull", title = "Pull requests", text = "⌘⌥P shows the branch's, with its checks. ⌘⌥B starts a worktree from an issue or a pull request." },
   { symbol = "paperplane", title = "Send to Agent", text = "⌘L hands over a selection or a command's output. You press Enter." },
+  { symbol = "person.3", title = "Helpers of agents", text = "Their answers come back to the agent, another one can review them. In the palette: Helpers of Agents…" },
   { symbol = "calendar", title = "Schedules", text = "An agent gets a prompt at a time you set." },
   { symbol = "gauge.with.dots.needle.67percent", title = "Resources", text = "⌘⌥E: CPU, memory, ports. Spaces can sleep to free memory." },
   { symbol = "keyboard", title = "Shortcuts", text = "Settings → Shortcuts finds and changes every key." },
