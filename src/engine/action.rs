@@ -281,6 +281,12 @@ pub enum Action {
     OpenLink(String),
     /// Open a local server in the browser: `open_port:5173`.
     OpenPort(u16),
+    /// Speak instead of typing, into the focused chat or terminal; again to
+    /// stop.
+    ToggleDictation,
+    /// The setting `dictation_language`: `dictation_language:ru-RU`; without
+    /// a code a menu.
+    DictationLanguage(String),
     /// When the computer may not fall asleep (the setting `keep_awake`):
     /// `keep_awake:off|agents|on`.
     KeepAwake(String),
@@ -812,6 +818,14 @@ impl Action {
                     .filter(|p| *p > 0)
                     .ok_or_else(|| format!("`{s}` needs a port number"))?,
             ),
+            "toggle_dictation" => Action::ToggleDictation,
+            "dictation_language" => {
+                let code = param.map(str::trim).unwrap_or_default();
+                if !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    return Err(format!("`{s}` needs a language like ru-RU"));
+                }
+                Action::DictationLanguage(code.to_string())
+            }
             "keep_awake" => match param.map(str::trim).unwrap_or_default() {
                 p if crate::config::KEEP_AWAKE.contains(&p) => Action::KeepAwake(p.to_string()),
                 _ => return Err(format!("`{s}` needs `off`, `agents` or `on`")),
@@ -1037,6 +1051,15 @@ mod tests {
             Ok(Action::KeepAwake("agents".into()))
         );
         assert!(Action::parse("keep_awake").is_err());
+        assert_eq!(
+            Action::parse("toggle_dictation"),
+            Ok(Action::ToggleDictation)
+        );
+        assert_eq!(
+            Action::parse("dictation_language:ru-RU"),
+            Ok(Action::DictationLanguage("ru-RU".into()))
+        );
+        assert!(Action::parse("dictation_language:\"x").is_err());
         // A folder's name may hold a colon.
         assert_eq!(
             Action::parse("open_folder:/w/a: b"),

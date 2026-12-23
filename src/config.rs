@@ -218,6 +218,12 @@ agent_approvals = "safe"
 agent_safe_commands = ["git status", "git diff", "git log", "git show", "ls", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "cargo test", "cargo check", "cargo build", "cargo clippy", "cargo fmt --check", "npm test", "npm run test", "npm run lint", "npm run build", "pnpm test", "yarn test", "pytest", "python -m pytest", "go test", "go build", "go vet", "make test", "ruff check", "mypy"]
 # Most helpers one agent has at once; more wait until one is finished.
 agent_helpers_max = 4
+# Dictation (the microphone in a chat's composer, or toggle_dictation), macOS:
+# "system" or a language like "ru-RU" or "en-US". Speech becomes text on this
+# computer; nothing is recorded or sent to a server.
+dictation_language = "system"
+# Seconds without a word after which it stops listening; 0 = never.
+dictation_silence = 5
 sound_done = "Glass"
 sound_blocked = "Ping"
 # Usage bar at the bottom of the window: the 5-hour and weekly plan
@@ -371,6 +377,8 @@ pub struct Config {
     pub chat_idle_stop: u32,
     pub chat_snapshots: bool,
     pub keep_awake: String,
+    pub dictation_language: String,
+    pub dictation_silence: u32,
     pub agent_approvals: String,
     pub agent_safe_commands: Vec<String>,
     pub open_in: Vec<String>,
@@ -468,6 +476,8 @@ impl Default for Config {
             chat_idle_stop: 30,
             chat_snapshots: true,
             keep_awake: "off".into(),
+            dictation_language: "system".into(),
+            dictation_silence: 5,
             agent_approvals: "safe".into(),
             open_in: Vec::new(),
             worktree_teardown: "ask".into(),

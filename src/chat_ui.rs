@@ -396,6 +396,10 @@ impl App {
                 }
                 Effect::Tell(why) => self.push_toast(why.into(), String::new(), "idle", None),
                 Effect::Paste => self.chat_paste(id),
+                Effect::Dictate => {
+                    self.toggle_dictation();
+                }
+                Effect::DictationMenu => self.dictation_menu(),
                 Effect::PickImage => {
                     let Some(w) = win_ref!(self) else { continue };
                     let cwd = w.panes.get(&id).and_then(|p| p.term.chat.as_ref());

@@ -8,6 +8,7 @@ use super::field::{Cut, Field, Move};
 use super::model::{Ask, Chat, Choice, Draft, Given, Input, Kind, Question, State, Status};
 use super::page::{Act, Area, Block, Builder, Style, count};
 use super::said::{self, Piece};
+use super::speech::{self, Mic, Speech};
 use super::text::{self, Row, Run};
 use super::view::{ARC, Effect, arc, card, paint, put, round, spinner, symbol};
 use crate::chrome::Painter;
@@ -47,6 +48,8 @@ enum Do {
     Setting(String),
     Send,
     Stop,
+    Mic,
+    MicMenu,
     RemoveImage(usize),
     /// Text beside the message: into the field, or away.
     Piece(usize),
@@ -143,6 +146,8 @@ pub struct Dock {
     pub images: Vec<String>,
     /// Long pasted text and text from terminals: it goes with the message.
     pub pieces: Vec<Piece>,
+    /// The microphone's button, and words that are being spoken.
+    pub speech: Speech,
     /// Stamp of the colors and sizes (kept here for the view).
     pub look: u64,
     pub alive: bool,
@@ -192,6 +197,7 @@ impl Default for Dock {
             field: Field::default(),
             images: Vec::new(),
             pieces: Vec::new(),
+            speech: Speech::default(),
             look: 0,
             alive: false,
             setting: None,
@@ -313,7 +319,8 @@ impl Dock {
         let pt = |v: f32| s.pt(v);
         let look = s.look(13.0, s.c.fg);
         let room = w - pt(28.0);
-        let rows = text::wrap(&[Run::new(self.field.text(), look)], room);
+        let pale = mix(s.c.bg, s.c.fg, 0.55);
+        let rows = text::wrap(&self.speech.runs(self.field.text(), look, pale), room);
         let (line, _) = self.field.at_row(&rows, self.field.caret());
         let shown = rows.len().min(FIELD_ROWS);
         let mut top = self.plan.top.min(rows.len() - shown);
@@ -1011,15 +1018,19 @@ impl Dock {
         lx += bh + pt(4.0);
         let mut rx = x + w - pt(10.0);
         rx = self.send_buttons(p, chat, s, rx, by, bh);
+        rx = self.mic_button(p, s, rx, by, bh);
         rx = self.context(p, chat, s, rx, by, bh);
         if let Some(m) = chat.setting("mode") {
             // What runs without asking is in a warning color.
             let free = matches!(m.value.as_str(), "bypassPermissions" | "full");
             let color = if free { s.c.working } else { s.c.dim };
             let icon = if free { "lock.open" } else { "hand.raised" };
-            let pw = self.pill_w(m.label(), true, s).min(w * 0.4);
-            self.pill(p, s, lx, by, bh, pw, m.label(), Some(icon), color, &m.id);
-            lx += pw + pt(4.0);
+            let room = (w * 0.4).min(rx - lx - pt(4.0));
+            let pw = self.pill_w(m.label(), true, s).min(room);
+            if pw >= pt(44.0) {
+                self.pill(p, s, lx, by, bh, pw, m.label(), Some(icon), color, &m.id);
+                lx += pw + pt(4.0);
+            }
         }
         // The rest from the right, while there is room.
         let settings: Vec<_> = chat.settings.iter().filter(|m| m.id != "mode").collect();
@@ -1133,6 +1144,56 @@ impl Dock {
             x -= h + s.pt(6.0);
         }
         x + h
+    }
+
+    /// The microphone and the little arrow of its languages.
+    fn mic_button<H: Clone>(
+        &mut self,
+        p: &mut Painter<H>,
+        s: Style,
+        right: f32,
+        y: f32,
+        h: f32,
+    ) -> f32 {
+        if self.speech.mic == Mic::None {
+            return right;
+        }
+        let (aw, d) = (s.pt(14.0), s.pt(7.0));
+        let arrow = Area::new(right - aw, y, aw, h);
+        let r = self.spot(arrow, Do::MicMenu);
+        let color = if p.hovered(r) { s.c.fg } else { s.c.dim };
+        let ay = y + (h - d) / 2.0;
+        symbol(
+            p,
+            "chevron.down",
+            "⌄",
+            arrow.x + (aw - d) / 2.0,
+            ay,
+            d,
+            color,
+        );
+        let a = Area::new(arrow.x - h, y, h, h);
+        let r = self.spot(a, Do::Mic);
+        speech::button(p, s, self.speech.mic, a, p.hovered(r));
+        a.x - s.pt(6.0)
+    }
+
+    /// Whether the microphone's button or its arrow is at a point: where.
+    pub fn mic_at(&self, x: f64, y: f64) -> Option<Rect> {
+        let mut spots = self.spots.iter().rev();
+        let (r, d) = spots.find(|(r, _)| r.contains(x, y))?;
+        matches!(d, Do::Mic | Do::MicMenu).then_some(*r)
+    }
+
+    /// Somebody starts to speak: the words go where the caret is.
+    pub fn hear_begin(&mut self) {
+        (self.setting, self.past) = (None, None);
+        self.speech.begin();
+    }
+
+    /// See `Speech::put`.
+    pub fn hear(&mut self, heard: &crate::dictation::Heard) -> bool {
+        self.speech.put(&mut self.field, heard)
     }
 
     /// How full the context is: a ring that fills, and the number.
@@ -2181,6 +2242,8 @@ impl Dock {
             Some(Do::Setting(_)) => {}
             Some(Do::Send) => return self.submit(chat, false),
             Some(Do::Stop) => return vec![Effect::Send(Input::Stop)],
+            Some(Do::Mic) => return vec![Effect::Dictate],
+            Some(Do::MicMenu) => return vec![Effect::DictationMenu],
             Some(Do::RemoveImage(i)) => {
                 if i < self.images.len() {
                     self.images.remove(i);
@@ -2269,6 +2332,12 @@ impl Dock {
             Do::Send if self.editing.is_some() => "Go on from here with this",
             Do::Send => "Send",
             Do::Stop | Do::StopTask(_) => "Stop",
+            Do::Mic => match self.speech.mic {
+                Mic::On(_) => "Stop dictating",
+                Mic::Busy => "One moment",
+                _ => "Dictate: speak instead of typing",
+            },
+            Do::MicMenu => "Language of dictation",
             Do::RemoveImage(_) | Do::RemovePiece(_) => "Remove",
             Do::Piece(_) => "Put it into the message",
             Do::Unqueue(_) => "Don't send",

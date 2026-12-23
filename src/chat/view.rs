@@ -50,6 +50,10 @@ pub enum Effect {
     /// Choose a picture to attach.
     PickImage,
     Paste,
+    /// Start or stop dictating.
+    Dictate,
+    /// The languages of dictation.
+    DictationMenu,
 }
 
 /// Where in the text: the block, its line, a char of the line.
