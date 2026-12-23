@@ -746,8 +746,30 @@ impl Codex {
         }
     }
 
+    /// The answer to a request for leave to edit when it is there to read.
+    /// Its sandbox only makes it ask.
+    fn refusal(&self, method: &str, p: &Value) -> Option<Value> {
+        let given = |v: &Value| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty());
+        let writes = |fs: &Value| {
+            let all = fs.as_object().into_iter().flatten();
+            all.into_iter().any(|(k, v)| k != "read" && given(v))
+        };
+        match method {
+            _ if !self.start.read_only => None,
+            "item/fileChange/requestApproval" => Some(json!({"decision": "decline"})),
+            "item/permissions/requestApproval" if writes(&p["permissions"]["fileSystem"]) => {
+                Some(json!({"permissions": {}}))
+            }
+            _ => None,
+        }
+    }
+
     /// Codex asks the person.
     fn asked(&mut self, request: &Value, method: &str, p: &Value, out: &mut Out) {
+        if let Some(no) = self.refusal(method, p) {
+            out.lines.push(json!({"id": request, "result": no}));
+            return;
+        }
         let cwd = self.start.cwd.clone();
         let mut decisions = Vec::new();
         let mut choices = Vec::new();
@@ -1451,6 +1473,33 @@ mod tests {
             sent[0]["result"]["permissions"]["fileSystem"]["write"][0],
             "/tmp/x"
         );
+    }
+
+    /// Nobody is asked whether a reader may edit: the answer is no.
+    #[test]
+    fn a_reader_gets_no_leave_to_edit() {
+        let start = Start {
+            settings: vec![("mode".into(), "read".into())],
+            read_only: true,
+            ..Start::default()
+        };
+        let mut t = ready(start, "readOnly");
+        t.send("go", false);
+        t.line(news("turn/started", json!({"turn": {"id": "tu"}})));
+        let sent = t.line(approval(json!(1), "fileChange", json!({"itemId": "f"})));
+        assert_eq!(sent, [json!({"id": 1, "result": {"decision": "decline"}})]);
+        let more = |fs: Value| json!({"permissions": {"fileSystem": fs}});
+        let write = more(json!({"read": ["/a"], "write": ["/tmp/x"]}));
+        let sent = t.line(approval(json!(2), "permissions", write));
+        assert_eq!(sent, [json!({"id": 2, "result": {"permissions": {}}})]);
+        assert!(t.chat.asking().is_none());
+        // Reading elsewhere, or a command such as its tests: as always.
+        let read = more(json!({"read": ["/a"], "write": null}));
+        assert!(t.line(approval(json!(3), "permissions", read)).is_empty());
+        t.pick("Deny", "");
+        let run = json!({"command": "cargo test"});
+        t.line(approval(json!(4), "commandExecution", run));
+        assert!(t.chat.asking().is_some());
     }
 
     #[test]

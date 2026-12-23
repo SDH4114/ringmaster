@@ -32,7 +32,11 @@ an error.
    Claude Code and Codex can be held to reading, so only they review; it
    works in the helper's own checkout (the project is set up there), when
    the helper isn't in the middle of a turn, so nobody writes meanwhile.
-5. Warm worktrees only if measuring shows that starting is slow.
+5. Warm worktrees only if measuring shows that starting is slow. Measured:
+   0.1 s for this repository (350 files), 6.2 s for one of 49,000 files. The
+   second is 2.1 s now, since Git writes with all cores
+   (`checkout.workers=0`). Next to minutes of an agent's work that needs no
+   worktrees kept ready. Not built.
 
 Not now: browser notes, MCP, a plugin catalog, remote access, phones
 (accounts, servers or a trust model of their own).

@@ -2,6 +2,14 @@
 # (src/notice.rs). Newest first. `symbol` is an SF Symbol name.
 
 [[release]]
+version = "1.8.0"
+items = [
+  { symbol = "person.3", title = "Helpers in one place", text = "Helpers of Agents… in the palette: what each agent's helpers do, their answers and commits. Write, review, merge or drop." },
+  { symbol = "arrowshape.turn.up.left", title = "Answers come back", text = "A helper's answer reaches the agent that started it. One helper too many waits for a place." },
+  { symbol = "checkmark.seal", title = "A second pair of eyes", text = "With ring agent review another agent reads a helper's work before it is merged, without changing it." },
+]
+
+[[release]]
 version = "1.7.0"
 items = [
   { symbol = "bubble.left.and.bubble.right", title = "Agents as chats", text = "Cards for questions, plans and changed files, with Undo. The … menu goes back to the terminal." },

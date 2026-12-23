@@ -6,7 +6,7 @@
 
 Formerly Silk: on first launch your Silk settings, spaces and Claude Code integration move over by themselves. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
 
-Status: 1.7.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
+Status: 1.8.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
 
 ![Ringmaster: spaces, three agents and their status, the gold theme](docs/screenshots/main.png)
 
