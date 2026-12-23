@@ -9,9 +9,9 @@ use crate::chat::history::ago;
 use crate::editor::keys::{K, Key, MouseKind, m};
 use crate::tui::agents::{Choice, Menu, Picked, To};
 use crate::tui::{
-    ACCENT, Colors, DIM, Entry, Ink, Rgb, Spot, Styled, Title, byte_at, caret_at, cells, edit_key,
-    head, is_yes, latin, markdown, mix, overlay, prose, put_keys, put_message, put_question,
-    put_row, tail, vertical,
+    ACCENT, Button, Colors, DIM, Entry, HelpLine, Ink, Presses, Rgb, Spot, Styled, Title, byte_at,
+    caret_at, cells, edit_key, head, is_yes, latin, light, markdown, mix, overlay, press, prose,
+    put_buttons, put_help, put_message, put_question, put_row, tail, vertical,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -65,6 +65,8 @@ pub enum Cmd {
     Review,
     /// A checkout of this pull request in a new worktree.
     Worktree(u64),
+    /// The window's New Worktree form.
+    NewWorktree,
     Quit,
 }
 
@@ -107,6 +109,12 @@ enum Hit {
     /// A part of the form: the row of its text and where that starts.
     Part(Part, usize, usize),
     Choice(usize),
+    /// Yes to the question.
+    Yes,
+    /// A line of the list of keys.
+    Help(char),
+    /// The empty screen's way to a new worktree.
+    NewWorktree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +213,10 @@ pub struct View {
     size: (usize, usize),
     message: Option<(String, bool, Instant)>,
     hits: Vec<Spot<Hit>>,
+    /// Where the mouse is.
+    pointer: Option<(usize, usize)>,
+    presses: Presses,
+    help_top: usize,
     pub cmds: Vec<Cmd>,
 }
 
@@ -264,6 +276,9 @@ impl View {
             size: (80, 24),
             message: None,
             hits: Vec::new(),
+            pointer: None,
+            presses: Presses::default(),
+            help_top: 0,
             cmds: Vec::new(),
         }
     }
@@ -1173,12 +1188,15 @@ impl View {
 
     pub fn mouse(&mut self, kind: MouseKind, col: usize, row: usize) {
         match kind {
-            MouseKind::WheelDown => return self.scroll(3),
-            MouseKind::WheelUp => return self.scroll(-3),
+            MouseKind::WheelDown => return self.wheel(3),
+            MouseKind::WheelUp => return self.wheel(-3),
             MouseKind::Press => {}
+            // Moving, with a button or without one.
+            MouseKind::Drag => return self.pointer = Some((col, row)),
             _ => return,
         }
         self.message = None;
+        let twice = self.presses.again(col, row);
         let hit = self
             .hits
             .iter()
@@ -1186,17 +1204,26 @@ impl View {
             .find(|(r, c, _)| *r == row && c.contains(&col))
             .map(|h| h.2.clone());
         if !matches!(self.mode, Mode::Browse) {
-            return match (&mut self.mode, hit) {
+            match (&mut self.mode, hit) {
                 (Mode::Agents(menu, _), Some(Hit::Choice(i))) => {
                     let picked = menu.pick(i);
                     self.picked_agent(picked);
                 }
                 (Mode::Merge { .. }, Some(Hit::Choice(i))) => self.pick_way(i),
+                (Mode::Help, Some(Hit::Help(c))) => {
+                    self.mode = Mode::Browse;
+                    self.key(&press(c));
+                }
+                // A double click on what asked is no answer.
+                (Mode::Ask { .. }, _) if twice => {}
+                (Mode::Ask { .. }, Some(Hit::Yes)) => self.key(&press('y')),
                 _ => self.mode = Mode::Browse,
-            };
+            }
+            return;
         }
         match hit {
-            Some(Hit::Key(c)) => self.letter(c),
+            Some(Hit::Key(c)) => self.key(&press(c)),
+            Some(Hit::NewWorktree) => self.cmds.push(Cmd::NewWorktree),
             Some(Hit::Pick(id)) => self.pick(id),
             Some(Hit::More(i)) => {
                 self.go(i);
@@ -1231,7 +1258,14 @@ impl View {
                 }
                 self.focus(p);
             }
-            Some(Hit::Choice(_)) | None => {}
+            Some(Hit::Choice(_) | Hit::Yes | Hit::Help(_)) | None => {}
+        }
+    }
+
+    fn wheel(&mut self, by: isize) {
+        match self.mode {
+            Mode::Help => self.help_top = self.help_top.saturating_add_signed(by.signum()),
+            _ => self.scroll(by),
         }
     }
 
@@ -1277,7 +1311,8 @@ impl View {
         }
         self.scroll(0);
         if lines.is_empty() {
-            rows.extend(self.draw_empty(w, body));
+            let at = rows.len();
+            rows.extend(self.draw_empty(w, body, at));
         }
         for line in lines.into_iter().skip(self.top).take(body) {
             let row = rows.len();
@@ -1297,6 +1332,17 @@ impl View {
         }
         rows.push(self.draw_foot(w, h - 1));
         self.draw_overlay(&mut rows, w);
+        let mode = &self.mode;
+        light(&mut rows, &self.hits, self.pointer, &self.colors, |h| {
+            let browse = matches!(mode, Mode::Browse);
+            match h {
+                Hit::Help(_) | Hit::Yes => true,
+                Hit::Choice(_) => !browse,
+                // A field isn't a button.
+                Hit::Part(p, ..) => browse && matches!(p, Part::Draft | Part::Write | Part::Create),
+                _ => browse,
+            }
+        });
         (rows, caret)
     }
 
@@ -1313,7 +1359,9 @@ impl View {
         }
     }
 
-    fn draw_empty(&self, w: usize, n: usize) -> Vec<String> {
+    /// What there is to say without a page, and what to do then; `at`: the
+    /// screen's row it starts on.
+    fn draw_empty(&mut self, w: usize, n: usize, at: usize) -> Vec<String> {
         let branch = self.local.branch.as_deref();
         let text = match (&self.problem, self.loaded, branch) {
             (Some(e), ..) => e.clone(),
@@ -1321,15 +1369,32 @@ impl View {
             (.., None) => "No branch is checked out here".into(),
             (.., Some(b)) => format!("This is {b}. A pull request needs a branch of its own"),
         };
+        let mut buttons = Vec::new();
+        if self.loaded {
+            if self.problem.is_none() && branch.is_some() {
+                let new = Button::new("New Worktree", "", Hit::NewWorktree);
+                buttons.push(new.main());
+            }
+            buttons.push(Button::new("Look Again", "R", Hit::Key('R')));
+        }
         let wide = prose(&text, w.saturating_sub(4).min(70));
-        let from = (n / 2).saturating_sub(wide.len() / 2);
+        let tall = wide.len() + if buttons.is_empty() { 0 } else { 2 };
+        let from = n.saturating_sub(tall) / 2;
         (0..n)
             .map(|r| {
                 let mut ink = Ink::new(w);
-                if let Some(t) = r.checked_sub(from).and_then(|i| wide.get(i)) {
+                let i = r.checked_sub(from);
+                if let Some(t) = i.and_then(|i| wide.get(i)) {
                     let t = text[t.clone()].trim_end();
                     ink.to(w.saturating_sub(cells(t)) / 2, None);
                     ink.put(t, DIM, None);
+                } else if i == Some(wide.len() + 1) && !buttons.is_empty() {
+                    let wide: usize = buttons.iter().map(|b| b.width(true) + 1).sum();
+                    ink.to(w.saturating_sub(wide + 1) / 2, None);
+                    let more = Some(Hit::Key('?'));
+                    let hits = put_buttons(&mut ink, &buttons, more, &self.colors, None);
+                    self.hits
+                        .extend(hits.into_iter().map(|(c, h)| (at + r, c, h)));
                 }
                 ink.done(None)
             })
@@ -1385,7 +1450,8 @@ impl View {
         let bg = Some(mix(self.colors.bg, self.colors.fg, 0.07));
         let mut ink = Ink::new(w);
         if let Mode::Ask { text, .. } = &self.mode {
-            put_question(&mut ink, w, text, "1;33", bg, &self.colors);
+            let (yes, _) = put_question(&mut ink, w, text, "1;33", bg, &self.colors);
+            self.hits.push((row, yes, Hit::Yes));
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {
@@ -1397,52 +1463,136 @@ impl View {
             ink.put(&format!(" {b}"), ACCENT, bg);
             return ink.done(bg);
         }
-        let picked = format!("give {} to an agent", self.picked.len());
+        // A form has no list of keys: it would type them.
         let form = self.pr.is_none() && self.form.is_some();
-        let keys: Vec<(&str, &str)> = match &self.cursor {
-            _ if form => vec![("Tab", "next"), ("⌘↩", "create"), ("Esc", "close")],
-            _ if self.pr.is_none() => vec![("R", "look again"), ("q", "close")],
-            _ if !self.picked.is_empty() => {
-                vec![("a", &picked), ("Space", "pick"), ("Esc", "pick none")]
-            }
-            Item::Check(_) => vec![
-                ("↩", "log"),
-                ("f", "fix"),
-                ("r", "run again"),
-                ("o", "GitHub"),
-            ],
-            Item::Thread(_) => vec![
-                ("Space", "pick"),
-                ("a", "give to an agent"),
-                ("e", "open the file"),
-                ("x", "resolve"),
-                ("[ ]", "comments"),
-                ("?", "keys"),
-            ],
-            _ => vec![
-                ("↩", "open"),
-                ("d", "changes"),
-                ("o", "GitHub"),
-                ("m", "merge"),
-                ("R", "look again"),
-                ("?", "keys"),
-            ],
-        };
-        put_keys(&mut ink, &keys, bg);
-        self.hits.push((row, 0..w, Hit::Key('?')));
+        let more = (!form).then_some(Hit::Key('?'));
+        let hits = put_buttons(&mut ink, &self.buttons(), more, &self.colors, bg);
+        self.hits.extend(hits.into_iter().map(|(c, h)| (row, c, h)));
         ink.done(bg)
     }
 
+    /// What can be done now: the next step, then what the cursor is on.
+    fn buttons(&self) -> Vec<Button<Hit>> {
+        let key = |label: &str, key, c| Button::new(label, key, Hit::Key(c));
+        let close = key("Close", "q", 'q');
+        let Some(pr) = &self.pr else {
+            if self.form.is_some() {
+                let part = |p| Hit::Part(p, 0, 0);
+                return vec![
+                    Button::new("Create", "⌘↩", part(Part::Create)).main(),
+                    Button::new("Write With Agent", "", part(Part::Write)),
+                    key("Cancel", "Esc", '\x1b'),
+                ];
+            }
+            return vec![key("Look Again", "R", 'R').main(), close];
+        };
+        let (open, here) = (pr.state.is_open(), self.here());
+        let next = self.next_step().map(|n| n.0);
+        let mut all = Vec::new();
+        let mut add = |label: &str, k, c: char| {
+            let mut b = key(label, k, c);
+            if next == Some(c) && self.picked.is_empty() {
+                b = b.main();
+            }
+            all.push((c, b));
+        };
+        let shown = |id: &str, more: &'static str, less: &'static str| {
+            if self.turned.contains(id) { less } else { more }
+        };
+        match &self.cursor {
+            Item::Check(k) => match pr.checks.iter().find(|c| c.key() == *k) {
+                Some(c) if c.run == Run::Failed => {
+                    add(shown(k, "Show Log", "Hide Log"), "↩", '\n');
+                }
+                _ => add("Open Check", "↩", '\n'),
+            },
+            Item::Passed => add(shown("passed", "Show Passed", "Hide Passed"), "↩", '\n'),
+            Item::Resolved => add(
+                shown("resolved", "Show Resolved", "Hide Resolved"),
+                "↩",
+                '\n',
+            ),
+            Item::Body => add(shown("body", "Show More", "Show Less"), "↩", '\n'),
+            Item::Thread(id) | Item::Said(id) => {
+                let picked = self.picked.contains(id);
+                add(if picked { "Unpick" } else { "Pick" }, "Space", ' ');
+                add("Fold or Unfold", "↩", '\n');
+                if let Some(t) = self.thread_here() {
+                    add("Open File", "e", 'e');
+                    if open {
+                        let what = if t.resolved { "Reopen" } else { "Resolve" };
+                        add(what, "x", 'x');
+                    }
+                }
+            }
+            Item::Facts | Item::Todo(_) => {}
+        }
+        if open && here {
+            let n = self.picked.len();
+            if n > 0 {
+                add(&format!("Give {n} to an Agent"), "a", 'a');
+            } else if !Self::waiting_comments(pr).is_empty() {
+                add("Give Comments", "a", 'a');
+            }
+            if pr.count(Run::Failed) > 0 || pr.merge == Merge::Conflicts {
+                add("Fix", "f", 'f');
+            }
+            if self.local.ahead > 0 && self.no_push(pr).is_none() {
+                add("Push", "p", 'p');
+            }
+        }
+        if open {
+            if here && self.local.newer && self.local.place.is_some() {
+                add("Pull", "u", 'u');
+            } else if pr.merge == Merge::Behind {
+                add("Update Branch", "u", 'u');
+            }
+            if pr.count(Run::Failed) > 0 {
+                add("Run Again", "r", 'r');
+            }
+            let draft = pr.state == State::Draft;
+            let ready = if draft {
+                "Ready for Review"
+            } else {
+                "Back to Draft"
+            };
+            add(ready, "w", 'w');
+            if !draft && !matches!(pr.merge, Merge::Conflicts | Merge::Behind) {
+                add("Merge", "m", 'm');
+            }
+        }
+        if !here {
+            add("New Worktree", "n", 'n');
+        }
+        if !self.picked.is_empty() {
+            add("Clear Picks", "Esc", '\x1b');
+        }
+        add("Review Changes", "d", 'd');
+        add("Open on GitHub", "o", 'o');
+        add("Copy Address", "y", 'y');
+        add("Look Again", "R", 'R');
+        // The next step, or what was picked for an agent, stands first.
+        let first = if self.picked.is_empty() {
+            next
+        } else {
+            Some('a')
+        };
+        all.sort_by_key(|(c, _)| first != Some(*c));
+        let mut all: Vec<Button<Hit>> = all.into_iter().map(|b| b.1).collect();
+        all.push(key("Help", "?", '?'));
+        all.push(close);
+        all
+    }
+
     fn draw_overlay(&mut self, rows: &mut [String], w: usize) {
+        if let Mode::Help = self.mode {
+            let hits = put_help(rows, w, &self.colors, KEYS, &mut self.help_top);
+            let hits = hits.into_iter().map(|(r, c, k)| (r, c, Hit::Help(k)));
+            return self.hits.extend(hits);
+        }
+        self.help_top = 0;
         let typed;
         let (title, list) = match &self.mode {
-            Mode::Help => {
-                let l = KEYS.iter().map(|(k, t)| Entry {
-                    left: format!("{k:<12}{t}"),
-                    ..Entry::default()
-                });
-                (Title::Text("Keys"), l.collect())
-            }
             Mode::Agents(menu, task) => {
                 typed = match task {
                     Task::Fix => "Who fixes it?".to_string(),
@@ -1467,20 +1617,31 @@ impl View {
     }
 }
 
-const KEYS: &[(&str, &str)] = &[
-    ("↑ ↓  j k", "up, down"),
-    ("↩", "a check's log, the rest of a text, what a line offers"),
-    ("[ ]", "previous, next comment"),
-    ("f", "an agent fixes failed checks and conflicts"),
-    ("Space   a", "pick comments, give them to an agent"),
-    ("x   e", "resolve a conversation, open its file"),
-    ("p   u", "push, bring in what is newer"),
-    ("r", "run the failed checks again"),
-    ("w   m", "ready or a draft, merge"),
-    ("d", "the changes, in the review"),
-    ("n", "a new worktree for it, from another branch"),
-    ("o   y", "on GitHub, copy the address"),
-    ("R   q", "look again, close"),
+const KEYS: &[HelpLine] = &[
+    ("↑ ↓  j k", "up, down", '\0'),
+    (
+        "↩",
+        "a check's log, the rest of a text, what a line offers",
+        '\n',
+    ),
+    ("[", "the previous comment", '['),
+    ("]", "the next comment", ']'),
+    ("f", "an agent fixes failed checks and conflicts", 'f'),
+    ("Space", "pick a comment", ' '),
+    ("a", "give the comments to an agent", 'a'),
+    ("x", "resolve a conversation", 'x'),
+    ("e", "open its file", 'e'),
+    ("p", "push", 'p'),
+    ("u", "bring in what is newer", 'u'),
+    ("r", "run the failed checks again", 'r'),
+    ("w", "ready, or a draft", 'w'),
+    ("m", "merge", 'm'),
+    ("d", "the changes, in the review", 'd'),
+    ("n", "a new worktree for it, from another branch", 'n'),
+    ("o", "on GitHub", 'o'),
+    ("y", "copy the address", 'y'),
+    ("R", "look again", 'R'),
+    ("q", "close", 'q'),
 ];
 
 // ── The page ────────────────────────────────────────────────────────────
@@ -2203,6 +2364,63 @@ mod tests {
         }
     }
 
+    /// Clicks a button of the last row.
+    fn button(b: &mut Bench, what: &str) -> Vec<Cmd> {
+        let rows = b.screen();
+        let line = rows.last().unwrap();
+        let at = line
+            .find(what)
+            .unwrap_or_else(|| panic!("no {what}: {line}"));
+        b.v.mouse(MouseKind::Press, cells(&line[..at]), rows.len() - 1);
+        std::mem::take(&mut b.v.cmds)
+    }
+
+    #[test]
+    fn buttons_do_what_their_keys_do() {
+        let mut b = Bench::new(pr(), local());
+        b.w = 300;
+        for (what, key) in [("Review Changes", "d"), ("Look Again", "R")] {
+            let clicked = button(&mut b, what);
+            assert!(!clicked.is_empty(), "{what}");
+            b.v.message = None;
+            assert_eq!(clicked, b.typed(key), "{what}");
+            b.v.message = None;
+        }
+        assert_eq!(button(&mut b, "Run Again  r"), []);
+        assert!(b.has("Run the failed check again?"));
+        assert_eq!(button(&mut b, "other key no"), []);
+        button(&mut b, "Run Again  r");
+        assert_eq!(button(&mut b, "y or ↩ yes"), [Cmd::Do(Step::Rerun)]);
+        assert_eq!(button(&mut b, "Fix  f"), [Cmd::Agents]);
+        b.key(K::Esc, 0);
+        b.w = 20;
+        button(&mut b, "More…");
+        assert!(b.has("Keys"));
+    }
+
+    #[test]
+    fn a_form_is_saved_or_left_by_mouse() {
+        let mut b = Bench::form(&["one"]);
+        assert!(button(&mut b, "Write With Agent").contains(&Cmd::WriteUp));
+        assert_eq!(button(&mut b, "Cancel  Esc"), [Cmd::Quit]);
+    }
+
+    #[test]
+    fn a_branch_without_one_offers_a_worktree() {
+        let mut b = Bench::new(pr(), local());
+        b.v = View::new();
+        b.v.set(Ok(Look {
+            pr: None,
+            local: Local {
+                branch: Some("main".into()),
+                ..local()
+            },
+            start: None,
+        }));
+        assert_eq!(b.click("New Worktree"), [Cmd::NewWorktree]);
+        assert_eq!(b.click("Look Again"), [Cmd::Reload]);
+    }
+
     #[test]
     fn shows_what_stands_before_the_merge() {
         let mut b = Bench::new(pr(), local());
@@ -2306,7 +2524,7 @@ mod tests {
         // Picked ones only, in the order of the page.
         b.to("☐ bob");
         b.typed(" ");
-        assert!(b.has("☑ bob") && b.has("give 1 to an agent"));
+        assert!(b.has("☑ bob") && b.has("Give 1 to an Agent"));
         b.click("☐ src/a.rs");
         b.typed("a");
         let Mode::Agents(_, task) = &b.v.mode else {
