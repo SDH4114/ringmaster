@@ -8,6 +8,7 @@ pub mod view;
 
 use crate::editor::keys::Event;
 use crate::pr::gh::{Gh, Past};
+use crate::projectsetup::teardown_of;
 use crate::tui::{LIST_KEYS, Screen, copy, window};
 use crate::worktree::{self, Worktree};
 use look::{Doomed, Fate, Held, Removed};
@@ -28,7 +29,8 @@ Usage: ring worktrees [--all]                 look at them, remove them;
 One can go when its work is merged (squashed too), its pull request is closed
 or its folder is gone. Uncommitted changes and ignored files that are nowhere
 else are named; with them a folder goes to the Trash, and a branch with work
-of its own stays. Nothing is removed without a yes.
+of its own stays. Nothing is removed without a yes. The teardown command of
+the project's ringmaster.toml runs first; when it fails, the worktree stays.
 ";
 
 struct Args {
@@ -63,10 +65,11 @@ pub fn run(args: &[String]) -> i32 {
         let a = parse(args)?;
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         let cwd = cwd.canonicalize().unwrap_or(cwd);
-        let place = Place::new(cwd, a.all);
+        let mut place = Place::new(cwd, a.all);
         if a.list {
             return list(&place, a.json);
         }
+        place.teardown = crate::config::UserLayer::load().config.worktree_teardown != "skip";
         let mut screen = Screen::open("Worktrees", &format!("{LIST_KEYS} super+r"))?;
         Ok(Program::new(place).run(&mut screen))
     };
@@ -83,13 +86,20 @@ struct Place {
     /// The main checkout of the repository here.
     one: Option<PathBuf>,
     all: bool,
+    /// Teardown scripts of projects run (`worktree_teardown`).
+    teardown: bool,
 }
 
 impl Place {
     fn new(cwd: PathBuf, all: bool) -> Place {
         let one = worktree::main_checkout(&cwd).ok();
         let all = all || one.is_none();
-        Place { cwd, one, all }
+        Place {
+            cwd,
+            one,
+            all,
+            teardown: false,
+        }
     }
 
     /// The repositories, each by its main checkout.
@@ -118,7 +128,13 @@ impl Place {
                 Err(_) if self.all => continue,
                 Err(e) => return Err(e),
             };
+            let (teardown, note) = match self.teardown.then(|| teardown_of(&root)) {
+                Some(Ok(t)) => (t, None),
+                Some(Err(e)) => (None, Some(format!("no teardown script runs: {e}"))),
+                None => (None, None),
+            };
             out.push(Repo {
+                teardown,
                 trees: trees
                     .map(|t| Tree {
                         here: self.cwd.starts_with(&t.path),
@@ -126,7 +142,7 @@ impl Place {
                     })
                     .collect(),
                 root,
-                note: None,
+                note,
             });
         }
         Ok(out)
@@ -324,8 +340,13 @@ pub fn deletion(dir: &Path, terminals: &[(PathBuf, i32)]) -> Result<Deletion, St
         let s = if ending.len() == 1 { "ends" } else { "end" };
         says.insert(0, format!("{} {s}", look::names(&ending, 3)));
     }
+    let teardown = teardown_of(&root).unwrap_or_else(|e| {
+        says.push(format!("no teardown script runs: {e}"));
+        None
+    });
     let says: Vec<String> = says.iter().map(|s| sentence(s)).collect();
     let name = Tree::new(tree.clone()).name();
+    let gone = tree.gone;
     let (trash, with_branch) = (facts.at_risk(), facts.branch_goes());
     Ok(Deletion {
         title: format!("Delete the worktree of {name}?"),
@@ -337,6 +358,7 @@ pub fn deletion(dir: &Path, terminals: &[(PathBuf, i32)]) -> Result<Deletion, St
             held,
             pull: None,
             with_branch,
+            teardown: teardown.filter(|_| !gone),
         },
     })
 }
@@ -603,9 +625,10 @@ impl Program {
             l => format!("Removing {} worktrees…", l.len()),
         });
         self.beside(move |tx| {
-            for d in &list {
-                let r = look::remove(d, crate::os::trash);
-                let _ = tx.send(News::Removed(d.tree.path.clone(), r));
+            for d in list {
+                let path = d.tree.path.clone();
+                let r = look::finish(d, crate::os::trash);
+                let _ = tx.send(News::Removed(path, r));
             }
             let _ = tx.send(News::Cleaned);
         });

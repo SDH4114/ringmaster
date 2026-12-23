@@ -141,6 +141,54 @@ pub fn confirm_required(
     }
 }
 
+/// Two ways to go on and Cancel; `on_pick` gets which. No dialog tool = no.
+pub fn confirm_choice(
+    _window: &Window,
+    message: &str,
+    info: &str,
+    ways: [&str; 2],
+    on_pick: impl Fn(usize) + 'static,
+) {
+    let text = format!("{message}\n\n{info}");
+    let picked = match tool(&["zenity", "kdialog"]) {
+        // It prints the extra button, and ends like Cancel for it.
+        Some("zenity") => Command::new("zenity")
+            .args([
+                "--question",
+                "--title=Ringmaster",
+                "--no-wrap",
+                "--no-markup",
+            ])
+            .arg(format!("--text={text}"))
+            .arg(format!("--ok-label={}", ways[0]))
+            .arg(format!("--extra-button={}", ways[1]))
+            .arg("--cancel-label=Cancel")
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| match o.status.success() {
+                true => Some(0),
+                false => (String::from_utf8_lossy(&o.stdout).trim() == ways[1]).then_some(1),
+            }),
+        Some(_) => Command::new("kdialog")
+            .args(["--title", "Ringmaster", "--warningyesnocancel", &text])
+            .args(["--yes-label", ways[0], "--no-label", ways[1]])
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+            .and_then(|s| s.code())
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|c| *c < 2),
+        None => {
+            eprintln!("ring: cancelled, install zenity or kdialog to confirm");
+            None
+        }
+    };
+    if let Some(way) = picked {
+        on_pick(way);
+    }
+}
+
 /// `confirm_required` that also reports Cancel (and no dialog tool = no).
 pub fn confirm_answer(
     _window: &Window,

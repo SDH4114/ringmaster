@@ -371,6 +371,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     choice(&crate::config::KEEP_AWAKE),
                 ),
                 item(
+                    "worktree_teardown",
+                    "Teardown scripts",
+                    "A project's own, before its worktree is deleted · ask: shows it first",
+                    choice(&crate::projectsetup::TEARDOWN),
+                ),
+                item(
                     "agent_approvals",
                     "Agents approve helpers",
                     "safe: listed commands only (agent_safe_commands) · all · off: only you",
@@ -659,6 +665,7 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "agent_view" => cfg.agent_view.clone(),
         "continue_after_limit" => b(cfg.continue_after_limit),
         "chat_snapshots" => b(cfg.chat_snapshots),
+        "worktree_teardown" => cfg.worktree_teardown.clone(),
         "keep_awake" => cfg.keep_awake.clone(),
         "agent_approvals" => cfg.agent_approvals.clone(),
         "agent_helpers_max" => n(cfg.agent_helpers_max as f64),

@@ -5,6 +5,7 @@ use super::look::{Doomed, Facts, Fate, Held, Removed, many, names};
 use crate::chat::history::ago;
 use crate::editor::keys::{K, Key, MouseKind, m};
 use crate::pr::gh::Past;
+use crate::projectsetup::Teardown;
 use crate::spaceform::tilde;
 use crate::tui::{
     ACCENT, Colors, DIM, Entry, Ink, Rgb, Spot, Title, cells, head, is_yes, latin, mix, overlay,
@@ -97,6 +98,8 @@ pub struct Repo {
     pub trees: Vec<Tree>,
     /// Why GitHub wasn't asked, when that matters.
     pub note: Option<String>,
+    /// What its `ringmaster.toml` runs before a worktree goes.
+    pub teardown: Option<Teardown>,
 }
 
 enum Mode {
@@ -506,6 +509,7 @@ impl View {
                         held: f.held.clone(),
                         pull: t.pull.clone(),
                         with_branch: f.branch_goes(),
+                        teardown: r.teardown.clone(),
                     });
                 }
             }
@@ -802,7 +806,12 @@ impl Doomed {
     }
 
     fn after(&self, now: i64) -> String {
-        self.facts(now).after().join("; ")
+        let mut all = self.facts(now).after();
+        if let Some(t) = self.teardown.as_ref().filter(|_| !self.tree.gone) {
+            let command = t.command.split_whitespace().collect::<Vec<_>>().join(" ");
+            all.insert(0, format!("runs `{command}` in it first (ringmaster.toml)"));
+        }
+        all.join("; ")
     }
 }
 
@@ -1095,6 +1104,7 @@ mod tests {
                 root: "/home/me/ring".into(),
                 trees,
                 note: None,
+                teardown: None,
             }]));
         }
 

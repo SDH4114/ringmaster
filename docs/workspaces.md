@@ -54,6 +54,20 @@ Setup runs on the local host using `sh -c`, with its working directory set to th
 
 When an agent runs `ring agent start` in a project whose `ringmaster.toml` has workspace settings, the command waits while the Ringmaster window asks you (a sheet plus a notification listing the variables, paths and setup). Trust and Start continues; Cancel, no open window or no answer within 2 minutes refuses the helper. Only a connection registered as a window app can answer, so an agent's flag is not consent; the old `--trust-project` flag is still accepted and changes nothing. This is a guardrail for cooperating agents, not a sandbox: a process that registers itself as a window app could answer too. `ring agent finish <terminal> --merge` names its source and destination, checks that both are clean, and merges into the original coordinator checkout. `--keep` preserves the worktree.
 
+### Before a worktree is deleted
+
+`teardown` in the same `[workspace]` section stops what `setup` started:
+
+```toml
+teardown = "docker compose down --volumes"
+```
+
+It runs in the worktree before the worktree is deleted: by **Delete Worktree Checkout…**, by `ring worktrees` and by `ring agent finish --merge` or `--drop`. **Archive Space** keeps the files, so it doesn't run it. The script comes from the main checkout's `ringmaster.toml`, not from the worktree, where an agent may have changed it.
+
+- `worktree_teardown = "ask"` (default) shows the command and lets you skip it, `"run"` runs it after the usual question, `"skip"` never does. `ring worktrees` names the command in its question. For a helper agent you agree to it when it starts; if the command changed since, finishing refuses.
+- It gets `[workspace.env]`, `RING_ROOT_PATH` (the main checkout) and `RING_WORKTREE_PATH`. `RING_WORKSPACE_NAME` isn't set, since a space can be renamed: name things after the folder, `$(basename "$RING_WORKTREE_PATH")`, in both scripts.
+- When it fails or takes longer than 5 minutes, the worktree and its terminals stay. The window then offers **Delete Anyway**.
+
 ## Clean up worktrees
 
 **Spaces + → Clean Up Worktrees…**, a space's right-click menu, `clean_worktrees` or `ring worktrees` lists the worktrees of the repository with what stands in the way of removing each. Tab (or `--all`) shows those of every project.

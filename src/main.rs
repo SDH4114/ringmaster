@@ -90,7 +90,7 @@ macro_rules! win_ref {
     };
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -251,6 +251,8 @@ enum UserEvent {
     WorktreeSeen(WindowId, Result<Box<trees::Deletion>, String>),
     /// The yes to it.
     DeleteWorktree(WindowId, Box<trees::look::Doomed>),
+    /// The project's teardown script ran in it: whether it worked.
+    TornDown(WindowId, Box<trees::look::Doomed>, Result<(), String>),
     WorktreeDeleted(Result<String, String>),
     /// New output of the tab row's status command (from runner `0`).
     StatusText(u64, String),
@@ -1929,6 +1931,8 @@ struct App {
     /// How often a name was looked for, for the branch in this folder, and
     /// whether that goes on now.
     naming: HashMap<PathBuf, (u8, bool)>,
+    /// Worktrees whose teardown script runs now.
+    tearing: HashSet<PathBuf>,
     /// Held while Ringmaster is open (`keep_awake = "on"`); while agents
     /// work the core keeps the computer awake and says so.
     awake: Option<os::Awake>,
@@ -2104,6 +2108,7 @@ impl App {
             glance: Glance::default(),
             watches: Vec::new(),
             naming: HashMap::new(),
+            tearing: HashSet::new(),
             awake: None,
             core_awake: false,
             wheel_px: (0.0, 0.0),
@@ -15545,6 +15550,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::DeleteWorktree(wid, doomed) => {
                 self.delete_worktree(event_loop, wid, doomed);
             }
+            UserEvent::TornDown(wid, doomed, r) => self.torn_down(event_loop, wid, doomed, r),
             UserEvent::WorktreeDeleted(r) => match r {
                 Ok(text) => self.push_toast("Worktree deleted".into(), text, "done", None),
                 Err(e) => self.error_toast("The worktree stays", &e),

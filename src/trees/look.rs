@@ -5,10 +5,18 @@
 use crate::agenttask::{GitOp, paused_op};
 use crate::pr::gh::{Past, State};
 use crate::pr::source;
+use crate::projectsetup::Teardown;
 use crate::review::repo::{self, git, line};
 use crate::worktree::{self, Worktree};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+
+impl Held {
+    /// Files that are nowhere else.
+    fn at_risk(&self) -> bool {
+        !self.changed.is_empty() || !self.ignored.is_empty()
+    }
+}
 
 /// What is in a checkout.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -425,7 +433,7 @@ impl Facts<'_> {
 
     /// Files that are lost with it.
     pub fn at_risk(&self) -> bool {
-        !self.held.changed.is_empty() || !self.held.ignored.is_empty()
+        self.held.at_risk()
     }
 
     /// Its branch isn't needed any more either.
@@ -558,6 +566,21 @@ pub struct Doomed {
     pub held: Held,
     pub pull: Option<Past>,
     pub with_branch: bool,
+    /// The project's script that runs in it first.
+    pub teardown: Option<Teardown>,
+}
+
+/// Runs its teardown script, if it has one. What that left behind is no
+/// news to `remove`.
+pub fn tear_down(d: &mut Doomed, path: Option<&str>) -> Result<(), String> {
+    let Some(script) = d.teardown.take().filter(|_| !d.tree.gone) else {
+        return Ok(());
+    };
+    let done = script.run(&d.repo, &d.tree.path, path);
+    if let Ok(held) = read(&d.repo, &d.tree) {
+        d.held = held;
+    }
+    done
 }
 
 /// What became of it.
@@ -589,16 +612,15 @@ impl Removed {
     }
 }
 
-/// Removes it, unless something in it changed since. With files that are
-/// nowhere else its folder goes to the Trash, not away.
-pub fn remove(d: &Doomed, trash: fn(&Path) -> Result<(), String>) -> Result<Removed, String> {
+/// Whether it can still go as it was agreed to: what is there now.
+fn still(d: &Doomed) -> Result<(Worktree, Held), String> {
     let changed = "It changed meanwhile: look again";
     let list = worktree::list(&d.repo)?;
-    let t = list.iter().find(|w| w.path == d.tree.path);
+    let t = list.into_iter().find(|w| w.path == d.tree.path);
     let t = t.ok_or("It is gone already")?;
-    let held = read(&d.repo, t)?;
+    let held = read(&d.repo, &t)?;
     let now = Facts {
-        tree: t,
+        tree: &t,
         held: &held,
         programs: &programs(&t.path),
         pull: d.pull.as_ref(),
@@ -610,14 +632,31 @@ pub fn remove(d: &Doomed, trash: fn(&Path) -> Result<(), String>) -> Result<Remo
     }
     // What is gone since then is no loss: an editor closed its files.
     let known = |now: &[String], then: &[String]| now.iter().all(|f| then.contains(f));
-    let same = *t == d.tree
+    let same = t == d.tree
         && known(&held.changed, &d.held.changed)
         && known(&held.ignored, &d.held.ignored)
         && (held.paused.is_none() || held.paused == d.held.paused);
     if !same || d.with_branch && !now.branch_goes() {
         return Err(changed.into());
     }
-    let trashed = now.at_risk();
+    Ok((t, held))
+}
+
+/// Runs its teardown and removes it, unless something in it changed since.
+/// When the script fails, it stays.
+pub fn finish(mut d: Doomed, trash: fn(&Path) -> Result<(), String>) -> Result<Removed, String> {
+    if d.teardown.is_some() {
+        still(&d)?;
+        tear_down(&mut d, None)?;
+    }
+    remove(&d, trash)
+}
+
+/// Removes it, unless something in it changed since. With files that are
+/// nowhere else its folder goes to the Trash, not away.
+pub fn remove(d: &Doomed, trash: fn(&Path) -> Result<(), String>) -> Result<Removed, String> {
+    let (t, held) = still(d)?;
+    let trashed = held.at_risk();
     if trashed {
         trash(&t.path)?;
     }
@@ -1005,7 +1044,38 @@ pub mod tests {
             held,
             pull: None,
             with_branch,
+            teardown: None,
         }
+    }
+
+    #[test]
+    fn a_teardown_runs_first_and_can_say_no() {
+        let (t, w) = with_tree("teardown");
+        let script = |command: &str| {
+            Some(Teardown {
+                command: command.into(),
+                env: Default::default(),
+            })
+        };
+        let with = |command: &str| Doomed {
+            teardown: script(command),
+            ..doomed(&t, &w)
+        };
+        let e = finish(with("echo no database; exit 1"), no_trash).unwrap_err();
+        assert!(e.contains("no database") && w.path.is_dir(), "{e}");
+        // Something new in it: the script isn't even started.
+        let d = with("touch ../ran");
+        std::fs::write(w.path.join("mine.txt"), "1\n").unwrap();
+        assert!(finish(d, no_trash).is_err() && !w.path.with_file_name("ran").exists());
+        std::fs::remove_file(w.path.join("mine.txt")).unwrap();
+        // A folder that is gone has nothing to run in.
+        let mut d = with("exit 1");
+        d.tree.gone = true;
+        assert_eq!(tear_down(&mut d, None), Ok(()));
+        // What the script leaves behind doesn't stop it, and isn't lost.
+        let r = finish(with("echo dump > dump.sql"), to_trash).unwrap();
+        assert!(r.trashed && !w.path.exists());
+        assert!(w.path.with_extension("trash").join("dump.sql").is_file());
     }
 
     fn to_trash(p: &Path) -> Result<(), String> {

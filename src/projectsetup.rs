@@ -5,6 +5,7 @@
 //! copy_files = [".env"]
 //! shared_dirs = ["node_modules"]
 //! setup = "npm run prepare"
+//! teardown = "docker compose down"
 //! [workspace.env]
 //! APP_MODE = "development"
 //! ```
@@ -20,9 +21,51 @@ pub struct Config {
     pub copy_files: Vec<String>,
     pub shared_dirs: Vec<String>,
     pub setup: Option<String>,
+    /// Runs in a worktree before it is deleted.
+    pub teardown: Option<String>,
+}
+
+/// What `worktree_teardown` may say.
+pub const TEARDOWN: [&str; 3] = ["ask", "run", "skip"];
+
+/// A project's teardown script.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Teardown {
+    pub command: String,
+    pub env: BTreeMap<String, String>,
+}
+
+/// That of the repository with its main checkout at `repo`: what a worktree
+/// says itself may be an agent's doing.
+pub fn teardown_of(repo: &Path) -> Result<Option<Teardown>, String> {
+    Ok(load(repo)?.and_then(|c| c.teardown()))
+}
+
+impl Teardown {
+    /// Runs it in the checkout `tree`. `path` as in `run_setup`.
+    pub fn run(&self, repo: &Path, tree: &Path, path: Option<&str>) -> Result<(), String> {
+        let env = &self.env;
+        Script {
+            what: "teardown",
+            command: &self.command,
+            source: repo,
+            dest: tree,
+            name: None,
+            env,
+            path,
+            limit: TEARDOWN_TIMEOUT,
+        }
+        .run()
+    }
 }
 
 impl Config {
+    pub fn teardown(self) -> Option<Teardown> {
+        let command = self.teardown.filter(|t| !t.trim().is_empty())?;
+        let env = self.env;
+        Some(Teardown { command, env })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.env.is_empty()
             && self.copy_files.is_empty()
@@ -45,12 +88,15 @@ impl Config {
             }
             text
         }
+        let teardown = self.teardown.as_deref().filter(|t| !t.trim().is_empty());
+        let teardown = teardown.map(|t| format!("\nTeardown: {t}"));
         format!(
-            "Environment: {}\nCopied: {}\nShared: {}\nSetup: {}",
+            "Environment: {}\nCopied: {}\nShared: {}\nSetup: {}{}",
             list(&mut self.env.keys(), usize::MAX),
             list(&mut self.copy_files.iter(), 12),
             list(&mut self.shared_dirs.iter(), 12),
             self.setup.as_deref().unwrap_or("none"),
+            teardown.unwrap_or_default(),
         )
     }
 }
@@ -241,6 +287,7 @@ pub fn prepare(source: &Path, dest: &Path, cfg: &Config) -> Result<Vec<String>, 
 
 /// How long a setup command may run before it is stopped.
 pub const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// Bytes of each output stream kept for the error message (the end).
 const OUTPUT_TAIL: usize = 16 * 1024;
 
@@ -268,65 +315,97 @@ fn run_setup_within(
     path: Option<&str>,
     limit: std::time::Duration,
 ) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-    use std::process::Stdio;
     let Some(command) = cfg.setup.as_ref().filter(|s| !s.trim().is_empty()) else {
         return Ok(());
     };
-    let mut cmd = std::process::Command::new("sh");
-    if let Some(path) = path {
-        cmd.env("PATH", path);
+    let env = &cfg.env;
+    Script {
+        what: "setup",
+        command,
+        source,
+        dest,
+        name: Some(name),
+        env,
+        path,
+        limit,
     }
-    let mut child = cmd
-        .args(["-c", command])
-        .current_dir(dest)
-        .envs(&cfg.env)
-        .env("RING_ROOT_PATH", source)
-        .env("RING_WORKTREE_PATH", dest)
-        .env("RING_WORKSPACE_NAME", name)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Its own process group, so a timeout stops what it started too.
-        .process_group(0)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    // Read both pipes as it runs (a full pipe would stall the command),
-    // keeping the last OUTPUT_TAIL bytes of each.
-    let stdout = crate::agenttask::collect(child.stdout.take(), Some(OUTPUT_TAIL));
-    let stderr = crate::agenttask::collect(child.stderr.take(), Some(OUTPUT_TAIL));
-    let exited = crate::agenttask::wait_unreaped(&child, limit).inspect_err(|_| {
+    .run()
+}
+
+/// A command of the project for the checkout `dest`.
+struct Script<'a> {
+    what: &'a str,
+    command: &'a str,
+    source: &'a Path,
+    dest: &'a Path,
+    name: Option<&'a str>,
+    env: &'a BTreeMap<String, String>,
+    path: Option<&'a str>,
+    limit: std::time::Duration,
+}
+
+impl Script<'_> {
+    fn run(&self) -> Result<(), String> {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+        let (what, limit) = (self.what, self.limit);
+        let mut cmd = std::process::Command::new("sh");
+        if let Some(path) = self.path {
+            cmd.env("PATH", path);
+        }
+        cmd.args(["-c", self.command])
+            .current_dir(self.dest)
+            .envs(self.env)
+            .env("RING_ROOT_PATH", self.source)
+            .env("RING_WORKTREE_PATH", self.dest);
+        if let Some(name) = self.name {
+            cmd.env("RING_WORKSPACE_NAME", name);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Its own process group, so a timeout stops what it started too.
+            .process_group(0)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        // Read both pipes as it runs (a full pipe would stall the command),
+        // keeping the last OUTPUT_TAIL bytes of each.
+        let stdout = crate::agenttask::collect(child.stdout.take(), Some(OUTPUT_TAIL));
+        let stderr = crate::agenttask::collect(child.stderr.take(), Some(OUTPUT_TAIL));
+        let exited = crate::agenttask::wait_unreaped(&child, limit).inspect_err(|_| {
+            crate::agenttask::kill_group(&child);
+            let _ = child.wait();
+        })?;
+        let Some(ok) = exited else {
+            crate::agenttask::kill_group(&child);
+            let _ = child.wait();
+            return Err(format!(
+                "{what} did not finish within {} minutes and was stopped",
+                limit.as_secs() / 60
+            ));
+        };
+        // A successful setup may leave a service running on purpose; a
+        // failed one's leftovers go (signalled before reaping, so the group
+        // id is still this child's).
+        if ok {
+            let _ = child.wait();
+            return Ok(());
+        }
         crate::agenttask::kill_group(&child);
-        let _ = child.wait();
-    })?;
-    let Some(ok) = exited else {
-        crate::agenttask::kill_group(&child);
-        let _ = child.wait();
-        return Err(format!(
-            "setup did not finish within {} minutes and was stopped",
-            limit.as_secs() / 60
-        ));
-    };
-    // A successful setup may leave a service running on purpose; a
-    // failed one's leftovers go (signalled before reaping, so the group
-    // id is still this child's).
-    if ok {
-        let _ = child.wait();
-        return Ok(());
+        let status = child.wait().map_err(|e| e.to_string())?;
+        // Something it started in the background may keep a pipe open: take
+        // what arrived instead of waiting for it.
+        let text = |c: crate::agenttask::Collected| {
+            let bytes = c.finish(crate::agenttask::OUTPUT_GRACE, Some(OUTPUT_TAIL));
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        Err(format!(
+            "{what} failed ({status}):\n{}\n{}",
+            text(stdout),
+            text(stderr)
+        ))
     }
-    crate::agenttask::kill_group(&child);
-    let status = child.wait().map_err(|e| e.to_string())?;
-    // Something it started in the background may keep a pipe open: take
-    // what arrived instead of waiting for it.
-    let text = |c: crate::agenttask::Collected| {
-        let bytes = c.finish(crate::agenttask::OUTPUT_GRACE, Some(OUTPUT_TAIL));
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    Err(format!(
-        "setup failed ({status}):\n{}\n{}",
-        text(stdout),
-        text(stderr)
-    ))
 }
 
 #[cfg(test)]
@@ -377,6 +456,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn teardown_is_the_projects_own_and_runs_in_the_worktree() {
+        let base = std::env::temp_dir().join(format!("ring-teardown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (repo, tree) = (base.join("repo"), base.join("tree"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        assert_eq!(teardown_of(&repo), Ok(None));
+        let file = |text: &str| std::fs::write(repo.join("ringmaster.toml"), text).unwrap();
+        file("[workspace]\nteardown = ' '");
+        assert_eq!(teardown_of(&repo), Ok(None));
+        file("[workspace]\nteardown = 3");
+        assert!(teardown_of(&repo).is_err());
+        file(
+            "[workspace]\nteardown = 'echo \"$STAGE $RING_ROOT_PATH $RING_WORKTREE_PATH\" > said; exit $CODE'\n[workspace.env]\nSTAGE = 'dev'\nCODE = '0'",
+        );
+        let mut t = teardown_of(&repo).unwrap().unwrap();
+        t.run(&repo, &tree, None).unwrap();
+        let said = std::fs::read_to_string(tree.join("said")).unwrap();
+        assert_eq!(said, format!("dev {} {}\n", repo.display(), tree.display()));
+        t.env.insert("CODE".into(), "4".into());
+        let e = t.run(&repo, &tree, None).unwrap_err();
+        assert!(e.starts_with("teardown failed"), "{e}");
+        // Asked about together with the rest.
+        let c = load(&repo).unwrap().unwrap();
+        assert!(!c.is_empty() && c.trust_summary().contains("\nTeardown: echo"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn setup_stops_at_its_time_limit_with_what_it_started() {

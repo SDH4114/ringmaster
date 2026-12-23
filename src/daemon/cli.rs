@@ -868,7 +868,12 @@ fn agent_cmd(rest: &[String]) -> Res {
             // The caller is an agent, so a flag it passes can't be the
             // person's consent: the person approves in the window. Older
             // callers may still pass --trust-project; it changes nothing.
-            if let Some(config) = setup.as_ref().filter(|s| !s.is_empty()) {
+            let teardown = setup
+                .clone()
+                .and_then(|c| c.teardown())
+                .filter(|_| cfg.worktree_teardown != "skip");
+            let asks = |s: &&crate::projectsetup::Config| !s.is_empty() || teardown.is_some();
+            if let Some(config) = setup.as_ref().filter(asks) {
                 eprintln!(
                     "ring agent: {} has workspace setup; waiting for approval in the Ringmaster window…",
                     source.display()
@@ -975,7 +980,12 @@ fn agent_cmd(rest: &[String]) -> Res {
                 ("worktree", dir.to_string_lossy().into_owned()),
                 ("branch", branch.clone()),
                 ("origin", source.to_string_lossy().into_owned()),
+                // What the person said yes to, for `finish`.
+                ("teardown", teardown.map(|t| t.command).unwrap_or_default()),
             ] {
+                if v.is_empty() {
+                    continue;
+                }
                 c.call(Op::Label {
                     t: info.id.clone(),
                     key: k.into(),
@@ -1114,6 +1124,30 @@ fn agent_cmd(rest: &[String]) -> Res {
                             .unwrap_or_else(|| "the main checkout".into())
                     ))
                 })?;
+            }
+            // While it still runs: when this fails it can be finished again.
+            if let Some(command) = info.labels.get("teardown") {
+                let now = crate::projectsetup::teardown_of(&main).map_err(bad)?;
+                let mode = crate::config::UserLayer::load().config.worktree_teardown;
+                let now = now.filter(|_| mode != "skip");
+                if let Some(t) = now {
+                    if t.command != *command {
+                        return Err(bad(format!(
+                            "The teardown script in {}/ringmaster.toml isn't the one that was approved: finish with --keep",
+                            main.display()
+                        )));
+                    }
+                    eprintln!("Teardown: {command}");
+                    t.run(&main, &wt, None).map_err(|e| {
+                        bad(format!("{e}\nNothing was removed: finish again, or --keep"))
+                    })?;
+                    if how == "merge" && !crate::worktree::is_clean(&wt).map_err(bad)? {
+                        return Err(bad(format!(
+                            "The teardown script left changes in {}: --drop removes them (the work is merged)",
+                            wt.display()
+                        )));
+                    }
+                }
             }
             let _ = c.call(Op::Kill {
                 t: info.id.clone(),

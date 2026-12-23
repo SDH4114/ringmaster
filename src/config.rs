@@ -199,6 +199,10 @@ chat_snapshots = true
 # in the Applications folder, on Linux the program. Known editors are found
 # by themselves.
 open_in = []
+# The `teardown` command of a project's ringmaster.toml, before one of its
+# worktrees is deleted: "ask" = shown first, "run" = without asking,
+# "skip" = never.
+worktree_teardown = "ask"
 # Keep the computer from falling asleep: "agents" = while an agent works,
 # "on" = while Ringmaster is open, "off" = never. The screen may still turn
 # off, and a closed lid still puts it to sleep.
@@ -365,6 +369,7 @@ pub struct Config {
     pub agent_approvals: String,
     pub agent_safe_commands: Vec<String>,
     pub open_in: Vec<String>,
+    pub worktree_teardown: String,
     pub agent_helpers_max: usize,
     pub usage_bar: bool,
     pub usage_claude: bool,
@@ -459,6 +464,7 @@ impl Default for Config {
             keep_awake: "off".into(),
             agent_approvals: "safe".into(),
             open_in: Vec::new(),
+            worktree_teardown: "ask".into(),
             agent_safe_commands: [
                 "git status",
                 "git diff",

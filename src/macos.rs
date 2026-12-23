@@ -476,6 +476,37 @@ pub fn confirm_sheet(
     alert.beginSheetModalForWindow_completionHandler(&ns, Some(&handler));
 }
 
+/// Two ways to go on, the first by Enter, and Cancel; `on_pick` gets which.
+pub fn confirm_choice(
+    window: &Window,
+    message: &str,
+    info: &str,
+    ways: [&str; 2],
+    on_pick: impl Fn(usize) + 'static,
+) {
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSModalResponse};
+    use objc2_foundation::NSString;
+    let Some(ns) = ns_window(window) else { return };
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(info));
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    for button in [ways[0], ways[1], "Cancel"] {
+        alert.addButtonWithTitle(&NSString::from_str(button));
+    }
+    let handler = block2::RcBlock::new(move |response: NSModalResponse| {
+        match response - NSAlertFirstButtonReturn {
+            0 => on_pick(0),
+            1 => on_pick(1),
+            _ => {}
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&ns, Some(&handler));
+}
+
 /// `confirm_sheet` that also reports Cancel: `on_answer(true)` for `ok`.
 pub fn confirm_answer(
     window: &Window,

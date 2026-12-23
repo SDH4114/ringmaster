@@ -62,6 +62,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Review the changes (Cmd+Option+V, `ring review`): comment on lines and send the comments to an agent as one message, stage or discard single lines, both versions side by side
 - The branch's pull request in a pane (Cmd+Option+P, `ring pr`, needs `gh`): checks with their logs, comments, merging, a form that opens one; an agent fixes the failed checks. New worktrees from an issue, a pull request or a branch (Cmd+Option+B)
 - `ring worktrees` says which checkouts can go and what is only in them; files that are nowhere else go to the Trash, not away
+- A worktree without a name is named after your first message to the agent; a project's `teardown` runs before a worktree is deleted
 - Open In: a space's folder, or a file, in the editors and Git tools you have; the space's menu also has its issue, its pull request and the links in its note
 - Resources (Cmd+Option+E, `ring top`): CPU, memory and ports of every terminal; the sidebar shows the servers of a space, a click opens them. Keep Awake holds the computer while agents work (`keep_awake`)
 - Settings > Shortcuts lists every command with its keys: search by name or by pressing a key, press a new one, see what it is taken from, bring the built-in keys back. It edits only its own lines in `keybinds`
