@@ -17,13 +17,17 @@ pub struct Record {
     pub empty: bool,
 }
 
+/// Their folders in the state folder.
+pub const ARCHIVED: &str = "archived-spaces";
+pub const SLEEPING: &str = "sleeping-spaces";
+
 pub fn dir() -> PathBuf {
-    crate::session::state_dir().join("archived-spaces")
+    crate::session::state_dir().join(ARCHIVED)
 }
 
 /// The same records of spaces that are asleep: they stay in the sidebar.
 pub fn sleeping() -> PathBuf {
-    crate::session::state_dir().join("sleeping-spaces")
+    crate::session::state_dir().join(SLEEPING)
 }
 
 /// The record `id` of `folder`.

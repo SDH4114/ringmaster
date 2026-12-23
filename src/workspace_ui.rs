@@ -168,7 +168,7 @@ impl App {
                 // One the person named keeps that.
                 let ours = s.name.as_deref().is_none_or(|n| n == old);
                 if ours && s.dir.as_deref().and_then(real) == real(root) {
-                    s.name = Some(branchname::title(&name));
+                    s.name = Some(branchname::title(&name, old));
                 }
             }
         }
@@ -1527,7 +1527,7 @@ impl App {
             space.machine.clone(),
             space.preset.clone(),
             space.collapsed,
-            space.muted,
+            (space.muted, space.pinned),
             space.env.clone(),
         );
         let (target, target_sid, rest) = match ns {
@@ -1575,15 +1575,18 @@ impl App {
             .get_mut(&target)
             .and_then(|t| t.book.space_mut(target_sid))
         {
-            let (name, dir, machine, preset, collapsed, muted, env) = props;
+            let (name, dir, machine, preset, collapsed, (muted, pinned), env) = props;
             space.name = name;
             space.dir = dir;
             space.machine = machine;
             space.preset = preset;
             space.collapsed = collapsed;
-            space.muted = muted;
+            (space.muted, space.pinned) = (muted, pinned);
             space.env = env;
             space.asleep = asleep;
+        }
+        if let Some(t) = self.wins.get_mut(&target) {
+            t.book.arrange();
         }
         for t in rest {
             self.active = Some(here);

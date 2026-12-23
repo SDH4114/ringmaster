@@ -112,7 +112,7 @@ pub struct Row<W, P> {
     pub icon: String,
     /// Dragging it moves this.
     pub drag: Option<Drag<W>>,
-    /// An agent kept at the top.
+    /// An agent or a space kept at the top.
     pub pinned: bool,
     /// A space's chevron: unfolded or not, and what clicking it does.
     pub fold: Option<(bool, Click<W, P>)>,
@@ -358,7 +358,8 @@ pub fn build<W: Clone, P: Clone + PartialEq>(
             row.tone = Tone::Current;
         }
         row.detail = RowLayout::render(&layouts.space.detail, &fields);
-        row.asleep = space.fields.iter().any(|(k, _)| k == "asleep");
+        let says = |key: &str| space.fields.iter().any(|(k, _)| k == key);
+        (row.asleep, row.pinned) = (says("asleep"), says("pinned"));
         row.indent = usize::from(space.child);
         row.click = Some(Click::Window(space.at.clone()));
         row.drag = Some(Drag::Space(space.at.clone()));

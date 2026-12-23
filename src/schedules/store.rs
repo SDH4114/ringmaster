@@ -362,8 +362,17 @@ pub struct Due {
 impl Book {
     /// What is known; nothing when the file can't be read.
     pub fn load(path: &Path) -> Book {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        serde_json::from_str(&text).unwrap_or_default()
+        Book::read(path).unwrap_or_default()
+    }
+
+    /// The same for who must know when the file can't be read.
+    pub fn read(path: &Path) -> Result<Book, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Book::default()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {

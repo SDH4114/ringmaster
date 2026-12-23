@@ -12,6 +12,8 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Move to Trash with confirmation.
 - [x] Safe worktree cleanup: what is merged, what would be lost, the Trash for files that are nowhere else.
 - [x] CPU, memory and ports of every terminal; servers in the sidebar, opened from there; leftovers of closed terminals.
+- [x] Pinned spaces, and a prefix for the branches Ringmaster makes.
+- [x] Automatic cleanup of finished worktrees by rules, off by default, with a log.
 - [x] Put a space to sleep and wake it; idle chat agents end by themselves.
 - [x] Sparse checkout: a worktree with only some folders, sets of folders a project offers.
 - [x] Workspace status and notes, nested repository discovery and opening folders as child spaces.

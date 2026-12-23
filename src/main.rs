@@ -115,6 +115,7 @@ include!("chat_ui.rs");
 include!("goto_ui.rs");
 include!("shortcuts_ui.rs");
 include!("send_ui.rs");
+include!("clean_ui.rs");
 include!("dictation_ui.rs");
 include!("picture_ui.rs");
 include!("limit_ui.rs");
@@ -275,6 +276,8 @@ enum UserEvent {
     /// The project's teardown script ran in it: whether it worked.
     TornDown(WindowId, Box<trees::Doom>, Result<(), String>),
     WorktreeDeleted(Result<String, String>),
+    /// A look by the automatic cleanup is over.
+    Cleaned(Result<trees::clean::Outcome, String>),
     /// New output of the tab row's status command (from runner `0`).
     StatusText(u64, String),
     /// A folder picked for the New Space window.
@@ -882,6 +885,8 @@ struct Toast {
     action: Option<Action>,
     /// An Allow button: the agent in `target` asks for a permission.
     allow: bool,
+    /// Or a button that does `action`.
+    button: Option<&'static str>,
     /// Or an agent's message to another agent waits (core ask id).
     peer: Option<u64>,
     until: Instant,
@@ -1762,6 +1767,7 @@ impl Win {
                     machine: s.machine.clone(),
                     preset: s.preset.clone(),
                     asleep: s.asleep.clone(),
+                    pinned: s.pinned,
                 })
             })
             .collect()
@@ -2060,6 +2066,10 @@ struct App {
     naming: HashMap<PathBuf, (u8, bool)>,
     /// Worktrees whose teardown script runs now.
     tearing: HashSet<PathBuf>,
+    /// When worktrees are looked through next; None while it is off or
+    /// at work.
+    clean_next: Option<Instant>,
+    cleaning: bool,
     /// Held while Ringmaster is open (`keep_awake = "on"`); while agents
     /// work the core keeps the computer awake and says so.
     awake: Option<os::Awake>,
@@ -2245,6 +2255,8 @@ impl App {
             others_at: HashMap::new(),
             naming: HashMap::new(),
             tearing: HashSet::new(),
+            clean_next: None,
+            cleaning: false,
             awake: None,
             dictation: None,
             dictations: 0,
@@ -3322,7 +3334,7 @@ impl App {
             return false;
         };
         match named {
-            Some(NamedKey::Escape) => w.palette = None,
+            Some(NamedKey::Escape) => w.close_palette(),
             Some(NamedKey::ArrowDown) => {
                 pal.selected = (pal.selected + 1).min(count.saturating_sub(1));
             }
@@ -3917,8 +3929,10 @@ impl App {
                 sp.machine = p.machine.clone();
                 sp.preset = p.preset.clone();
                 sp.asleep = p.asleep.clone();
+                sp.pinned = p.pinned;
                 sp.env = p.env.clone();
             }
+            w.book.arrange();
         }
         self.redraw_all();
     }
@@ -4177,6 +4191,7 @@ impl App {
                     dir: space.dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
                     collapsed: space.collapsed,
                     muted: space.muted,
+                    pinned: space.pinned,
                     asleep: space.asleep.clone(),
                 });
                 for tid in w.book.tabs_of(space.id) {
@@ -4313,6 +4328,7 @@ impl App {
                             sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                             sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
                             sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
+                            sp.pinned = saved.spaces.get(tab.space).is_some_and(|s| s.pinned);
                             sp.asleep = saved.spaces.get(tab.space).and_then(|s| s.asleep.clone());
                         }
                         sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
@@ -4357,6 +4373,7 @@ impl App {
                         sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                         sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
                         sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
+                        sp.pinned = saved.spaces.get(tab.space).is_some_and(|s| s.pinned);
                         sp.asleep = saved.spaces.get(tab.space).and_then(|s| s.asleep.clone());
                         // Older sessions kept no folder: the first
                         // terminal's is the space's from now on (its name).
@@ -4401,6 +4418,7 @@ impl App {
                         s.parent = Some(psid);
                     }
                 }
+                w.book.arrange();
                 if let Some(t) = shown.get(saved.selected) {
                     w.show_tab(*t);
                 }
@@ -4641,6 +4659,7 @@ impl App {
             sidebar::Tone,
             Option<&'static icons::Icon>,
             bool,
+            Option<&'static str>,
         );
         let toast_list: Vec<ToastView> = self
             .toasts
@@ -4649,7 +4668,15 @@ impl App {
                 let icon = t
                     .target
                     .and_then(|_| icons::find(t.title.split(' ').next().unwrap_or("")));
-                (t.id, t.title.clone(), t.body.clone(), t.tone, icon, t.allow)
+                (
+                    t.id,
+                    t.title.clone(),
+                    t.body.clone(),
+                    t.tone,
+                    icon,
+                    t.allow,
+                    t.button,
+                )
             })
             .collect();
         // The branch's pull request, above the changes.
@@ -5680,13 +5707,16 @@ impl App {
             if w.has_focus && !toast_list.is_empty() {
                 let views: Vec<chrome::Toast> = toast_list
                     .iter()
-                    .map(|(_, title, body, tone, icon, allow)| chrome::Toast {
-                        title,
-                        body,
-                        tone: *tone,
-                        icon: *icon,
-                        allow: *allow,
-                    })
+                    .map(
+                        |(_, title, body, tone, icon, allow, button)| chrome::Toast {
+                            title,
+                            body,
+                            tone: *tone,
+                            icon: *icon,
+                            allow: *allow,
+                            button: *button,
+                        },
+                    )
                     .collect();
                 let ids: Vec<u64> = toast_list.iter().map(|t| t.0).collect();
                 // Each slides in from the right as it comes.
@@ -5953,6 +5983,13 @@ impl App {
                 file,
                 ("Done", Ui::SettingsClose),
             ];
+            if titles
+                .get(section)
+                .is_some_and(|t| *t == settings::WORKTREES)
+            {
+                let clean = Ui::Act(Action::CleanWorktrees);
+                footer.insert(2, ("Clean Up Worktrees…", clean));
+            }
             if agents {
                 let more = Ui::Act(Action::Extensions(Default::default()));
                 footer.insert(2, ("MCP, Skills, Plugins…", more));
@@ -6450,6 +6487,7 @@ impl App {
                 target,
                 action: None,
                 allow: false,
+                button: None,
                 peer: None,
                 until: Instant::now() + Duration::from_secs(secs),
             },
@@ -7061,6 +7099,9 @@ impl App {
                 if space.muted {
                     fields.push(("muted".into(), "muted".into()));
                 }
+                if space.pinned {
+                    fields.push(("pinned".into(), "pinned".into()));
+                }
                 if space.asleep.is_some() {
                     fields.push(("asleep".into(), "asleep".into()));
                 }
@@ -7099,18 +7140,23 @@ impl App {
                         }
                     }
                 }
-                spaces.push(SpaceInfo {
+                let info = SpaceInfo {
                     fields,
-                    child: space.parent.is_some(),
+                    child: space.group().is_some(),
                     name: w.space_label(space.id),
                     at: (id, at),
                     current: is_current,
                     mark: w.mark_of(&all).map(|b| b.1),
                     tabs,
                     expanded: !space.collapsed,
-                });
+                };
+                spaces.push((info, w.book.at_top(space)));
             }
         }
+
+        // The pinned ones of every window; the rest keeps its order.
+        spaces.sort_by_key(|s| !s.1);
+        let spaces: Vec<SpaceInfo<Spot, PaneId>> = spaces.into_iter().map(|s| s.0).collect();
 
         let mut agents = Vec::new();
         let mut shown = self.undoable_terminals();
@@ -8528,6 +8574,7 @@ impl App {
         let root = worktree::expand(&self.user.config.worktree_dir);
         let proxy = self.proxy.clone();
         let shell = self.login_shell();
+        let prefix = self.user.config.branch_prefix.clone();
         self.push_toast(
             "Preparing workspace".into(),
             request.preset.name.clone(),
@@ -8554,7 +8601,7 @@ impl App {
                             })?
                         }
                         Some(none) if none.is_empty() => {
-                            let name = branchname::stand_in(&request.source, &root)?;
+                            let name = branchname::stand_in(&request.source, &root, &prefix)?;
                             let (start, only) = (request.start.as_deref(), &request.only);
                             let source = &request.source;
                             let path = worktree::add_from(source, &name, &root, start, only)?;
@@ -9709,6 +9756,10 @@ impl App {
                 self.push_toast(title.into(), label, "done", None);
                 return true;
             }
+            Action::ToggleSpacePin => {
+                self.toggle_space_pin();
+                return true;
+            }
             Action::ToggleSpaceSleep => {
                 match win_ref!(self).is_some_and(Win::asleep) {
                     true => self.wake_space(),
@@ -9983,6 +10034,10 @@ impl App {
             Action::DeleteWorktree => return self.ask_delete_worktree(),
             Action::CleanWorktrees => {
                 self.clean_worktrees();
+                return true;
+            }
+            Action::CleanWorktreesAt(what) => {
+                self.show_cleaned(what);
                 return true;
             }
             Action::OpenFolder(path) => {
@@ -10710,6 +10765,7 @@ impl App {
             | Action::ReviewConflicts
             | Action::ResolveConflicts(_)
             | Action::ToggleSpaceMute
+            | Action::ToggleSpacePin
             | Action::ToggleSpaceSleep
             | Action::MoveToSpace(_)
             | Action::CopyLastOutput
@@ -10735,6 +10791,7 @@ impl App {
             | Action::OpenWorktree
             | Action::DeleteWorktree
             | Action::CleanWorktrees
+            | Action::CleanWorktreesAt(_)
             | Action::GotoTerminal(_)
             | Action::Resources(_)
             | Action::Schedules
@@ -11453,6 +11510,7 @@ impl App {
         let chats = self.user.config.agent_view != "terminal";
         let form = spaceform::SpaceForm {
             chats,
+            prefix: self.user.config.branch_prefix.trim().to_string(),
             profiles: profiles::load().0,
             ..form
         };
@@ -11539,7 +11597,7 @@ impl App {
         let folder = f.folder_path();
         let start = Some(f.start.query.trim().to_string());
         let tree = make_worktree.then(|| NewTree {
-            branch: f.branch_name().to_string(),
+            branch: f.branch_name(),
             start: start.filter(|s| !s.is_empty() && s != "HEAD"),
             // `to_preset` has checked them.
             only: f.only_folders().unwrap_or_default(),
@@ -11830,6 +11888,9 @@ impl App {
                         worktree: worktree || task,
                         preset,
                         muted,
+                        pinned: win_ref!(self)
+                            .and_then(|w| w.book.space(w.book.current_space()))
+                            .is_some_and(|s| s.pinned),
                         asleep: win_ref!(self).is_some_and(Win::asleep),
                         ports: self.ports_in(&self.space_panes()),
                         apps: match &folder {
@@ -12437,6 +12498,9 @@ impl App {
                 Some(id) => UserEvent::SetSpaceName(id, value),
                 None => return,
             },
+            palette::Answer::Setting(key) => {
+                return self.type_setting(key, value.unwrap_or_default());
+            }
             palette::Answer::PresetName => {
                 if let Some(name) = value {
                     self.save_space_preset(&name);
@@ -13356,6 +13420,10 @@ impl App {
         let Some(item) = sections.get(section).and_then(|s| s.items.get(row)) else {
             return;
         };
+        if let settings::Kind::Text(_) = item.kind {
+            let now = settings::current(&self.user.config, item.key);
+            return self.ask_setting(item.key, item.title, now);
+        }
         let (key, value) = settings::change(&self.user.config, item, delta);
         if let Err(e) = settings::save(key, &value) {
             eprintln!("ring: settings: {e}");
@@ -13765,7 +13833,7 @@ impl App {
             }
             Ui::PaletteClose => {
                 if let Some(w) = win!(self) {
-                    w.palette = None;
+                    w.close_palette();
                     w.window.request_redraw();
                 }
             }
@@ -14841,7 +14909,7 @@ impl App {
                     }
                     _ => None,
                 };
-                w.book.move_space_to(sid, before);
+                w.book.drag_space(sid, before);
             }
             sidebar::Drag::Machine(target) => {
                 let mut list = self.user.config.machines.clone();
@@ -15462,7 +15530,7 @@ fn row_target(w: &Win, drag: &sidebar::Drag<Spot>, y: f64) -> Option<DropHint> {
         match d {
             sidebar::Drag::Space((wid, tab)) if w.window.id() == *wid => {
                 let sid = w.book.tab(*tab)?.space;
-                Some(w.book.space(sid)?.parent)
+                Some(w.book.space(sid)?.group())
             }
             _ => None,
         }
@@ -16108,6 +16176,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::DeleteWorktree(wid, doomed) => {
                 self.delete_worktree(event_loop, wid, doomed);
             }
+            UserEvent::Cleaned(r) => self.cleaned(event_loop, r),
             UserEvent::TornDown(wid, doomed, r) => self.torn_down(event_loop, wid, doomed, r),
             UserEvent::WorktreeDeleted(r) => match r {
                 Ok(text) => self.push_toast("Worktree deleted".into(), text, "done", None),
@@ -16697,8 +16766,10 @@ impl ApplicationHandler<UserEvent> for App {
             self.update_next = Some(now + Duration::from_secs(24 * 3600));
             self.check_updates(false);
         }
+        self.clean_tick(now);
         let wake = [
             self.update_next,
+            self.clean_next,
             follows.then_some(self.theme_check_at),
             self.sel_scroll_at,
             fullscreen_wake,

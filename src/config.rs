@@ -152,7 +152,7 @@ sidebar_width = 30
 # Space rows: name, branch, sync (↑ahead ↓behind its upstream, counted every
 # 30 s without fetching), pr (the branch's pull request, asked through
 # `gh`, on GitLab the merge request, through `glab`), ports (servers running in its terminals), machine, folder, path,
-# tabs, muted.
+# tabs, muted, pinned (a pinned space has a pin anyway).
 # Agent cards: agent, state, place, space, tab, folder, title, terminal,
 # and $<key> for a terminal's label (`ring label t3 task="fix login"`).
 sidebar_space_row = "name | branch sync machine ports muted asleep"
@@ -173,6 +173,11 @@ tab_bar_command = ""
 tab_bar_command_interval = 5.0
 # Where "New Worktree" puts checkouts: <worktree_dir>/<repo>/<branch>.
 worktree_dir = "~/.ring/worktrees"
+# Put before the names of branches Ringmaster makes itself, "haos/" for
+# haos/fix-login: a worktree without a typed branch, one for an issue, a
+# fork, a schedule's. Not before a branch you typed or that exists, a pull
+# request's, or a helper agent's (ring/<name>).
+branch_prefix = ""
 # Width of the Changes / Files panel, in columns.
 panel_width = 34
 # Show how pull requests stand: the branch's above Changes, those an agent
@@ -219,6 +224,14 @@ open_in = []
 # worktrees is deleted: "ask" = shown first, "run" = without asking,
 # "skip" = never.
 worktree_teardown = "ask"
+# Worktrees nobody needs any more: "off" = they stay until you remove them
+# (`ring worktrees`), "ask" = Ringmaster says once a day at most which could
+# go, "auto" = it removes them and says so. Only ones it made itself in
+# worktree_dir, merged or pushed, that nobody touched for so many days. Never
+# one with changes or files that are only there, with unpushed commits, a
+# pinned, sleeping or archived space, a lock, or a program running in it.
+worktree_cleanup = "off"
+worktree_cleanup_days = 14
 # Keep the computer from falling asleep: "agents" = while an agent works,
 # "on" = while Ringmaster is open, "off" = never. The screen may still turn
 # off, and a closed lid still puts it to sleep.
@@ -397,6 +410,7 @@ pub struct Config {
     pub tab_bar_command: String,
     pub tab_bar_command_interval: f64,
     pub worktree_dir: String,
+    pub branch_prefix: String,
     pub panel_width: u16,
     pub pull_request_status: bool,
     pub gitlab_hosts: Vec<String>,
@@ -417,6 +431,8 @@ pub struct Config {
     pub agent_safe_commands: Vec<String>,
     pub open_in: Vec<String>,
     pub worktree_teardown: String,
+    pub worktree_cleanup: String,
+    pub worktree_cleanup_days: u32,
     pub agent_helpers_max: usize,
     pub usage_bar: bool,
     pub usage_claude: bool,
@@ -504,6 +520,7 @@ impl Default for Config {
             tab_bar_command: String::new(),
             tab_bar_command_interval: 5.0,
             worktree_dir: "~/.ring/worktrees".into(),
+            branch_prefix: String::new(),
             panel_width: 34,
             pull_request_status: true,
             gitlab_hosts: Vec::new(),
@@ -523,6 +540,8 @@ impl Default for Config {
             agent_approvals: "safe".into(),
             open_in: Vec::new(),
             worktree_teardown: "ask".into(),
+            worktree_cleanup: "off".into(),
+            worktree_cleanup_days: 14,
             agent_safe_commands: [
                 "git status",
                 "git diff",

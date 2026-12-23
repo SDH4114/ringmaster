@@ -206,6 +206,7 @@ pub fn add_detached(
             dir,
             &[&FAST[..], &["worktree", "add", "--detach", &p]].concat(),
         )?;
+        mark(&path);
         return Ok(path);
     }
     git(dir, &["worktree", "add", "--no-checkout", "--detach", &p])?;
@@ -213,6 +214,7 @@ pub fn add_detached(
         // Made a moment ago, nothing is in it.
         let _ = remove(dir, &path, true);
     })?;
+    mark(&path);
     Ok(path)
 }
 
@@ -376,7 +378,29 @@ fn put(
         }
         return Err(e);
     }
+    mark(path);
     Ok(())
+}
+
+/// A file in Git's own folder of a checkout: Ringmaster made it. It goes
+/// with the checkout.
+pub fn mark_of(path: &Path) -> Option<PathBuf> {
+    let dir = git(path, &["rev-parse", "--absolute-git-dir"]).ok()?;
+    let dir = PathBuf::from(dir.trim_end_matches('\n'));
+    // Not the folder of the repository itself.
+    let own = dir.parent().and_then(Path::file_name);
+    (own? == "worktrees").then(|| dir.join("ringmaster"))
+}
+
+pub fn is_ours(path: &Path) -> bool {
+    mark_of(path).is_some_and(|m| m.is_file())
+}
+
+/// Without the mark it is only never cleaned up by itself.
+fn mark(path: &Path) {
+    if let Some(m) = mark_of(path) {
+        let _ = std::fs::write(m, "made by Ringmaster\n");
+    }
 }
 
 /// Deletes a checkout's folder (`git worktree remove`; the branch stays).

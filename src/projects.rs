@@ -25,6 +25,9 @@ pub struct Project {
     /// The record of its tabs while it is asleep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asleep: Option<String>,
+    /// Kept first in the sidebar, its worktree out of any cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 impl Project {
@@ -48,11 +51,18 @@ pub fn path() -> PathBuf {
 
 /// The saved projects (none when the file is missing or broken).
 pub fn load(path: &Path) -> Vec<Project> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| toml::from_str::<File>(&t).ok())
-        .map(|f| f.spaces)
-        .unwrap_or_default()
+    read(path).unwrap_or_default()
+}
+
+/// The same for who must know when the file is broken.
+pub fn read(path: &Path) -> Result<Vec<Project>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let file: File = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file.spaces)
 }
 
 pub fn save(path: &Path, projects: &[Project]) -> Result<(), String> {
@@ -101,6 +111,7 @@ mod tests {
             machine: machine.map(String::from),
             preset: None,
             asleep: None,
+            pinned: false,
         }
     }
 
@@ -113,12 +124,16 @@ mod tests {
             Project {
                 name: Some("web".into()),
                 asleep: Some("1-2-3".into()),
+                pinned: true,
                 ..p("/code/web", None)
             },
             p("/srv", Some("box")),
         ];
         save(&file, &list).unwrap();
         assert_eq!(load(&file), list);
+        // One of before there were pins.
+        std::fs::write(&file, "[[space]]\ndir = \"/old\"\n").unwrap();
+        assert_eq!(load(&file), [p("/old", None)]);
         std::fs::write(&file, "not toml [").unwrap();
         assert!(load(&file).is_empty(), "a broken file is ignored");
         let _ = std::fs::remove_dir_all(dir);

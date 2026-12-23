@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::branchname::prefixed;
 use crate::palette::Palette;
 use crate::pr::source::Work;
 use crate::presets::{Preset, Tab};
@@ -97,6 +98,10 @@ pub struct SpaceForm {
     pub work: Option<Work>,
     /// Agents open as chats here, where their first message is seen.
     pub chats: bool,
+    /// Put before a branch that is named here, not typed.
+    pub prefix: String,
+    /// The branches of `repos`.
+    pub known: Vec<String>,
     /// What the names in `agents` stand for (agents.toml).
     pub profiles: Vec<Profile>,
 }
@@ -187,6 +192,8 @@ impl SpaceForm {
             tabs: 1,
             work: None,
             chats: false,
+            prefix: String::new(),
+            known: Vec::new(),
             profiles: Vec::new(),
         }
     }
@@ -195,7 +202,13 @@ impl SpaceForm {
     pub fn for_work(mut self, folder: &str, work: Work) -> SpaceForm {
         self.folder = field(folder);
         self.name = field(&work.name);
-        self.branch = field(&work.branch);
+        // An issue's new branch gets its name from Ringmaster; others are
+        // there already.
+        let branch = match work.issue.is_some() && !work.start.is_empty() {
+            true => prefixed(&self.prefix, &work.branch),
+            false => work.branch.clone(),
+        };
+        self.branch = field(&branch);
         self.start = field(&work.start);
         self.worktree = true;
         self.agent = usize::from(self.agents.len() > 1);
@@ -220,6 +233,7 @@ impl SpaceForm {
         self.refs.clear();
         self.sets.clear();
         self.repos.clear();
+        self.known.clear();
         self.start_at = None;
         if self.work.take().is_some() && self.start.query.is_empty() {
             self.start = field("HEAD");
@@ -335,12 +349,27 @@ impl SpaceForm {
         crate::worktree::expand(self.folder.query.trim())
     }
 
-    pub fn branch_name(&self) -> &str {
-        let branch = self.branch.query.trim();
-        if branch.is_empty() {
-            self.name.query.trim()
-        } else {
-            branch
+    /// The typed branch, else one named like the space: with the prefix,
+    /// unless there is a branch of that name.
+    pub fn branch_name(&self) -> String {
+        let (branch, name) = (self.branch.query.trim(), self.name.query.trim());
+        let there = || self.refs.iter().chain(&self.known).any(|r| r == name);
+        match branch.is_empty() {
+            true if name.is_empty() || there() => name.to_string(),
+            true => prefixed(&self.prefix, name),
+            false => branch.to_string(),
+        }
+    }
+
+    /// What the empty Branch field says: the name the branch gets.
+    pub fn branch_hint(&self) -> String {
+        match self.branch_name() {
+            b if !b.is_empty() => format!("{b} (from Name)"),
+            _ if self.names_itself() && !self.prefix.is_empty() => {
+                format!("blank: {}… from your first message", self.prefix)
+            }
+            _ if self.names_itself() => "blank: named after your first message".into(),
+            _ => "branch name (defaults to Name)".into(),
         }
     }
 
@@ -367,6 +396,9 @@ impl SpaceForm {
             true => crate::taskfolder::repos(&self.folder_path()),
             false => Vec::new(),
         };
+        let folder = self.folder_path();
+        let refs = |r: &PathBuf| crate::worktree::refs(&folder.join(r)).unwrap_or_default();
+        self.known = repos.iter().flat_map(refs).collect();
         self.repos = repos.into_iter().map(|r| (r, true)).collect();
         self.repo_at = 0;
     }
@@ -506,6 +538,43 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_goes_before_names_nobody_typed() {
+        let mut f = form();
+        (f.worktree, f.prefix, f.chats) = (true, "haos/".into(), true);
+        f.agent = 1;
+        assert!(f.branch_hint().starts_with("blank: haos/…"));
+        assert_eq!(f.branch_name(), "", "it is named later");
+        f.name.query = "fix-login".into();
+        assert_eq!(f.branch_name(), "haos/fix-login");
+        assert_eq!(f.branch_hint(), "haos/fix-login (from Name)");
+        f.branch.query = "typed".into();
+        assert_eq!(f.branch_name(), "typed");
+        f.branch.query.clear();
+        f.refs = vec!["fix-login".into()];
+        assert_eq!(f.branch_name(), "fix-login", "it is there already");
+        (f.refs, f.known) = (Vec::new(), vec!["fix-login".into()]);
+        assert_eq!(f.branch_name(), "fix-login", "in one of the repositories");
+        // Work on something: only an issue's new branch is ours to name.
+        let work = |issue, pull, start: &str| Work {
+            branch: "12-x".into(),
+            start: start.into(),
+            issue,
+            pull,
+            ..Work::default()
+        };
+        for (w, branch) in [
+            (work(Some(12), None, "main"), "haos/12-x"),
+            (work(Some(12), None, ""), "12-x"),
+            (work(None, Some(3), ""), "12-x"),
+            (work(None, None, "origin/12-x"), "12-x"),
+        ] {
+            let mut f = form();
+            f.prefix = "haos/".into();
+            assert_eq!(f.for_work("/tmp", w).branch_name(), branch);
+        }
+    }
+
+    #[test]
     fn a_worktree_with_only_some_folders() {
         let mut f = form();
         assert!(!f.shows(Field::Only));
@@ -571,7 +640,7 @@ mod tests {
         };
         let f = form().for_work("/tmp", work("origin/main"));
         assert_eq!(
-            (f.name(), f.branch_name()),
+            (f.name(), f.branch_name().as_str()),
             ("#12 Fold it".into(), "12-fold-it")
         );
         assert_eq!((f.agent, f.focus), (1, Field::Create));

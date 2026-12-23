@@ -371,6 +371,8 @@ pub struct Facts<'a> {
     pub held: &'a Held,
     pub programs: &'a [String],
     pub pull: Option<&'a Past>,
+    /// A pinned space shows it.
+    pub pinned: bool,
     /// Whoever asks is in it.
     pub here: bool,
     pub now: i64,
@@ -427,7 +429,7 @@ pub fn not_asked(on: Service, why: &str) -> String {
 
 impl Facts<'_> {
     /// Why its commits are safe without its branch.
-    fn finished(&self) -> Option<String> {
+    pub fn finished(&self) -> Option<String> {
         let h = self.held;
         let base = h.base.trim_start_matches("origin/");
         // A pull request of a branch with this name may be an older one:
@@ -472,6 +474,9 @@ impl Facts<'_> {
             Some("") => return Fate::Stays("locked".into()),
             Some(why) => return Fate::Stays(format!("locked: {why}")),
             None => {}
+        }
+        if self.pinned {
+            return Fate::Stays("kept: its space is pinned".into());
         }
         if self.here {
             return Fate::Stays("you are in it".into());
@@ -648,6 +653,8 @@ pub(super) fn still(d: &Doomed) -> Result<(Worktree, Held), String> {
         held: &held,
         programs: &programs(&t.path),
         pull: d.pull.as_ref(),
+        // Who asks for it looked at that.
+        pinned: false,
         here: false,
         now: 0,
     };
@@ -932,6 +939,7 @@ pub mod tests {
             held,
             programs: &[],
             pull: None,
+            pinned: false,
             here: false,
             now: held.touched + 5 * DAY,
         }
@@ -1057,6 +1065,11 @@ pub mod tests {
             ..facts(&w, &landed)
         };
         assert_eq!(f.fate(), stays("you are in it"));
+        let f = Facts {
+            pinned: true,
+            ..facts(&w, &landed)
+        };
+        assert_eq!(f.fate(), stays("kept: its space is pinned"));
         for (why, says) in [(KEPT, "kept"), ("", "locked"), ("usb", "locked: usb")] {
             let w = Worktree {
                 locked: Some(why.into()),

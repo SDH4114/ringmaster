@@ -63,6 +63,12 @@ Leave Name and Branch blank and pick an agent. The worktree starts on a stand-in
 
 The folder keeps its name, since the agent works in it. A branch that was pushed, renamed or made by hand is left alone, and so is a space you named yourself. If no name is found, the next two turns try again; after that `task-1` stays, and `git branch -m` renames it.
 
+### A prefix for branches
+
+**Settings > Worktrees > Branch prefix** (`branch_prefix` in `config.toml`), `haos/` for example, goes before the names of branches Ringmaster makes itself: a worktree with Branch left blank (also `haos/task-1` and the name it gets later), one for an issue, a fork, a run of a schedule, a task over several repositories. The empty Branch field of the New Worktree window shows the name the branch will get.
+
+It never goes before a branch you typed, one that exists, or a pull request's, and helper agents keep `ring/<name>`. A prefix Git doesn't allow in a branch name is refused with the reason.
+
 ### Start from an issue, a pull request or a branch
 
 **Spaces + → New Worktree From…**, ⌘⌥B (Linux: Ctrl+Shift+Alt+B) or `workspace_from` lists the open pull requests and issues of the repository on GitHub, the last touched first, and its branches. Search in it, or type a number or paste an address to get one that isn't listed. GitHub is asked through `gh`, GitLab through `glab`; without them the list has the branches.
@@ -134,6 +140,25 @@ What is removed, and how:
 
 For scripts and agents: `ring worktrees list [--all] [--json]`.
 
+### Clean up automatically
+
+Off unless you turn it on: **Clean Up Automatically…** in `ring worktrees` (or **c**), or **Settings > Worktrees > Clean up automatically** (`worktree_cleanup` in `config.toml`).
+
+- **ask:** once a day at most, a message says how many worktrees can go. **Show** opens the list with them picked; nothing is removed without your yes.
+- **auto:** Ringmaster removes them and says so, with the command that brings the branch back. **Show Removed** (**h**) in `ring worktrees` lists what went, when, why and at which commit; a click copies `git branch NAME COMMIT`. Git keeps such a commit for some weeks, so don't wait for months.
+
+One goes only when all of this is true:
+
+- its work is in the main branch or its pull request is merged, or all of its commits are on the remote (its branch stays then) and it has been untouched for 30 days;
+- nobody touched it for **Untouched for** days (`worktree_cleanup_days`, 14), builds count too;
+- Ringmaster made it, in `worktree_dir`. Worktrees from versions before 1.7.0 and ones made by hand don't have its mark and are left to you.
+
+It never takes one with changes, with new or ignored files that are only there, or with a file Git was told not to look at; one whose space is pinned, asleep, archived or in front of you; one that is locked or kept, that a program runs in, that belongs to a helper agent or a running schedule, or that is part of a task over several repositories. Nothing goes to the Trash and nothing is forced: what isn't certain stays. Everything is checked again right before.
+
+A project's teardown script follows `worktree_teardown`: with `"run"` it runs first, with `"skip"` it doesn't, and with `"ask"` such worktrees are left alone. If a script fails or leaves files behind, the worktree stays, the list says so, and it isn't tried again until there is a new commit.
+
+Ringmaster looks ten minutes after it starts and then every six hours, while its window is open.
+
 ## Resources and ports
 
 **Window → Resources…**, ⌘⌥E (Linux: Ctrl+Shift+Alt+E), `resources` or `ring top` lists every terminal by space with the CPU and memory its programs take. CPU is in percent of one core, so a build on eight cores shows up to 800 %; memory on macOS is the footprint Activity Monitor shows. Space unfolds a terminal's programs, Enter goes to the terminal, **s** or a click on a column sorts, **x** stops the terminal or the program under the cursor after a question. A program that doesn't end can be forced the second time.
@@ -153,6 +178,10 @@ For scripts and agents: `ring top list [--json]`. It names programs without the 
 **Save as Preset** stores the space's nested layout, split sizes, floating panes, host, environment and known launch commands including their arguments. You can edit per-pane `launches` in the preset TOML. Commands launched through Ringmaster are recorded; arbitrary commands typed manually into a terminal are not reconstructed from the shell's process list. Old presets remain supported.
 
 **Archive Space…** asks before stopping programs, saves the space and removes it from the open spaces. It never deletes the checkout or its files. A preset's auto-open is disabled when its space is archived. The **Archived** button on the Spaces heading (shown while anything is archived; also Spaces + → Archived Spaces…) lists them; picking one restores the layout and recorded launch commands. Agents and chats go on with their last conversation; the old processes are gone. An empty archived space restores without starting a terminal. Close an already-open space with the same folder and host before restoring its archive.
+
+### Pin a space
+
+**Pin Space** (a space's right-click menu, or `toggle_space_pin` in the palette) keeps a space at the top of the sidebar, with a pin. Pinned spaces stand in their own order: drag them among each other, drag another space above one of them to pin it, or a pinned one below the others to unpin it. A pinned worktree stands on its own, without its project's space above it. Pins are saved with the space. A pinned space's worktree is never cleaned up automatically, and `ring worktrees` says so.
 
 ### Put a space to sleep
 

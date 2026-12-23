@@ -119,6 +119,8 @@ pub enum Answer {
     SpaceName,
     /// The name to save the current space as a preset under.
     PresetName,
+    /// A setting that is typed (`settings::Kind::Text`).
+    Setting(&'static str),
 }
 
 impl Palette {
@@ -455,6 +457,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "Mute or Unmute This Space's Notifications",
         "toggle_space_mute",
     ),
+    ("Pin or Unpin This Space", "toggle_space_pin"),
     ("Put This Space to Sleep or Wake It", "toggle_space_sleep"),
     ("Agent Activity", "agent_activity"),
     ("Unread Agent Activity", "unread_activity"),

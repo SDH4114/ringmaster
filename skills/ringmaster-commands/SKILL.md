@@ -34,7 +34,7 @@ Ringmaster's own: `new_space`, `close_space`, `rename_space`,
 runs the command in its shell), `toggle_panel:changes|files`,
 `new_worktree`, `workspace_from` (a worktree for an issue, a pull request
 or a branch: `workspace_from:issue/12`, `:pull/3`, `:branch/feat/x`),
-`open_worktree`, `delete_worktree`, `clean_worktrees` (which can go),
+`open_worktree`, `delete_worktree`, `clean_worktrees` (which can go; `:picked` what the automatic cleanup asked about, `:removed` its log),
 `open_folder:<path>` (as a space), `review_changes` (the diff, with
 comments for an agent), `review_conflicts` (of a stopped merge or rebase),
 `pull_request[:<number>]`, `start_chat:<agent>`,
@@ -49,7 +49,7 @@ servers), `open_port:<number>` (in the browser), `spending` (what
 chats used), `schedules` (agents that
 get a prompt at a time), `extensions[:mcp|skills|plugins]` (what agents and
 Ringmaster are extended with),
-`keep_awake:off|agents|on` (when the computer may not sleep), `import_settings:ghostty|kitty` (takes over their settings, asks first), `open_agents` (agents.toml: agent profiles, `start_agent:<profile>` starts one), `toggle_space_sleep` (ends what runs in the space and keeps its tabs, or opens them again), `new_menu` (the "+" menu), `space_menu` (the SPACES "+" menu: new space, open or delete a saved one), `new_space_dialog`,
+`keep_awake:off|agents|on` (when the computer may not sleep), `import_settings:ghostty|kitty` (takes over their settings, asks first), `open_agents` (agents.toml: agent profiles, `start_agent:<profile>` starts one), `toggle_space_pin` (keeps the space at the top of the sidebar), `toggle_space_sleep` (ends what runs in the space and keeps its tabs, or opens them again), `new_menu` (the "+" menu), `space_menu` (the SPACES "+" menu: new space, open or delete a saved one), `new_space_dialog`,
 `connect_agent:claude`,
 `toggle_sidebar`, `goto_picker`, `toggle_command_palette`,
 `keybind_help`, `settings[:<section>]` (`settings:shortcuts`,
