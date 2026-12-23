@@ -3,15 +3,17 @@
 //!
 //! look.rs reads Git, decides and removes; view.rs is the screen (no I/O).
 
+pub mod clean;
 pub mod look;
 pub mod view;
 
 use crate::editor::keys::Event;
 use crate::pr::gh::Past;
 use crate::pr::hub::{self, Hub, Service};
+use crate::projects::Project;
 use crate::projectsetup::{Teardown, teardown_of};
 use crate::taskfolder::{self, Task};
-use crate::tui::{LIST_KEYS, Screen, copy, window};
+use crate::tui::{LIST_KEYS, Screen, copy, tool, window};
 use crate::worktree::{self, Worktree};
 use look::{Doomed, Fate, Held, Removed};
 use std::collections::{HashSet, VecDeque};
@@ -33,12 +35,36 @@ or its folder is gone. Uncommitted changes and ignored files that are nowhere
 else are named; with them a folder goes to the Trash, and a branch with work
 of its own stays. Nothing is removed without a yes. The teardown command of
 the project's ringmaster.toml runs first; when it fails, the worktree stays.
+
+Settings > Worktrees (`worktree_cleanup`) lets Ringmaster ask by itself, or
+remove by itself what is merged or pushed and long untouched.
+  --picked   opens with the ones it asked about picked
+  --removed  opens with what it removed, and how to bring a branch back
 ";
 
 struct Args {
     list: bool,
     json: bool,
     all: bool,
+    go: Option<Go>,
+}
+
+/// What the automatic cleanup opens the screen for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Go {
+    /// The ones it asked about.
+    Picked,
+    Removed,
+}
+
+impl Go {
+    fn of(word: &str) -> Option<Go> {
+        match word {
+            "--picked" => Some(Go::Picked),
+            "--removed" => Some(Go::Removed),
+            _ => None,
+        }
+    }
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -46,12 +72,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
         list: false,
         json: false,
         all: false,
+        go: None,
     };
     for (i, a) in args.iter().enumerate() {
         match a.as_str() {
             "list" if i == 0 => out.list = true,
             "--json" if out.list => out.json = true,
             "--all" => out.all = true,
+            w if !out.list && Go::of(w).is_some() => out.go = Go::of(w),
             _ => return Err(format!("{a}: unknown (ring worktrees --help)")),
         }
     }
@@ -67,13 +95,17 @@ pub fn run(args: &[String]) -> i32 {
         let a = parse(args)?;
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         let cwd = cwd.canonicalize().unwrap_or(cwd);
-        let mut place = Place::new(cwd, a.all);
+        let mut place = Place::new(cwd, a.all || a.go.is_some());
         if a.list {
             return list(&place, a.json);
         }
         place.teardown = crate::config::UserLayer::load().config.worktree_teardown != "skip";
         let mut screen = Screen::open("Worktrees", &format!("{LIST_KEYS} super+r"))?;
-        Ok(Program::new(place).run(&mut screen))
+        let mut program = Program::new(place);
+        if let Some(go) = a.go {
+            program.go(go);
+        }
+        Ok(program.run(&mut screen))
     };
     go().unwrap_or_else(|e: String| {
         eprintln!("ring worktrees: {e}");
@@ -105,25 +137,20 @@ impl Place {
     }
 
     /// The repositories, each by its main checkout.
-    fn roots(&self) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = self.one.iter().cloned().collect();
+    fn roots(&self, saved: &[Project]) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = self.one.iter().cloned().collect();
         if self.all {
-            let saved = crate::projects::load(&crate::projects::path());
             let here = saved.iter().filter(|p| p.machine.is_none());
-            for p in here {
-                if let Ok(root) = worktree::main_checkout(Path::new(&p.dir))
-                    && !out.contains(&root)
-                {
-                    out.push(root);
-                }
-            }
+            all.extend(here.map(|p| PathBuf::from(&p.dir)));
         }
-        out
+        clean::roots(&all)
     }
 
     fn repos(&self) -> Result<Vec<Repo>, String> {
         let mut out = Vec::new();
-        for root in self.roots() {
+        let saved = crate::projects::load(&crate::projects::path());
+        let pins = clean::pins(&saved);
+        for root in self.roots(&saved) {
             let trees = match worktree::list(&root) {
                 Ok(l) => l.into_iter().filter(|t| !t.main),
                 // A project that was deleted says nothing about the others.
@@ -140,6 +167,7 @@ impl Place {
                 trees: trees
                     .map(|t| Tree {
                         here: self.cwd.starts_with(&t.path),
+                        pinned: clean::is_pinned(&t.path, &pins),
                         ..Tree::new(t)
                     })
                     .collect(),
@@ -186,6 +214,11 @@ fn pulls(gh: &dyn Hub, r: &Repo) -> Result<Vec<(PathBuf, Past)>, String> {
         Some((t.tree.path.clone(), p.clone()))
     };
     Ok(r.trees.iter().filter_map(its).collect())
+}
+
+/// The same, with whoever the repository is on asked.
+pub fn pulls_of(r: &Repo) -> Result<Vec<(PathBuf, Past)>, String> {
+    pulls(&*hub::of(&r.root), r)
 }
 
 /// Bytes a folder takes on the disk.
@@ -252,6 +285,7 @@ fn as_json(root: &Path, t: &Tree, now: i64) -> serde_json::Value {
         "branch": t.tree.branch,
         "head": t.tree.head,
         "running": t.programs,
+        "pinned": t.pinned,
         "pull_request": t.pull.as_ref().map(|p| serde_json::json!({
             "number": p.number, "state": p.state,
         })),
@@ -447,6 +481,8 @@ fn one(top: &Path, programs: &[String]) -> Result<One, String> {
         programs,
         // Asking GitHub takes a while: without it a branch stays rather.
         pull: None,
+        // Its own menu was asked for.
+        pinned: false,
         here: false,
         now: crate::pr::unix_now(),
     };
@@ -529,8 +565,8 @@ enum News {
     Repos(u64, Result<Vec<Repo>, String>),
     Held(Worktree, Result<Held, String>, Vec<String>),
     Pulls(PathBuf, Result<Vec<(PathBuf, Past)>, String>),
-    /// Everything was looked through.
-    Looked,
+    /// Everything was looked through, by this look.
+    Looked(u64),
     Size(PathBuf, Option<u64>),
     Removed(PathBuf, Result<Removed, String>),
     /// All removals are done.
@@ -543,6 +579,8 @@ struct Program {
     view: View,
     tx: Sender<News>,
     rx: Receiver<News>,
+    /// Waits for the end of the look.
+    going: Option<Go>,
     /// The look being waited for; older answers are dropped.
     wanted: u64,
     /// Threads at work.
@@ -566,6 +604,7 @@ impl Program {
             view,
             tx,
             rx,
+            going: None,
             wanted: 0,
             waiting: 0,
             looked: Instant::now(),
@@ -583,7 +622,27 @@ impl Program {
         std::thread::spawn(move || work(&tx));
     }
 
+    /// Shows every project's, with what the automatic cleanup means.
+    fn go(&mut self, to: Go) {
+        (self.place.all, self.view.all) = (true, true);
+        self.view.log_open = to == Go::Removed;
+        self.going = Some(to);
+    }
+
+    /// What was removed by itself, and the ones it asked about.
+    fn read_log(&mut self, looked: bool) {
+        let book = match clean::Book::load(&crate::session::state_dir()) {
+            Ok(b) => b,
+            Err(e) => return self.view.say(e, true),
+        };
+        if looked && self.going.take() == Some(Go::Picked) {
+            self.view.pick_these(&book.picked);
+        }
+        self.view.log = book.log;
+    }
+
     fn look(&mut self) {
+        self.read_log(false);
         self.wanted += 1;
         self.looked = Instant::now();
         let (n, place) = (self.wanted, self.place.clone());
@@ -603,7 +662,7 @@ impl Program {
                     let _ = tx.send(News::Held(t.clone(), held, runs));
                 });
             });
-            let _ = tx.send(News::Looked);
+            let _ = tx.send(News::Looked(n));
         });
     }
 
@@ -664,7 +723,13 @@ impl Program {
                 Event::Focus(true) if self.looked.elapsed() > Duration::from_secs(5) => {
                     self.look();
                 }
-                Event::Focus(_) | Event::Paste(_) | Event::Osc(_) => {}
+                Event::Osc(s) => {
+                    if let Some(to) = tool::place(&s).and_then(Go::of) {
+                        self.go(to);
+                        self.look();
+                    }
+                }
+                Event::Focus(_) | Event::Paste(_) => {}
             }
             if self.work() {
                 return Some(0);
@@ -688,7 +753,10 @@ impl Program {
                 News::Repos(..) => {}
                 News::Held(t, held, runs) => self.view.set_held(&t, held, runs),
                 News::Pulls(root, found) => self.view.set_pulls(&root, found),
-                News::Looked => self.waiting -= 1,
+                News::Looked(n) => {
+                    self.waiting -= 1;
+                    self.read_log(n == self.wanted);
+                }
                 News::Size(path, bytes) => {
                     self.waiting -= 1;
                     self.measuring = false;
@@ -740,6 +808,7 @@ impl Program {
                     Ok(())
                 }
                 Cmd::New => window::act("new_worktree".into()),
+                Cmd::Rules => window::act("settings:worktrees".into()),
                 Cmd::Open(path) => window::act(format!("open_folder:{}", path.display())),
                 Cmd::Review(path) => window::ring(&["review"])
                     .and_then(|argv| window::show_in_tab(argv, "Review", &path)),
@@ -770,7 +839,12 @@ impl Program {
         self.beside(move |tx| {
             for d in list {
                 let path = d.tree.path.clone();
-                let r = look::finish(d, crate::os::trash);
+                // It may have been pinned since the look.
+                let saved = crate::projects::load(&crate::projects::path());
+                let r = match clean::is_pinned(&path, &clean::pins(&saved)) {
+                    true => Err("It stays: its space is pinned".into()),
+                    false => look::finish(d, crate::os::trash),
+                };
                 let _ = tx.send(News::Removed(path, r));
             }
             let _ = tx.send(News::Cleaned);
@@ -795,6 +869,10 @@ mod tests {
         assert_eq!(args(&["list", "--json", "--all"]), Ok((true, true, true)));
         assert!(args(&["--json"]).is_err());
         assert!(args(&["remove"]).is_err());
+        let go = |a: &str| parse(&[a.to_string()]).unwrap().go;
+        assert_eq!(go("--picked"), Some(Go::Picked));
+        assert_eq!(go("--removed"), Some(Go::Removed));
+        assert!(args(&["list", "--picked"]).is_err());
     }
 
     #[test]

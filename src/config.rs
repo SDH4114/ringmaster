@@ -224,6 +224,14 @@ open_in = []
 # worktrees is deleted: "ask" = shown first, "run" = without asking,
 # "skip" = never.
 worktree_teardown = "ask"
+# Worktrees nobody needs any more: "off" = they stay until you remove them
+# (`ring worktrees`), "ask" = Ringmaster says once a day at most which could
+# go, "auto" = it removes them and says so. Only ones it made itself in
+# worktree_dir, merged or pushed, that nobody touched for so many days. Never
+# one with changes or files that are only there, with unpushed commits, a
+# pinned, sleeping or archived space, a lock, or a program running in it.
+worktree_cleanup = "off"
+worktree_cleanup_days = 14
 # Keep the computer from falling asleep: "agents" = while an agent works,
 # "on" = while Ringmaster is open, "off" = never. The screen may still turn
 # off, and a closed lid still puts it to sleep.
@@ -423,6 +431,8 @@ pub struct Config {
     pub agent_safe_commands: Vec<String>,
     pub open_in: Vec<String>,
     pub worktree_teardown: String,
+    pub worktree_cleanup: String,
+    pub worktree_cleanup_days: u32,
     pub agent_helpers_max: usize,
     pub usage_bar: bool,
     pub usage_claude: bool,
@@ -530,6 +540,8 @@ impl Default for Config {
             agent_approvals: "safe".into(),
             open_in: Vec::new(),
             worktree_teardown: "ask".into(),
+            worktree_cleanup: "off".into(),
+            worktree_cleanup_days: 14,
             agent_safe_commands: [
                 "git status",
                 "git diff",

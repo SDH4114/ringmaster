@@ -25,6 +25,8 @@ pub enum Cmd {
     Reload,
     /// The window's New Worktree form.
     New,
+    /// The settings of the automatic cleanup.
+    Rules,
     /// The checkouts of every project, or of this repository.
     All(bool),
     Remove(Vec<Doomed>),
@@ -47,6 +49,8 @@ pub struct Tree {
     pub pull: Option<Past>,
     /// Bytes on the disk.
     pub size: Option<u64>,
+    /// A pinned space shows it.
+    pub pinned: bool,
     /// Whoever asks is in it.
     pub here: bool,
 }
@@ -59,6 +63,7 @@ impl Tree {
             programs: Vec::new(),
             pull: None,
             size: None,
+            pinned: false,
             here: false,
         }
     }
@@ -69,6 +74,7 @@ impl Tree {
             held: self.held.as_ref()?.as_ref().ok()?,
             programs: &self.programs,
             pull: self.pull.as_ref(),
+            pinned: self.pinned,
             here: self.here,
             now,
         })
@@ -124,6 +130,8 @@ enum Hit {
     Help(char),
     /// The empty screen's way to a new worktree.
     New,
+    /// What was removed by itself: the command that brings it back.
+    Back(usize),
 }
 
 pub struct View {
@@ -149,6 +157,9 @@ pub struct View {
     open: HashSet<PathBuf>,
     /// What went, for the commit its branch was at.
     gone: Vec<(String, Removed)>,
+    /// What Ringmaster removed by itself, the oldest first.
+    pub log: Vec<super::clean::Entry>,
+    pub log_open: bool,
     mode: Mode,
     message: Option<(String, bool, Instant)>,
     top: usize,
@@ -205,6 +216,8 @@ impl View {
             picked: HashSet::new(),
             open: HashSet::new(),
             gone: Vec::new(),
+            log: Vec::new(),
+            log_open: false,
             mode: Mode::Browse,
             message: None,
             top: 0,
@@ -250,6 +263,7 @@ impl View {
                 if let Some(o) = old.trees.iter().find(|o| o.tree == t.tree) {
                     *t = Tree {
                         here: t.here,
+                        pinned: t.pinned,
                         ..o.clone()
                     };
                 }
@@ -352,6 +366,15 @@ impl View {
             .collect()
     }
 
+    /// Picks what the automatic cleanup asked about, if it can still go.
+    pub fn pick_these(&mut self, paths: &[PathBuf]) {
+        let done = self.done();
+        self.picked = done.into_iter().filter(|p| paths.contains(p)).collect();
+        if self.picked.is_empty() {
+            self.say("None of them can go any more", false);
+        }
+    }
+
     // ── Keys ────────────────────────────────────────────────────────────
 
     pub fn key(&mut self, k: &Key) {
@@ -439,6 +462,15 @@ impl View {
                 }
             }
             'd' => self.ask(),
+            'c' => self.cmds.push(Cmd::Rules),
+            'h' if self.log.is_empty() => {
+                self.say("Nothing was removed automatically yet", false);
+            }
+            'h' => {
+                self.log_open = !self.log_open;
+                // It stands below the list.
+                self.top = if self.log_open { usize::MAX / 2 } else { 0 };
+            }
             '\n' => {
                 let Some(path) = self.at().map(|t| t.tree.path.clone()) else {
                     return;
@@ -596,6 +628,12 @@ impl View {
         match hit {
             Some(Hit::Key(c)) => self.key(&press(c)),
             Some(Hit::New) => self.cmds.push(Cmd::New),
+            Some(Hit::Back(i)) => {
+                if let Some(back) = self.log.get(i).and_then(|e| e.back()) {
+                    self.cmds.push(Cmd::Copy(back));
+                    self.say("Copied: run it in the repository", false);
+                }
+            }
             Some(Hit::Pick(i)) => {
                 self.go(i);
                 self.pick(i);
@@ -846,6 +884,11 @@ impl View {
             all.push(key("Show This Repository", "Tab", '\t'));
         }
         all.push(key("Look Again", "r", 'r'));
+        all.push(key("Clean Up Automatically…", "c", 'c'));
+        if !self.log.is_empty() {
+            let shown = ["Show Removed", "Hide Removed"][usize::from(self.log_open)];
+            all.push(key(shown, "h", 'h'));
+        }
         all.push(key("Help", "?", '?'));
         all.push(key("Close", "q", 'q'));
         all
@@ -896,6 +939,7 @@ impl Doomed {
             held: &self.held,
             programs: &[],
             pull: self.pull.as_ref(),
+            pinned: false,
             here: false,
             now,
         }
@@ -928,6 +972,8 @@ const KEYS: &[HelpLine] = &[
     ("y", "copy the folder's path", 'y'),
     ("Tab", "this repository, all projects", '\t'),
     ("r", "look again", 'r'),
+    ("c", "clean up automatically, in Settings", 'c'),
+    ("h", "what was removed automatically", 'h'),
     ("q", "close", 'q'),
 ];
 
@@ -973,6 +1019,10 @@ impl<'a> Page<'a> {
         if !v.gone.is_empty() {
             p.blank();
             p.gone();
+        }
+        if v.log_open && !v.log.is_empty() {
+            p.blank();
+            p.log();
         }
         (p.lines, p.here)
     }
@@ -1125,6 +1175,45 @@ impl<'a> Page<'a> {
                 ink.put(text[r].trim_end(), "", None);
                 self.line(ink, None, vec![(0..self.w, Hit::Row(i))]);
             }
+        }
+    }
+
+    /// The newest first: what, when, why, and the way back.
+    fn log(&mut self) {
+        let mut ink = Ink::new(self.w);
+        ink.put(" Removed automatically", "1", None);
+        self.line(ink, None, Vec::new());
+        let cols = self.w.saturating_sub(6).max(8);
+        for (i, e) in self.v.log.iter().enumerate().rev() {
+            let repo = e.repo.file_name().unwrap_or_default().to_string_lossy();
+            let when = ago((self.v.now - e.when).max(0));
+            let commit: String = e.commit.chars().take(9).collect();
+            let text = match e.failed {
+                true => format!("{} in {repo} stayed, {when}: {}", e.name(), e.why),
+                false => format!("{} in {repo} at {commit}, {when}: {}", e.name(), e.why),
+            };
+            let (mark, code) = if e.failed {
+                ("   ! ", ACCENT)
+            } else {
+                ("   ✓ ", "32")
+            };
+            for (n, row) in prose(&text, cols).into_iter().enumerate() {
+                let mut ink = Ink::new(self.w);
+                ink.put(if n == 0 { mark } else { "     " }, code, None);
+                ink.put(text[row].trim_end(), "", None);
+                self.line(ink, None, Vec::new());
+            }
+            if e.failed {
+                continue;
+            }
+            let mut ink = Ink::new(self.w);
+            let (text, hits) = match e.back() {
+                Some(b) => (format!("{b}   Copy"), vec![(0..self.w, Hit::Back(i))]),
+                None if e.branch.is_empty() => ("it had no branch".into(), Vec::new()),
+                None => ("its branch is still there".into(), Vec::new()),
+            };
+            ink.put(&format!("     {}", head(&text, cols)), DIM, None);
+            self.line(ink, None, hits);
         }
     }
 
@@ -1304,6 +1393,66 @@ mod tests {
         b.w = 20;
         button(&mut b, "More…");
         assert!(b.has("Keys"));
+    }
+
+    #[test]
+    fn automatic_cleanup_is_a_click_away_and_says_what_it_did() {
+        let mut b = Bench::new(three());
+        b.w = 300;
+        assert_eq!(button(&mut b, "Clean Up Automatically…"), [Cmd::Rules]);
+        assert!(!b.screen().last().unwrap().contains("Show Removed"));
+        let entry = |branch: &str| super::super::clean::Entry {
+            when: NOW - DAY,
+            repo: "/home/me/ring".into(),
+            path: format!("/home/me/trees/{branch}").into(),
+            branch: branch.into(),
+            commit: "0123456789abcdef".into(),
+            branch_went: true,
+            why: "merged into main".into(),
+            failed: false,
+        };
+        let failed = super::super::clean::Entry {
+            failed: true,
+            why: "its teardown script failed".into(),
+            ..entry("db")
+        };
+        let kept = super::super::clean::Entry {
+            branch_went: false,
+            ..entry("pushed")
+        };
+        b.v.log = vec![entry("old"), kept, failed];
+        for w in [300, 60, 30] {
+            b.w = w;
+            b.screen();
+        }
+        b.w = 300;
+        assert!(!b.has("Removed automatically"));
+        button(&mut b, "Show Removed");
+        assert!(b.has("old in ring at 012345678, 1 d ago: merged into main"));
+        assert!(b.has("db in ring stayed, 1 d ago: its teardown script failed"));
+        assert!(b.has("its branch is still there"));
+        let back = "git branch old 012345678";
+        assert_eq!(b.click(back, 10), [Cmd::Copy(back.into())]);
+        b.v.message = None;
+        button(&mut b, "Hide Removed");
+        assert!(!b.has(back));
+    }
+
+    #[test]
+    fn a_question_opens_with_its_picks() {
+        let mut b = Bench::new(three());
+        let at = |n: &str| PathBuf::from(format!("/home/me/trees/{n}"));
+        b.v.pick_these(&[at("done"), at("busy"), at("nowhere")]);
+        assert_eq!(b.v.picked.iter().collect::<Vec<_>>(), [&at("done")]);
+        // A pin holds it, and the screen says so.
+        let mut l = three();
+        l[2].pinned = true;
+        b.set(l);
+        b.w = 160;
+        assert!(b.v.picked.is_empty());
+        assert!(b.row("done").contains("kept: its space is pinned"));
+        b.v.pick_these(&[at("done")]);
+        assert!(b.has("None of them can go any more"));
     }
 
     #[test]

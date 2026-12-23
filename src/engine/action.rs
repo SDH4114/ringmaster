@@ -252,6 +252,9 @@ pub enum Action {
     DeleteWorktree,
     /// `ring worktrees` in a tab: which checkouts can go (`clean_worktrees`).
     CleanWorktrees,
+    /// The same with what the automatic cleanup asked about (`:picked`) or
+    /// removed (`:removed`).
+    CleanWorktreesAt(String),
     /// The space of a folder, or a new one: `open_folder:/path`.
     OpenFolder(String),
     /// A folder was removed: its spaces close (`folder_gone:/path`).
@@ -703,7 +706,11 @@ impl Action {
             ),
             "open_worktree" => Action::OpenWorktree,
             "delete_worktree" => Action::DeleteWorktree,
-            "clean_worktrees" => Action::CleanWorktrees,
+            "clean_worktrees" => match param.map(str::trim).unwrap_or_default() {
+                "" => Action::CleanWorktrees,
+                p @ ("picked" | "removed") => Action::CleanWorktreesAt(p.into()),
+                p => return Err(format!("clean_worktrees: {p} isn't picked or removed")),
+            },
             "open_folder" => Action::OpenFolder(folder()?),
             "folder_gone" => Action::FolderGone(folder()?),
             "close_space" => Action::CloseSpace,
@@ -1047,6 +1054,11 @@ mod tests {
             Ok(Action::ResolveConflicts(None))
         );
         assert_eq!(Action::parse("clean_worktrees"), Ok(Action::CleanWorktrees));
+        assert_eq!(
+            Action::parse("clean_worktrees:picked"),
+            Ok(Action::CleanWorktreesAt("picked".into()))
+        );
+        assert!(Action::parse("clean_worktrees:all").is_err());
         assert_eq!(Action::parse("resources"), Ok(Action::Resources(false)));
         assert_eq!(Action::parse("schedules"), Ok(Action::Schedules));
         assert_eq!(Action::parse("spending"), Ok(Action::Spending));

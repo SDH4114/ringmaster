@@ -276,6 +276,8 @@ enum UserEvent {
     /// The project's teardown script ran in it: whether it worked.
     TornDown(WindowId, Box<trees::Doom>, Result<(), String>),
     WorktreeDeleted(Result<String, String>),
+    /// A look by the automatic cleanup is over.
+    Cleaned(Result<trees::clean::Outcome, String>),
     /// New output of the tab row's status command (from runner `0`).
     StatusText(u64, String),
     /// A folder picked for the New Space window.
@@ -883,6 +885,8 @@ struct Toast {
     action: Option<Action>,
     /// An Allow button: the agent in `target` asks for a permission.
     allow: bool,
+    /// Or a button that does `action`.
+    button: Option<&'static str>,
     /// Or an agent's message to another agent waits (core ask id).
     peer: Option<u64>,
     until: Instant,
@@ -2060,6 +2064,10 @@ struct App {
     naming: HashMap<PathBuf, (u8, bool)>,
     /// Worktrees whose teardown script runs now.
     tearing: HashSet<PathBuf>,
+    /// When worktrees are looked through next; None while it is off or
+    /// at work.
+    clean_next: Option<Instant>,
+    cleaning: bool,
     /// Held while Ringmaster is open (`keep_awake = "on"`); while agents
     /// work the core keeps the computer awake and says so.
     awake: Option<os::Awake>,
@@ -2244,6 +2252,8 @@ impl App {
             others_at: HashMap::new(),
             naming: HashMap::new(),
             tearing: HashSet::new(),
+            clean_next: None,
+            cleaning: false,
             awake: None,
             dictation: None,
             dictations: 0,
@@ -4646,6 +4656,7 @@ impl App {
             sidebar::Tone,
             Option<&'static icons::Icon>,
             bool,
+            Option<&'static str>,
         );
         let toast_list: Vec<ToastView> = self
             .toasts
@@ -4654,7 +4665,15 @@ impl App {
                 let icon = t
                     .target
                     .and_then(|_| icons::find(t.title.split(' ').next().unwrap_or("")));
-                (t.id, t.title.clone(), t.body.clone(), t.tone, icon, t.allow)
+                (
+                    t.id,
+                    t.title.clone(),
+                    t.body.clone(),
+                    t.tone,
+                    icon,
+                    t.allow,
+                    t.button,
+                )
             })
             .collect();
         // The branch's pull request, above the changes.
@@ -5685,13 +5704,16 @@ impl App {
             if w.has_focus && !toast_list.is_empty() {
                 let views: Vec<chrome::Toast> = toast_list
                     .iter()
-                    .map(|(_, title, body, tone, icon, allow)| chrome::Toast {
-                        title,
-                        body,
-                        tone: *tone,
-                        icon: *icon,
-                        allow: *allow,
-                    })
+                    .map(
+                        |(_, title, body, tone, icon, allow, button)| chrome::Toast {
+                            title,
+                            body,
+                            tone: *tone,
+                            icon: *icon,
+                            allow: *allow,
+                            button: *button,
+                        },
+                    )
                     .collect();
                 let ids: Vec<u64> = toast_list.iter().map(|t| t.0).collect();
                 // Each slides in from the right as it comes.
@@ -5958,6 +5980,13 @@ impl App {
                 file,
                 ("Done", Ui::SettingsClose),
             ];
+            if titles
+                .get(section)
+                .is_some_and(|t| *t == settings::WORKTREES)
+            {
+                let clean = Ui::Act(Action::CleanWorktrees);
+                footer.insert(2, ("Clean Up Worktrees…", clean));
+            }
             if agents {
                 let more = Ui::Act(Action::Extensions(Default::default()));
                 footer.insert(2, ("MCP, Skills, Plugins…", more));
@@ -6455,6 +6484,7 @@ impl App {
                 target,
                 action: None,
                 allow: false,
+                button: None,
                 peer: None,
                 until: Instant::now() + Duration::from_secs(secs),
             },
@@ -10003,6 +10033,10 @@ impl App {
                 self.clean_worktrees();
                 return true;
             }
+            Action::CleanWorktreesAt(what) => {
+                self.show_cleaned(what);
+                return true;
+            }
             Action::OpenFolder(path) => {
                 self.show_folder_space(PathBuf::from(path));
                 return true;
@@ -10754,6 +10788,7 @@ impl App {
             | Action::OpenWorktree
             | Action::DeleteWorktree
             | Action::CleanWorktrees
+            | Action::CleanWorktreesAt(_)
             | Action::GotoTerminal(_)
             | Action::Resources(_)
             | Action::Schedules
@@ -16137,6 +16172,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::DeleteWorktree(wid, doomed) => {
                 self.delete_worktree(event_loop, wid, doomed);
             }
+            UserEvent::Cleaned(r) => self.cleaned(event_loop, r),
             UserEvent::TornDown(wid, doomed, r) => self.torn_down(event_loop, wid, doomed, r),
             UserEvent::WorktreeDeleted(r) => match r {
                 Ok(text) => self.push_toast("Worktree deleted".into(), text, "done", None),
@@ -16726,8 +16762,10 @@ impl ApplicationHandler<UserEvent> for App {
             self.update_next = Some(now + Duration::from_secs(24 * 3600));
             self.check_updates(false);
         }
+        self.clean_tick(now);
         let wake = [
             self.update_next,
+            self.clean_next,
             follows.then_some(self.theme_check_at),
             self.sel_scroll_at,
             fullscreen_wake,

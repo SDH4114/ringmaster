@@ -51,11 +51,18 @@ pub fn path() -> PathBuf {
 
 /// The saved projects (none when the file is missing or broken).
 pub fn load(path: &Path) -> Vec<Project> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| toml::from_str::<File>(&t).ok())
-        .map(|f| f.spaces)
-        .unwrap_or_default()
+    read(path).unwrap_or_default()
+}
+
+/// The same for who must know when the file is broken.
+pub fn read(path: &Path) -> Result<Vec<Project>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let file: File = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file.spaces)
 }
 
 pub fn save(path: &Path, projects: &[Project]) -> Result<(), String> {

@@ -4074,6 +4074,9 @@ pub struct Toast<'a> {
     pub icon: Option<&'static crate::icons::Icon>,
     /// Allow and Deny buttons (the agent asks for a permission).
     pub allow: bool,
+    /// Or one button that does what a click on the toast does; the text
+    /// may take two lines then.
+    pub button: Option<&'a str>,
 }
 
 /// What part of a toast was clicked.
@@ -4102,6 +4105,8 @@ pub fn toasts<H: Clone>(
     let h = ch * 3 + ch / 2;
     let mut y = area.y + px * 12;
     for (i, t) in items.iter().enumerate() {
+        // Room for a second line of text.
+        let h = if t.button.is_some() { h + ch } else { h };
         if y + h > area.y + area.h {
             break;
         }
@@ -4148,15 +4153,18 @@ pub fn toasts<H: Clone>(
         }
         let tx = ix + icon_s + px * 12;
         let mut right = (r.x + r.w).saturating_sub(px * 14);
+        let mut buttons = Vec::new();
         if t.allow {
             // Capsules like a notification's buttons: Allow in the accent
             // color, Deny plain, left of it.
+            buttons.push(("Allow", ToastPart::Allow, true));
+            buttons.push(("Deny", ToastPart::Deny, false));
+        }
+        buttons.extend(t.button.map(|b| (b, ToastPart::Open, true)));
+        if !buttons.is_empty() {
             let bh = ch + ch / 2;
             let y = r.y + (h - bh) / 2;
-            for (label, part, accent) in [
-                ("Allow", ToastPart::Allow, true),
-                ("Deny", ToastPart::Deny, false),
-            ] {
+            for (label, part, accent) in buttons {
                 let lw = p.label_w(label, Style::Emphasis);
                 let bw = lw + px * 24;
                 let b = Rect {
@@ -4192,7 +4200,15 @@ pub fn toasts<H: Clone>(
         }
         let room = right.saturating_sub(tx);
         let line = ch + ch / 4;
-        let top = r.y + (h - 2 * line) / 2;
+        let mut body = vec![t.body];
+        if t.button.is_some() && p.label_w(t.body, Style::Body) > room {
+            let lines = wrap_text(p, t.body, room);
+            // The second one has the rest, cut when it is too long.
+            if let Some(&(at, _)) = lines.get(1) {
+                body = vec![t.body[..at].trim_end(), &t.body[at..]];
+            }
+        }
+        let top = r.y + (h - (1 + body.len()) * line) / 2;
         // A state dot before the title (an agent's logo shows no state).
         let mut title_x = tx;
         if t.icon.is_some() {
@@ -4218,7 +4234,17 @@ pub fn toasts<H: Clone>(
             Style::Emphasis,
             room.saturating_sub(title_x - tx),
         );
-        p.label(tx, top + line, line, t.body, c.dim, Style::Body, room);
+        for (n, text) in body.into_iter().enumerate() {
+            p.label(
+                tx,
+                top + (n + 1) * line,
+                line,
+                text,
+                c.dim,
+                Style::Body,
+                room,
+            );
+        }
         // The close button, at the top left corner like Notification
         // Center's, on hover.
         if p.hovered(r) {
@@ -6498,6 +6524,7 @@ pub mod tests {
                 tone: Tone::Alert,
                 icon: crate::icons::find("claude"),
                 allow: true,
+                button: None,
             }],
             &[],
             &|i, part| match part {
@@ -6520,6 +6547,52 @@ pub mod tests {
         let close = hits.iter().find(|h| h.1 == T::Foot("close")).unwrap().0;
         assert!(close.x + close.w <= w && close.x + close.w + p.px() * 8 >= w);
         snapshot("header_toast", &buf, w, h);
+    }
+
+    #[test]
+    fn a_toast_can_have_a_button_of_its_own() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.ui_w * 60, r.ui_h * 12);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let mut p = Painter {
+            clip: None,
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        let toast = |title, body| Toast {
+            title,
+            body,
+            tone: Tone::Done,
+            icon: None,
+            allow: false,
+            button: Some("Show"),
+        };
+        toasts(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &[
+                toast("3 worktrees can go", "Merged or pushed, long untouched"),
+                toast(
+                    "Worktree removed: haos/fix-login",
+                    "git branch haos/fix-login 0a1b2c3d4 brings its branch back",
+                ),
+            ],
+            &[],
+            &|i, part| T::Tab(i, part == ToastPart::Open),
+        );
+        // The toast itself, and the button on it.
+        let hits = p.hits.iter().filter(|h| h.1 == T::Tab(0, true));
+        let hits: Vec<Rect> = hits.map(|h| h.0).collect();
+        assert_eq!(hits.len(), 2);
+        assert!(hits[1].w < hits[0].w / 3 && hits[1].x > hits[0].x + hits[0].w / 2);
+        snapshot("toast_button", &buf, w, h);
     }
 
     /// A short title leaves its room to the text at the right.
@@ -6842,6 +6915,65 @@ pub mod tests {
         let b = b.expect("the button").0;
         assert!(b.w >= need, "its name is cut: {} < {need}", b.w);
         snapshot("settings_agents_footer", &buf, w, h);
+    }
+
+    #[test]
+    fn the_worktrees_section_can_be_used_with_the_mouse() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.ui_w * 120, r.ui_h * 34);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let mut p = Painter {
+            clip: None,
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        let cfg = crate::config::Config::default();
+        let all = crate::settings::sections(Vec::new(), Vec::new(), Vec::new());
+        let at = all
+            .iter()
+            .position(|s| s.title == crate::settings::WORKTREES);
+        let at = at.expect("the section");
+        let values: Vec<String> = all[at]
+            .items
+            .iter()
+            .map(|i| crate::settings::current(&cfg, i.key))
+            .collect();
+        let rows: Vec<SettingRow> = std::iter::zip(&all[at].items, &values)
+            .map(|(i, value)| SettingRow {
+                title: i.title,
+                help: i.help,
+                value,
+                kind: &i.kind,
+            })
+            .collect();
+        let titles: Vec<&str> = all.iter().map(|s| s.title).collect();
+        settings(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &titles,
+            at,
+            &SetBody::Rows(&rows),
+            0,
+            &|s| match s {
+                SetHit::Step(i, _) => T::Tab(i, true),
+                _ => T::None,
+            },
+            &[("Clean Up Worktrees…", T::Foot("clean")), ("Done", T::New)],
+            T::None,
+            T::None,
+        );
+        for i in 0..rows.len() {
+            assert!(p.hits.iter().any(|h| h.1 == T::Tab(i, true)), "row {i}");
+        }
+        assert!(p.hits.iter().any(|h| h.1 == T::Foot("clean")));
+        snapshot("settings_worktrees", &buf, w, h);
     }
 
     #[test]

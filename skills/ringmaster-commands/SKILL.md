@@ -34,7 +34,7 @@ Ringmaster's own: `new_space`, `close_space`, `rename_space`,
 runs the command in its shell), `toggle_panel:changes|files`,
 `new_worktree`, `workspace_from` (a worktree for an issue, a pull request
 or a branch: `workspace_from:issue/12`, `:pull/3`, `:branch/feat/x`),
-`open_worktree`, `delete_worktree`, `clean_worktrees` (which can go),
+`open_worktree`, `delete_worktree`, `clean_worktrees` (which can go; `:picked` what the automatic cleanup asked about, `:removed` its log),
 `open_folder:<path>` (as a space), `review_changes` (the diff, with
 comments for an agent), `review_conflicts` (of a stopped merge or rebase),
 `pull_request[:<number>]`, `start_chat:<agent>`,

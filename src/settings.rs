@@ -33,6 +33,7 @@ pub const GALLERY: &str = "Themes";
 pub const COMMANDS: &str = "Commands";
 /// The section about agents: its footer opens agents.toml.
 pub const AGENTS: &str = "Agents";
+pub const WORKTREES: &str = "Worktrees";
 /// The section about speaking instead of typing (macOS).
 pub const DICTATION: &str = "Dictation";
 /// The section for the right end of the tab row (`tab_bar_status`).
@@ -403,7 +404,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
             ],
         },
         Section {
-            title: "Worktrees",
+            title: WORKTREES,
             items: vec![
                 item(
                     "branch_prefix",
@@ -416,6 +417,18 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "Teardown scripts",
                     "A project's own, before its worktree is deleted · ask: shows it first",
                     choice(&crate::projectsetup::TEARDOWN),
+                ),
+                item(
+                    "worktree_cleanup",
+                    "Clean up automatically",
+                    "ask: says which could go · auto: removes merged or pushed ones",
+                    choice(&crate::trees::clean::MODES),
+                ),
+                item(
+                    "worktree_cleanup_days",
+                    "Untouched for",
+                    "Days. Changes, unpushed work, own files, pinned or locked: always stay",
+                    num(1.0, 1.0, 365.0),
                 ),
             ],
         },
@@ -739,6 +752,8 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "chat_snapshots" => b(cfg.chat_snapshots),
         "branch_prefix" => cfg.branch_prefix.clone(),
         "worktree_teardown" => cfg.worktree_teardown.clone(),
+        "worktree_cleanup" => cfg.worktree_cleanup.clone(),
+        "worktree_cleanup_days" => n(cfg.worktree_cleanup_days as f64),
         "dictation_language" => match cfg.dictation_language.as_str() {
             "" => crate::dictation::SYSTEM.to_string(),
             l => l.to_string(),
