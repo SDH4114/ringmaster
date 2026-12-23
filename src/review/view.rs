@@ -288,11 +288,15 @@ impl View {
     pub fn set_diff(&mut self, d: Diff) {
         // A picked range means other lines now.
         self.anchor = None;
-        let keep = self.place();
+        // Before the first changes there were only the comments.
+        let keep = self.place().filter(|_| self.loaded);
         self.diff = d;
         self.loaded = true;
         self.states.clear();
         self.rebuild();
+        if keep.is_none() {
+            self.top = 0;
+        }
         self.return_to(keep);
         let Some((file, line)) = self.go_to.take() else {
             return;
@@ -3201,5 +3205,26 @@ mod tests {
             _ => None,
         });
         assert_eq!(copied, Some(line.len()));
+    }
+
+    /// The comments are read before the changes are.
+    #[test]
+    fn opens_at_the_top_with_comments() {
+        let b = Bench::new("open-top");
+        let mut store = Store::default();
+        store.add(Note {
+            file: "src/a.rs".into(),
+            start: 30,
+            end: 30,
+            lines: vec!["let v30 = 30;".into()],
+            text: "why?".into(),
+            ..Note::default()
+        });
+        let mut v = View::new("x".into(), Scope::All, None);
+        v.set_store(store);
+        v.draw(90, 12);
+        v.set_diff(repo::read(&b.t.0, &Scope::All, None, 3, &[]).unwrap());
+        v.draw(90, 12);
+        assert_eq!((v.top, v.items[v.cursor].item), (0, Item::File(0)));
     }
 }
