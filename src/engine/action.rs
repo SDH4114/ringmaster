@@ -215,6 +215,9 @@ pub enum Action {
     /// Another agent takes over a pane's agent work in the same folder:
     /// `hand_off[:agent]` (no agent: pick one).
     HandOff(Option<u64>, Option<String>),
+    /// A chat at its usage limit goes on with this agent or profile. Only
+    /// from the menu a person opened: it has no name to call it by.
+    GoOnWith(u64, String),
     /// The selection or the last command's output to an agent, unsent:
     /// `send_to_agent` (pick one), `:t5` (a terminal), `:claude` (a new
     /// one). `.1`: the text the menu was opened for; a program in a pane
@@ -273,6 +276,11 @@ pub enum Action {
     Resources(bool),
     /// Agents that get a prompt at a time (`ring schedules`).
     Schedules,
+    /// What agents used, day by day (`ring spending`): `spending`.
+    Spending,
+    /// MCP servers, skills and plugins (`ring extensions`): `extensions`,
+    /// at one of them: `extensions:skills`.
+    Extensions(crate::extensions::view::Tab),
     /// Agents that other agents started (`ring helpers`): `helpers`, at one
     /// of them: `helpers:t5`.
     Helpers(Option<String>),
@@ -283,6 +291,14 @@ pub enum Action {
     OpenLink(String),
     /// Open a local server in the browser: `open_port:5173`.
     OpenPort(u16),
+    /// Speak instead of typing, into the focused chat or terminal; again to
+    /// stop.
+    ToggleDictation,
+    /// The setting `dictation_language`: `dictation_language:ru-RU`; without
+    /// a code a menu.
+    DictationLanguage(String),
+    /// A browser pane: `open_browser` or `open_browser:localhost:5173`.
+    OpenBrowser(String),
     /// When the computer may not fall asleep (the setting `keep_awake`):
     /// `keep_awake:off|agents|on`.
     KeepAwake(String),
@@ -793,6 +809,14 @@ impl Action {
                     .to_string(),
             ),
             "schedules" => Action::Schedules,
+            "spending" => Action::Spending,
+            "extensions" => match param.map(str::trim).unwrap_or_default() {
+                "" => Action::Extensions(Default::default()),
+                p => Action::Extensions(
+                    crate::extensions::view::Tab::parse(p)
+                        .ok_or_else(|| format!("`{p}` in `{s}` is not mcp, skills or plugins"))?,
+                ),
+            },
             "helpers" => {
                 let at = param.map(str::trim).filter(|p| !p.is_empty());
                 Action::Helpers(at.map(String::from))
@@ -809,12 +833,21 @@ impl Action {
                 }
                 _ => return Err(format!("`{s}` needs a web address")),
             },
+            "open_browser" => Action::OpenBrowser(param.unwrap_or_default().to_string()),
             "open_port" => Action::OpenPort(
                 param
                     .and_then(|p| p.trim().parse().ok())
                     .filter(|p| *p > 0)
                     .ok_or_else(|| format!("`{s}` needs a port number"))?,
             ),
+            "toggle_dictation" => Action::ToggleDictation,
+            "dictation_language" => {
+                let code = param.map(str::trim).unwrap_or_default();
+                if !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    return Err(format!("`{s}` needs a language like ru-RU"));
+                }
+                Action::DictationLanguage(code.to_string())
+            }
             "keep_awake" => match param.map(str::trim).unwrap_or_default() {
                 p if crate::config::KEEP_AWAKE.contains(&p) => Action::KeepAwake(p.to_string()),
                 _ => return Err(format!("`{s}` needs `off`, `agents` or `on`")),
@@ -1016,6 +1049,17 @@ mod tests {
         assert_eq!(Action::parse("clean_worktrees"), Ok(Action::CleanWorktrees));
         assert_eq!(Action::parse("resources"), Ok(Action::Resources(false)));
         assert_eq!(Action::parse("schedules"), Ok(Action::Schedules));
+        assert_eq!(Action::parse("spending"), Ok(Action::Spending));
+        use crate::extensions::view::Tab;
+        assert_eq!(
+            Action::parse("extensions"),
+            Ok(Action::Extensions(Tab::Mcp))
+        );
+        assert_eq!(
+            Action::parse("extensions:plugins"),
+            Ok(Action::Extensions(Tab::Plugins))
+        );
+        assert!(Action::parse("extensions:x").is_err());
         assert_eq!(Action::parse("helpers"), Ok(Action::Helpers(None)));
         assert_eq!(
             Action::parse("helpers:t5"),
@@ -1028,6 +1072,12 @@ mod tests {
         assert!(Action::parse("resources:disk").is_err());
         assert_eq!(Action::parse("open_port:5173"), Ok(Action::OpenPort(5173)));
         assert!(Action::parse("open_port").is_err() && Action::parse("open_port:0").is_err());
+        let open = |s: &str| Ok(Action::OpenBrowser(s.into()));
+        assert_eq!(Action::parse("open_browser"), open(""));
+        assert_eq!(
+            Action::parse("open_browser:localhost:5173"),
+            open("localhost:5173")
+        );
         assert_eq!(Action::parse("open_in"), Ok(Action::OpenIn("".into())));
         let zed = Action::OpenIn("VS Code".into());
         assert_eq!(Action::parse("open_in:VS Code"), Ok(zed));
@@ -1044,6 +1094,15 @@ mod tests {
             Ok(Action::KeepAwake("agents".into()))
         );
         assert!(Action::parse("keep_awake").is_err());
+        assert_eq!(
+            Action::parse("toggle_dictation"),
+            Ok(Action::ToggleDictation)
+        );
+        assert_eq!(
+            Action::parse("dictation_language:ru-RU"),
+            Ok(Action::DictationLanguage("ru-RU".into()))
+        );
+        assert!(Action::parse("dictation_language:\"x").is_err());
         // A folder's name may hold a colon.
         assert_eq!(
             Action::parse("open_folder:/w/a: b"),

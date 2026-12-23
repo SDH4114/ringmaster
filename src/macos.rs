@@ -589,6 +589,52 @@ fn open_panel(
     panel.beginSheetModalForWindow_completionHandler(&ns, &handler);
 }
 
+/// The system save panel as a sheet on `window`, for a new file `name`.
+/// It asks itself before a file is replaced; `on_pick` isn't called on
+/// Cancel.
+pub fn choose_save(
+    window: &Window,
+    start: &std::path::Path,
+    name: &str,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
+    use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSSavePanel};
+    use objc2_foundation::{NSString, NSURL};
+    let Some(ns) = ns_window(window) else { return };
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setCanCreateDirectories(true);
+    panel.setNameFieldStringValue(&NSString::from_str(name));
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&start.to_string_lossy()));
+    panel.setDirectoryURL(Some(&url));
+    let picked = panel.clone();
+    let handler = block2::RcBlock::new(move |response: NSModalResponse| {
+        if response != NSModalResponseOK {
+            return;
+        }
+        if let Some(path) = picked.URL().and_then(|u| u.path()) {
+            on_pick(std::path::PathBuf::from(path.to_string()));
+        }
+    });
+    panel.beginSheetModalForWindow_completionHandler(&ns, &handler);
+}
+
+/// Puts a PNG on the clipboard.
+pub fn copy_picture(png: &[u8]) -> Result<(), String> {
+    use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::{NSData, NSString};
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    let kind = NSString::from_str("public.png");
+    if board.setData_forType(Some(&NSData::with_bytes(png)), &kind) {
+        Ok(())
+    } else {
+        Err("the clipboard didn't take it".into())
+    }
+}
+
 /// Files copied in Finder (the clipboard holds file URLs).
 pub fn clipboard_files() -> Vec<std::path::PathBuf> {
     use objc2_app_kit::NSPasteboard;

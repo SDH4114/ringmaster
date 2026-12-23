@@ -86,8 +86,8 @@ fn check_out(
 ) -> Result<PathBuf, String> {
     if let Why::Work(w) = why {
         if let Some(n) = w.pull {
-            let gh = pr::gh::Gh::new(source);
-            return pr::source::check_out(&gh, source, n, branch, root, only);
+            let hub = pr::hub::of(source);
+            return pr::source::check_out(&*hub, source, n, branch, root, only);
         }
         pr::source::refresh(source, start.as_deref().unwrap_or_default());
     }
@@ -188,12 +188,28 @@ impl App {
         self.open_tool(argv, "Resources".into(), here);
     }
 
+    /// `ring spending`: what agents used, day by day.
+    fn spending(&mut self) {
+        let argv = vec!["ring".to_string(), "spending".to_string()];
+        let here = self.space_folder();
+        let here = here.unwrap_or_else(|| self.user.config.start_dir());
+        self.open_tool(argv, "Spending".into(), here);
+    }
+
     /// `ring schedules`: agents that get a prompt at a time.
     fn schedules(&mut self) {
         let argv = vec!["ring".to_string(), "schedules".to_string()];
         let here = self.space_folder();
         let here = here.unwrap_or_else(|| self.user.config.start_dir());
         self.open_tool(argv, "Schedules".into(), here);
+    }
+
+    /// `ring extensions`: MCP servers, skills and plugins.
+    fn extensions(&mut self, tab: extensions::view::Tab) {
+        let argv = ["ring", "extensions", tab.id()].map(String::from).to_vec();
+        let here = self.space_folder();
+        let here = here.unwrap_or_else(|| self.user.config.start_dir());
+        self.open_tool(argv, "Extensions".into(), here);
     }
 
     /// `ring helpers`: what agents started other agents for; at one of them.
@@ -362,7 +378,7 @@ impl App {
             if self.user.config.pull_request_status
                 && let pr::brief::Found::Pr(b) = self.pr_brief(&folder.join(r))
             {
-                let text = format!("Pull Request #{} of {}", b.number, r.display());
+                let text = format!("{} {} of {}", b.service().heading(), b.name(), r.display());
                 out.push((text, b.url));
             }
         }
@@ -374,7 +390,7 @@ impl App {
             if self.user.config.pull_request_status
                 && let pr::brief::Found::Pr(b) = self.pr_brief(&root)
             {
-                out.push((format!("Pull Request #{}", b.number), b.url));
+                out.push((format!("{} {}", b.service().heading(), b.name()), b.url));
             }
         }
         let note = checkpoint::get(&folder).map(|r| r.note);
@@ -393,13 +409,18 @@ impl App {
         let mut found = top::ports_of(&self.first_programs());
         found.retain(|(_, p)| p.number == port);
         found.sort_by_key(|(id, _)| !here.contains(id));
-        let pane = found.first().map(|(id, _)| *id);
-        let pane = pane.and_then(|id| self.wins.values().find_map(|w| w.panes.get(&id)));
-        let printed = pane.map(|p| p.term.recent_text(2000)).unwrap_or_default();
-        let address = procs::address(port, &printed);
+        let address = self.port_address(port, found.first().map(|(id, _)| *id));
         if let Err(e) = os::open_command().arg(&address).spawn() {
             self.error_toast("Couldn't open the browser", &e.to_string());
         }
+    }
+
+    /// The address of the server on `port`, as the terminal of `pane`
+    /// printed it.
+    fn port_address(&self, port: u16, pane: Option<PaneId>) -> String {
+        let pane = pane.and_then(|id| self.wins.values().find_map(|w| w.panes.get(&id)));
+        let printed = pane.map(|p| p.term.recent_text(2000)).unwrap_or_default();
+        procs::address(port, &printed)
     }
 
     /// Looks at the programs in the terminals on a thread, when something
@@ -675,8 +696,8 @@ impl App {
         }
         let (what, proxy) = (what.to_string(), self.proxy.clone());
         std::thread::spawn(move || {
-            let gh = pr::gh::Gh::new(&root);
-            let found = pr::source::find(&gh, &root, &what, unix_now());
+            let hub = pr::hub::of(&root);
+            let found = pr::source::find(&*hub, &root, &what, unix_now());
             let _ = proxy.send_event(UserEvent::WorkFound(wid, root, found, agent));
         });
         true
@@ -703,6 +724,7 @@ impl App {
         w.popup = None;
         w.palette = Some(list);
         self.sources = Some(Sources {
+            service: pr::hub::guess(&root),
             wid,
             root: root.clone(),
             branches: Vec::new(),
@@ -713,7 +735,7 @@ impl App {
         std::thread::spawn(move || {
             let branches = pr::source::branches(&root, unix_now());
             let _ = proxy.send_event(UserEvent::WorkBranches(root.clone(), branches));
-            let found = pr::source::online(&pr::gh::Gh::new(&root), unix_now());
+            let found = pr::source::online(&*pr::hub::of(&root), unix_now());
             let _ = proxy.send_event(UserEvent::WorkOnline(root, found));
         });
     }
@@ -732,11 +754,13 @@ impl App {
             return;
         }
         let items = self.in_list(s);
+        let on = s.service;
         let caption = match &s.online {
-            None => "New worktree from…   asking GitHub".to_string(),
-            Some(Ok(())) => {
-                "New worktree from an issue, a pull request or a branch   ⌘↵ at once".into()
-            }
+            None => format!("New worktree from…   asking {}", on.name()),
+            Some(Ok(())) => format!(
+                "New worktree from an issue, a {} or a branch   ⌘↵ at once",
+                on.request()
+            ),
             Some(Err(e)) => format!("New worktree from a branch.   {e}"),
         };
         let Some(w) = self.wins.get_mut(&s.wid) else { return };
@@ -753,13 +777,10 @@ impl App {
             .map(|i| place(i.title(), i.detail(), i.what()))
             .collect();
         if let Some(what) = pr::source::asks(&p.query) {
-            let known = [format!("issue/{what}"), format!("pull/{what}")];
+            let known = [what.clone(), format!("issue/{what}"), format!("pull/{what}")];
             if !items.iter().any(|i| known.contains(&i.what())) {
-                let title = match what.contains('/') {
-                    true => what.clone(),
-                    false => format!("#{what}"),
-                };
-                places.push(place(title, "look it up on GitHub".into(), what));
+                let title = pr::source::written(&what);
+                places.push(place(title, format!("look it up on {}", on.name()), what));
             }
         }
         let chosen = match (p.selected, &p.places) {

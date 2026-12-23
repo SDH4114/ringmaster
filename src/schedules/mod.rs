@@ -201,7 +201,7 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 /// Whether an agent is calling, by the terminal this runs in.
-fn by_agent() -> bool {
+pub fn by_agent() -> bool {
     let Some(t) = window::caller() else {
         return false;
     };

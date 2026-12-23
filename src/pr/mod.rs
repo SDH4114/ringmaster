@@ -2,12 +2,15 @@
 //! review comments, what stands before the merge; failed checks and
 //! comments go to a coding agent. Without one: a form that opens it.
 //!
-//! gh.rs talks to GitHub through the person's `gh`, local.rs to Git,
+//! gh.rs talks to GitHub through the person's `gh`, glab.rs to GitLab
+//! through `glab`, hub.rs says which one it is, local.rs talks to Git,
 //! prompt.rs is what agents are told, view.rs is the screen (no I/O),
 //! brief.rs is what the window shows of it.
 
 pub mod brief;
 pub mod gh;
+pub mod glab;
+pub mod hub;
 pub mod local;
 pub mod prompt;
 pub mod source;
@@ -17,7 +20,8 @@ use crate::editor::keys::Event;
 use crate::gitreview::{Sync, SyncPlan};
 use crate::tui::agents::{self, Choice, To};
 use crate::tui::{Screen, TEXT_KEYS, copy, window};
-use gh::{Check, Gh, Merge, New, Pr, Rules, Run, Said};
+use gh::{Check, Merge, New, Pr, Rules, Run, Said};
+use hub::{Hub, Service};
 use local::Local;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
@@ -25,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use view::{Cmd, Look, Start, Step, Task, View};
 
-pub const HELP: &str = "ring pr: the pull request of this branch
+pub const HELP: &str = "ring pr: the pull request of this branch (on GitLab: merge request)
 
 Usage: ring pr [NUMBER]                   look at it, fix it, merge it;
                                           without one: a form that opens it
@@ -36,9 +40,10 @@ Instead of the number the address of a pull request works, too.
 
 Checks and their logs, review comments, what stands before the merge. In it:
 f lets an agent fix failed checks, a gives it the comments, ? lists all keys.
-Nothing changes on GitHub without a yes.
+Nothing changes on GitHub or GitLab without a yes.
 
-Needs gh, GitHub's command line tool, signed in: gh auth login.
+Needs gh, GitHub's command line tool, signed in: gh auth login. For GitLab
+glab, signed in to its host: glab auth login --hostname HOST.
 ";
 
 struct Args {
@@ -54,7 +59,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         number: None,
     };
     for (i, a) in args.iter().enumerate() {
-        let n = a.trim_start_matches('#');
+        let n = a.trim_start_matches(['#', '!']);
         match a.as_str() {
             "status" if i == 0 => out.status = true,
             "--json" if out.status => out.json = true,
@@ -96,9 +101,9 @@ pub fn run(args: &[String]) -> i32 {
 fn status(root: &Path, a: &Args) -> Result<i32, String> {
     let branch = local::look(root, None).branch.unwrap_or_default();
     let number = a.number.clone().or_else(|| source::pull_of(root, &branch));
-    let pr = Gh::new(root).view(number.as_deref())?;
-    let Some(pr) = pr else {
-        return Err("this branch has no pull request".into());
+    let hub = hub::about(root, number.as_deref());
+    let Some(pr) = hub.view(number.as_deref())? else {
+        return Err(format!("this branch has no {}", hub.service().request()));
     };
     if a.json {
         let v = serde_json::to_value(&pr).map_err(|e| e.to_string())?;
@@ -112,8 +117,8 @@ fn status(root: &Path, a: &Args) -> Result<i32, String> {
 /// A pull request in a few lines.
 fn in_lines(pr: &Pr) -> String {
     let mut out = format!(
-        "#{} {}\n{}, {} into {}\n{}\n",
-        pr.number,
+        "{} {}\n{}, {} into {}\n{}\n",
+        pr.service.numbered(pr.number),
         pr.title,
         pr.state.label(),
         pr.head,
@@ -159,7 +164,7 @@ fn in_lines(pr: &Pr) -> String {
 
 enum News {
     /// The look it answers.
-    Look(u64, Box<Result<Look, String>>),
+    Look(u64, Service, Box<Result<Look, String>>),
     Rules(Rules),
     Log(String, Result<String, String>),
     /// This folder now, and the commits a base doesn't have.
@@ -173,12 +178,36 @@ enum News {
     Written(Result<(String, String, String), String>),
 }
 
-/// GitHub's rules for the repository, asked for once.
+/// GitHub or GitLab, found out by the first thread that needs it: that may
+/// take asking their tools.
+#[derive(Clone)]
+struct Late {
+    root: PathBuf,
+    which: Option<String>,
+    hub: Arc<OnceLock<Box<dyn Hub>>>,
+}
+
+impl Late {
+    fn new(root: &Path, which: Option<&str>) -> Late {
+        Late {
+            root: root.into(),
+            which: which.map(String::from),
+            hub: Arc::default(),
+        }
+    }
+
+    fn get(&self) -> &dyn Hub {
+        let find = || hub::about(&self.root, self.which.as_deref());
+        &**self.hub.get_or_init(find)
+    }
+}
+
+/// The service's rules for the repository, asked for once.
 type Asked = Arc<OnceLock<Result<Rules, String>>>;
 
 struct Program {
     root: PathBuf,
-    gh: Gh,
+    gh: Late,
     number: Option<String>,
     view: View,
     tx: Sender<News>,
@@ -207,7 +236,7 @@ fn usual_base(root: &Path, rules: &Result<Rules, String>) -> String {
     }
 }
 
-fn look(gh: &Gh, root: &Path, number: Option<&str>, rules: &Asked) -> Result<Look, String> {
+fn look(gh: &dyn Hub, root: &Path, number: Option<&str>, rules: &Asked) -> Result<Look, String> {
     let here = local::look(root, None);
     let nothing = |local| Look {
         pr: None,
@@ -246,7 +275,13 @@ fn look(gh: &Gh, root: &Path, number: Option<&str>, rules: &Asked) -> Result<Loo
 }
 
 /// Does what was said yes to; what to tell about it.
-fn act(gh: &Gh, root: &Path, rules: &Asked, pr: Option<&Pr>, s: Step) -> Result<String, String> {
+fn act(
+    gh: &dyn Hub,
+    root: &Path,
+    rules: &Asked,
+    pr: Option<&Pr>,
+    s: Step,
+) -> Result<String, String> {
     if let Step::Create(new) = s {
         let plan = SyncPlan::prepare(root, Sync::Push)?;
         if local::look(root, None).branch.as_ref() != Some(&new.head) {
@@ -264,7 +299,8 @@ fn act(gh: &Gh, root: &Path, rules: &Asked, pr: Option<&Pr>, s: Step) -> Result<
             .create(&New { head, ..new })
             .map(|url| format!("Created {url}"));
     }
-    let pr = pr.ok_or("There is no pull request")?;
+    let on = gh.service();
+    let pr = pr.ok_or_else(|| format!("There is no {}", on.request()))?;
     match s {
         Step::Push | Step::Pull => {
             let place = local::look(root, Some(pr)).place;
@@ -279,11 +315,14 @@ fn act(gh: &Gh, root: &Path, rules: &Asked, pr: Option<&Pr>, s: Step) -> Result<
         Step::Rerun => gh.rerun(pr).map(|()| "The failed checks run again".into()),
         Step::Ready(true) => gh.ready(pr, true).map(|()| "Ready for review".into()),
         Step::Ready(false) => gh.ready(pr, false).map(|()| "A draft again".into()),
-        Step::Update => gh.update(pr).map(|()| format!("{} is in now", pr.base)),
+        Step::Update => gh.update(pr).map(|()| match on {
+            Service::GitHub => format!("{} is in now", pr.base),
+            Service::GitLab => "GitLab rebases it now".into(),
+        }),
         Step::Merge { method, when_green } => {
             gh.merge(pr, &method, when_green)?;
             Ok(match when_green {
-                true => "GitHub merges it when everything is green".into(),
+                true => format!("{} merges it when everything is green", on.name()),
                 false => format!("Merged into {}", pr.base),
             })
         }
@@ -295,33 +334,34 @@ fn act(gh: &Gh, root: &Path, rules: &Asked, pr: Option<&Pr>, s: Step) -> Result<
     }
 }
 
-fn doing(s: &Step) -> &'static str {
+fn doing(s: &Step, on: Service) -> String {
     match s {
-        Step::Push => "Pushing…",
-        Step::Pull => "Pulling…",
-        Step::Create(_) => "Creating the pull request…",
-        Step::Rerun => "Starting the checks…",
-        Step::Ready(_) => "Telling GitHub…",
-        Step::Update => "Bringing the base branch in…",
-        Step::Merge { .. } => "Merging…",
-        Step::Resolve { .. } => "Telling GitHub…",
+        Step::Push => "Pushing…".into(),
+        Step::Pull => "Pulling…".into(),
+        Step::Create(_) => format!("Creating the {}…", on.request()),
+        Step::Rerun => "Starting the checks…".into(),
+        Step::Update if on == Service::GitLab => "Rebasing…".into(),
+        Step::Update => "Bringing the base branch in…".into(),
+        Step::Merge { .. } => "Merging…".into(),
+        Step::Ready(_) | Step::Resolve { .. } => format!("Telling {}…", on.name()),
     }
 }
 
 /// What an agent needs to repair the pull request `which`: a name for it,
 /// and the text. Slow, it reads logs.
-pub fn repair(gh: &Gh, which: &str) -> Result<(String, String), String> {
+pub fn repair(gh: &dyn Hub, which: &str) -> Result<(String, String), String> {
     let pr = gh.view(Some(which))?.ok_or("It's gone")?;
     if pr.count(Run::Failed) == 0 && pr.merge != gh::Merge::Conflicts {
         return Err("Nothing is broken there any more".into());
     }
     let text = message(gh, &pr, &Task::Fix, &|_| None);
-    Ok((format!("Pull request #{}", pr.number), text))
+    let name = pr.service.numbered(pr.number);
+    Ok((format!("{} {name}", pr.service.title()), text))
 }
 
 /// The message for an agent; `known` has the logs that were read already.
 fn message(
-    gh: &Gh,
+    gh: &dyn Hub,
     pr: &Pr,
     task: &Task,
     known: &dyn Fn(&str) -> Option<Result<String, String>>,
@@ -398,7 +438,8 @@ fn ended(before: &Pr, now: &Pr) -> Option<String> {
         1 => format!("{} failed", failed[0]),
         n => format!("{n} checks failed: {}", failed.join(", ")),
     };
-    Some(format!("#{} {}: {what}", now.number, now.title))
+    let name = now.service.numbered(now.number);
+    Some(format!("{name} {}: {what}", now.title))
 }
 
 /// How long until GitHub is asked again.
@@ -423,8 +464,13 @@ impl Program {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut view = View::new();
         view.asked = number.is_some();
+        // Until it is known, for the words of the first frames.
+        view.service = match &number {
+            Some(url) if url.contains("://") => Service::of_page(url),
+            _ => hub::guess(&root),
+        };
         Program {
-            gh: Gh::new(&root),
+            gh: Late::new(&root, number.as_deref()),
             root,
             number,
             view,
@@ -455,11 +501,17 @@ impl Program {
     fn look(&mut self) {
         self.wanted += 1;
         self.looking = true;
+        if self.view.failed() {
+            // Installed, signed in: another service may answer by now.
+            self.gh = Late::new(&self.root, self.number.as_deref());
+            self.rules = Arc::default();
+        }
         let (n, gh, root) = (self.wanted, self.gh.clone(), self.root.clone());
         let (number, rules, tx) = (self.number.clone(), self.rules.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let found = look(&gh, &root, number.as_deref(), &rules);
-            let _ = tx.send(News::Look(n, Box::new(found)));
+            let gh = gh.get();
+            let found = look(gh, &root, number.as_deref(), &rules);
+            let _ = tx.send(News::Look(n, gh.service(), Box::new(found)));
         });
     }
 
@@ -481,7 +533,8 @@ impl Program {
         self.look();
         let (gh, rules) = (self.gh.clone(), self.rules.clone());
         self.beside(move || {
-            News::Rules(rules.get_or_init(|| gh.rules()).clone().unwrap_or_default())
+            let asked = rules.get_or_init(|| gh.get().rules());
+            News::Rules(asked.clone().unwrap_or_default())
         });
         // The first frame in the theme's colors, when they come at once.
         if let Some(code) = self.read(screen, Duration::from_millis(120)) {
@@ -551,8 +604,9 @@ impl Program {
     fn news(&mut self, screen: &mut Screen) {
         while let Ok(n) = self.rx.try_recv() {
             match n {
-                News::Look(n, _) if n != self.wanted => continue,
-                News::Look(_, r) => {
+                News::Look(n, ..) if n != self.wanted => continue,
+                News::Look(_, service, r) => {
+                    self.view.service = service;
                     self.looking = false;
                     self.looked = Some(Instant::now());
                     let before = self.view.pr().cloned();
@@ -567,8 +621,8 @@ impl Program {
                         screen.write(&format!("\x1b]9;{text}\x1b\\"));
                     }
                     let title = match now {
-                        Some(p) => format!("Pull request #{}", p.number),
-                        None => "Pull request".to_string(),
+                        Some(p) => format!("{} {}", service.title(), service.numbered(p.number)),
+                        None => service.title().to_string(),
                     };
                     if title != self.title {
                         screen.write(&format!("\x1b]2;{title}\x1b\\"));
@@ -674,7 +728,7 @@ impl Program {
                     };
                     self.beside(move || {
                         let c = pr.checks.iter().find(|c| c.key() == key);
-                        let r = c.map_or(Err("It's gone".into()), |c| gh.log(&pr, c));
+                        let r = c.map_or(Err("It's gone".into()), |c| gh.get().log(&pr, c));
                         News::Log(key, r)
                     });
                 }
@@ -683,9 +737,11 @@ impl Program {
                         self.view.say("One thing at a time", false);
                         continue;
                     }
-                    self.view.busy = Some(doing(&step).into());
+                    self.view.busy = Some(doing(&step, self.view.service));
                     let (pr, rules) = (self.view.pr().cloned(), self.rules.clone());
-                    self.beside(move || News::Done(act(&gh, &root, &rules, pr.as_ref(), step)));
+                    self.beside(move || {
+                        News::Done(act(gh.get(), &root, &rules, pr.as_ref(), step))
+                    });
                 }
                 Cmd::WriteUp => {
                     let so_far = self.view.written_so_far();
@@ -706,7 +762,7 @@ impl Program {
                         .collect();
                     self.view.busy = Some("Putting it together…".into());
                     self.beside(move || {
-                        let text = message(&gh, &pr, &task, &|k| known.get(k).cloned());
+                        let text = message(gh.get(), &pr, &task, &|k| known.get(k).cloned());
                         match to {
                             To::Copy => News::Text(text),
                             to => News::Sent(agents::send(&root, &to, &text)),
@@ -975,5 +1031,64 @@ mod tests {
         );
         pr.state = gh::State::Merged;
         assert!(!in_lines(&pr).contains("checks"));
+    }
+
+    /// A whole round on GitLab: the form, creating it, reading it, what an
+    /// agent gets.
+    #[test]
+    fn a_merge_request_from_form_to_repair() {
+        use super::glab::tests as lab;
+        let (t, hub) = branch("mr-round");
+        let d = g::temp("mr-round");
+        let gl = lab::fake(&d);
+        lab::project(&d);
+        lab::answer(&d, "projects/7/merge_requests", &serde_json::json!([]));
+        let rules = Asked::default();
+        let gl = gl.at(&t.0);
+        source::note(&t.0, "feat/fold", source::Note::Issue, 4);
+        let l = look(&*gl, &t.0, None, &rules).unwrap();
+        let start = l.start.unwrap();
+        assert_eq!((&*start.base, &*start.body), ("main", "Closes #4"));
+        lab::answer(&d, "projects/7/merge_requests", &lab::sample());
+        let new = New {
+            title: "Add two".into(),
+            body: start.body,
+            base: "main".into(),
+            head: "feat/fold".into(),
+            draft: false,
+        };
+        let url = "https://gitlab.com/tools/web/shop/-/merge_requests/12";
+        let said = act(&*gl, &t.0, &rules, None, Step::Create(new)).unwrap();
+        assert_eq!(said, format!("Created {url}"));
+        let pushed = git(&hub.0, &["rev-parse", "feat/fold"], None);
+        assert!(pushed.is_ok());
+        let input = std::fs::read_to_string(d.join("input")).unwrap();
+        assert!(input.contains(r#""description":"Closes #4""#), "{input}");
+        std::fs::write(
+            d.join("projects_tools_2Fweb_2Fshop_jobs_52_trace"),
+            "a\nERROR: b\n",
+        )
+        .unwrap();
+        for f in ["approvals", "reviewers", "discussions"] {
+            let from = d.join(format!("projects_7_merge_requests_12_{f}"));
+            let to = d.join(format!("projects_tools_2Fweb_2Fshop_merge_requests_12_{f}"));
+            std::fs::rename(from, to).unwrap();
+        }
+        let (name, text) = repair(&*gl, url).unwrap();
+        assert_eq!(name, "Merge request !12");
+        assert!(text.contains(r#""end_of_log": "a\nERROR: b""#), "{text}");
+        let pr = gl.view(Some(url)).unwrap().unwrap();
+        let lines = in_lines(&pr);
+        assert!(
+            lines.starts_with("!12 Fold it\nOpen, feat/fold into main\n"),
+            "{lines}"
+        );
+        assert!(lines.contains("review: bob requested changes, eve approved, 2 open"));
+        assert_eq!(
+            parse(&["!12".into()]).unwrap().number.as_deref(),
+            Some("12")
+        );
+        assert_eq!(parse(&[url.into()]).unwrap().number.as_deref(), Some(url));
+        let _ = std::fs::remove_dir_all(d);
     }
 }

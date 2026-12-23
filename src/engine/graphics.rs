@@ -17,6 +17,7 @@
 //! every frame is ready to draw, there are no reference chains.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::grid::base64_decode;
 
@@ -30,6 +31,15 @@ const MAX_PAYLOAD: usize = 400 * 1024 * 1024;
 const DEFAULT_GAP_MS: u32 = 40;
 /// `z` below this draws under cell backgrounds too.
 pub const BELOW_BACKGROUND: i32 = -1_073_741_824;
+/// SIXEL and iTerm2 images kept per terminal, however small.
+const MAX_INLINE: usize = 4096;
+
+/// A number no other state of an image has, in any terminal: panes share
+/// the renderer, whose ready pictures are found by it.
+fn next_serial() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// One frame of an image: premultiplied 0xAARRGGBB pixels, full size.
 #[derive(Debug, Clone)]
@@ -59,6 +69,8 @@ pub struct Image {
     pub number: u32,
     /// Frame 1 is the image itself; more come with `a=f`.
     pub frames: Vec<Frame>,
+    /// SIXEL or iTerm2 (see `Placement::inline`).
+    pub inline: bool,
     /// The frame shown (0-based).
     pub current: usize,
     pub play: Play,
@@ -109,6 +121,10 @@ pub struct Placement {
     pub virtual_: bool,
     /// Placed relative to another placement: (image, placement, H, V).
     pub parent: Option<(u32, u32, i32, i32)>,
+    /// A SIXEL or iTerm2 image: it belongs to its cells. What is written
+    /// or erased there takes its part of the image away, and the image
+    /// goes with its only placement.
+    pub inline: bool,
 }
 
 impl Placement {
@@ -139,9 +155,34 @@ impl Placement {
             (c, r) => (c * cw, r * ch),
         }
     }
+
+    /// Sets the cells it covers with cells of `cell` pixels.
+    fn cover(&mut self, (w, h): (usize, usize), (cw, ch): (usize, usize)) {
+        let (_, _, sw, sh) = self.source(w, h);
+        let (pw, ph) = self.size_px(sw, sh, cw, ch);
+        self.cols = (pw + self.offset.0 as usize).div_ceil(cw).max(1);
+        self.rows = (ph + self.offset.1 as usize).div_ceil(ch).max(1);
+    }
+
+    /// An inline image without its first or last `n` rows of cells. False
+    /// if nothing is left.
+    fn cut_rows(&mut self, n: usize, top: bool, ch: usize) -> bool {
+        let px = (n * ch).min(self.src.3 as usize) as u32;
+        if n >= self.rows || px == self.src.3 {
+            return false;
+        }
+        if top {
+            self.src.1 += px;
+            self.src.3 -= px;
+        } else {
+            let left = ((self.rows - n) * ch) as u32;
+            self.src.3 = self.src.3.min(left);
+        }
+        self.rows -= n;
+        true
+    }
 }
 
-#[derive(Default)]
 pub struct Graphics {
     pub images: HashMap<u32, Image>,
     pub placements: Vec<Placement>,
@@ -150,7 +191,28 @@ pub struct Graphics {
     /// A chunked transmission in progress: its keys and base64 so far.
     pending: Option<(Command, String)>,
     next_id: u32,
-    serial: u64,
+    /// Cell size in pixels.
+    cell: (usize, usize),
+    /// No inline image reaches this line or one below it.
+    inline_to: usize,
+    /// A program asked whether kitty graphics work, and nothing was
+    /// printed since.
+    pub asked: bool,
+}
+
+impl Default for Graphics {
+    fn default() -> Self {
+        Graphics {
+            images: HashMap::new(),
+            placements: Vec::new(),
+            order: Vec::new(),
+            pending: None,
+            next_id: 0,
+            cell: (10, 20),
+            inline_to: 0,
+            asked: false,
+        }
+    }
 }
 
 /// Parsed control keys.
@@ -268,6 +330,7 @@ impl Graphics {
         let mut effect = Effect::default();
         match action {
             't' | 'T' | 'q' => {
+                self.asked |= action == 'q';
                 let id = match self.transmit(&cmd, &payload, action == 'q') {
                     Ok(id) => id,
                     Err(e) => {
@@ -308,6 +371,8 @@ impl Graphics {
             'f' => effect.reply = self.frame(&cmd, &payload),
             'a' => effect.reply = self.control_animation(&cmd),
             'c' => effect.reply = self.compose(&cmd),
+            // Ringmaster's own, from a snapshot: this one is inline.
+            'N' => self.mark_inline(cmd.num('i')),
             _ => effect.reply = reply(&cmd, cmd.num('i'), "EINVAL:unsupported action"),
         }
         effect
@@ -341,7 +406,6 @@ impl Graphics {
             0 => self.free_id(),
             id => id,
         };
-        self.serial += 1;
         // A new image under an old id replaces it and its placements.
         if self.images.remove(&id).is_some() {
             self.placements.retain(|p| p.image != id);
@@ -355,12 +419,13 @@ impl Graphics {
                 // together with the id (`i` with `I` is an error).
                 number: cmd.num('I').max(cmd.num('N')),
                 frames: vec![Frame { pixels, gap: 0 }],
+                inline: false,
                 current: 0,
                 play: Play::Stopped,
                 max_loops: 0,
                 loops_done: 0,
                 shown_at: None,
-                serial: self.serial,
+                serial: next_serial(),
             },
         );
         self.order.retain(|&i| i != id);
@@ -409,11 +474,9 @@ impl Graphics {
             alt: at.alt,
             virtual_: cmd.num('U') != 0,
             parent: None,
+            inline: false,
         };
-        let (_, _, sw, sh) = p.source(img.w, img.h);
-        let (pw, ph) = p.size_px(sw, sh, cw, ch);
-        p.cols = (pw + p.offset.0 as usize).div_ceil(cw).max(1);
-        p.rows = (ph + p.offset.1 as usize).div_ceil(ch).max(1);
+        p.cover((img.w, img.h), (cw, ch));
         if cmd.has('P') {
             let parent = (cmd.num('P'), cmd.num('Q'));
             if parent.0 == id && (parent.1 == p.placement || p.placement == 0) {
@@ -478,8 +541,14 @@ impl Graphics {
         (line >= 0 && col >= 0).then_some((line as usize, col as usize))
     }
 
-    /// Removes placements whose parent placement went away (and theirs).
+    /// Removes placements whose parent placement went away (and theirs),
+    /// and inline images without a placement.
     fn remove_orphans(&mut self) {
+        self.drop_unparented();
+        self.sweep_inline();
+    }
+
+    fn drop_unparented(&mut self) {
         loop {
             let gone: Vec<usize> = (0..self.placements.len())
                 .filter(|&i| {
@@ -627,8 +696,7 @@ impl Graphics {
         } else if img.current > n - 1 {
             img.current -= 1;
         }
-        self.serial += 1;
-        img.serial = self.serial;
+        img.serial = next_serial();
     }
 
     /// `a=f`: a new frame, or changes to one, from transmitted pixels.
@@ -690,8 +758,7 @@ impl Graphics {
                 img.shown_at = None;
             }
         }
-        self.serial += 1;
-        img.serial = self.serial;
+        img.serial = next_serial();
         self.evict();
         ok(number)
     }
@@ -712,8 +779,7 @@ impl Graphics {
         if c != 0 && c <= count && c - 1 != img.current {
             img.current = c - 1;
             img.shown_at = None;
-            self.serial += 1;
-            img.serial = self.serial;
+            img.serial = next_serial();
         }
         let state = match cmd.num('s') {
             1 => Some(Play::Stopped),
@@ -778,8 +844,7 @@ impl Graphics {
                 *d = mode.put(*d, s);
             }
         }
-        self.serial += 1;
-        img.serial = self.serial;
+        img.serial = next_serial();
         reply(cmd, id, "OK")
     }
 
@@ -844,6 +909,7 @@ impl Graphics {
     /// `n` lines left the top of the scrollback: shift placements up and
     /// drop the ones that went away (primary screen only).
     pub fn drop_lines(&mut self, n: usize) {
+        let ch = self.cell.1;
         self.placements.retain_mut(|p| {
             if p.alt || p.virtual_ || p.parent.is_some() {
                 return true;
@@ -851,22 +917,29 @@ impl Graphics {
             if p.line + p.rows <= n {
                 return false;
             }
+            if p.inline && p.line < n && !p.cut_rows(n - p.line, true, ch) {
+                return false;
+            }
             // A partly cut image keeps its top above the first line.
             p.line = p.line.saturating_sub(n);
             true
         });
+        self.inline_to = self.inline_to.saturating_sub(n);
         self.remove_orphans();
     }
 
     /// Content of lines `from..=to` moved up `n` lines without going to
     /// the scrollback (alt screen, scroll regions): move images with it.
     pub fn scroll_region(&mut self, from: usize, to: usize, n: usize, alt: bool) {
+        let ch = self.cell.1;
         self.placements.retain_mut(|p| {
             if p.alt != alt || p.virtual_ || p.parent.is_some() || p.line < from || p.line > to {
                 return true;
             }
             if p.line < from + n {
-                return false;
+                let gone = from + n - p.line;
+                p.line = from;
+                return p.inline && p.cut_rows(gone, true, ch);
             }
             p.line -= n;
             true
@@ -874,11 +947,31 @@ impl Graphics {
         self.remove_orphans();
     }
 
+    /// The other way: content of lines `from..=to` moved down `n` lines.
+    pub fn scroll_region_down(&mut self, from: usize, to: usize, n: usize, alt: bool) {
+        let ch = self.cell.1;
+        self.placements.retain_mut(|p| {
+            if p.alt != alt || p.virtual_ || p.parent.is_some() || p.line < from || p.line > to {
+                return true;
+            }
+            p.line += n;
+            if p.line > to {
+                return false;
+            }
+            let over = (p.line + p.rows).saturating_sub(to + 1);
+            !p.inline || over == 0 || p.cut_rows(over, false, ch)
+        });
+        self.remove_orphans();
+        self.find_inline_end();
+    }
+
     /// The screen was erased: drop images that start at or below its
     /// first line (`from`, absolute).
     pub fn clear_screen_lines(&mut self, from: usize, alt: bool) {
         self.placements.retain(|p| {
-            p.alt != alt || p.virtual_ || p.parent.is_some() || p.line + p.rows <= from
+            // An inline one lost its cells already (`wipe`); what is in the
+            // scrollback stays.
+            p.inline || p.alt != alt || p.virtual_ || p.parent.is_some() || p.line + p.rows <= from
         });
         self.remove_orphans();
     }
@@ -905,6 +998,255 @@ impl Graphics {
             }
         });
         self.remove_orphans();
+        self.find_inline_end();
+    }
+
+    // ---- SIXEL and iTerm2 images ---------------------------------------
+
+    /// Cells are `cell` pixels large now.
+    pub fn set_cell(&mut self, cell: (usize, usize)) {
+        let cell = (cell.0.max(1), cell.1.max(1));
+        if cell == self.cell {
+            return;
+        }
+        self.cell = cell;
+        for p in &mut self.placements {
+            if let Some(img) = self.images.get(&p.image) {
+                p.cover((img.w, img.h), cell);
+            }
+        }
+        self.find_inline_end();
+    }
+
+    /// Shows `w`×`h` pixels, one to one, from (line, col) on. An older
+    /// inline image they cover becomes part of the new one, so a film
+    /// drawn in one place is one image.
+    pub fn add_inline(
+        &mut self,
+        (w, h): (usize, usize),
+        mut pixels: Vec<u32>,
+        (line, col): (usize, usize),
+        alt: bool,
+    ) {
+        if w == 0 || h == 0 || pixels.len() != w * h {
+            return;
+        }
+        let (cw, ch) = self.cell;
+        let mut covered = Vec::new();
+        for (i, p) in self.placements.iter().enumerate() {
+            let Some(img) = self.images.get(&p.image) else {
+                continue;
+            };
+            let (sx, sy, sw, sh) = p.source(img.w, img.h);
+            if !p.inline || p.alt != alt || p.line < line || p.col < col {
+                continue;
+            }
+            let (x, y) = ((p.col - col) * cw, (p.line - line) * ch);
+            if x + sw > w || y + sh > h {
+                continue;
+            }
+            covered.push(i);
+            let old = img.pixels();
+            for row in 0..sh {
+                let under = &old[(sy + row) * img.w + sx..][..sw];
+                let top = &mut pixels[(y + row) * w + x..][..sw];
+                for (t, &u) in top.iter_mut().zip(under) {
+                    *t = over(u, *t);
+                }
+            }
+        }
+        for i in covered.into_iter().rev() {
+            self.placements.remove(i);
+        }
+        let id = self.free_id();
+        self.images.insert(
+            id,
+            Image {
+                w,
+                h,
+                number: 0,
+                frames: vec![Frame { pixels, gap: 0 }],
+                inline: true,
+                current: 0,
+                play: Play::Stopped,
+                max_loops: 0,
+                loops_done: 0,
+                shown_at: None,
+                serial: next_serial(),
+            },
+        );
+        self.order.push(id);
+        let mut p = Placement {
+            image: id,
+            placement: 0,
+            line,
+            col,
+            cols: 1,
+            rows: 1,
+            fit_cols: 0,
+            fit_rows: 0,
+            src: (0, 0, w as u32, h as u32),
+            offset: (0, 0),
+            z: 0,
+            alt,
+            virtual_: false,
+            parent: None,
+            inline: true,
+        };
+        p.cover((w, h), self.cell);
+        self.placements.push(p);
+        if self.placements.iter().filter(|p| p.inline).count() > MAX_INLINE
+            && let Some(i) = self.placements.iter().position(|p| p.inline)
+        {
+            self.placements.remove(i);
+        }
+        self.sweep_inline();
+        self.find_inline_end();
+        self.evict();
+    }
+
+    /// Whether an inline image may be on this line or below it.
+    pub fn inline_at(&self, line: usize) -> bool {
+        line < self.inline_to
+    }
+
+    /// Cells `from..to` of a line were written or erased: the inline
+    /// images lose what they showed there.
+    pub fn wipe(&mut self, line: usize, from: usize, to: usize, alt: bool) {
+        let (cw, ch) = self.cell;
+        let mut lost = false;
+        for p in &mut self.placements {
+            let hit = p.inline
+                && p.alt == alt
+                && (p.line..p.line + p.rows).contains(&line)
+                && from < p.col + p.cols
+                && to > p.col;
+            if !hit {
+                continue;
+            }
+            let Some(img) = self.images.get_mut(&p.image) else {
+                continue;
+            };
+            let (sx, sy, sw, sh) = p.source(img.w, img.h);
+            let row = |r: usize| (sy + (r * ch).min(sh))..(sy + ((r + 1) * ch).min(sh));
+            let (x0, x1) = (
+                (from.saturating_sub(p.col) * cw).min(sw),
+                ((to - p.col) * cw).min(sw),
+            );
+            let (w, frame) = (img.w, img.current.min(img.frames.len() - 1));
+            let pixels = &mut img.frames[frame].pixels;
+            for y in row(line - p.line) {
+                pixels[y * w + sx + x0..y * w + sx + x1].fill(0);
+            }
+            img.serial = next_serial();
+            // Rows without anything left, once a side of it is reached.
+            if x0 > 0 && x1 < sw {
+                continue;
+            }
+            let blank = |r: usize| {
+                row(r).all(|y| pixels[y * w + sx..y * w + sx + sw].iter().all(|&p| p == 0))
+            };
+            if !blank(line - p.line) {
+                continue;
+            }
+            let top = (0..p.rows).take_while(|&r| blank(r)).count();
+            if top == p.rows {
+                p.rows = 0;
+                lost = true;
+                continue;
+            }
+            let bottom = (0..p.rows).rev().take_while(|&r| blank(r)).count();
+            p.cut_rows(bottom, false, ch);
+            p.cut_rows(top, true, ch);
+            p.line += top;
+        }
+        if lost {
+            self.placements.retain(|p| p.rows > 0);
+            self.sweep_inline();
+        }
+        self.find_inline_end();
+    }
+
+    /// Forgets inline images that nothing shows any more.
+    fn sweep_inline(&mut self) {
+        let shown = self.placements.iter().filter(|p| p.inline).count();
+        if shown == self.images.values().filter(|i| i.inline).count() {
+            return;
+        }
+        let shown: std::collections::HashSet<u32> =
+            self.placements.iter().map(|p| p.image).collect();
+        self.images.retain(|id, i| !i.inline || shown.contains(id));
+        self.order.retain(|id| self.images.contains_key(id));
+    }
+
+    fn find_inline_end(&mut self) {
+        let ends = self.placements.iter().filter(|p| p.inline);
+        self.inline_to = ends.map(|p| p.line + p.rows).max().unwrap_or(0);
+    }
+
+    fn mark_inline(&mut self, id: u32) {
+        let mut mine = self.placements.iter_mut().filter(|p| p.image == id);
+        // Only one that is shown one to one in one place.
+        if let (Some(p), None) = (mine.next(), mine.next())
+            && let Some(img) = self.images.get_mut(&id)
+            && (p.fit_cols, p.fit_rows, p.offset) == (0, 0, (0, 0))
+            && !p.virtual_
+            && p.parent.is_none()
+        {
+            let (x, y, w, h) = p.source(img.w, img.h);
+            p.src = (x as u32, y as u32, w as u32, h as u32);
+            p.inline = true;
+            img.inline = true;
+            self.find_inline_end();
+        }
+    }
+
+    /// Commands that make the images of a snapshot inline ones again,
+    /// after its text (which would take their cells).
+    pub fn inline_marks(&self) -> Vec<u8> {
+        let inline = self.placements.iter().filter(|p| p.inline);
+        inline
+            .flat_map(|p| apc(&format!("a=N,i={},q=2", p.image)))
+            .collect()
+    }
+
+    /// The topmost image in a cell.
+    pub fn at(&self, line: usize, col: usize, alt: bool) -> Option<u32> {
+        let mut found: Option<&Placement> = None;
+        for p in self
+            .placements
+            .iter()
+            .filter(|p| !p.virtual_ && p.alt == alt)
+        {
+            let Some((l, c)) = self.position(p) else {
+                continue;
+            };
+            if (l..l + p.rows).contains(&line)
+                && (c..c + p.cols).contains(&col)
+                && found.is_none_or(|f| p.z >= f.z)
+            {
+                found = Some(p);
+            }
+        }
+        found.map(|p| p.image)
+    }
+
+    /// An image as a PNG file.
+    pub fn png(&self, id: u32) -> Option<Vec<u8>> {
+        let img = self.images.get(&id)?;
+        let rgba: Vec<u8> = img
+            .pixels()
+            .iter()
+            .flat_map(|&p| straight_rgba(p))
+            .collect();
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, img.w as u32, img.h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().ok()?;
+        w.write_image_data(&rgba).ok()?;
+        w.finish().ok()?;
+        Some(out)
     }
 
     /// Commands that rebuild every image, frame and animation in a fresh
@@ -1353,7 +1695,7 @@ fn decode(cmd: &Command, bytes: &[u8]) -> Result<(usize, usize, Vec<u32>), Strin
     }
 }
 
-fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u32>), String> {
+pub(super) fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u32>), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(|e| format!("EBADPNG:{e}"))?;
@@ -1392,7 +1734,7 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u32>), String> {
 }
 
 /// Straight RGBA → premultiplied 0xAARRGGBB.
-fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
+pub(super) fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
     let pm = |c: u8| (c as u32 * a as u32 + 127) / 255;
     (a as u32) << 24 | pm(r) << 16 | pm(g) << 8 | pm(b)
 }

@@ -245,6 +245,25 @@ pub struct Listed {
     pub there: bool,
 }
 
+/// Who could go on for the agent `id` at its usage limit: the other entries
+/// of the same agent first, and whether each uses the same environment, so
+/// most likely the same account.
+pub fn instead_of(id: &str, all: &[Profile], there: Vec<Listed>) -> Vec<(Listed, bool)> {
+    let agent = agent_of(all, id);
+    let env = |id: &str| all.iter().find(|p| p.id == id).map(|p| p.env.clone());
+    let own = env(id).unwrap_or_default();
+    let mut found: Vec<(Listed, bool)> = there
+        .into_iter()
+        .filter(|l| l.id != id)
+        .map(|l| {
+            let same = l.agent == agent && env(&l.id).unwrap_or_default() == own;
+            (l, same)
+        })
+        .collect();
+    found.sort_by_key(|(l, same)| (l.agent != agent, *same));
+    found
+}
+
 fn own_entry(p: &Profile) -> Listed {
     Listed {
         id: p.id.clone(),
@@ -358,6 +377,42 @@ mod tests {
 
     fn words(list: &[String]) -> String {
         list.join(" ")
+    }
+
+    #[test]
+    fn another_account_of_the_same_agent_goes_on_first() {
+        let extra = "[claude-fast]\nagent = \"claude\"\nname = \"Fast\"\n";
+        let (all, _) = parse(&format!("{FILE}\n{extra}"));
+        let there = |id: &str, agent: &str| Listed {
+            id: id.into(),
+            name: id.into(),
+            agent: agent.into(),
+            there: true,
+        };
+        let there = vec![
+            there("codex", "codex"),
+            there("claude", "claude"),
+            there("claude-fast", "claude"),
+            there("claude-work", "claude"),
+        ];
+        let of = |id: &str, there: &[Listed]| -> Vec<(String, bool)> {
+            let found = instead_of(id, &all, there.to_vec());
+            found.into_iter().map(|(l, same)| (l.id, same)).collect()
+        };
+        let is = |id: &str, same| (id.to_string(), same);
+        let from_plain = [
+            is("claude-work", false),
+            is("claude-fast", true),
+            is("codex", false),
+        ];
+        assert_eq!(of("claude", &there), from_plain);
+        let from_work = [
+            is("claude", false),
+            is("claude-fast", false),
+            is("codex", false),
+        ];
+        assert_eq!(of("claude-work", &there), from_work);
+        assert!(of("claude", &there[1..2]).is_empty(), "nobody else");
     }
 
     #[test]

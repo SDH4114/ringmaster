@@ -254,7 +254,7 @@ impl Zone {
     }
 
     /// The day `t` is on here, counted from 1970.
-    fn day(self, t: i64) -> i64 {
+    pub fn day(self, t: i64) -> i64 {
         let mut tm = self.parts(t);
         (tm.tm_hour, tm.tm_min, tm.tm_sec) = (0, 0, 0);
         // SAFETY: timegm reads the struct and puts it in order.

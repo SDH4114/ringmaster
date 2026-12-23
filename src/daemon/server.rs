@@ -650,8 +650,10 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
             core.user = UserLayer::load();
             core.tell_schedules(runner::Msg::Look);
             let clear = core.user.config.clear_to_scrollback;
+            let images = core.user.config.inline_images;
             for t in core.terms.values_mut() {
                 t.term.clear_to_scrollback = clear;
+                t.term.inline_images = images;
             }
             shared.changed.notify_all();
             Ok(json!(true))
@@ -767,9 +769,13 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, req_id: u64, op: Op) -> Reply {
                     resize(t, cols, rows, cw, ch);
                 }
                 t.viewers.insert(conn);
+                // What a sequence that isn't over yet began with, too.
+                let mut screen = t.term.snapshot();
+                screen.extend(t.parser.unfinished());
                 json!({
                     "info": t.info(),
-                    "snapshot": proto::b64(&t.term.snapshot()),
+                    "snapshot": proto::b64(&screen),
+                    "cell": [cw, ch],
                 })
             })
             .map(|v| {
@@ -1578,7 +1584,7 @@ fn resize(t: &mut Terminal, cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> b
     if cell_w > 0 {
         t.display.cell_w = cell_w;
         t.display.cell_h = cell_h;
-        t.term.cell_px = (cell_w as usize, cell_h as usize);
+        t.term.set_cell_px((cell_w as usize, cell_h as usize));
     }
     let changed = (cols, rows) != (t.cols, t.rows);
     if changed {
@@ -1683,8 +1689,8 @@ fn spawn(shared: &Arc<Shared>, run: Run) -> Result<Info, ErrorBody> {
         rows as usize,
         core.user.config.scrollback_lines,
     );
-    term.cell_px = (10, 20);
     term.clear_to_scrollback = core.user.config.clear_to_scrollback;
+    term.inline_images = core.user.config.inline_images;
     let mut parser = Parser::new();
     if let Some(h) = run
         .history

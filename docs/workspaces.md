@@ -65,17 +65,18 @@ The folder keeps its name, since the agent works in it. A branch that was pushed
 
 ### Start from an issue, a pull request or a branch
 
-**Spaces + → New Worktree From…**, ⌘⌥B (Linux: Ctrl+Shift+Alt+B) or `workspace_from` lists the open pull requests and issues of the repository on GitHub, the last touched first, and its branches. Search in it, or type a number or paste an address to get one that isn't listed. GitHub is asked through `gh`; without it the list has the branches.
+**Spaces + → New Worktree From…**, ⌘⌥B (Linux: Ctrl+Shift+Alt+B) or `workspace_from` lists the open pull requests and issues of the repository on GitHub, the last touched first, and its branches. Search in it, or type a number or paste an address to get one that isn't listed. GitHub is asked through `gh`, GitLab through `glab`; without them the list has the branches.
 
 - **Enter** fills in the New Worktree window. ⌘Enter makes the worktree at once with the first installed agent.
 - **An issue** gets a branch like `12-fold-the-sidebar` from the default branch. Its title, address and text wait in the agent's message field, quoted, for you to finish and send. A pull request opened from that branch gets "Closes #12".
 - **A pull request** is checked out with `gh pr checkout` as its own branch, or `pr-12` when it comes from a fork. Push and Pull go where it came from.
+- **A merge request** (`!12`, on GitLab) is checked out with `glab mr checkout`, as `mr-12` when it comes from a fork. A number alone is the issue with it, else the merge request.
 - **A branch** that is only on the remote gets a local one that follows it.
 - One that is checked out already opens its folder instead.
 
 The branch it starts from is fetched first, so the work begins with what is on the remote now. The other ways to make a worktree fetch nothing.
 
-`workspace_from:issue/12`, `:pull/3`, `:branch/feat/x`, a number or an address go straight to that one; a command after it (`workspace_from:12 claude`, or `none` for a plain shell) skips the window.
+`workspace_from:issue/12`, `:pull/3`, `:merge/3`, `:branch/feat/x`, a number or an address go straight to that one; a command after it (`workspace_from:12 claude`, or `none` for a plain shell) skips the window.
 
 The project's saved root stays fixed when a terminal changes directory. Terminal cwd is still used to restore each shell and for commands that inherit its cwd.
 
@@ -185,7 +186,7 @@ In a local repository, **Stage File** puts the selected file's current changes i
 - **New**: a terminal, the installed agents, a worktree from an issue, a pull request or a branch.
 - **Continue a session**: saved sessions of the agents in this folder. One that is open is shown instead of being started twice.
 
-Typed as they are: `#12` or a GitHub address makes a worktree from it, a web address or `localhost:3000` opens in the browser, `~/folder` opens as a space and `~/notes.txt` in the editor. In an editor tab Cmd-P is the editor's own file finder.
+Typed as they are: `#12`, `!12` (a merge request) or an address on GitHub or GitLab makes a worktree from it, a web address or `localhost:3000` opens in the browser, `~/folder` opens as a space and `~/notes.txt` in the editor. In an editor tab Cmd-P is the editor's own file finder.
 
 - **Jump to Workspace…** in the command palette searches open spaces across windows by name, branch, host or path.
 - **Find Files in Project…** matches words in any order and favors names over directories. **Search Text in Project…** opens the project root in Files and searches contents. Use the two magnifying glasses for the current folder, or right-click a folder to narrow the search.
@@ -264,6 +265,26 @@ Schedules run while Ringmaster's core runs, also when no window is open; they do
 
 For scripts: `ring schedules list|runs [--json]`, `add`, `set`, `on`, `off`, `run`, `rm` (`ring schedules --help`). An agent may write a schedule, but it is off until you turn it on; agents can't turn on, start or remove one. That keeps cooperating agents in order; it is not a sandbox.
 
+## MCP, skills and plugins
+
+**Window → MCP, Skills and Plugins…**, the button in **Settings → Agents**, `extensions` (`extensions:skills`, `extensions:plugins`) or `ring extensions` shows what your agents and Ringmaster are extended with. Everything is a button; **?** lists the keys. What changes a file asks first and names the file.
+
+**MCP Servers** are read from the configuration files of Claude Code, Codex and OpenCode, for all projects and for the project of the space. Nothing is started for the list. A server that several agents have is one row; unfold it and choose one.
+
+- Values of environment variables and headers are never shown, only their names. What looks like a key in a command or an address is hidden too, as far as it can be recognized.
+- **Add Server…** takes a name, a command or an `https://` address, variables or headers, and who gets it. The agents' own commands write it down (`claude mcp add-json`, `codex mcp add`, `opencode mcp add`). Codex and OpenCode take values only as arguments, which other programs could see for a moment; the question says so.
+- **Copy to Another Agent…** says when it can't be done: Codex's command takes no headers and knows only servers for all projects, and a server with a working folder or values the agent fills in itself (`${NAME}`) would be another one after the copy.
+- **Check** asks the agent's command: Claude Code starts the server and tells whether it answers (in a folder you trust there), Codex only tells whether it is on. OpenCode has no check for one server.
+- **Remove…** works for Claude Code and for Codex's servers for all projects. OpenCode has no command for it: **Open File** leads to the line.
+- A file that can't be read is named with the line of the mistake and never changed.
+- Not in the list: servers from Claude Code's own plugins, from claude.ai or from an organization, and those of agent profiles with a configuration folder of their own.
+
+**Skills** are the folders with a `SKILL.md` that the agents read, yours and the project's. A folder and the links to it are one skill. **Copy to Another Agent…** makes a copy of its own; **Move to Trash…** takes a link or the folder, and says which links would lead nowhere. Ringmaster's own are marked.
+
+**Plugins** are Ringmaster's. Each shows what it adds, every command it runs and what is wrong with it. One that is off adds nothing to the palette and runs no hooks. **New Plugin…** makes an example; **Add From Folder or Git…** shows what a plugin contains before anything is kept (a folder is linked, a repository cloned without its hooks and submodules). Both are off until you turn them on, and nothing of them runs before. Which ones are off stands in `~/.config/ringmaster/plugins-off.toml`; if that file can't be read, all are off. A plugin put into the folder by hand is on, as before.
+
+For scripts: `ring extensions list [mcp|skills|plugins] [--json]`; for plugins `add`, `on`, `off`, `remove` (`ring extensions --help`). An agent may only list, and a plugin it makes or links with `ring plugin` is off. That keeps cooperating agents in order; it is not a sandbox.
+
 ## Keep the computer awake
 
 **Settings → Agents → Keep the computer awake** (`keep_awake`, or *Keep Awake: …* in the palette) decides when the computer may not fall asleep by itself:
@@ -306,3 +327,37 @@ Additional bindable actions include `agent_activity`, `unread_activity`, `needs_
 ## Editor
 
 In `ring edit`, **⌘K ⌘C** (or Copy with File and Lines in the command list) copies the selection, or the cursor's line, as `File: path` relative to the project, `Line: N` or `Lines: a-b`, and the code in a fenced block tagged with its language. The fence is one backtick longer than any run of backticks in the code, so pasting it into an agent keeps the block intact.
+
+### Autosave
+
+The status row at the bottom has buttons: **Save** while there is something to save, **Format** when a formatter fits the file, and **Autosave**, which a click takes from off to *Focus* (saved when you leave the file or the pane) to *1 s* (saved a second after you stop typing) and back. The same is in **Settings > Editor**, in the editor's commands (F1) and in `config.toml` (`editor_autosave = "off"`, `"focus"` or `"delay"`). In a narrow pane Autosave goes first, then Format; Save stays longest.
+
+Autosave writes only over the file you opened. If that changed on disk, was moved to another folder or deleted, or is read-only, it leaves the file alone and says so once; ⌘S then asks as always. (A file renamed in its folder is followed, as with ⌘S.) A file without a name is never written. *Focus* trims spaces at line ends like ⌘S, but not in lines with a cursor; *1 s* writes the text exactly as it is. With autosave on, closing a file or quitting saves instead of asking.
+
+### Formatters
+
+**Format on save** in Settings > Editor (or a second click on **Format**) turns formatters on: ⌘S, Save and **Format** (⌘⇧I) then run the one that fits, if it is installed. Autosave never formats.
+
+| Files | Formatter |
+|---|---|
+| Rust | `rustfmt`, with the edition of the file's `Cargo.toml` |
+| Python | `ruff format` |
+| Go | `gofmt` |
+| C, C++, Objective-C | `clang-format` |
+| Swift | `swift-format` |
+| JavaScript, TypeScript, CSS, JSON, HTML, Vue, YAML, GraphQL | `prettier` |
+
+Others, or other arguments, go into a table at the end of `config.toml`:
+
+```toml
+[formatters]
+"*.md" = "prettier --stdin-filepath {path}"
+"*.swift" = "swift format --assume-filename {path}"
+"Makefile" = ""
+```
+
+A command gets the text on stdin and prints it formatted; `{path}` is the file's path. The most exact pattern counts, an extension alone (`md`) works too, and an empty command means no formatter. It runs in the file's folder with your login shell's `PATH`, but without a shell, so pipes and variables need `sh -c '…'`.
+
+Only what differs is changed, as one step for undo, and the cursor stays with its text. If the formatter fails, prints nothing or takes longer than 5 seconds, the text stays, the file is saved without it and the first line of the error is shown.
+
+A project can't choose what runs: formatters come only from the list above and your `config.toml`, and programs in folders relative to the project (`./node_modules/.bin`) are not used. Prettier's settings may contain code, so in a project that has some (`.prettierrc`, `prettier.config.js`, `"prettier"` in `package.json`) it runs only when you list it under `[formatters]` yourself; so does `rustfmt` where `rust-toolchain.toml` names a toolchain by its folder.

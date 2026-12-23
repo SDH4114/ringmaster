@@ -10,6 +10,9 @@ use serde::Deserialize;
 use crate::engine::grid::CursorShape;
 use crate::engine::keybind::Keybinds;
 
+/// `editor_autosave`.
+pub const EDITOR_AUTOSAVE: [&str; 3] = ["off", "focus", "delay"];
+
 pub const DEFAULT_CONFIG: &str = r##"# Ringmaster config. Every line is optional: delete what you don't change.
 # Reload with Cmd+Shift+, (open this file with Cmd+,).
 
@@ -100,6 +103,9 @@ scrollback_lines = 10000
 # Clearing the screen at a prompt (Ctrl+L, `clear`) moves what was on it
 # up into the scrollback instead of erasing it (Ghostty's behavior).
 clear_to_scrollback = false
+# Show images that programs send as SIXEL (img2sixel, gnuplot...) or with
+# iTerm2's protocol (imgcat). Kitty graphics always work.
+inline_images = true
 # Save each pane's scrollback on Quit and show it again after relaunch.
 scrollback_restore = false
 # Option key sends Alt (ESC prefix) instead of typing special characters.
@@ -145,7 +151,7 @@ sidebar_width = 30
 # the dimmer detail (joined with " · "; a token without a value is left out).
 # Space rows: name, branch, sync (↑ahead ↓behind its upstream, counted every
 # 30 s without fetching), pr (the branch's pull request, asked through
-# `gh`), ports (servers running in its terminals), machine, folder, path,
+# `gh`, on GitLab the merge request, through `glab`), ports (servers running in its terminals), machine, folder, path,
 # tabs, muted, pinned (a pinned space has a pin anyway).
 # Agent cards: agent, state, place, space, tab, folder, title, terminal,
 # and $<key> for a terminal's label (`ring label t3 task="fix login"`).
@@ -171,8 +177,14 @@ worktree_dir = "~/.ring/worktrees"
 panel_width = 34
 # Show how pull requests stand: the branch's above Changes, those an agent
 # opened or pushed to under its answer in a chat. While they show, or their
-# checks run, GitHub is asked through your `gh` every minute or two.
+# checks run, GitHub is asked through your `gh` every minute or two (GitLab
+# through your `glab`).
 pull_request_status = true
+# Hosts that run GitLab, as "git.example.com". gitlab.com is known, and so is
+# every host `glab` is signed in to (glab auth login --hostname HOST).
+gitlab_hosts = []
+# Safari's web inspector may look into pages of browser panes.
+web_inspector = false
 # SSH machines in the sidebar (user@host or a Host from ~/.ssh/config).
 # A space on a machine starts `ssh -t <machine>` for its tabs and splits.
 machines = []
@@ -218,6 +230,12 @@ agent_approvals = "safe"
 agent_safe_commands = ["git status", "git diff", "git log", "git show", "ls", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "cargo test", "cargo check", "cargo build", "cargo clippy", "cargo fmt --check", "npm test", "npm run test", "npm run lint", "npm run build", "pnpm test", "yarn test", "pytest", "python -m pytest", "go test", "go build", "go vet", "make test", "ruff check", "mypy"]
 # Most helpers one agent has at once; more wait until one is finished.
 agent_helpers_max = 4
+# Dictation (the microphone in a chat's composer, or toggle_dictation), macOS:
+# "system" or a language like "ru-RU" or "en-US". Speech becomes text on this
+# computer; nothing is recorded or sent to a server.
+dictation_language = "system"
+# Seconds without a word after which it stops listening; 0 = never.
+dictation_silence = 5
 sound_done = "Glass"
 sound_blocked = "Ping"
 # Usage bar at the bottom of the window: the 5-hour and weekly plan
@@ -234,6 +252,9 @@ usage_opencode = false
 usage_agy = false
 usage_style = "bars"
 usage_resets = true
+# What each finished turn of a chat used (tokens, and the cost where the
+# agent reports one), on this computer only: `ring spending`.
+spending_history = true
 # Which limits each agent shows, and the agents' order left to right
 # (drag them in the bar to change it). Click the usage bar for these too.
 usage_five_hour = true
@@ -248,6 +269,23 @@ window_save_state = "always"
 confirm_close = true
 # Quick terminal (toggle_quick_terminal): share of the screen height.
 quick_terminal_height = 0.4
+
+# --- Editor (ring edit) -----------------------------------------------
+# Save by itself: "off", "focus" (when you leave the file or the pane) or
+# "delay" (a second after you stop typing). It never writes over a file that
+# changed, moved or was deleted on disk.
+editor_autosave = "off"
+# Cmd+S and Save run the formatter that fits the file first (autosave never
+# does): rustfmt, ruff, gofmt, clang-format, swift-format or prettier, if
+# installed, or one of your own.
+editor_format_on_save = false
+# Your own, by file name pattern or extension: a command that reads the text
+# on stdin and prints it formatted; {path} is the file's path. It is started
+# without a shell, in the file's folder. "" = none for these files. A table
+# goes to the end of this file:
+# [formatters]
+# "*.rs" = "rustfmt --edition 2024"
+# "*.md" = "prettier --stdin-filepath {path}"
 
 # --- Window -----------------------------------------------------------
 # Size of a new window, in cells.
@@ -361,6 +399,8 @@ pub struct Config {
     pub worktree_dir: String,
     pub panel_width: u16,
     pub pull_request_status: bool,
+    pub gitlab_hosts: Vec<String>,
+    pub web_inspector: bool,
     pub machines: Vec<String>,
     pub agent_toasts: bool,
     pub notify_finished: bool,
@@ -371,6 +411,8 @@ pub struct Config {
     pub chat_idle_stop: u32,
     pub chat_snapshots: bool,
     pub keep_awake: String,
+    pub dictation_language: String,
+    pub dictation_silence: u32,
     pub agent_approvals: String,
     pub agent_safe_commands: Vec<String>,
     pub open_in: Vec<String>,
@@ -381,6 +423,7 @@ pub struct Config {
     pub usage_codex: bool,
     pub usage_opencode: bool,
     pub usage_agy: bool,
+    pub spending_history: bool,
     pub usage_style: String,
     /// Show when each window starts over.
     pub usage_resets: bool,
@@ -398,10 +441,15 @@ pub struct Config {
     pub copy_on_select: bool,
     pub cursor_click_to_move: bool,
     pub clear_to_scrollback: bool,
+    pub inline_images: bool,
     pub scrollback_restore: bool,
     pub mouse_hide_while_typing: bool,
     pub mouse_scroll_multiplier: f64,
     pub word_separators: String,
+    pub editor_autosave: String,
+    pub editor_format_on_save: bool,
+    /// File name pattern or extension -> command (see editor/format.rs).
+    pub formatters: std::collections::BTreeMap<String, String>,
     pub columns: u16,
     pub rows: u16,
 }
@@ -458,6 +506,8 @@ impl Default for Config {
             worktree_dir: "~/.ring/worktrees".into(),
             panel_width: 34,
             pull_request_status: true,
+            gitlab_hosts: Vec::new(),
+            web_inspector: false,
             machines: Vec::new(),
             agent_toasts: true,
             notify_finished: true,
@@ -468,6 +518,8 @@ impl Default for Config {
             chat_idle_stop: 30,
             chat_snapshots: true,
             keep_awake: "off".into(),
+            dictation_language: "system".into(),
+            dictation_silence: 5,
             agent_approvals: "safe".into(),
             open_in: Vec::new(),
             worktree_teardown: "ask".into(),
@@ -513,6 +565,7 @@ impl Default for Config {
             usage_codex: true,
             usage_opencode: false,
             usage_agy: false,
+            spending_history: true,
             usage_style: "bars".into(),
             usage_resets: true,
             usage_five_hour: true,
@@ -528,10 +581,14 @@ impl Default for Config {
             copy_on_select: false,
             cursor_click_to_move: true,
             clear_to_scrollback: false,
+            inline_images: true,
             scrollback_restore: false,
             mouse_hide_while_typing: false,
             mouse_scroll_multiplier: 1.0,
             word_separators: " \t'\"│`|:;,()[]{}<>$".into(),
+            editor_autosave: "off".into(),
+            editor_format_on_save: false,
+            formatters: Default::default(),
             columns: 110,
             rows: 32,
         }
@@ -1228,6 +1285,9 @@ mod tests {
         assert_eq!(parsed.mouse_reporting, d.mouse_reporting);
         assert_eq!(parsed.tab_inherit_cwd, d.tab_inherit_cwd);
         assert_eq!(parsed.link_url, d.link_url);
+        assert_eq!(parsed.editor_autosave, d.editor_autosave);
+        assert_eq!(parsed.editor_format_on_save, d.editor_format_on_save);
+        assert_eq!(parsed.formatters, d.formatters);
     }
 
     #[test]

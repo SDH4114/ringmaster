@@ -357,7 +357,7 @@ pub struct Task {
 }
 
 /// The last turn ended at the plan's usage limit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Limit {
     pub hit: bool,
     /// When it resets, Unix milliseconds (0 = the agent didn't say).
@@ -366,6 +366,9 @@ pub struct Limit {
     /// The chat goes on by itself then.
     #[serde(default)]
     pub auto: bool,
+    /// Who the person went on with in another chat ("" = nobody).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub with: String,
 }
 
 impl Limit {
@@ -390,6 +393,9 @@ impl Limit {
 
     /// One line about it.
     pub fn words(&self, now: u64) -> String {
+        if !self.with.is_empty() {
+            return format!("Went on with {} in another chat", self.with);
+        }
         match (self.resets, self.auto) {
             (0, _) => "Usage limit reached".into(),
             (_, true) => format!("Usage limit reached, goes on at {}", self.clock(now)),
@@ -645,6 +651,13 @@ pub enum Input {
     GoOn,
     AfterLimit {
         auto: bool,
+    },
+    /// Another chat goes on with the work: who, and which queued messages
+    /// went there.
+    WentOn {
+        with: String,
+        #[serde(default)]
+        queue: Vec<String>,
     },
     /// Stops a background task or subagent.
     StopTask {
@@ -1253,6 +1266,7 @@ mod tests {
             hit: true,
             resets,
             auto,
+            with: String::new(),
         };
         assert_eq!(at(noon + hour, true).clock(noon).len(), 5, "today");
         let sunday = at(noon + 48 * hour, true).clock(noon);
@@ -1264,6 +1278,15 @@ mod tests {
         let until = format!("Usage limit reached until {time}");
         assert_eq!(at(noon + hour, false).words(noon), until);
         assert_eq!(at(0, false).words(noon), "Usage limit reached");
+        let gone = Limit {
+            with: "Claude Work".into(),
+            ..at(noon + hour, false)
+        };
+        let words = "Went on with Claude Work in another chat";
+        assert_eq!(gone.words(noon), words);
+        // One of an older chat says nothing about that.
+        let old: Limit = serde_json::from_str(r#"{"hit":true}"#).unwrap();
+        assert_eq!(old.with, "");
         assert!(at(noon + 4 * hour, true).soon(noon));
         assert!(!at(noon + 4 * hour, false).soon(noon), "it stays stopped");
         assert!(!at(noon + 48 * hour, true).soon(noon));

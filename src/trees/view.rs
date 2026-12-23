@@ -1,10 +1,11 @@
 //! The screen of `ring worktrees`: what it shows, its keys and mouse. No
 //! I/O: what happens outside is a `Cmd` for the program around it.
 
-use super::look::{Doomed, Facts, Fate, Held, Removed, many, names};
+use super::look::{Doomed, Facts, Fate, Held, Removed, many, names, not_asked, request};
 use crate::chat::history::ago;
 use crate::editor::keys::{K, Key, MouseKind, m};
 use crate::pr::gh::Past;
+use crate::pr::hub::Service;
 use crate::projectsetup::Teardown;
 use crate::spaceform::tilde;
 use crate::tui::{
@@ -714,7 +715,14 @@ impl View {
                 [one] => one.name(),
                 l => many(l.len(), "worktree"),
             };
-            put_question(&mut ink, w, &format!("Remove {what}?"), "1;33", bg);
+            put_question(
+                &mut ink,
+                w,
+                &format!("Remove {what}?"),
+                "1;33",
+                bg,
+                &self.colors,
+            );
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {
@@ -895,7 +903,11 @@ impl<'a> Page<'a> {
         self.line(ink, None, Vec::new());
         if let Some(e) = &r.note {
             let mut ink = Ink::new(self.w);
-            let text = format!("GitHub wasn't asked: {e}");
+            // GitLab's name is in it already.
+            let text = match e.starts_with("GitLab") {
+                true => e.clone(),
+                false => not_asked(Service::GitHub, e),
+            };
             put_message(&mut ink, self.w, &text, DIM, None);
             self.line(ink, None, Vec::new());
         }
@@ -998,7 +1010,7 @@ impl<'a> Page<'a> {
             }
             if let Some(p) = f.pull {
                 let state = p.state.label().to_lowercase();
-                rows.push(("GitHub", format!("pull request #{}, {state}", p.number)));
+                rows.push((p.service.name(), format!("{}, {state}", request(p))));
             }
             rows.push(("running", names(f.programs, 8)));
             if !matches!(f.fate(), Fate::Stays(_)) {
@@ -1337,6 +1349,7 @@ mod tests {
         b.v.set_held(&t.tree, t.held.clone().unwrap(), Vec::new());
         assert!(b.has("2 commits, 1 not pushed"));
         let p = Past {
+            service: Default::default(),
             number: 12,
             state: State::Merged,
             head: "feat/work".into(),

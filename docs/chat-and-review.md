@@ -31,6 +31,17 @@ Questions (permissions, plans, choices) show as cards above the message with the
 
 Codex can ask something and work on meanwhile; the card then says so. Your answer goes into the running turn as a message that quotes the question. Esc puts the card away without telling the agent, and your next message does the same. What you were already writing when the question came stays a message of its own.
 
+### Dictation (macOS)
+
+Speak instead of typing: the microphone in a chat's composer. In a terminal: *Dictate* in the pane's **…** menu or the right-click menu. *Start or Stop Dictation* in the palette does both (`toggle_dictation`; it has no key until you give it one in Settings → Shortcuts).
+
+- In a chat the words appear at the caret (or in place of the selection). Paler ones may still change. ⌘Z takes the whole dictation back.
+- In a terminal a bar at the bottom shows what is heard. Each phrase is pasted when it is final, without Enter. While an agent there asks for a permission, the text waits.
+- Nothing is sent by itself. Dictation ends with the button, any key, a click elsewhere, or when the window loses the focus, and after 5 seconds without a word (`dictation_silence`; 0 = never). Esc only ends it; it doesn't stop the agent.
+- The arrow beside the microphone (or a right-click on it) lists the languages that work on this Mac. *Add a Language…* opens System Settings → Keyboard, where macOS downloads them. Settings → Dictation has the same (`dictation_language`: `system`, or a code like `ru-RU`).
+- Speech becomes text on this Mac, by Apple's recognizer. Nothing is recorded, and nothing goes to a server: a language without a model on this Mac isn't dictated at all.
+- macOS asks for the microphone and for speech recognition the first time. It works only in Ringmaster.app opened from the Dock or the Finder, not with `cargo run`. An app you build yourself (`scripts/bundle.sh`) is asked again after each build, because it is signed without a certificate.
+
 ### Sending text to an agent
 
 ⌘L (Linux: Ctrl+Shift+L), *Send to Agent…* in a terminal's right-click and … menus, or `send_to_agent` takes what you most likely mean and asks who gets it:
@@ -92,7 +103,7 @@ When a turn opened a pull request (`gh pr create`) or pushed a branch, a row und
 - **Fix**, when checks failed or it conflicts with its base: the ends of the logs go beside your next message. You send it.
 - **Create…** stands there when the pushed branch has no pull request yet.
 - When its checks are over and you are somewhere else, a notification says how they ended. It follows the same switches as the news of agents, also a muted space.
-- Ringmaster asks through your `gh`. Settings → Layout → *Pull request status* (`pull_request_status`, on by default) turns that off; the row then has the number and the links.
+- Ringmaster asks through your `gh`, for a merge request on GitLab through `glab`. Settings → Layout → *Pull request status* (`pull_request_status`, on by default) turns that off; the row then has the number and the links.
 
 ### At the usage limit
 
@@ -100,8 +111,20 @@ When a turn ends because the plan's usage limit is used up, the row above the me
 
 - **Don't** (or Esc) keeps it stopped, **Go On Now** doesn't wait, and a message of your own goes out at once.
 - Settings → Agents → *Go on after a usage limit* (`continue_after_limit`, on by default) decides it for every chat.
+- *Go On With…* is there when you have another account as an [agent profile](#agent-profiles) or another agent installed. Pick who takes over: a new chat opens in the same folder and gets the end of this conversation as text, with the messages that were waiting (those with pictures stay). Another account can't open the session itself. This chat stays, says who went on, and does nothing by itself after the reset; *Go On Now* still works. Ringmaster never switches accounts by itself. Profiles with the same environment are marked *likely the same limit*.
 - Claude Code and Codex say when their limits reset. When an agent doesn't, or the reset is more than a month away, the chat waits for you.
 - The chat has to stay open. A computer that sleeps through the reset goes on when it wakes up; see *Keep the computer awake* in [workspaces.md](workspaces.md).
+
+### What agents used
+
+**Window → Spending…**, *Show History…* in the menu of the usage bar, or `ring spending` shows what your chats used: today, in 7 or in 30 days, a bar for each day, and a table by project, agent or model. Click a heading to sort by it.
+
+- Every finished turn of a chat counts once, also after a resumed session. Agents in their own terminal interface aren't counted.
+- Costs are only what the agent itself reports. For Claude Code that is its own estimate at API prices, not a bill: a plan is paid separately. Codex reports none, so it has tokens and *no cost reported*. Ringmaster has no price list and computes no prices. `≥` stands before a sum when some of its turns had no cost.
+- After a session is resumed whose earlier total isn't known, the first turn has only tokens.
+- It stays on this computer, in `spending.jsonl` beside the session: time, agent, profile, model, folder and numbers, no text. After 90 days the turns of a day become one line.
+- *Clear History…* deletes it, after asking. Settings → Usage → *Spending history* (`spending_history`, on by default) turns it off.
+- For scripts: `ring spending list [--days N] [--json]`.
 
 ### Agent profiles
 
@@ -223,4 +246,16 @@ When a merge, rebase, cherry-pick, revert or stash stops at conflicts, a row abo
 
 `ring pr` also takes the address of a pull request. `ring pr status [NUMBER] [--json]` says the same in a few lines, for scripts and agents.
 
-Work can also start from GitHub: see *Start from an issue, a pull request or a branch* in `docs/workspaces.md`.
+### GitLab
+
+In a repository on GitLab the same places are about its merge requests, called `!12`; issues stay `#12`. The row in Changes says *Create Merge Request…*, `ring pr` shows the merge request with the jobs of its pipeline as checks, and the card in a chat appears after `glab mr create`, a push, or `git push -o merge_request.create`.
+
+- It needs [`glab`](https://gitlab.com/gitlab-org/cli), GitLab's command line tool, signed in: `brew install glab`, then `glab auth login --hostname gitlab.com` (or your own host). Without it the screen says so. Ringmaster asks `glab` for everything and reads no token.
+- Which service a repository is on is read from `origin`, else the first remote. gitlab.com is known, and so is every host `glab` is signed in to. A host behind another name goes into `gitlab_hosts` in config.toml: `gitlab_hosts = ["git.example.com"]`.
+- From a fork the merge request goes to the project it was made from, unless the fork's settings say it stays there.
+- `r` retries the failed jobs of the pipeline. A job that may fail doesn't count as failed; its line says so. `f` gives an agent the ends of the logs.
+- When the target branch must come in first, `u` rebases the source branch on GitLab. That writes its commits anew, so the question says that this folder keeps the old ones.
+- Merging offers what the project allows: a squash, a merge commit, or no merge commit.
+- A comment in GitLab's review that isn't published yet isn't shown. The log of a pipeline that another one started is on its page (`o`).
+
+Work can also start from GitHub or GitLab: see *Start from an issue, a pull request or a branch* in `docs/workspaces.md`.

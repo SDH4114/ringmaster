@@ -307,6 +307,7 @@ fn fit(s: &str, w: usize) -> String {
 }
 
 fn status_row(ed: &mut Editor, w: usize) -> String {
+    ed.buttons.clear();
     if let Some(p) = &ed.prompt {
         let (label, text, hint) = match p {
             Prompt::Find {
@@ -371,44 +372,66 @@ fn status_row(ed: &mut Editor, w: usize) -> String {
             )
         );
     }
+    let list = ed.buttons();
     let d = ed.doc_ref();
     let h = d.head();
-    let mut left = format!(" {}{}", d.name(), if d.buf.modified() { " ●" } else { "" });
+    let mut name = format!(" {}{}", d.name(), if d.buf.modified() { " ●" } else { "" });
     if ed.docs.len() > 1 {
-        left.push_str(&format!("  ({} of {})", ed.cur + 1, ed.docs.len()));
+        name.push_str(&format!("  ({} of {})", ed.cur + 1, ed.docs.len()));
     }
-    if let Some(msg) = ed.message() {
-        left.push_str("   ");
-        left.push_str(msg);
-    }
-    let mut right = String::new();
-    if d.sels.len() > 1 {
-        right.push_str(&format!("{} cursors  ", d.sels.len()));
-    }
+    let said = ed.message().map_or(String::new(), |m| format!("   {m}"));
+    // What the row can do without, the first one goes first.
+    let mut info = vec![
+        "⌘P open  ⌘F find  ".to_string(),
+        format!("{}  ", d.lang.name),
+        match d.tabs {
+            true => "Tabs  ".to_string(),
+            false => format!("Spaces: {}  ", d.indent_w),
+        },
+        format!("Ln {}, Col {}  ", h.line + 1, h.col + 1),
+    ];
     let s = d.sels[d.primary];
     if !s.is_empty() {
         let n = d.buf.slice(s.start(), s.end()).chars().count();
-        right.push_str(&format!("{n} selected  "));
+        info.push(format!("{n} selected  "));
     }
-    right.push_str(&format!(
-        "Ln {}, Col {}  {}  {}  ⌘P open  ⌘F find  ⌘S save ",
-        h.line + 1,
-        h.col + 1,
-        if d.tabs {
-            "Tabs".to_string()
-        } else {
-            format!("Spaces: {}", d.indent_w)
-        },
-        d.lang.name
-    ));
-    let lw = width(&left);
-    let rw = width(&right);
-    let row = if lw + rw < w {
-        format!("{left}{}{right}", " ".repeat(w - lw - rw))
-    } else {
-        fit(&left, w)
+    if d.sels.len() > 1 {
+        info.push(format!("{} cursors  ", d.sels.len()));
+    }
+    let info_w = |i: &[String]| i.iter().map(|t| width(t)).sum::<usize>();
+    let mut shown = list.len();
+    let buttons_w = |n: usize| list[..n].iter().map(|b| width(b.label) + 3).sum::<usize>();
+    while !info.is_empty() && width(&name) + width(&said) + info_w(&info) + buttons_w(shown) + 2 > w
+    {
+        info.remove(0);
+    }
+    // A message is cut before buttons go, but a part of it stays.
+    let least = width(&name).min(24) + width(&said).min(20);
+    while shown > 0 && least + buttons_w(shown) + 1 > w {
+        shown -= 1;
+    }
+    let room = w - info_w(&info) - buttons_w(shown);
+    let text = match width(&name) + width(&said) <= room {
+        true => format!("{name}{said}"),
+        // The message rather than the end of a long name.
+        false => {
+            let keep = room.saturating_sub(width(&said)).max(room.min(24));
+            format!("{}{said}", cut(&name, keep))
+        }
     };
-    format!("\x1b[0;7m{}\x1b[0m", fit(&row, w))
+    info.reverse();
+    let mut row = format!("\x1b[0;7m{}{}", fit(&text, room), info.concat());
+    let mut at = room + info_w(&info);
+    for b in &list[..shown] {
+        let cells = width(b.label) + 2;
+        // Save stands out, the others look like keys on the bar.
+        let look = if b.id == "save" { "0;1;30;43" } else { "0" };
+        row.push_str(&format!("\x1b[{look}m {} \x1b[0;7m ", b.label));
+        ed.buttons.push((at..at + cells, b.id));
+        at += cells + 1;
+    }
+    row.push_str("\x1b[0m");
+    row
 }
 
 /// The file finder over the top rows: a list of files, the picked one
@@ -580,6 +603,55 @@ mod tests {
         let row = status_row(&mut ed, 20);
         assert_eq!(width(&strip(&row)), 20, "{:?}", strip(&row));
         assert_eq!(fit("日本", 3), "日 ");
+    }
+
+    /// The row as text and what each button's cells say.
+    fn row(ed: &mut Editor, w: usize) -> (String, Vec<(&'static str, String)>) {
+        let text = strip(&status_row(ed, w));
+        assert_eq!(width(&text), w, "{text:?}");
+        let cells: Vec<char> = text.chars().collect();
+        let on = |b: &(std::ops::Range<usize>, &'static str)| {
+            (b.1, cells[b.0.clone()].iter().collect::<String>())
+        };
+        let hits = ed.buttons.iter().map(on).collect();
+        (text, hits)
+    }
+
+    #[test]
+    fn buttons_are_where_they_say_and_go_in_order() {
+        let doc = Doc::new(Some("/tmp/a.rs".into()), "x");
+        let mut ed = Editor::new(vec![doc], "/tmp".into(), Box::new(NoClip));
+        let (text, hits) = row(&mut ed, 100);
+        let format = ("format", " Format ".to_string());
+        let auto = ("autosave", " ○ Autosave ".to_string());
+        assert_eq!(hits, [format.clone(), auto.clone()], "nothing to save yet");
+        assert!(
+            text.contains("Ln 1, Col 1") && text.contains("Rust"),
+            "{text}"
+        );
+        ed.doc().type_text("y");
+        let save = ("save", " Save ".to_string());
+        assert_eq!(row(&mut ed, 100).1, [save.clone(), format.clone(), auto]);
+        // Narrower: first the hints and facts, then Autosave, then Format.
+        let (text, hits) = row(&mut ed, 44);
+        assert_eq!(hits.len(), 3, "{text}");
+        assert!(!text.contains("Spaces"), "{text}");
+        assert_eq!(row(&mut ed, 30).1, [save.clone(), format]);
+        assert_eq!(row(&mut ed, 18).1, [save]);
+        assert_eq!(row(&mut ed, 12).1, []);
+        for w in 2..140 {
+            row(&mut ed, w);
+        }
+        // A message leaves the buttons where they are.
+        ed.say("Not saved: something long that doesn't fit in this row at all");
+        let (text, hits) = row(&mut ed, 60);
+        assert_eq!(hits.len(), 3, "{text}");
+        assert!(text.contains("Not saved: some"), "{text}");
+        // No formatter fits, a prompt is open.
+        ed.doc().path = Some("/tmp/a.txt".into());
+        assert!(row(&mut ed, 100).1.iter().all(|h| h.0 != "format"));
+        ed.run_command("line");
+        assert!(row(&mut ed, 60).1.is_empty());
     }
 
     #[test]

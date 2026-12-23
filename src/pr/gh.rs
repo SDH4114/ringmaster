@@ -3,11 +3,9 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 
+use super::hub::Service;
 use crate::chat::s;
 use crate::usage::rfc3339_secs;
 
@@ -87,7 +85,7 @@ pub struct Check {
 
 impl Check {
     /// The number after `/<part>/` in its page's address.
-    fn id(&self, part: &str) -> Option<&str> {
+    pub(super) fn id(&self, part: &str) -> Option<&str> {
         let (_, rest) = self.url.split_once(&format!("/{part}/"))?;
         let id = rest.split(['/', '?', '#']).next()?;
         (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
@@ -148,6 +146,7 @@ pub struct Thread {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Pr {
+    pub service: Service,
     pub number: u64,
     pub title: String,
     pub url: String,
@@ -215,7 +214,8 @@ pub struct Rules {
     /// OWNER/REPO.
     pub name: String,
     pub default_branch: String,
-    /// "squash", "merge", "rebase": the usual one first.
+    /// "squash", "merge", "rebase": the usual one first. On GitLab "ff"
+    /// (no merge commit) and "linear" (one, over a rebased branch), too.
     pub methods: Vec<String>,
 }
 
@@ -261,6 +261,7 @@ pub struct Listed {
 /// What became of a branch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Past {
+    pub service: Service,
     pub number: u64,
     pub state: State,
     pub head: String,
@@ -288,17 +289,6 @@ pub struct Gh {
     root: PathBuf,
 }
 
-/// PATH of the person's shell: an app started from the Dock has a short
-/// one without `gh`.
-fn login_path() -> Option<&'static str> {
-    static PATH: OnceLock<Option<String>> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-        crate::agenttask::login_path(Path::new(&shell))
-    })
-    .as_deref()
-}
-
 impl Gh {
     pub fn new(root: &Path) -> Gh {
         Gh {
@@ -307,40 +297,25 @@ impl Gh {
         }
     }
 
-    fn start(&self, args: &[&str], path: Option<&str>) -> std::io::Result<std::process::Child> {
-        let mut c = Command::new(&self.program);
-        c.args(args)
-            .current_dir(&self.root)
-            // No questions, no colors, no advice about updates.
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("NO_COLOR", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .env("GH_SPINNER_DISABLED", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(p) = path {
-            c.env("PATH", p);
-        }
-        c.spawn()
-    }
-
     /// What it printed; Err = its complaint in a line.
     fn run(&self, args: &[&str], input: &str) -> Result<String, String> {
-        let mut child = match self.start(args, None) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.start(args, login_path()),
-            r => r,
-        }
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                "gh, GitHub's command line tool, isn't installed: https://cli.github.com".into()
-            }
-            _ => format!("gh: {e}"),
-        })?;
-        if let Some(mut pipe) = child.stdin.take() {
-            let _ = pipe.write_all(input.as_bytes());
-        }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        // No questions, no colors, no advice about updates.
+        let env = [
+            ("GH_PROMPT_DISABLED", "1"),
+            ("NO_COLOR", "1"),
+            ("GH_NO_UPDATE_NOTIFIER", "1"),
+            ("GH_SPINNER_DISABLED", "1"),
+        ];
+        let out =
+            super::hub::run(&self.program, &self.root, &env, args, input).map_err(|e| {
+                match e.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        "gh, GitHub's command line tool, isn't installed: https://cli.github.com"
+                            .into()
+                    }
+                    _ => format!("gh: {e}"),
+                }
+            })?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
@@ -385,6 +360,7 @@ impl Gh {
         Ok(list(&v)
             .iter()
             .map(|v| Past {
+                service: Service::GitHub,
                 number: v["number"].as_u64().unwrap_or(0),
                 state: state(v),
                 head: s(v, "headRefName").into(),
@@ -634,11 +610,11 @@ fn listed(v: &Value) -> Listed {
     }
 }
 
-fn list(v: &Value) -> &[Value] {
+pub(super) fn list(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn time(v: &Value, key: &str) -> i64 {
+pub(super) fn time(v: &Value, key: &str) -> i64 {
     // "0001-01-01T00:00:00Z" = not yet.
     rfc3339_secs(s(v, key)).unwrap_or(0).max(0)
 }
@@ -680,6 +656,7 @@ pub fn parse(v: &Value) -> Pr {
         .collect();
     said.sort_by_key(|s| s.at);
     Pr {
+        service: Service::GitHub,
         number: v["number"].as_u64().unwrap_or(0),
         title: s(v, "title").into(),
         url: s(v, "url").into(),
@@ -855,7 +832,7 @@ pub fn clean_log(text: &str) -> String {
     out
 }
 
-fn without_colors(s: &str) -> String {
+pub(super) fn without_colors(s: &str) -> String {
     // gh writes the escape character as two others.
     let s = s.replace("^[[", "\x1b[");
     let mut out = String::with_capacity(s.len());

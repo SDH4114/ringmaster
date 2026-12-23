@@ -81,6 +81,8 @@ const GROUPS: &[(&str, &[&str])] = &[
             "needs_attention",
             "working_agents",
             "keep_awake",
+            "toggle_dictation",
+            "dictation_language",
         ],
     ),
     (

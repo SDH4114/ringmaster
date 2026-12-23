@@ -3,6 +3,7 @@
 //! only on this screen: the scroll place, what is unfolded, the selection,
 //! the text being written.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -45,11 +46,17 @@ pub enum Effect {
         args: Vec<String>,
         beside: bool,
     },
+    /// Who could go on instead, at the usage limit: a menu.
+    GoOnWith,
     /// Why something wasn't done.
     Tell(&'static str),
     /// Choose a picture to attach.
     PickImage,
     Paste,
+    /// Start or stop dictating.
+    Dictate,
+    /// The languages of dictation.
+    DictationMenu,
 }
 
 /// Where in the text: the block, its line, a char of the line.
@@ -1393,7 +1400,7 @@ impl View {
             return;
         }
         let look = s.look(11.5, mix(s.c.bg, s.c.fg, 0.9));
-        let (w, h) = (text::width(words, &look) + s.pt(16.0), s.pt(22.0));
+        let (w, h) = (text::width(&words, &look) + s.pt(16.0), s.pt(22.0));
         let (left, right) = (area.x as f32, (area.x + area.w) as f32);
         let x = r.x as f32 + (r.w as f32 - w) / 2.0;
         let x = x.min(right - w - s.pt(6.0)).max(left + s.pt(6.0));
@@ -1404,11 +1411,11 @@ impl View {
         let a = Area::new(x, y, w, h);
         let edge = mix(s.c.bg, s.c.fg, 0.26);
         card(p, a, s.pt(6.0), mix(s.c.bg, s.c.fg, 0.15), Some(edge));
-        put(p, x + s.pt(8.0), y, h, words, &look, w);
+        put(p, x + s.pt(8.0), y, h, &words, &look, w);
     }
 
     /// What the button at a point does, for one without words of its own.
-    fn words(&self, x: f64, y: f64) -> Option<(Rect, &'static str)> {
+    fn words(&self, x: f64, y: f64) -> Option<(Rect, Cow<'static, str>)> {
         if self.offered(x, y).is_some() {
             return None;
         }
@@ -1416,7 +1423,7 @@ impl View {
             return self.dock.words(x, y);
         }
         let (s, r) = self.spot_at(x, y)?;
-        (!s.words.is_empty()).then_some((r, s.words))
+        (!s.words.is_empty()).then_some((r, s.words.into()))
     }
 
     /// What the agent does now, with the seconds: the line under the last
@@ -2916,6 +2923,52 @@ mod tests {
         assert!(pick(&v, "u2", &|a| matches!(a, Act::Link(_))).is_some());
     }
 
+    #[test]
+    fn merge_requests_are_called_so() {
+        use crate::pr::brief::{Brief, Tone};
+        let mut c = two_turns();
+        let url = "https://gitlab.com/tools/web/shop/-/merge_requests/12";
+        let push = "To gitlab.com:tools/web/shop.git\n   1a2b3c4..5d6e7f8  fold -> fold\n";
+        let runs = [
+            ("e1", "glab mr create --fill", url),
+            ("e2", "git push", push),
+        ];
+        for (end, command, output) in runs {
+            let at = c.items.iter().position(|i| i.id == end).unwrap();
+            let t = tool("Bash", command, Status::Done, output);
+            c.items
+                .insert(at, Item::new(format!("run-{end}"), Kind::Tool(t)));
+        }
+        let mut v = View::default();
+        let theme = Theme::ringmaster();
+        shot_in(&mut v, &c, "", &theme, W, None, true);
+        let [opened, pushed] = &v.asks.clone()[..] else {
+            panic!("{:?}", v.asks);
+        };
+        v.pulls.insert(pushed.clone(), Found::CanOpenMerge);
+        let brief = Brief {
+            number: 12,
+            title: "Fold the summary of a long cart into one line".into(),
+            url: url.into(),
+            word: "1 failed".into(),
+            tone: Tone::Bad,
+            failed: 1,
+            over: 3,
+            broken: true,
+            ..Brief::default()
+        };
+        v.pulls.insert(opened.clone(), Found::Pr(brief));
+        shot_in(&mut v, &c, "chat-merge-request", &theme, W, None, true);
+        let words = |turn: &str| {
+            let key = format!("pulls:{turn}");
+            let row = v.placed.iter().find(|b| *b.key == *key).unwrap();
+            let lines = row.block.lines.iter().map(|l| l.row.text());
+            lines.collect::<Vec<_>>().join("|")
+        };
+        assert!(words("u1").contains("!12|"), "{}", words("u1"));
+        assert!(words("u2").contains("fold|no merge request yet"));
+    }
+
     /// What the turn that ended with `id` did to the files.
     fn did(c: &mut Chat, id: &str, new: Changes) {
         let mut item = c.items.iter().find(|i| i.id == id).unwrap().clone();
@@ -3356,6 +3409,7 @@ mod tests {
             // `shot` draws at 1012 s.
             resets: 4_000_000,
             auto: true,
+            with: String::new(),
         };
         c.queue.push(Queued {
             id: "q".into(),
@@ -3392,7 +3446,27 @@ mod tests {
         // Little room: the buttons stay.
         c.limit.resets = 4_000_000;
         shot(&mut v, &c, "chat-limit-narrow", &theme, 700);
-        assert_eq!(buttons(&mut v, &c), [now, later(true)]);
+        assert_eq!(buttons(&mut v, &c), [now.clone(), later(true)]);
+        // Somebody else could go on: a button that says what it does.
+        v.dock.others = vec!["Claude Work".into(), "Codex".into()];
+        c.limit.auto = true;
+        shot(&mut v, &c, "chat-limit-others", &theme, W);
+        let with = Effect::GoOnWith;
+        assert_eq!(buttons(&mut v, &c), [now.clone(), later(false), with]);
+        let y = (v.body.y + v.body.h) as f64 + 38.0;
+        let hints: Vec<_> = (0..W).filter_map(|x| v.dock.words(x as f64, y)).collect();
+        let (r, words) = hints.first().expect("a hint").clone();
+        assert!(words.contains("Claude Work or Codex"), "{words}");
+        let at = Some(((r.x + 4) as f64, (r.y + 4) as f64));
+        shot_at(&mut v, &c, "chat-limit-others-hint", &theme, W, at);
+        shot_at(&mut v, &c, "chat-limit-others-hint", &theme, W, at);
+        shot(&mut v, &c, "chat-limit-others-narrow", &theme, 700);
+        assert_eq!(buttons(&mut v, &c).len(), 3);
+        // They do: it says so, and only the person goes on here.
+        c.limit.auto = false;
+        c.limit.with = "Claude Work".into();
+        shot(&mut v, &c, "chat-limit-went-on", &theme, W);
+        assert_eq!(buttons(&mut v, &c), [now]);
     }
 
     #[test]

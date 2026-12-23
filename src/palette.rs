@@ -377,6 +377,7 @@ pub fn with_plugins() -> Vec<(String, Action)> {
 const COMMANDS: &[(&str, &str)] = &[
     ("New Window", "new_window"),
     ("New Tab", "new_tab"),
+    ("New Browser Tab", "open_browser"),
     ("Open File in Editor…", "edit_file"),
     ("Reset Settings to Defaults…", "reset_settings"),
     ("Import Settings From Ghostty…", "import_settings:ghostty"),
@@ -422,7 +423,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Change Keyboard Shortcuts…", "settings:shortcuts"),
     ("New Worktree…", "new_worktree"),
     (
-        "New Worktree From Issue, Pull Request or Branch…",
+        "New Worktree From Issue, Pull/Merge Request or Branch…",
         "workspace_from",
     ),
     ("Retry Workspace Setup", "retry_workspace_setup"),
@@ -433,8 +434,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Clean Up Worktrees…", "clean_worktrees"),
     ("Helpers of Agents…", "helpers"),
     ("Schedules…", "schedules"),
+    ("Spending…", "spending"),
+    ("MCP, Skills and Plugins…", "extensions"),
     ("Resources: CPU and Memory…", "resources"),
     ("Listening Ports…", "resources:ports"),
+    #[cfg(target_os = "macos")]
+    ("Start or Stop Dictation", "toggle_dictation"),
+    #[cfg(target_os = "macos")]
+    ("Dictation Language…", "dictation_language"),
     ("Keep Awake: While Agents Work", "keep_awake:agents"),
     ("Keep Awake: While Ringmaster Is Open", "keep_awake:on"),
     ("Keep Awake: Off", "keep_awake:off"),
@@ -457,7 +464,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Find Files in Project…", "find_project_files"),
     ("Search Text in Project…", "search_project_text"),
     ("Git: Review Changes and Comment…", "review_changes"),
-    ("Git: Pull Request…", "pull_request"),
+    ("Git: Pull/Merge Request…", "pull_request"),
     ("Git: Commit Staged Changes…", "git_commit"),
     ("Git: Draft Commit Message With Agent…", "draft_commit"),
     ("Git: Review Conflicts…", "review_conflicts"),
