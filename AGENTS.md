@@ -141,7 +141,7 @@ src/helpers/         `ring helpers`: agents that other agents started, their ans
   finish.rs          merge, keep or drop, for `ring agent finish` and for a person (tested with real Git, a stand-in core)
   view.rs mod.rs     the screen without I/O; the program around it
 src/procs.rs         processes of this computer: which work in a folder, who started them, CPU/memory (`Meter`), ports (`listening`), a port's address as printed, stopping one
-src/tui/             what review, pr and trees share: `Screen` (rows, colors, Markdown), agents to send text to, talking to the window (`act` = `ring do`), `tool.rs` (is it open already, go to this file)
+src/tui/             what review, pr and trees share: `Screen` (rows, colors, Markdown), agents to send text to, talking to the window (`act` = `ring do`), `tool.rs` (is it open already, go to this file); `mod.rs` also has the screens' button bar (`put_buttons`), clickable keys (`put_help`), hover (`light`): a button is its key (`press`), so give every new action of a screen a button and a line in its `KEYS`
 src/viewer.rs        `ring view`: pictures (NSImage) and PDFs (CGPDFDocument); the pages at the current scale are 1024 px kitty image tiles sent once (`Tiles`, `tile_parts`), frames only place them (one whole-pane image while a zoom settles, `ZOOM_SETTLE`), tiles next to the screen are sent while idle (`send_ahead`); PDFs are a continuous column of pages (`Pages`, `Fit` width/page/scale, view middle in page units), page thumbnails strip, night mode, place per file in `viewer-places.txt` (state folder); ← → walk the folder's pictures (tested; snapshots: RING_SNAPSHOT_DIR=dir RING_VIEW_PDF=file.pdf cargo test viewer)
 src/agents.rs        known coding agents for the "+" menu; which are installed (login-shell probe, tested)
 skills/              SKILL.md files (ringmaster-theme, ringmaster-plugin, ringmaster-commands, ringmaster-orchestrate), embedded by daemon/integration.rs
@@ -223,7 +223,7 @@ scripts/bundle.sh    builds target/release/Ringmaster.app
 ## Commands (verified)
 - Run: `cargo run --release`
 - Linux: `scripts/linux-release.sh [aarch64|x86_64]` -> `dist/`; tests in the image: `docker run --rm -v "$PWD":/src -e TERM=xterm-256color -e USER=root ring-build:aarch64 cargo test` (369 on Linux: macOS-only tests are `#[cfg]`-gated); cross-check from the Mac: `RUSTC=~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc ~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo check --target x86_64-unknown-linux-gnu --target-dir target/linux-check` (Homebrew's cargo has no Linux std)
-- Test: `cargo test` (1176 tests on macOS, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
+- Test: `cargo test` (1192 tests on macOS, incl. real-PTY shell round trip, real zsh/bash prompt integration, foreground program detection)
 - Lint: `cargo clippy --all-targets -- -D warnings`; format: `cargo fmt`
 - App bundle: `scripts/bundle.sh` (ad-hoc signs the bundle: notifications need the bundle id in the signature); icon: `swift scripts/make_icon.swift assets/icon.png 1024`
 - Editor alone: `ring edit [file[:line[:col]]...]` (`--help` lists keys); viewer: `ring view <file> [page]`

@@ -11,9 +11,9 @@ use crate::spaceform::tilde;
 use crate::trees::look::{many, names};
 use crate::tui::agents::agent_in;
 use crate::tui::{
-    ACCENT, Colors, DIM, Entry, Ink, Rgb, Spot, Title, byte_at, caret_at, cells, edit_key, head,
-    is_yes, latin, markdown, mix, overlay, prose, put_keys, put_message, put_question, put_row,
-    tail, vertical,
+    ACCENT, Button, Colors, DIM, HelpLine, Ink, Presses, Rgb, Spot, byte_at, caret_at, cells,
+    edit_key, head, is_yes, latin, light, markdown, mix, press, prose, put_buttons, put_help,
+    put_message, put_question, put_row, tail, vertical,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -36,6 +36,12 @@ pub enum Cmd {
 #[derive(Clone, Debug, PartialEq)]
 enum Hit {
     Key(char),
+    /// Yes to the question.
+    Yes,
+    /// A line of the list of keys.
+    Help(char),
+    /// Another line of the message being written.
+    NewLine,
     Item(usize),
     /// A row of the message and where its text starts.
     Text(usize, usize),
@@ -74,24 +80,28 @@ pub struct View {
     /// Rows the message being written takes.
     writing: usize,
     hits: Vec<Spot<Hit>>,
+    /// Where the mouse is.
+    pointer: Option<(usize, usize)>,
+    presses: Presses,
+    help_top: usize,
 }
 
 const NOTE_FOR: Duration = Duration::from_secs(8);
 /// Most rows of a message in sight.
 const ROWS: usize = 6;
 
-const KEYS: &[(&str, &str)] = &[
-    ("↑ ↓  j k", "up, down"),
-    ("↩", "show its terminal"),
-    ("Space  → ←", "its task and its answer"),
-    ("w", "write to it"),
-    ("s", "stop its turn"),
-    ("r", "review its changes"),
-    ("m", "merge its branch and close it"),
-    ("c", "close it, its branch and worktree stay"),
-    ("d", "drop its work"),
-    ("y", "copy its answer"),
-    ("q", "close"),
+const KEYS: &[HelpLine] = &[
+    ("↑ ↓  j k", "up, down", '\0'),
+    ("↩", "show its terminal", '\n'),
+    ("Space  → ←", "its task and its answer", ' '),
+    ("w", "write to it", 'w'),
+    ("s", "stop its turn", 's'),
+    ("r", "review its changes", 'r'),
+    ("m", "merge its branch and close it", 'm'),
+    ("c", "close it, its branch and worktree stay", 'c'),
+    ("d", "drop its work", 'd'),
+    ("y", "copy its answer", 'y'),
+    ("q", "close", 'q'),
 ];
 
 /// One line of a text of many.
@@ -191,6 +201,9 @@ impl View {
             size: (80, 24),
             writing: 0,
             hits: Vec::new(),
+            pointer: None,
+            presses: Presses::default(),
+            help_top: 0,
         }
     }
 
@@ -474,13 +487,16 @@ impl View {
 
     pub fn mouse(&mut self, kind: MouseKind, col: usize, row: usize) {
         match kind {
-            MouseKind::WheelDown => return self.scroll(3),
-            MouseKind::WheelUp => return self.scroll(-3),
+            MouseKind::WheelDown => return self.wheel(3),
+            MouseKind::WheelUp => return self.wheel(-3),
             MouseKind::Press => {}
+            // Moving, with a button or without one.
+            MouseKind::Drag => return self.pointer = Some((col, row)),
             _ => return,
         }
         self.message = None;
         self.wanted = None;
+        let twice = self.presses.again(col, row);
         let mut hits = self.hits.iter().rev();
         let hit = hits.find(|(r, c, _)| *r == row && c.contains(&col));
         let hit = hit.map(|h| h.2.clone());
@@ -492,17 +508,93 @@ impl View {
                 let to = byte_at(f.text(), &r, col.saturating_sub(x));
                 f.place(to, false);
             }
+            (Mode::Write(..), Some(Hit::Key(c))) => self.key(&press(c)),
+            (Mode::Write(_, f), Some(Hit::NewLine)) => f.insert("\n"),
             // What was written stays until Esc.
             (Mode::Write(..), _) => {}
-            (Mode::Browse, Some(Hit::Key(c))) => self.letter(c),
+            (Mode::Browse, Some(Hit::Key(c))) => self.key(&press(c)),
             (Mode::Browse, Some(Hit::Item(i))) => {
                 let again = i == self.index && self.open == self.cursor;
                 self.go(i);
                 self.fold(again);
             }
             (Mode::Browse, _) => {}
+            (Mode::Help, Some(Hit::Help(c))) => {
+                self.mode = Mode::Browse;
+                self.key(&press(c));
+            }
+            // A double click on what asked is no answer.
+            (Mode::Ask(..), _) if twice => {}
+            (Mode::Ask(..), Some(Hit::Yes)) => self.key(&press('y')),
             _ => self.mode = Mode::Browse,
         }
+    }
+
+    fn wheel(&mut self, by: isize) {
+        match self.mode {
+            Mode::Help => self.help_top = self.help_top.saturating_add_signed(by.signum()),
+            _ => self.scroll(by),
+        }
+    }
+
+    /// What can be done with the one at the cursor, the most wanted first:
+    /// the button, its key, what the key types.
+    fn actions(&self) -> Vec<(&'static str, &'static str, char)> {
+        let Some(item) = self.at() else {
+            return Vec::new();
+        };
+        let i = &item.info;
+        let (live, helper) = (i.state == "live", item.depth > 0);
+        let has = helper && !queued(i) && !reviewer(i) && i.labels.contains_key("worktree");
+        let blocked = i.status.as_ref().is_some_and(|s| s.state == "blocked");
+        let open = self.open.as_ref() == Some(&i.id);
+        let details = if open { "Hide Details" } else { "Show Details" };
+        [
+            ("Show", "↩", '\n', live),
+            (details, "Space", ' ', helper),
+            ("Write", "w", 'w', live && !blocked && !queued(i)),
+            ("Stop", "s", 's', live && at_work(i)),
+            ("Review", "r", 'r', has),
+            ("Merge", "m", 'm', has),
+            ("Keep and Close", "c", 'c', has),
+            ("Drop", "d", 'd', has),
+            ("Take Back", "d", 'd', helper && queued(i)),
+            ("Close Reviewer", "d", 'd', helper && reviewer(i)),
+            ("Copy Answer", "y", 'y', !i.answer.is_empty()),
+        ]
+        .into_iter()
+        .filter(|a| a.3)
+        .map(|a| (a.0, a.1, a.2))
+        .collect()
+    }
+
+    /// The buttons of the last row.
+    fn buttons(&self) -> Vec<Button<Hit>> {
+        let key = |label: &str, key, c| Button::new(label, key, Hit::Key(c));
+        if let Mode::Write(..) = self.mode {
+            return vec![
+                key("Send", "↩", '\n').main(),
+                Button::new("New Line", "⇧↩", Hit::NewLine),
+                key("Cancel", "Esc", '\x1b'),
+            ];
+        }
+        let mut all: Vec<Button<Hit>> = self
+            .actions()
+            .into_iter()
+            .map(|(label, k, c)| {
+                let b = key(label, k, c);
+                match (c, label) {
+                    ('\n', _) => b.main(),
+                    (_, "Drop" | "Stop") => b.danger(),
+                    _ => b,
+                }
+            })
+            .collect();
+        if self.at().is_some() {
+            all.push(key("Help", "?", '?'));
+        }
+        all.push(key("Close", "q", 'q'));
+        all
     }
 
     fn body(&self) -> usize {
@@ -566,12 +658,25 @@ impl View {
         rows.truncate(h - 1);
         rows.push(self.draw_foot(w, h - 1));
         if let Mode::Help = self.mode {
-            let l = KEYS.iter().map(|(k, t)| Entry {
-                left: format!("{k:<12}{t}"),
-                ..Entry::default()
-            });
-            overlay(&mut rows, w, &self.colors, Title::Text("Keys"), l.collect());
+            let hits = put_help(&mut rows, w, &self.colors, KEYS, &mut self.help_top);
+            let hits = hits.into_iter().map(|(r, c, k)| (r, c, Hit::Help(k)));
+            self.hits.extend(hits);
+        } else {
+            self.help_top = 0;
         }
+        let mode = &self.mode;
+        light(
+            &mut rows,
+            &self.hits,
+            self.pointer,
+            &self.colors,
+            |h| match h {
+                Hit::Help(_) | Hit::Yes => true,
+                Hit::Text(..) => false,
+                Hit::Key(_) | Hit::NewLine => matches!(mode, Mode::Browse | Mode::Write(..)),
+                Hit::Item(_) => matches!(mode, Mode::Browse),
+            },
+        );
         let caret = caret.map(|(x, r)| (x, first + r)).filter(|c| c.1 < h - 1);
         (rows, caret)
     }
@@ -614,7 +719,8 @@ impl View {
         let bg = Some(mix(self.colors.bg, self.colors.fg, 0.07));
         let mut ink = Ink::new(w);
         if let Mode::Ask(text, _) = &self.mode {
-            put_question(&mut ink, w, text, "1;33", bg, &self.colors);
+            let (yes, _) = put_question(&mut ink, w, text, "1;33", bg, &self.colors);
+            self.hits.push((row, yes, Hit::Yes));
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {
@@ -625,35 +731,10 @@ impl View {
             put_message(&mut ink, w, what, ACCENT, bg);
             return ink.done(bg);
         }
-        let keys: &[(&str, &str)] = match &self.mode {
-            Mode::Write(..) => &[("↩", "send"), ("⇧↩", "new line"), ("Esc", "cancel")],
-            _ if self.at().is_none() => &[("q", "close")],
-            _ if self.at().is_some_and(|i| queued(&i.info)) => &[
-                ("↩", "show"),
-                ("Space", "task"),
-                ("d", "take back"),
-                ("?", "keys"),
-            ],
-            _ if self.at().is_some_and(|i| reviewer(&i.info)) => &[
-                ("↩", "show"),
-                ("Space", "answer"),
-                ("w", "write"),
-                ("d", "close"),
-                ("?", "keys"),
-            ],
-            _ => &[
-                ("↩", "show"),
-                ("Space", "answer"),
-                ("w", "write"),
-                ("r", "review"),
-                ("m", "merge"),
-                ("?", "keys"),
-            ],
-        };
-        put_keys(&mut ink, keys, bg);
-        if let Mode::Browse = self.mode {
-            self.hits.push((row, 0..w, Hit::Key('?')));
-        }
+        // What is written isn't the place for a list of keys.
+        let more = matches!(self.mode, Mode::Browse).then_some(Hit::Key('?'));
+        let hits = put_buttons(&mut ink, &self.buttons(), more, &self.colors, bg);
+        self.hits.extend(hits.into_iter().map(|(c, h)| (row, c, h)));
         ink.done(bg)
     }
 }
@@ -892,25 +973,13 @@ impl<'a> Page<'a> {
         if self.v.cursor.as_ref() != Some(&item.info.id) {
             return;
         }
-        let i = &item.info;
-        let live = i.state == "live";
-        let has = i.labels.contains_key("worktree");
-        let all = [
-            ("Show", '\n', live),
-            ("Take back", 'd', queued(i)),
-            ("Write", 'w', live && !queued(i)),
-            ("Close", 'd', reviewer(i)),
-            ("Stop", 's', at_work(i)),
-            ("Review", 'r', has),
-            ("Merge", 'm', has),
-            ("Keep and close", 'c', has),
-            ("Drop", 'd', has),
-        ];
         let chip = Some(mix(self.v.colors.bg, self.v.colors.fg, 0.16));
         let mut ink = Ink::new(self.w);
         ink.to(left, None);
         let mut hits = Vec::new();
-        for (text, c, _) in all.into_iter().filter(|b| b.2) {
+        // The details and the answer have their places above.
+        let skip = |a: &(&str, &str, char)| !matches!(a.2, ' ' | 'y');
+        for (text, _, c) in self.v.actions().into_iter().filter(skip) {
             let text = format!(" {text} ");
             if ink.col + cells(&text) + 1 > self.w {
                 self.put(ink, None, std::mem::take(&mut hits));
@@ -918,7 +987,8 @@ impl<'a> Page<'a> {
                 ink.to(left, None);
             }
             let from = ink.col;
-            ink.put(&text, "", chip);
+            let code = if text.contains("Drop") { "31" } else { "" };
+            ink.put(&text, code, chip);
             hits.push((from..ink.col, Hit::Key(c)));
             ink.put(" ", "", None);
         }
@@ -1030,6 +1100,50 @@ mod tests {
         }
     }
 
+    /// Clicks a button of the last row.
+    fn button(b: &mut Bench, what: &str) -> Vec<Cmd> {
+        b.click(39, what)
+    }
+
+    #[test]
+    fn buttons_do_what_their_keys_do() {
+        let mut b = Bench::new();
+        b.w = 300;
+        b.v.cursor = Some("t3".into());
+        let foot = b.rows().pop().unwrap();
+        for what in ["Show  ↩", "Write  w", "Review  r", "Merge  m", "Drop  d"] {
+            assert!(foot.contains(what), "{foot}");
+        }
+        for (what, key) in [("Show  ↩", "\n"), ("Review", "r"), ("Copy Answer", "y")] {
+            let clicked = button(&mut b, what);
+            assert!(!clicked.is_empty(), "{what}");
+            assert_eq!(clicked, b.press(key), "{what}");
+        }
+        // A message stands where the buttons are, until the next key.
+        b.v.message = None;
+        assert_eq!(button(&mut b, "Drop  d"), []);
+        assert!(b.rows()[39].contains("Drop ring/tests"));
+        assert_eq!(button(&mut b, "other key no"), []);
+        button(&mut b, "Merge  m");
+        assert!(matches!(
+            &button(&mut b, "y or ↩ yes")[..],
+            [Cmd::Finish(_, How::Merge, _)]
+        ));
+        button(&mut b, "Write  w");
+        b.v.paste("one");
+        button(&mut b, "New Line");
+        b.v.paste("two");
+        let sent = button(&mut b, "Send  ↩");
+        assert_eq!(sent, [Cmd::Send("t3".into(), "one\ntwo".into())]);
+        button(&mut b, "Write  w");
+        button(&mut b, "Cancel");
+        assert!(b.rows()[39].contains("Merge"));
+        b.w = 20;
+        button(&mut b, "More…");
+        let at = b.shows("↩");
+        assert!(matches!(&b.click(at, "↩")[..], [Cmd::Go(_)]));
+    }
+
     #[test]
     fn one_that_waits_for_a_place() {
         let mut b = Bench::new();
@@ -1045,14 +1159,14 @@ mod tests {
         let rows = b.rows();
         assert!(rows[row].ends_with("queued"), "{}", rows[row]);
         assert!(rows[row + 1].ends_with("Write the changelog"));
-        b.shows("Space task  d take back");
+        b.shows("Hide Details  Space   Take Back  d");
         for k in ["w", "m", "c", "r", "s"] {
             assert!(b.press(k).is_empty());
             assert!(matches!(b.v.mode, Mode::Browse));
         }
-        let row = b.shows(" Show   Take back");
+        let row = b.shows(" Show   Take Back");
         assert!(!b.rows()[row].contains("Write"));
-        assert!(b.click(row, "Take back").is_empty());
+        assert!(b.click(row, "Take Back").is_empty());
         b.shows("Take later back? It hasn't started");
         let cmds = b.press("y");
         assert!(matches!(&cmds[..], [Cmd::Finish(i, How::Drop, _)] if i.id == "t7"));
@@ -1069,13 +1183,13 @@ mod tests {
         b.all.push(i);
         b.set();
         b.v.show("t7");
-        b.shows("Space answer  w write  d close");
+        b.shows("Write   Close Reviewer");
         b.shows("loses the last row");
         for k in ["m", "c", "r"] {
             assert!(b.press(k).is_empty());
             b.shows("no work of its own: d closes it");
         }
-        let row = b.shows(" Show   Write   Close");
+        let row = b.shows(" Show   Write   Close Reviewer");
         assert!(b.click(row, "Close").is_empty());
         b.shows("Close api-review? It only reads");
         let cmds = b.press("y");
@@ -1131,7 +1245,7 @@ mod tests {
         b.shows("api · Claude Code");
         assert_eq!((b.v.cursor.as_deref(), b.v.index), (Some("t5"), 2));
         b.v.show("t4");
-        b.shows("Keep and close");
+        b.shows("Keep and Close");
         assert_eq!(b.v.cursor.as_deref(), Some("t4"));
         b.all.clear();
         b.set();
@@ -1236,15 +1350,15 @@ mod tests {
         let mut b = Bench::new();
         let row = b.shows("docs · ");
         b.click(row, "docs");
-        let row = b.shows("Keep and close");
+        let row = b.shows("Keep and Close");
         assert_eq!(b.click(row, "Show"), [Cmd::Go("t4".into())]);
-        b.click(row, "Keep and close");
+        b.click(row, "Keep and Close");
         b.shows("Close it?");
         // Beside the question: no.
         assert!(b.click(row, "Drop").is_empty());
         let row = b.shows("docs · ");
         b.click(row, "docs");
-        assert!(!b.rows().iter().any(|r| r.contains("Keep and close")));
+        assert!(!b.rows()[..39].iter().any(|r| r.contains("Keep and Close")));
         b.v.mouse(MouseKind::WheelDown, 1, 5);
         assert_eq!(b.v.top, 0);
     }

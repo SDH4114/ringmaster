@@ -739,6 +739,7 @@ impl Program {
                     copy(&text);
                     Ok(())
                 }
+                Cmd::New => window::act("new_worktree".into()),
                 Cmd::Open(path) => window::act(format!("open_folder:{}", path.display())),
                 Cmd::Review(path) => window::ring(&["review"])
                     .and_then(|argv| window::show_in_tab(argv, "Review", &path)),

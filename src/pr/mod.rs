@@ -717,6 +717,11 @@ impl Program {
                         self.view.say(e, true);
                     }
                 }
+                Cmd::NewWorktree => {
+                    if let Err(e) = window::act("new_worktree".into()) {
+                        self.view.say(e, true);
+                    }
+                }
                 Cmd::Base(base) => self.beside(move || {
                     let c = local::commits(&root, &base);
                     News::Commits(base, c)

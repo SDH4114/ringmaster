@@ -12,9 +12,9 @@ use crate::editor::syntax::{self, Tok};
 use crate::snapshots::Now;
 use crate::tui::agents::{Choice, Menu, Picked, To};
 use crate::tui::{
-    ACCENT, Colors, DIM, Entry, GREEN, Ink, RED, Rgb, TAB, Title, caret_at, cells, edit_key, head,
-    is_yes, latin, mix, overlay, prose, put_keys, put_message, put_question, put_row, tail,
-    vertical,
+    ACCENT, Button, Colors, DIM, Entry, GREEN, HelpLine, Ink, Presses, RED, Rgb, TAB, Title,
+    caret_at, cells, edit_key, head, is_yes, latin, light, mix, overlay, press, prose, put_buttons,
+    put_help, put_message, put_question, put_row, tail, vertical,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -96,6 +96,16 @@ enum Hit {
     Stage(usize, usize),
     Discard(usize, usize),
     Choice(usize),
+    /// A button that does what a key does.
+    Key(char),
+    /// Yes to the question.
+    Yes,
+    /// A line of the list of keys.
+    Press(char),
+    /// Another line of the comment being written.
+    NewLine,
+    /// The next place the text was found, or the one before.
+    Found(bool),
 }
 
 /// Files with more changed lines wait for Enter.
@@ -137,6 +147,10 @@ pub struct View {
     found: Vec<usize>,
     message: Option<(String, bool, Instant)>,
     hits: Vec<(usize, Range<usize>, Hit)>,
+    /// Where the mouse is.
+    pointer: Option<(usize, usize)>,
+    presses: Presses,
+    help_top: usize,
     /// A press that may become a drag: (item, in the number column).
     press: Option<(usize, bool)>,
     states: HashMap<(usize, usize), Vec<syntax::State>>,
@@ -263,6 +277,9 @@ impl View {
             found: Vec::new(),
             message: None,
             hits: Vec::new(),
+            pointer: None,
+            presses: Presses::default(),
+            help_top: 0,
             press: None,
             states: HashMap::new(),
             go_to: None,
@@ -1633,7 +1650,15 @@ impl View {
             .rev()
             .find(|(r, c, _)| *r == row && c.contains(&col))
             .map(|h| h.2);
+        // Moving, with a button or without one.
+        if kind == MouseKind::Drag {
+            self.pointer = Some((col, row));
+        }
         match kind {
+            MouseKind::WheelDown if matches!(self.mode, Mode::Help) => self.help_top += 1,
+            MouseKind::WheelUp if matches!(self.mode, Mode::Help) => {
+                self.help_top = self.help_top.saturating_sub(1);
+            }
             MouseKind::WheelDown => {
                 self.top += 3;
                 self.clamp();
@@ -1642,6 +1667,21 @@ impl View {
             MouseKind::Press => {
                 self.message = None;
                 self.press = None;
+                let twice = self.presses.again(col, row);
+                match (&self.mode, hit) {
+                    (Mode::Help, Some(Hit::Press(c))) => {
+                        self.mode = Mode::Browse;
+                        return self.key(&press(c));
+                    }
+                    // A double click on what asked is no answer.
+                    (Mode::Ask { .. }, _) if twice => return,
+                    (Mode::Ask { .. }, Some(Hit::Yes)) => return self.key(&press('y')),
+                    (Mode::Write, Some(Hit::Key(c))) => return self.key(&press(c)),
+                    (Mode::Write, Some(Hit::NewLine)) => return self.paste("\n"),
+                    (Mode::Find, Some(Hit::Found(on))) => return self.next_found(on, false),
+                    (Mode::Find, Some(Hit::Key(c))) => return self.key(&press(c)),
+                    _ => {}
+                }
                 if let Mode::Agents(_) | Mode::Files { .. } | Mode::Help | Mode::Ask { .. } =
                     self.mode
                 {
@@ -1703,7 +1743,11 @@ impl View {
                     }
                     Some(Hit::Discard(f, h)) => self.change_hunk(f, h, None, Act::Discard),
                     Some(Hit::Item(i)) => self.press_item(i, col, mods),
-                    Some(Hit::Choice(_)) | None => {}
+                    Some(Hit::Key(c)) => self.key(&press(c)),
+                    Some(
+                        Hit::Choice(_) | Hit::Yes | Hit::Press(_) | Hit::NewLine | Hit::Found(_),
+                    )
+                    | None => {}
                 }
             }
             MouseKind::Drag => {
@@ -1788,7 +1832,8 @@ impl View {
         let mut caret = None;
         let body = self.body();
         if self.items.is_empty() {
-            rows.extend(self.draw_empty(w, body));
+            let at = rows.len();
+            rows.extend(self.draw_empty(w, body, at));
         } else {
             let mut i = self.items.partition_point(|p| p.y + p.h <= self.top);
             let mut y = self.top;
@@ -1815,10 +1860,31 @@ impl View {
         rows.truncate(h - 1);
         rows.push(self.draw_foot(w, h - 1, &mut caret));
         self.draw_overlay(&mut rows, w, &mut caret);
+        let (mode, items) = (&self.mode, &self.items);
+        light(&mut rows, &self.hits, self.pointer, &self.colors, |h| {
+            match h {
+                Hit::Press(_) | Hit::Yes => true,
+                Hit::Choice(_) => !matches!(mode, Mode::Browse),
+                Hit::Key(_) | Hit::NewLine | Hit::Found(_) => {
+                    matches!(mode, Mode::Browse | Mode::Write | Mode::Find)
+                }
+                // Lines of code aren't buttons.
+                Hit::Item(i) => {
+                    matches!(mode, Mode::Browse)
+                        && matches!(
+                            items.get(*i).map(|p| p.item),
+                            Some(Item::File(_) | Item::Note(_))
+                        )
+                }
+                _ => matches!(mode, Mode::Browse),
+            }
+        });
         (rows, caret)
     }
 
-    fn draw_empty(&self, w: usize, n: usize) -> Vec<String> {
+    /// What there is to say without changes; `at`: the screen's row it
+    /// starts on.
+    fn draw_empty(&mut self, w: usize, n: usize, at: usize) -> Vec<String> {
         let text = match (&self.scope, self.loaded) {
             (_, false) => "Reading the changes…",
             (Scope::Staged, _) => "Nothing is staged",
@@ -1827,12 +1893,37 @@ impl View {
             (Scope::Turn, _) => "The turn changed no files",
             _ => "No changes",
         };
+        let cols = w.saturating_sub(4).min(70);
+        let mut lines = vec![text.to_string()];
+        if self.loaded {
+            let what = "Changes are read here, with comments on lines for an agent.";
+            lines.push(String::new());
+            lines.extend(
+                prose(what, cols)
+                    .into_iter()
+                    .map(|r| what[r].trim_end().into()),
+            );
+        }
+        let tall = lines.len() + if self.loaded { 2 } else { 0 };
+        let from = n.saturating_sub(tall) / 2;
         (0..n)
             .map(|r| {
                 let mut ink = Ink::new(w);
-                if r == n / 2 {
-                    ink.to(w.saturating_sub(cells(text)) / 2, None);
-                    ink.put(text, DIM, None);
+                let i = r.checked_sub(from);
+                if let Some(t) = i.and_then(|i| lines.get(i)) {
+                    ink.to(w.saturating_sub(cells(t)) / 2, None);
+                    ink.put(t, DIM, None);
+                } else if self.loaded && i == Some(lines.len() + 1) {
+                    let other = [
+                        Button::new("Show Other Changes", "Tab", Hit::Key('\t')).main(),
+                        Button::new("Look Again", "r", Hit::Key('r')),
+                    ];
+                    let wide: usize = other.iter().map(|b| b.width(true) + 1).sum();
+                    ink.to(w.saturating_sub(wide + 1) / 2, None);
+                    let more = Some(Hit::Help);
+                    let hits = put_buttons(&mut ink, &other, more, &self.colors, None);
+                    self.hits
+                        .extend(hits.into_iter().map(|(c, h)| (at + r, c, h)));
                 }
                 ink.done(None)
             })
@@ -1900,7 +1991,8 @@ impl View {
         let bg = Some(mix(self.colors.bg, self.colors.fg, 0.07));
         let mut ink = Ink::new(w);
         if let Mode::Ask { text, .. } = &self.mode {
-            put_question(&mut ink, w, text, "1;31", bg, &self.colors);
+            let (yes, _) = put_question(&mut ink, w, text, "1;31", bg, &self.colors);
+            self.hits.push((row, yes, Hit::Yes));
             return ink.done(bg);
         }
         if matches!(self.mode, Mode::Find) {
@@ -1914,8 +2006,29 @@ impl View {
                 (_, Some(i)) => format!("{} of {}", i + 1, self.found.len()),
                 _ => format!("{} found", self.found.len()),
             };
-            ink.to(w.saturating_sub(cells(&n) + 1), bg);
-            ink.put(&n, DIM, bg);
+            let buttons = [
+                Button::new("Previous", "⇧↩", Hit::Found(false)),
+                Button::new("Next", "↩", Hit::Found(true)),
+                Button::new("Close", "Esc", Hit::Key('\x1b')),
+            ];
+            // Right of the count, where the text leaves room: with the keys
+            // if there is that much.
+            let wide = |keys| {
+                let cells_of = |b: &Button<Hit>| b.width(keys) + 1;
+                buttons.iter().map(cells_of).sum::<usize>() + cells(&n) + 3
+            };
+            let room = [wide(true), wide(false)]
+                .into_iter()
+                .find(|room| ink.col + room < w);
+            if let Some(room) = room {
+                ink.to(w - room, bg);
+                ink.put(&n, DIM, bg);
+                let hits = put_buttons(&mut ink, &buttons, None, &self.colors, bg);
+                self.hits.extend(hits.into_iter().map(|(c, h)| (row, c, h)));
+            } else {
+                ink.to(w.saturating_sub(cells(&n) + 1), bg);
+                ink.put(&n, DIM, bg);
+            }
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {
@@ -1923,59 +2036,125 @@ impl View {
             put_message(&mut ink, w, text, code, bg);
             return ink.done(bg);
         }
-        let keys: &[(&str, &str)] = if matches!(self.mode, Mode::Write) {
-            &[("↩", "save"), ("⇧↩", "new line"), ("Esc", "cancel")]
-        } else if let Some(Item::Note(_)) = self.items.get(self.cursor).map(|p| p.item) {
-            &[
-                ("↩", "edit"),
-                ("d", "done"),
-                ("x", "delete"),
-                ("a", "send"),
-                ("[ ]", "comments"),
-                ("?", "keys"),
-            ]
-        } else if self.scope.stages() {
-            &[
-                ("c", "comment"),
-                (
-                    "Space",
-                    if self.scope == Scope::Staged {
-                        "unstage"
-                    } else {
-                        "stage"
-                    },
-                ),
-                ("n p", "changes"),
-                ("m", "viewed"),
-                ("s", "side by side"),
-                ("Tab", "what to show"),
-                ("a", "send"),
-                ("?", "keys"),
-            ]
-        } else {
-            &[
-                ("c", "comment"),
-                ("n p", "changes"),
-                ("m", "viewed"),
-                ("s", "side by side"),
-                ("a", "send"),
-                ("?", "keys"),
-            ]
-        };
-        let turn: Vec<(&str, &str)>;
-        let keys = if self.scope == Scope::Turn && keys[0].0 == "c" {
-            turn = [keys[0], ("⇧D", "undo")]
-                .into_iter()
-                .chain(keys[1..].iter().copied())
-                .collect();
-            &turn[..]
-        } else {
-            keys
-        };
-        let from = ink.col;
-        put_keys(&mut ink, keys, bg);
-        self.hits.push((row, from..w, Hit::Help));
+        // A comment being written would take the letters.
+        let more = (!matches!(self.mode, Mode::Write)).then_some(Hit::Help);
+        let hits = put_buttons(&mut ink, &self.buttons(), more, &self.colors, bg);
+        self.hits.extend(hits.into_iter().map(|(c, h)| (row, c, h)));
         ink.done(bg)
+    }
+
+    /// What can be done with the line at the cursor, then with the review.
+    fn buttons(&self) -> Vec<Button<Hit>> {
+        let key = |label: &str, key, c| Button::new(label, key, Hit::Key(c));
+        if matches!(self.mode, Mode::Write) {
+            return vec![
+                key("Save", "↩", '\n').main(),
+                Button::new("New Line", "⇧↩", Hit::NewLine),
+                key("Cancel", "Esc", '\x1b'),
+            ];
+        }
+        let mut all = Vec::new();
+        let item = self.items.get(self.cursor).map(|p| p.item);
+        let file = self.file_of(self.cursor);
+        let stages = self.scope.stages();
+        let turn = self.scope == Scope::Turn;
+        let staged = self.scope == Scope::Staged;
+        let stage = if staged { "Unstage" } else { "Stage" };
+        // ⇧D: discards a change, or undoes what a turn did.
+        let discard = match (&self.scope, item) {
+            (Scope::All | Scope::Unstaged, _) => Some("Discard"),
+            (Scope::Turn, Some(Item::File(f) | Item::Info(f))) if self.is_undone(f) => Some("Redo"),
+            (Scope::Turn, Some(Item::Hunk(f, h) | Item::Line(f, h, _)))
+                if self.now_of(f, h) == Now::Undone =>
+            {
+                Some("Redo")
+            }
+            (Scope::Turn, _) => Some("Undo"),
+            _ => None,
+        };
+        let discard = discard.map(|label| key(label, "⇧D", 'D').danger());
+        match item {
+            Some(Item::Note(n)) => {
+                all.push(key("Edit", "↩", '\n').main());
+                let done = self.store.notes[n].stage == Stage::Done;
+                let what = if done { "Not Done" } else { "Done" };
+                all.push(key(what, "d", 'd'));
+                all.push(key("Delete", "x", 'x').danger());
+            }
+            Some(Item::File(f) | Item::Info(f)) => {
+                all.push(key("Comment File", "c", 'c').main());
+                let folded = self.is_folded(f);
+                let fold = if folded { "Open File" } else { "Close File" };
+                all.push(key(fold, "↩", '\n'));
+                if stages {
+                    all.push(key(&format!("{stage} File"), "Space", ' '));
+                }
+                all.extend(discard);
+            }
+            Some(Item::Hunk(..) | Item::Line(..) | Item::Pair(..)) => {
+                all.push(key("Comment", "c", 'c').main());
+                if stages {
+                    all.push(key(stage, "Space", ' '));
+                    all.push(key(&format!("{stage} File"), "⇧S", 'S'));
+                }
+                all.extend(discard);
+                if file.is_some() {
+                    all.push(key("Comment File", "⇧C", 'C'));
+                }
+            }
+            _ => {}
+        }
+        if self.count(Stage::Open) > 0 {
+            all.push(key("Send", "a", 'a'));
+        }
+        if let Some(f) = file {
+            let seen = self.is_viewed(&self.diff.files[f]);
+            let what = if seen { "Not Viewed" } else { "Mark Viewed" };
+            all.push(key(what, "m", 'm'));
+        }
+        if !self.items.is_empty() {
+            all.push(key("Next Change", "n", 'n'));
+            all.push(key("Previous Change", "p", 'p'));
+            if self.diff.files.len() > 1 {
+                all.push(key("Next File", "⇧N", 'N'));
+                all.push(key("Previous File", "⇧P", 'P'));
+            }
+            if !self.store.notes.is_empty() {
+                all.push(key("Next Comment", "]", ']'));
+                all.push(key("Previous Comment", "[", '['));
+            }
+            all.push(key("Go to File", "f", 'f'));
+            all.push(key("Find", "/", '/'));
+        }
+        if self.count(Stage::Done) > 0 {
+            all.push(key("Clear Done", "⇧X", 'X'));
+        }
+        if stages || turn {
+            all.push(key("Take Back", "z", 'z'));
+        }
+        if !self.items.is_empty() {
+            if self.size.0 >= SPLIT_MIN {
+                let split = if self.is_split() {
+                    "Unified"
+                } else {
+                    "Side by Side"
+                };
+                all.push(key(split, "s", 's'));
+            }
+            all.push(key("More Context", "+", '+'));
+            if self.context > 0 {
+                all.push(key("Less Context", "-", '-'));
+            }
+        }
+        if file.is_some() {
+            all.push(key("Open in Editor", "e", 'e'));
+            all.push(key("Copy", "y", 'y'));
+        }
+        all.push(key("What to Show", "Tab", '\t'));
+        all.push(key("Look Again", "r", 'r'));
+        all.push(key("Help", "?", '?'));
+        all.push(key("Close", "q", 'q'));
+        all
     }
 
     fn draw_item(
@@ -2453,15 +2632,14 @@ impl View {
     }
 
     fn draw_overlay(&mut self, rows: &mut [String], w: usize, caret: &mut Option<(usize, usize)>) {
+        if let Mode::Help = self.mode {
+            let hits = put_help(rows, w, &self.colors, KEYS, &mut self.help_top);
+            let hits = hits.into_iter().map(|(r, c, k)| (r, c, Hit::Press(k)));
+            return self.hits.extend(hits);
+        }
+        self.help_top = 0;
         let typed;
         let (title, list) = match &self.mode {
-            Mode::Help => {
-                let l = KEYS.iter().map(|(k, t)| Entry {
-                    left: format!("{k:<14}{t}"),
-                    ..Entry::default()
-                });
-                (Title::Text("Keys"), l.collect())
-            }
             Mode::Agents(menu) => {
                 let n = self.count(Stage::Open);
                 typed = format!("Send {n} comment{} to", if n == 1 { "" } else { "s" });
@@ -2494,26 +2672,39 @@ impl View {
     }
 }
 
-const KEYS: &[(&str, &str)] = &[
-    ("↑ ↓  j k", "line up, down (⇧ picks several)"),
-    ("n p  ⌥↑ ⌥↓", "next, previous change"),
-    ("⇧N ⇧P", "next, previous file"),
-    ("[ ]", "next, previous comment"),
-    ("f   /", "go to a file, find text (⌘G next)"),
-    ("c   ⇧C", "comment on the line or lines, on the file"),
-    ("↩", "edit a comment, open or close a file"),
-    ("d   x   ⇧X", "comment done, delete it, clear the done ones"),
-    ("a", "send the comments to an agent"),
-    ("Space   ⇧S", "stage the change or picked lines, the file"),
+const KEYS: &[HelpLine] = &[
+    ("↑ ↓  j k", "line up, down (⇧ picks several)", '\0'),
+    ("n  ⌥↓", "the next change", 'n'),
+    ("p  ⌥↑", "the previous change", 'p'),
+    ("⇧N", "the next file", 'N'),
+    ("⇧P", "the previous file", 'P'),
+    ("]", "the next comment", ']'),
+    ("[", "the previous comment", '['),
+    ("f", "go to a file", 'f'),
+    ("/", "find text (⌘G next)", '/'),
+    ("c", "comment on the line or lines", 'c'),
+    ("⇧C", "comment on the file", 'C'),
+    ("↩", "edit a comment, open or close a file", '\n'),
+    ("d", "comment done", 'd'),
+    ("x", "delete the comment", 'x'),
+    ("⇧X", "clear the done ones", 'X'),
+    ("a", "send the comments to an agent", 'a'),
+    ("Space", "stage the change or picked lines", ' '),
+    ("⇧S", "stage the file", 'S'),
+    ("⇧D", "discard or undo the change", 'D'),
+    ("z", "take the last step back", 'z'),
+    ("m", "file viewed: closed until it changes", 'm'),
     (
-        "⇧D   z",
-        "discard or undo the change, take the last step back",
+        "Tab",
+        "all, unstaged, staged, the branch, the chat's turn",
+        '\t',
     ),
-    ("m", "file viewed: closed until it changes"),
-    ("Tab", "all, unstaged, staged, the branch, the chat's turn"),
-    ("s   + −", "side by side, more or less around changes"),
-    ("e   y", "open in the editor, copy"),
-    ("q", "close"),
+    ("s", "side by side", 's'),
+    ("+", "more around changes", '+'),
+    ("−", "less around changes", '-'),
+    ("e", "open in the editor", 'e'),
+    ("y", "copy", 'y'),
+    ("q", "close", 'q'),
 ];
 
 /// An item in terms of its file: (path, part).
@@ -2554,6 +2745,47 @@ mod tests {
     }
 
     /// What an agent has committed already is in the branch's changes.
+    /// Clicks a button of the last row.
+    fn button(b: &mut Bench, what: &str) {
+        let s = b.screen();
+        let line = s.last().unwrap();
+        let at = line
+            .find(what)
+            .unwrap_or_else(|| panic!("no {what}: {line}"));
+        b.v.mouse(MouseKind::Press, cells(&line[..at]), s.len() - 1, 0);
+        b.work();
+    }
+
+    #[test]
+    fn buttons_do_what_their_keys_do() {
+        let mut b = Bench::new("view-buttons");
+        b.w = 600;
+        b.typed("jj");
+        button(&mut b, "Comment  c");
+        assert!(b.has("Comment on line 1"));
+        b.v.paste("one");
+        button(&mut b, "New Line");
+        b.v.paste("two");
+        button(&mut b, "Save  ↩");
+        assert_eq!(b.store.notes[0].text, "one\ntwo");
+        button(&mut b, "Send  a");
+        assert!(b.has("1 Codex"));
+        b.key(K::Esc, 0);
+        button(&mut b, "Find  /");
+        b.v.paste("extra");
+        button(&mut b, "Close  Esc");
+        b.typed("g");
+        b.typed("jj");
+        button(&mut b, "Discard  ⇧D");
+        assert!(b.has("Discard"), "it asks");
+        assert!(b.said.is_empty());
+        button(&mut b, "y or ↩ yes");
+        assert!(b.said.pop().unwrap().starts_with("Discarded"));
+        b.w = 20;
+        button(&mut b, "More…");
+        assert!(b.has("Keys"));
+    }
+
     #[test]
     fn a_file_asked_for_is_found_in_the_branch() {
         let mut b = Bench::new("go_to");
@@ -3112,7 +3344,7 @@ mod tests {
         b.typed("y");
         assert_eq!(b.said.pop().unwrap(), "copy let extra = 1;");
         b.typed("?");
-        assert!(b.has("next, previous change"));
+        assert!(b.has("the next change"));
     }
 
     #[test]
