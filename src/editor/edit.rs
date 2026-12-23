@@ -65,6 +65,8 @@ enum After {
 }
 
 pub struct Doc {
+    /// Which doc it is, while others open and close.
+    pub id: u64,
     pub path: Option<PathBuf>,
     pub buf: Buffer,
     pub lang: &'static Lang,
@@ -83,9 +85,12 @@ pub struct Doc {
     /// The directory entry the doc was read from or last saved to: ⌘S
     /// writes only while the path still names it (or after a warning).
     pub entry: Option<Entry>,
+    /// The file behind the entry: another one when that is a link.
+    target: Option<Entry>,
     /// What a refused save warned about: ⌘S again while it's still so
     /// writes anyway.
-    confirm: Option<(PathBuf, Option<Entry>)>,
+    confirm: Option<(PathBuf, OnDisk)>,
+    pub quiet: super::saving::Quiet,
     /// The poll already said the file is gone (a note only, no consent).
     pub gone_noted: bool,
     /// Where jumps (go to line, symbol, bracket, file start/end) left
@@ -121,16 +126,27 @@ pub struct Entry {
     links: u64,
 }
 
+/// A path's directory entry and the file it leads to.
+type OnDisk = (Option<Entry>, Option<Entry>);
+
+fn on_disk(path: &Path) -> OnDisk {
+    let target = std::fs::metadata(path).ok();
+    (Entry::at(path), target.as_ref().map(Entry::of))
+}
+
 impl Entry {
     fn at(path: &Path) -> Option<Entry> {
+        std::fs::symlink_metadata(path).ok().as_ref().map(Entry::of)
+    }
+
+    fn of(m: &std::fs::Metadata) -> Entry {
         use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(path).ok()?;
-        Some(Entry {
+        Entry {
             dev: m.dev(),
             ino: m.ino(),
             mtime: m.modified().ok(),
             links: m.nlink(),
-        })
+        }
     }
 
     fn inode(&self) -> (u64, u64) {
@@ -212,7 +228,9 @@ impl Doc {
             .map_or(&syntax::PLAIN, |p| syntax::for_path(&p.to_string_lossy()));
         let buf = Buffer::new(&text);
         let (tabs, indent_w) = detect_indent(&buf, lang.tabs);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Doc {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path,
             buf,
             lang,
@@ -227,7 +245,9 @@ impl Doc {
             states_version: u64::MAX,
             mtime: None,
             entry: None,
+            target: None,
             confirm: None,
+            quiet: Default::default(),
             gone_noted: false,
             back: Vec::new(),
             ahead: Vec::new(),
@@ -235,7 +255,9 @@ impl Doc {
     }
 
     pub fn open(path: &Path) -> Result<Doc, String> {
+        // Looked at before reading: a change in between is noticed later.
         let meta = std::fs::metadata(path);
+        let (entry, target) = on_disk(path);
         let text = match std::fs::read(path) {
             Ok(bytes) => {
                 if let Some(problem) = text_problem(&bytes) {
@@ -249,7 +271,8 @@ impl Doc {
         };
         let mut d = Doc::new(Some(path.to_path_buf()), &text);
         d.mtime = meta.ok().and_then(|m| m.modified().ok());
-        d.entry = Entry::at(path);
+        d.entry = entry;
+        d.target = target;
         Ok(d)
     }
 
@@ -286,29 +309,84 @@ impl Doc {
         })
     }
 
+    /// Why the file on disk isn't the one this doc was read from or saved
+    /// to: moved, deleted, replaced or made meanwhile (None: it is). Also
+    /// how it is now.
+    fn differs(&self, shown: &Path) -> (Option<String>, OnDisk) {
+        let now = on_disk(shown);
+        let same = |a: Option<Entry>, b: Option<Entry>| match (a, b) {
+            (Some(a), Some(b)) => a.same(&b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if same(self.entry, now.0) && same(self.target, now.1) {
+            return (None, now);
+        }
+        let name = self.name();
+        let why = match (self.entry, now.0) {
+            (_, None) => format!("{name} was moved or deleted"),
+            (Some(_), Some(_)) => format!("{name} changed on disk"),
+            (None, Some(_)) => format!("{name} now exists on disk"),
+        };
+        (Some(why), now)
+    }
+
+    /// Whether `save` would ask instead of writing.
+    pub fn would_ask(&self) -> bool {
+        self.path.as_ref().is_some_and(|p| {
+            let (why, now) = self.differs(p);
+            why.is_some() && self.confirm != Some((p.clone(), now))
+        })
+    }
+
     pub fn save(&mut self) -> Result<(), String> {
         self.follow_rename();
         let shown = self.path.clone().ok_or("no file name")?;
         // Write only over the file that was opened (or nothing, for a new
-        // one). Anything else, moved, deleted, replaced or made meanwhile,
-        // is said first; ⌘S again while it's still so writes anyway.
-        let now = Entry::at(&shown);
-        let same = match (self.entry, now) {
-            (Some(e), Some(n)) => e.same(&n),
-            (e, n) => e.is_none() && n.is_none(),
-        };
+        // one). Anything else is said first; ⌘S again while it's still so
+        // writes anyway.
+        let (why, now) = self.differs(&shown);
         let seen = Some((shown.clone(), now));
-        if !same && self.confirm != seen {
+        if let Some(why) = why
+            && self.confirm != seen
+        {
             self.confirm = seen;
-            let name = self.name();
-            return Err(match (self.entry, now) {
-                (_, None) => format!("{name} was moved or deleted: ⌘S again writes it here"),
-                (Some(_), Some(_)) => format!("{name} changed on disk: ⌘S again replaces it"),
-                (None, Some(_)) => format!("{name} now exists on disk: ⌘S again replaces it"),
+            return Err(match now.0 {
+                None => format!("{why}: ⌘S again writes it here"),
+                Some(_) => format!("{why}: ⌘S again replaces it"),
             });
         }
+        self.write(&shown, now)
+    }
+
+    /// Writes the file by itself: only over the one that was opened, or
+    /// where a named new one is still missing. It never asks, and a yes
+    /// given to ⌘S doesn't count here. `tidy` like ⌘S, but not in lines
+    /// with a cursor.
+    pub fn autosave(&mut self, tidy: bool) -> Result<(), String> {
+        if self.path.is_none() {
+            return Err("the file has no name yet (⌘S gives it one)".into());
+        }
+        self.follow_rename();
+        let shown = self.path.clone().ok_or("no file name")?;
+        let (why, now) = self.differs(&shown);
+        if let Some(why) = why {
+            return Err(format!("{why} (⌘S to decide)"));
+        }
+        if std::fs::metadata(&shown).is_ok_and(|m| m.permissions().readonly()) {
+            return Err(format!("{} is read-only", self.name()));
+        }
+        if tidy {
+            let busy = self.sels.iter().flat_map(|s| [s.anchor.line, s.head.line]);
+            let busy: Vec<usize> = busy.collect();
+            self.tidy_but(&busy, self.lang.name != "Markdown", true);
+        }
+        self.write(&shown, now)
+    }
+
+    /// Writes the text to `shown`, which was `now` when it was looked at.
+    fn write(&mut self, shown: &Path, now: OnDisk) -> Result<(), String> {
         // Through a link: write the file it points to, keep the link.
-        let path = std::fs::canonicalize(&shown).unwrap_or_else(|_| shown.clone());
+        let path = std::fs::canonicalize(shown).unwrap_or_else(|_| shown.to_path_buf());
         let mut text = self.buf.text();
         if self.crlf {
             text = text.replace('\n', "\r\n");
@@ -324,6 +402,11 @@ impl Doc {
         if let Ok(meta) = std::fs::metadata(&path) {
             let _ = std::fs::set_permissions(&tmp, meta.permissions());
         }
+        // Somebody else wrote it in the meantime.
+        if on_disk(shown) != now {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{} changed on disk just now", self.name()));
+        }
         std::fs::rename(&tmp, &path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("{}: {e}", path.display())
@@ -333,7 +416,7 @@ impl Doc {
         self.mtime = std::fs::metadata(&path)
             .ok()
             .and_then(|m| m.modified().ok());
-        self.entry = Entry::at(&shown);
+        (self.entry, self.target) = on_disk(shown);
         self.confirm = None;
         self.gone_noted = false;
         if self.lang.name == "Text" {
@@ -388,7 +471,7 @@ impl Doc {
     }
 
     /// Sorts selections and merges ones that overlap or meet.
-    fn normalize(&mut self) {
+    pub(super) fn normalize(&mut self) {
         let primary = self.sels[self.primary];
         let buf = &self.buf;
         for s in &mut self.sels {
@@ -1837,6 +1920,10 @@ pub fn context_copy(path: &str, first: usize, last: usize, text: &str, lang: &st
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("save", "Save", "⌘S"),
     ("save_as", "Save As…", "⌘⇧S"),
+    ("autosave", "Autosave: Off / On Leaving / After 1 s", ""),
+    ("format", "Format File", "⌘⇧I"),
+    ("format_on_save", "Format on Save", ""),
+    ("settings", "Editor Settings…", ""),
     ("open", "Open File…", "⌘P"),
     ("symbol", "Go to Symbol…", "⌘⇧O"),
     ("line", "Go to Line…", "Ctrl+G"),
@@ -1892,6 +1979,10 @@ pub struct Editor {
     /// Something for the window to do (an action).
     pub ask: Option<String>,
     pub quit: bool,
+    /// Autosave and formatters (saving.rs).
+    pub saving: super::saving::Saving,
+    /// The status row's buttons (set by the screen): columns and command.
+    pub buttons: Vec<(std::ops::Range<usize>, &'static str)>,
     /// Ctrl+Q once with unsaved changes arms it; again quits.
     quit_armed: bool,
     /// Ctrl+Shift+W once on a modified file arms it; again closes it.
@@ -1937,6 +2028,8 @@ impl Editor {
             message: None,
             ask: None,
             quit: false,
+            saving: Default::default(),
+            buttons: Vec::new(),
             quit_armed: false,
             close_armed: false,
             overwrite_armed: None,
@@ -1978,6 +2071,7 @@ impl Editor {
 
     fn switch_to(&mut self, i: usize) {
         if self.cur != i {
+            self.leaving_doc();
             self.recent.retain(|&index| index != i && index != self.cur);
             self.recent.insert(0, self.cur);
             self.cur = i;
@@ -2041,25 +2135,6 @@ impl Editor {
         }
     }
 
-    fn save(&mut self) {
-        if self.doc_ref().path.is_none() {
-            self.prompt = Some(Prompt::SaveAs(Field::default()));
-            return;
-        }
-        // Like Zed: trailing whitespace off (not in Markdown, where two
-        // spaces break a line) and a newline at the end. A rename first, so
-        // the new name's language decides.
-        let d = self.doc();
-        d.follow_rename();
-        let markdown = d.lang.name == "Markdown";
-        d.tidy(!markdown, true);
-        match self.doc().save() {
-            // The name after a rename it followed.
-            Ok(()) => self.say(format!("Saved {}", self.doc_ref().name())),
-            Err(e) => self.say(format!("Not saved: {e}")),
-        }
-    }
-
     fn any_modified(&self) -> bool {
         self.docs.iter().any(|d| d.buf.modified())
     }
@@ -2092,7 +2167,7 @@ impl Editor {
                 .iter()
                 .map(|(id, title, keys)| Item {
                     label: (*title).into(),
-                    detail: (*keys).into(),
+                    detail: self.state_of(id).unwrap_or(keys).into(),
                     target: Target::Command(id),
                 })
                 .collect(),
@@ -2293,6 +2368,15 @@ impl Editor {
         match id {
             "copy_context" => return self.copy_context(),
             "to_agent" => return self.offer(),
+            "autosave" => return self.next_autosave(),
+            "format" => return self.format_now(),
+            "format_on_save" => {
+                return self.set_format_on_save(!self.saving.prefs.format_on_save);
+            }
+            "settings" => {
+                self.ask = Some("settings:editor".into());
+                return;
+            }
             _ => {}
         }
         let d = self.doc();
@@ -2662,6 +2746,7 @@ impl Editor {
                 self.doc().paste(&text, lines);
             }
             (Char('s'), S) => self.save(),
+            (Char('i'), x) if x == S | SH => self.format_now(),
             (Char('s'), x) if x == S | SH => {
                 let now = self
                     .doc_ref()
@@ -2700,6 +2785,7 @@ impl Editor {
             (PageUp, C) => self.run_command("prev_file"),
             (PageDown, C) => self.run_command("next_file"),
             (Char('q'), C) => {
+                self.settle(0..self.docs.len());
                 if self.any_modified() && !self.quit_armed {
                     self.quit_armed = true;
                     self.say("Unsaved changes: ⌘S saves, Ctrl+Q again quits without saving");
@@ -2721,6 +2807,7 @@ impl Editor {
     }
 
     fn close_doc(&mut self) {
+        self.settle(self.cur..self.cur + 1);
         if self.doc_ref().buf.modified() && !self.close_armed {
             self.close_armed = true;
             self.say("Unsaved changes: Ctrl+Shift+W again closes without saving");
@@ -2899,7 +2986,8 @@ impl Editor {
                     // Another file now, and an existing one was confirmed
                     // in this prompt already.
                     let entry = self.doc().entry.take();
-                    self.doc().confirm = Some((path.clone(), Entry::at(&path)));
+                    let target = self.doc().target.take();
+                    self.doc().confirm = Some((path.clone(), on_disk(&path)));
                     self.doc().path = Some(path);
                     let name = self.doc_ref().name();
                     match self.doc().save() {
@@ -2909,6 +2997,7 @@ impl Editor {
                             // and the prompt, to fix the name.
                             self.doc().path = current;
                             self.doc().entry = entry;
+                            self.doc().target = target;
                             self.doc().confirm = None;
                             self.say(format!("Not saved: {e}"));
                             self.prompt = Some(prompt);
@@ -3008,6 +3097,13 @@ impl Editor {
             return;
         }
         if row >= self.rows {
+            let hit = self.buttons.iter().find(|b| b.0.contains(&col));
+            if kind == MouseKind::Press
+                && row == self.rows
+                && let Some(id) = hit.map(|b| b.1)
+            {
+                self.run_command(id);
+            }
             return;
         }
         let gutter = self.gutter;
@@ -3638,6 +3734,11 @@ impl Doc {
             .filter(|s| s.is_empty() && s.head.col == self.buf.line_len(s.head.line))
             .map(|s| s.head.line)
             .collect();
+        self.tidy_but(&busy, trim, final_newline)
+    }
+
+    /// `tidy` that leaves the spaces at the end of the lines `busy`.
+    fn tidy_but(&mut self, busy: &[usize], trim: bool, final_newline: bool) -> bool {
         let mut edits = Vec::new();
         let n = self.buf.line_count();
         for l in 0..n {

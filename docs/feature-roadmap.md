@@ -38,7 +38,8 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 ## Editor and browser
 
 - [x] Read-only Markdown preview in Files, Changes and the CLI.
-- [ ] Support more media formats, configurable autosave and language services.
+- [x] Autosave and formatters in the editor, with buttons in its status row.
+- [ ] Support more media formats and language services.
 - [ ] Browser tabs, per-space profiles, local preview, page inspection and visual annotations.
 
 ## Agents and automation

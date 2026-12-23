@@ -307,3 +307,37 @@ Additional bindable actions include `agent_activity`, `unread_activity`, `needs_
 ## Editor
 
 In `ring edit`, **⌘K ⌘C** (or Copy with File and Lines in the command list) copies the selection, or the cursor's line, as `File: path` relative to the project, `Line: N` or `Lines: a-b`, and the code in a fenced block tagged with its language. The fence is one backtick longer than any run of backticks in the code, so pasting it into an agent keeps the block intact.
+
+### Autosave
+
+The status row at the bottom has buttons: **Save** while there is something to save, **Format** when a formatter fits the file, and **Autosave**, which a click takes from off to *Focus* (saved when you leave the file or the pane) to *1 s* (saved a second after you stop typing) and back. The same is in **Settings > Editor**, in the editor's commands (F1) and in `config.toml` (`editor_autosave = "off"`, `"focus"` or `"delay"`). In a narrow pane Autosave goes first, then Format; Save stays longest.
+
+Autosave writes only over the file you opened. If that changed on disk, was moved to another folder or deleted, or is read-only, it leaves the file alone and says so once; ⌘S then asks as always. (A file renamed in its folder is followed, as with ⌘S.) A file without a name is never written. *Focus* trims spaces at line ends like ⌘S, but not in lines with a cursor; *1 s* writes the text exactly as it is. With autosave on, closing a file or quitting saves instead of asking.
+
+### Formatters
+
+**Format on save** in Settings > Editor (or a second click on **Format**) turns formatters on: ⌘S, Save and **Format** (⌘⇧I) then run the one that fits, if it is installed. Autosave never formats.
+
+| Files | Formatter |
+|---|---|
+| Rust | `rustfmt`, with the edition of the file's `Cargo.toml` |
+| Python | `ruff format` |
+| Go | `gofmt` |
+| C, C++, Objective-C | `clang-format` |
+| Swift | `swift-format` |
+| JavaScript, TypeScript, CSS, JSON, HTML, Vue, YAML, GraphQL | `prettier` |
+
+Others, or other arguments, go into a table at the end of `config.toml`:
+
+```toml
+[formatters]
+"*.md" = "prettier --stdin-filepath {path}"
+"*.swift" = "swift format --assume-filename {path}"
+"Makefile" = ""
+```
+
+A command gets the text on stdin and prints it formatted; `{path}` is the file's path. The most exact pattern counts, an extension alone (`md`) works too, and an empty command means no formatter. It runs in the file's folder with your login shell's `PATH`, but without a shell, so pipes and variables need `sh -c '…'`.
+
+Only what differs is changed, as one step for undo, and the cursor stays with its text. If the formatter fails, prints nothing or takes longer than 5 seconds, the text stays, the file is saved without it and the first line of the error is shown.
+
+A project can't choose what runs: formatters come only from the list above and your `config.toml`, and programs in folders relative to the project (`./node_modules/.bin`) are not used. Prettier's settings may contain code, so in a project that has some (`.prettierrc`, `prettier.config.js`, `"prettier"` in `package.json`) it runs only when you list it under `[formatters]` yourself; so does `rustfmt` where `rust-toolchain.toml` names a toolchain by its folder.

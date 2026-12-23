@@ -5298,6 +5298,7 @@ fn section_icon(title: &str) -> (&'static str, u32) {
         DICTATION => ("mic.fill", 0xff453a),
         "Cursor" => ("character.cursor.ibeam", 0x5e5ce6),
         "Terminal" => ("terminal.fill", 0x636366),
+        "Editor" => ("square.and.pencil", 0x34c759),
         _ => ("gearshape.fill", 0x8e8e93),
     }
 }
