@@ -863,6 +863,7 @@ impl App {
     /// and everything in them ends. It stays in the sidebar.
     fn sleep_space(&mut self, event_loop: &ActiveEventLoop) {
         const TITLE: &str = "Couldn't put the space to sleep";
+        self.keep_drafts(Instant::now(), true);
         let Some(wid) = self.active.filter(|w| Some(*w) != self.quick) else {
             return;
         };
@@ -1077,7 +1078,14 @@ fn what_sleep_ends(p: &Pane) -> Option<String> {
     if let Some(c) = &p.term.chat {
         // Tasks and waiting messages outlive a turn.
         let busy = busy.is_some() || !c.tasks.is_empty() || !c.queue.is_empty();
-        return if busy { works(&c.agent) } else { None };
+        if busy {
+            return works(&c.agent);
+        }
+        // A draft is kept with the session: a chat nothing was sent in yet
+        // has none.
+        let name = agents::display_name(&c.agent);
+        let unsent = c.session.is_empty() && p.chat_view.borrow().dock.unsent();
+        return unsent.then(|| format!("a message to {name} isn't sent"));
     }
     if let Some(s) = busy {
         return works(&s.app);

@@ -541,13 +541,17 @@ impl Term {
                 v
             }
         };
-        let prompt = self.redrawn_prompt().map(|y| self.scrollback.len() + y);
-        write_rows(&mut out, &lines, prompt, &places(false, 0));
+        let marks = Marks {
+            redrawn: self.redrawn_prompt().map(|y| self.scrollback.len() + y),
+            input: self.input_start.filter(|_| self.at_input),
+        };
+        write_rows(&mut out, &lines, marks, &places(false, 0));
         if let Some(alt) = alt {
             // The primary screen's cursor is lost; apps redraw anyway.
             out.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
             let rows: Vec<&Row> = alt.iter().collect();
-            write_rows(&mut out, &rows, None, &places(true, self.scrollback.len()));
+            let places = places(true, self.scrollback.len());
+            write_rows(&mut out, &rows, Marks::default(), &places);
         }
         let on = |b: bool| if b { 'h' } else { 'l' };
         let mut modes = format!(
@@ -634,7 +638,7 @@ impl Term {
         if lines.is_empty() {
             return out;
         }
-        write_rows(&mut out, &lines, None, &|_| Vec::new());
+        write_rows(&mut out, &lines, Marks::default(), &|_| Vec::new());
         out.extend_from_slice(b"\r\n");
         out
     }
@@ -1223,11 +1227,12 @@ impl Term {
         if self.alt_active {
             return;
         }
+        let y = self.cursor.y;
+        self.input_moves_up(self.scrollback.len() + y);
         self.scrollback.clear();
         self.display_offset = 0;
         self.selection = None;
         let blank = Cell::default();
-        let y = self.cursor.y;
         self.screen.drain(..y);
         while self.screen.len() < self.rows {
             self.screen.push(Row::new(self.cols, blank));
@@ -1399,6 +1404,14 @@ impl Term {
         self.scrollback.push_back(row);
     }
 
+    /// `n` lines above where typing starts are gone.
+    fn input_moves_up(&mut self, n: usize) {
+        self.input_start = self.input_start.and_then(|p| {
+            let line = p.line.checked_sub(n)?;
+            Some(Point { line, ..p })
+        });
+    }
+
     /// Forgets the oldest scrollback line.
     fn drop_oldest(&mut self) {
         if self.scrollback.pop_front().is_none() {
@@ -1406,12 +1419,7 @@ impl Term {
         }
         self.graphics.drop_lines(1);
         // Absolute line indexes shifted by one.
-        self.input_start = self.input_start.and_then(|p| {
-            Some(Point {
-                line: p.line.checked_sub(1)?,
-                ..p
-            })
-        });
+        self.input_moves_up(1);
         if let Some(sel) = &mut self.selection {
             if sel.anchor.line == 0 || sel.head.line == 0 {
                 self.selection = None;
@@ -1933,6 +1941,18 @@ fn sgr(cell: &Cell) -> String {
     s
 }
 
+/// What the shell said about the prompt it shows now.
+#[derive(Default)]
+struct Marks {
+    /// Its first row, if the shell draws it again on a resize.
+    redrawn: Option<usize>,
+    /// Where typing starts.
+    input: Option<Point>,
+}
+
+/// OSC 133;B: typing starts here.
+const TYPING: &[u8] = b"\x1b]133;B\x1b\\";
+
 /// Rows as printable bytes. A soft-wrapped row is printed full so the
 /// next one wraps onto a new row; other rows drop trailing blanks and end
 /// with CR LF (except the last).
@@ -1940,20 +1960,20 @@ fn sgr(cell: &Cell) -> String {
 /// its first column), e.g. image placements anchored there. Rows that
 /// continue a wrapped line get none (the cursor is still on the row
 /// above).
-/// `redrawn`: the row of a prompt that the shell draws again itself.
-fn write_rows(
-    out: &mut Vec<u8>,
-    rows: &[&Row],
-    redrawn: Option<usize>,
-    before: &dyn Fn(usize) -> Vec<u8>,
-) {
+/// `marks`: the prompt the shell shows now, when it does.
+fn write_rows(out: &mut Vec<u8>, rows: &[&Row], marks: Marks, before: &dyn Fn(usize) -> Vec<u8>) {
     let mut last = Cell::default();
     out.extend_from_slice(b"\x1b[0m");
     for (i, row) in rows.iter().enumerate() {
         if i == 0 || !rows[i - 1].wrapped {
             out.extend(before(i));
         }
-        if redrawn == Some(i) {
+        // Before the prompt: one that printed nothing shares its row with
+        // the prompt after it.
+        if row.output {
+            out.extend_from_slice(b"\x1b]133;C\x1b\\");
+        }
+        if marks.redrawn == Some(i) {
             out.extend_from_slice(b"\x1b]133;A;redraw=1\x1b\\");
         } else if row.prompt {
             out.extend_from_slice(b"\x1b]133;A\x1b\\");
@@ -1966,7 +1986,13 @@ fn write_rows(
                 .rposition(|c| *c != Cell::default())
                 .map_or(0, |p| p + 1)
         };
-        for cell in &row.cells[..end] {
+        // The blank after the prompt's sign is part of the prompt.
+        let input = marks.input.filter(|p| p.line == i).map(|p| p.col);
+        let end = end.max(input.unwrap_or(0)).min(row.cells.len());
+        for (x, cell) in row.cells[..end].iter().enumerate() {
+            if input == Some(x) {
+                out.extend_from_slice(TYPING);
+            }
             if cell.flags & flags::WIDE_SPACER != 0 {
                 continue;
             }
@@ -1978,6 +2004,9 @@ fn write_rows(
             let mut text = String::new();
             grapheme::push(&mut text, cell.c);
             out.extend_from_slice(text.as_bytes());
+        }
+        if input == Some(end) {
+            out.extend_from_slice(TYPING);
         }
         if !row.wrapped && i + 1 < rows.len() {
             if last != Cell::default() {
@@ -2212,6 +2241,7 @@ impl Perform for Term {
                         3 => {
                             let dropped = self.scrollback.len();
                             self.scrollback.clear();
+                            self.input_moves_up(dropped);
                             if !self.alt_active {
                                 self.graphics.drop_lines(dropped);
                             }
@@ -3274,6 +3304,55 @@ mod tests {
 
     /// A snapshot rebuilds the same text, colors, wraps, cursor and modes
     /// in a fresh terminal.
+    /// How far a click at the start of the cursor's row moves the cursor.
+    fn to_the_start(t: &Term) -> Option<isize> {
+        t.cursor_moves_to(Point {
+            line: t.scrollback_len() + t.cursor.y,
+            col: 0,
+        })
+    }
+
+    #[test]
+    fn typing_starts_where_it_did_when_the_text_above_is_cleared() {
+        let typed = b"a\r\nb\r\nc\r\nd\r\n\x1b]133;A\x07$ \x1b]133;B\x07ls -l";
+        let mut t = term_with(20, 4, typed);
+        assert!(t.scrollback_len() > 0);
+        assert_eq!(to_the_start(&t), Some(-5));
+        Parser::new().advance(&mut t, b"\x1b[3J");
+        assert_eq!(t.scrollback_len(), 0);
+        assert_eq!(to_the_start(&t), Some(-5), "ED 3");
+        let mut t = term_with(20, 4, typed);
+        t.clear_screen_and_scrollback();
+        assert_eq!(to_the_start(&t), Some(-5), "clear_screen");
+    }
+
+    #[test]
+    fn a_snapshot_knows_whether_a_command_runs() {
+        let again = |t: &Term| {
+            let mut back = Term::new(20, 4, 100);
+            Parser::new().advance(&mut back, &t.snapshot());
+            back
+        };
+        let prompt = "\x1b]133;A\x07$ \x1b]133;B\x07";
+        let run = format!("{prompt}make\r\n\x1b]133;C\x07one\r\ntwo\r\n");
+        let t = term_with(20, 4, run.as_bytes());
+        let back = again(&t);
+        assert!(!t.at_input && !back.at_input);
+        assert_eq!(back.last_command(), t.last_command());
+        assert_eq!(back.screen_text(), t.screen_text());
+
+        // Back at the prompt, with nothing typed and with something.
+        for typed in ["", "ls -l"] {
+            let t = term_with(20, 4, format!("{run}{prompt}{typed}").as_bytes());
+            let back = again(&t);
+            assert!(t.at_input && back.at_input);
+            assert_eq!(back.last_output().as_deref(), Some("one\ntwo"));
+            assert_eq!(to_the_start(&back), to_the_start(&t));
+            assert_eq!(to_the_start(&back), Some(-(typed.len() as isize)));
+            assert_eq!((back.cursor.x, back.cursor.y), (t.cursor.x, t.cursor.y));
+        }
+    }
+
     #[test]
     fn snapshot_round_trip() {
         let mut a = Term::new(10, 3, 100);

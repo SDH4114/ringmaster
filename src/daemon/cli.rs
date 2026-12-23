@@ -53,6 +53,8 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
   ring read <t> [--lines N]
                          its screen, plus N lines of history
   ring send <t> <text> [--no-enter] [--force]
+                         (--no-enter: only typed; in a chat it waits in the
+                         composer)
                          type text into it (as a paste) and press Enter
   ring keys <t> <key>... enter, tab, esc, up, down, ctrl-c, or text
   ring wait [<t>] [--output TEXT] [--children all|any] [--timeout S]

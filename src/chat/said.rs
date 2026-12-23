@@ -2,10 +2,12 @@
 //! blocks of text from somewhere else (a long paste, a terminal). The
 //! agent gets it all as Markdown.
 
+use serde::{Deserialize, Serialize};
+
 use crate::agenttask::fence_for;
 
 /// Text that goes with a message, beside the words.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Piece {
     /// Where it is from ("" = it was pasted).
     pub name: String,

@@ -1250,12 +1250,16 @@ fn reach_term<'a>(
 /// `gap_ms` (so full-screen apps see the paste end) the `submit` keys.
 fn type_text(t: &mut Terminal, text: &str, submit: Vec<u8>, gap_ms: u64) {
     // A chat takes the message in one piece: two of them in a row can't
-    // run together.
-    if t.term.chat.is_some() && !submit.is_empty() {
-        let message = crate::chat::model::Input::Send {
-            text: text.to_string(),
-            images: Vec::new(),
-            steer: false,
+    // run together. Not sent yet, it stands in the composer.
+    if t.term.chat.is_some() {
+        let text = text.to_string();
+        let message = match submit.is_empty() {
+            true => crate::chat::model::Input::Give { text },
+            false => crate::chat::model::Input::Send {
+                text,
+                images: Vec::new(),
+                steer: false,
+            },
         };
         t.pty.write(&crate::chat::wire::encode(&message));
         return;
@@ -1332,6 +1336,7 @@ fn key_bytes(key: &str) -> Vec<u8> {
     let named: Option<&[u8]> = match key.to_ascii_lowercase().as_str() {
         "enter" | "return" => Some(b"\r"),
         "tab" => Some(b"\t"),
+        "shift-tab" | "shift+tab" => Some(b"\x1b[Z"),
         "esc" | "escape" => Some(b"\x1b"),
         "space" => Some(b" "),
         "backspace" => Some(b"\x7f"),
@@ -2013,6 +2018,7 @@ mod tests {
         assert_eq!(key_bytes("enter"), b"\r");
         assert_eq!(key_bytes("ctrl-c"), b"\x03");
         assert_eq!(key_bytes("Down"), b"\x1b[B");
+        assert_eq!(key_bytes("shift-tab"), b"\x1b[Z");
         assert_eq!(key_bytes("y"), b"y");
         assert_eq!(
             strip_escapes(b"\x1b[1;31mready\x1b[0m\r\n\x1b]0;t\x07ok"),

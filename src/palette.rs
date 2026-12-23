@@ -520,7 +520,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Toggle Sidebar", "toggle_sidebar"),
     ("Toggle Terminal Mode", "toggle_terminal_mode"),
     ("New Quick Command…", "new_command"),
-    ("Go To Agent or Terminal…", "goto_picker"),
+    ("Go To…", "goto_picker"),
     ("Copy Mode", "copy_mode"),
     ("Swap Split Left", "swap_split:left"),
     ("Swap Split Right", "swap_split:right"),

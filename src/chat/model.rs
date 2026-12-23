@@ -3,6 +3,7 @@
 //! agent's protocol and sends changes (`Op`); every terminal that shows
 //! the chat (the core's and the window's) keeps the same copy.
 
+use super::said::Piece;
 use crate::snapshots::Step;
 use serde::{Deserialize, Serialize};
 
@@ -464,9 +465,45 @@ pub struct Chat {
     /// The agent can copy a conversation: branches, going back.
     #[serde(default)]
     pub copies: bool,
+    /// What stands in the composer: it outlives the window.
+    #[serde(default, skip_serializing_if = "Draft::is_empty")]
+    pub draft: Draft,
+    /// Text for the composer that no window has taken yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<Given>,
     /// Counts changes (every copy its own).
     #[serde(skip)]
     pub rev: u64,
+}
+
+/// A message that is being written.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Draft {
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pieces: Vec<Piece>,
+    /// The last `Given` that is in it.
+    pub seen: u64,
+}
+
+impl Draft {
+    pub fn is_empty(&self) -> bool {
+        *self == Draft::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.text.len() + self.pieces.iter().map(|p| p.text.len()).sum::<usize>()
+    }
+}
+
+/// Text somebody else put into the composer (`ring send --no-enter`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Given {
+    pub n: u64,
+    pub text: String,
 }
 
 /// A change of the chat, host → terminals.
@@ -537,6 +574,10 @@ pub struct Patch {
     pub images: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub copies: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub given: Option<Vec<Given>>,
 }
 
 /// What the person does, window → host.
@@ -614,6 +655,14 @@ pub enum Input {
     Compact,
     Rename {
         title: String,
+    },
+    /// What stands in the composer now.
+    Draft {
+        draft: Draft,
+    },
+    /// Text for the composer.
+    Give {
+        text: String,
     },
 }
 
@@ -886,7 +935,7 @@ impl Chat {
         }
         take!(
             session, title, state, since, activity, queue, limit, settings, commands, todos, tasks,
-            used, max, cost, steers, images, copies
+            used, max, cost, steers, images, copies, draft, given
         );
     }
 

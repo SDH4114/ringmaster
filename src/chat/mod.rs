@@ -10,6 +10,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod dock;
+pub mod drafts;
 pub mod field;
 pub mod files;
 pub mod history;

@@ -6137,9 +6137,13 @@ impl App {
             self.activity
                 .record(id, before.as_deref(), report, &place, looking);
         }
-        // Answered (in the terminal or by a button): its notification goes.
+        // Answered (in the terminal or by a button): its notification goes,
+        // or the toast in its place.
         if before.as_deref() == Some("blocked") && after != "blocked" {
             os::withdraw(&id.to_string());
+            let asks = |t: &Toast| t.target == Some((wid, id)) && t.tone == sidebar::Tone::Alert;
+            self.toasts.retain(|t| !asks(t));
+            self.redraw_all();
         }
         if turn_over {
             self.watch_pulls(id);
@@ -9693,6 +9697,7 @@ impl App {
                 let saving = matches!(action, Action::Quit)
                     && session::enabled(&self.user.config.window_save_state);
                 if saving {
+                    self.keep_drafts(Instant::now(), true);
                     // Quitting leaves core terminals running; relaunching
                     // reattaches them. Without a saved session nothing
                     // would, so they end with the window like local shells.
@@ -16066,10 +16071,14 @@ impl ApplicationHandler<UserEvent> for App {
             self.check_dialog(id);
         }
         let dialog_wake = self.dialog_due.values().min().copied();
-        let typed_wake = [self.flush_typed(now), self.flush_drafts(now)]
-            .into_iter()
-            .flatten()
-            .min();
+        let typed_wake = [
+            self.flush_typed(now),
+            self.flush_drafts(now),
+            self.keep_drafts(now, false),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         // Open panels follow the files: re-read every 2 seconds.
         let has_panel = |w: &Win| w.files.is_some() || w.changes.is_some();
         let panel_wake = self.wins.values().any(has_panel).then(|| {

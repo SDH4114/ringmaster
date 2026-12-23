@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 
 use super::field::{Cut, Field, Move};
-use super::model::{Ask, Chat, Choice, Input, Kind, Question, State, Status};
+use super::model::{Ask, Chat, Choice, Draft, Given, Input, Kind, Question, State, Status};
 use super::page::{Act, Area, Block, Builder, Style, count};
 use super::said::{self, Piece};
 use super::text::{self, Row, Run};
@@ -102,6 +102,17 @@ struct Editing {
     files: bool,
 }
 
+/// What `Dock::keep` found.
+#[derive(Debug, Default, PartialEq)]
+pub struct Keep {
+    /// For the chat's host.
+    pub tell: Option<Draft>,
+    /// When to ask again, ms.
+    pub again: Option<u64>,
+    /// The composer isn't what it was.
+    pub changed: bool,
+}
+
 /// The menu of the person's messages, where a setting's id goes.
 const MESSAGES: &str = "/rewind";
 /// Esc twice within this opens it, ms.
@@ -168,6 +179,11 @@ pub struct Dock {
     spots: Vec<(Rect, Do)>,
     selecting: bool,
     now: u64,
+    /// What the chat's host keeps of the composer. None: this window
+    /// hasn't looked yet.
+    kept: Option<Draft>,
+    /// What stands here is newer since then, ms.
+    newer: Option<u64>,
 }
 
 impl Default for Dock {
@@ -200,6 +216,8 @@ impl Default for Dock {
             spots: Vec::new(),
             selecting: false,
             now: 0,
+            kept: None,
+            newer: None,
         }
     }
 }
@@ -1993,6 +2011,83 @@ impl Dock {
             self.pieces.push(p);
         }
         self.setting = None;
+    }
+
+    /// What is being written: not the message that is being changed, nor an
+    /// earlier one that is only looked at.
+    fn written(&self) -> (&str, &[String], &[Piece]) {
+        match (&self.editing, &self.past) {
+            (Some(e), _) => (&e.draft, &e.images, &e.pieces),
+            (None, Some((_, draft, pieces))) => (draft, &self.images, pieces),
+            (None, None) => (self.field.text(), &self.images, &self.pieces),
+        }
+    }
+
+    /// Something is written here that wasn't sent.
+    pub fn unsent(&self) -> bool {
+        let (text, images, pieces) = self.written();
+        !text.trim().is_empty() || !images.is_empty() || !pieces.is_empty()
+    }
+
+    /// The composer outlives the window: the chat's host keeps it. Takes in
+    /// what is kept there and what others put in, and says what the host
+    /// should have now. Typing isn't told letter by letter; `hurry` = now.
+    pub fn keep(&mut self, chat: &Chat, now: u64, hurry: bool) -> Keep {
+        let first = self.kept.is_none();
+        let kept = self.kept.get_or_insert_with(|| chat.draft.clone()).seen;
+        if first && !chat.draft.is_empty() {
+            // What was put here before the chat was there follows it.
+            let all = format!("{}{}", chat.draft.text, self.field.text());
+            self.field.set(&all);
+            self.images.splice(0..0, chat.draft.images.iter().cloned());
+            self.pieces.splice(0..0, chat.draft.pieces.iter().cloned());
+        }
+        let new: Vec<&Given> = chat.given.iter().filter(|g| g.n > kept).collect();
+        let seen = new.last().map_or(kept, |g| g.n);
+        let given: String = new.iter().map(|g| g.text.as_str()).collect();
+        if !given.is_empty() {
+            if let Some((_, draft, pieces)) = self.past.take() {
+                self.field.set(&draft);
+                self.pieces = pieces;
+            }
+            // It waits behind a message that is being changed.
+            match &mut self.editing {
+                Some(e) => e.draft.push_str(&given),
+                None => {
+                    let all = format!("{}{given}", self.field.text());
+                    self.field.set(&all);
+                }
+            }
+        }
+        let mut keep = Keep {
+            changed: !given.is_empty() || first && !chat.draft.is_empty(),
+            ..Keep::default()
+        };
+        let (text, images, pieces) = self.written();
+        let same = self.kept.as_ref().is_some_and(|k| {
+            k.seen == seen && k.text == text && k.images == images && k.pieces == pieces
+        });
+        if same {
+            self.newer = None;
+            return keep;
+        }
+        let draft = Draft {
+            text: text.to_string(),
+            images: images.to_vec(),
+            pieces: pieces.to_vec(),
+            seen,
+        };
+        // All of it goes each time: a long one less often.
+        let wait = if draft.len() < 20_000 { 1_000 } else { 5_000 };
+        let due = *self.newer.get_or_insert(now) + wait;
+        if now < due && !hurry && seen == kept {
+            keep.again = Some(due);
+            return keep;
+        }
+        self.newer = None;
+        self.kept = Some(draft.clone());
+        keep.tell = Some(draft);
+        keep
     }
 
     pub fn type_text(&mut self, t: &str) {

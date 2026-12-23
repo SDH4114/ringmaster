@@ -143,6 +143,25 @@ fn chat_press(k: &ChatKey, m: &mut ChatMods, mac: bool) -> Option<Press> {
     (!t.is_empty() && !t.chars().any(char::is_control)).then(|| Press::Text(t.to_string()))
 }
 
+impl Pane {
+    /// Whether the composer changed, and when to look again (ms).
+    fn keep_draft(&mut self, hurry: bool) -> (bool, Option<u64>) {
+        let Some(chat) = self.term.chat.as_ref().filter(|_| !self.read_only) else {
+            return (false, None);
+        };
+        let now = chat::host::now_ms();
+        let keep = self.chat_view.borrow_mut().dock.keep(chat, now, hurry);
+        if let Some(draft) = keep.tell {
+            if let Err(e) = chat::drafts::save(&session::state_dir(), &chat.session, &draft) {
+                eprintln!("ring: keeping a draft: {e}");
+            }
+            self.pty
+                .write(&chat::wire::encode(&ChatInput::Draft { draft }));
+        }
+        (keep.changed, keep.again)
+    }
+}
+
 impl App {
     /// The focused pane, when it shows a chat.
     fn chat_focused(&self) -> Option<PaneId> {
@@ -547,7 +566,26 @@ impl App {
         p.pty.write(&chat::wire::encode(i));
         if matches!(i, ChatInput::Send { .. } | ChatInput::Rewrite { .. }) {
             p.chat_view.borrow_mut().go_to_end();
+            // What was sent must not come back as a draft.
+            p.keep_draft(true);
         }
+    }
+
+    /// The composers of all chats, for their hosts (`Dock::keep`). When to
+    /// look again.
+    fn keep_drafts(&mut self, now: Instant, hurry: bool) -> Option<Instant> {
+        let mut wake: Option<u64> = None;
+        for w in self.wins.values_mut() {
+            for p in w.panes.values_mut() {
+                let (changed, again) = p.keep_draft(hurry);
+                if changed {
+                    w.window.request_redraw();
+                }
+                wake = [wake, again].into_iter().flatten().min();
+            }
+        }
+        let ms = wake?.saturating_sub(chat::host::now_ms());
+        Some(now + Duration::from_millis(ms))
     }
 
     /// A file the agent named, in Ringmaster's editor or viewer.

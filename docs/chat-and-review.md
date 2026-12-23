@@ -102,6 +102,10 @@ env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
 - An account of its own signs in by itself the first time. The usage bar shows your usual one. For its state in the sidebar when it runs in a terminal: `CLAUDE_CONFIG_DIR=~/.claude-work ring integration install claude`.
 - The file is plain text: better no API keys in it. On SSH machines the plain agent starts.
 
+### Drafts
+
+What you write and don't send stays with the chat: after a relaunch, a restart of the computer, or a space put to sleep it stands in the composer again, with its pictures and pieces of text. `ring send <t> --no-enter "text"` puts text into a chat's composer for you to look at first.
+
 ### When nobody writes
 
 An agent that waits for a message still takes memory. After 30 minutes without one its program ends; the chat stays as it is, and your next message starts it again with the same conversation and settings.

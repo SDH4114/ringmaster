@@ -3508,4 +3508,60 @@ mod tests {
         assert_eq!(id, "ask");
         assert_eq!(answers[..], [("0".to_string(), vec!["Green".to_string()])]);
     }
+
+    #[test]
+    fn a_draft_outlives_the_window() {
+        use super::super::model::{Draft, Given};
+        let mut c = chat();
+        c.items = vec![Item::new("u1", user("an earlier message"))];
+        let mut d = Dock::default();
+        assert_eq!(d.keep(&c, 0, false), Default::default(), "nothing to keep");
+        d.type_text("half a th");
+        let wait = d.keep(&c, 100, false);
+        assert_eq!((wait.tell, wait.again), (None, Some(1_100)));
+        d.type_text("ought");
+        d.add_piece("a.rs", "fn a() {}");
+        let told = d.keep(&c, 1_100, false).tell.unwrap();
+        assert_eq!(told.text, "half a thought");
+        assert_eq!(told.pieces[0].text, "fn a() {}");
+        assert_eq!(d.keep(&c, 1_200, false), Default::default(), "told already");
+
+        // Another window opens the chat.
+        c.draft = told.clone();
+        let mut d = Dock::default();
+        d.type_text("!");
+        assert!(d.keep(&c, 0, false).changed);
+        assert_eq!(d.field.text(), "half a thought!");
+        assert_eq!(d.pieces, told.pieces);
+        assert!(d.unsent());
+
+        // Somebody puts text in: once, and the host hears of it at once.
+        c.given = vec![Given {
+            n: 1,
+            text: " more".into(),
+        }];
+        let kept = d.keep(&c, 0, false);
+        let draft = kept.tell.unwrap();
+        assert_eq!(
+            (draft.text.as_str(), draft.seen),
+            ("half a thought! more", 1)
+        );
+        assert_eq!(d.keep(&c, 0, false), Default::default());
+
+        // Looking at an earlier message isn't writing one.
+        d.field.set("");
+        d.pieces.clear();
+        let empty = d.keep(&c, 0, true).tell.unwrap();
+        assert_eq!(
+            empty,
+            Draft {
+                seen: 1,
+                ..Draft::default()
+            }
+        );
+        d.key(Press::Up, Mods::default(), &c);
+        assert!(!d.field.is_empty(), "an earlier message");
+        assert!(!d.unsent());
+        assert_eq!(d.keep(&c, 0, true).tell, None);
+    }
 }

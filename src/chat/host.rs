@@ -13,12 +13,12 @@ use serde_json::Value;
 
 use super::files::{self, Done, Files, Job};
 use super::model::{
-    Ask, Changes, Chat, Input, Item, Kind, Limit, Op, Origin, Patch, Question, Queued, State,
-    Status, ToolKind,
+    Ask, Changes, Chat, Given, Input, Item, Kind, Limit, Op, Origin, Patch, Question, Queued,
+    State, Status, ToolKind,
 };
 use super::said::{self, Piece};
 use super::wire::{self, Decoder, Typed};
-use super::{Adapter, Answer, Out, Start, history, tools};
+use super::{Adapter, Answer, Out, Start, drafts, history, tools};
 use crate::profiles::{self, Profile};
 
 const HELP: &str = "ring chat: talk to a coding agent in a chat Ringmaster draws
@@ -925,6 +925,24 @@ impl Session {
             Input::Clear => self.clear(),
             Input::Compact => self.compact(),
             Input::Rename { title } => self.rename(&title),
+            Input::Draft { draft } => {
+                let mut given = self.chat.given.clone();
+                given.retain(|g| g.n > draft.seen);
+                self.set(Patch {
+                    draft: Some(draft),
+                    given: Some(given),
+                    ..Patch::default()
+                });
+            }
+            Input::Give { text } => {
+                let mut given = self.chat.given.clone();
+                let n = given.last().map_or(self.chat.draft.seen, |g| g.n) + 1;
+                given.push(Given { n, text });
+                self.set(Patch {
+                    given: Some(given),
+                    ..Patch::default()
+                });
+            }
         }
     }
 
@@ -1621,6 +1639,9 @@ fn talk(args: Args) -> i32 {
     if let Some(id) = &args.start.resume {
         let until = args.start.copy.as_deref().filter(|at| !at.is_empty());
         history::fill(&args.profile, &cwd, id, until, &mut s.chat);
+        if args.start.copy.is_none() {
+            s.chat.draft = drafts::load(&crate::session::state_dir(), id);
+        }
     }
     s.send(&args.prompt, args.images.clone(), false);
     for t in early {
@@ -1752,6 +1773,8 @@ fn talk(args: Args) -> i32 {
                 next.chat.commands = std::mem::take(&mut s.chat.commands);
                 (next.chat.used, next.chat.max) = (s.chat.used, s.chat.max);
             }
+            next.chat.draft = std::mem::take(&mut s.chat.draft);
+            next.chat.given = std::mem::take(&mut s.chat.given);
             s = next;
             agent = begin(&mut s, &mut run);
             s.out = vec![Op::Reset {
@@ -1843,6 +1866,7 @@ fn talk(args: Args) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::super::model::Choice;
+    use super::super::model::Draft;
     use super::*;
     use serde_json::json;
 
@@ -2658,5 +2682,30 @@ mod tests {
             ("claude", "")
         );
         assert!(parse(&words, |_| Err("broken".into())).is_err());
+    }
+
+    #[test]
+    fn the_host_keeps_what_stands_in_the_composer() {
+        let mut s = Session::of(&Profile::plain("claude"), Start::default()).unwrap();
+        let text = |t: &str| Input::Give { text: t.into() };
+        s.input(text("one"));
+        s.input(text("two"));
+        let numbers = |s: &Session| s.chat.given.iter().map(|g| g.n).collect::<Vec<_>>();
+        assert_eq!(numbers(&s), [1, 2]);
+        // A window took the first into its composer.
+        let draft = Draft {
+            text: "mine one".into(),
+            seen: 1,
+            ..Draft::default()
+        };
+        s.input(Input::Draft {
+            draft: draft.clone(),
+        });
+        assert_eq!((numbers(&s), &s.chat.draft), (vec![2], &draft));
+        s.input(Input::Draft {
+            draft: Draft { seen: 2, ..draft },
+        });
+        s.input(text("three"));
+        assert_eq!(numbers(&s), [3], "a number is never used again");
     }
 }
