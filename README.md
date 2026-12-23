@@ -6,7 +6,7 @@
 
 Formerly Silk: on first launch your Silk settings, spaces and Claude Code integration move over by themselves. Fixed core; themes, fonts, prompt, keybinds and settings are plain files you can change.
 
-Status: 1.4.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
+Status: 1.7.0. Windows, spaces, tabs and splits in one process; a core that keeps terminals and agents running.
 
 ![Ringmaster: spaces, three agents and their status, the gold theme](docs/screenshots/main.png)
 
@@ -58,7 +58,25 @@ cp -R target/release/Ringmaster.app /Applications/
 ```
 
 ## Features
-- A built-in code editor: click a file in the Files panel, pick Open File in Editor… in the palette, or run `ring edit src/main.rs:40`. Multiple cursors (Cmd+D, Cmd+Shift+L, Option-click), find and replace (Cmd+F, Cmd+Option+F), open files by name (Cmd+P), go to line (Ctrl+G), move/copy/delete lines, toggle comments (Cmd+/), auto-indent and bracket pairs, syntax colors in your theme's palette, undo/redo; it reloads files an agent changed. Also a command palette (F1), go to symbol (Cmd+Shift+O), expand/shrink selection (Ctrl+Shift+→/←), matching bracket (Ctrl+M), join lines, sort lines and case conversions; saving trims trailing spaces and ends the file with a newline. `ring edit --help` lists the keys
+- Chats with agents drawn by Ringmaster: Claude Code, Codex, OpenCode, Antigravity and other agents that speak the Agent Client Protocol, with their own account, settings and permissions. Questions show as cards, pictures and files drop into the message, messages queue up while the agent works. The pane's … menu switches between the chat and the agent's own interface without losing the conversation; + > Continue a Session… lists the saved ones. Each answer ends with the files its turn changed, also by shell commands: undo them, bring them back, or review and undo single changes. A pull request the agent opened stands there too, with its checks as they run; when some fail, Fix puts their logs beside your next message. An earlier message can be changed, and the files go back with the conversation. At the plan's usage limit a chat waits and goes on by itself after the reset ([docs](docs/chat-and-review.md))
+- One look for everything: Settings > General > Interface draws chats, the review, pull requests, schedules, the other screens and the editor with buttons and cards (`app`), or all of it as text (`terminal`); text size and the width of chats are beside it
+- Review the changes (Cmd+Option+V, `ring review`): comment on lines and send the comments to an agent as one message, stage or discard single lines, both versions side by side
+- Conflicts of a merge or rebase in a pane (`ring conflicts`, the row in Changes): take a side by a key, decide on deleted files, continue, abort, or give them to an agent
+- The branch's pull request in a pane (Cmd+Option+P, `ring pr`, needs `gh`): checks with their logs, comments, merging, a form that opens one; an agent fixes the failed checks. New worktrees from an issue, a pull request or a branch (Cmd+Option+B). On GitLab the same for merge requests, also on a host of your own (needs `glab`)
+- `ring worktrees` says which checkouts can go and what is only in them; files that are nowhere else go to the Trash, not away
+- A worktree with only some folders of a large repository (a Git sparse checkout), picked in the New Worktree window
+- One task over several repositories: a folder with a worktree of each on the same branch, one Changes list, commit and push for all of them
+- A worktree without a name is named after your first message to the agent; a project's `teardown` runs before a worktree is deleted
+- Agent profiles (`agents.toml`): the same agent with another account, model, program or arguments, as an agent of its own in every menu ([docs](docs/chat-and-review.md#agent-profiles))
+- Put a space to sleep to free its memory; a click wakes it, with its tabs and its agents' conversations. Agents of chats nobody writes to end after a while and come back with the next message
+- Open In: a space's folder, or a file, in the editors and Git tools you have; the space's menu also has its issue, its pull request and the links in its note
+- Tools at the top of the sidebar open all of Ringmaster's screens with a click; pick and order them in Settings > Layout or with `sidebar_tools` ([docs](docs/workspaces.md#tools-in-the-sidebar)). Buttons that are only a symbol say what they do when the mouse rests on them
+- Resources (Cmd+Option+E, `ring top`): CPU, memory and ports of every terminal; the sidebar shows the servers of a space, a click opens them. Keep Awake holds the computer while agents work (`keep_awake`)
+- Spending (`ring spending`): what your chats used, by day, project, agent and model, with the costs the agents report themselves ([docs](docs/chat-and-review.md#what-agents-used))
+- Schedules (`ring schedules`): an agent gets a prompt at a time, say every weekday at nine, if you like in a new worktree or only when a command says so. What came of each run stays in a list, its conversation opens with a click ([docs](docs/workspaces.md#schedules))
+- MCP, Skills and Plugins (`ring extensions`, in the Window menu and in Settings > Agents): the MCP servers and skills of Claude Code, Codex and OpenCode in one list, copied from one agent to another with a click, and Ringmaster's plugins with a switch. A plugin you add shows every command it runs and stays off until you turn it on ([docs](docs/workspaces.md#mcp-skills-and-plugins))
+- Settings > Shortcuts lists every command with its keys: search by name or by pressing a key, press a new one, see what it is taken from, bring the built-in keys back. It edits only its own lines in `keybinds`
+- A built-in code editor: click a file in the Files panel, pick Open File in Editor… in the palette, or run `ring edit src/main.rs:40`. Multiple cursors (Cmd+D, Cmd+Shift+L, Option-click), find and replace (Cmd+F, Cmd+Option+F), open files by name (Cmd+P), go to line (Ctrl+G), move/copy/delete lines, toggle comments (Cmd+/), auto-indent and bracket pairs, syntax colors in your theme's palette, undo/redo; it reloads files an agent changed. Also a command palette (F1), go to symbol (Cmd+Shift+O), expand/shrink selection (Ctrl+Shift+→/←), matching bracket (Ctrl+M), join lines, sort lines and case conversions; saving trims trailing spaces and ends the file with a newline. Buttons in its status row save, format (rustfmt, ruff, prettier... or your own) and switch autosave. `ring edit --help` lists the keys
 - Pictures and PDFs in a pane: `ring view photo.heic` or `ring view paper.pdf` (also a click in the Files panel). Pages, zoom, panning; ← → walk through the folder's pictures
 - GPU rendering with Metal (falls back to the CPU where there is no GPU; `RING_RENDERER=cpu` forces it)
 - Your shell (zsh, bash, fish, nu... by name) in a real PTY; 16/256/truecolor, bold/dim/underline/inverse/strikethrough
@@ -84,7 +102,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Reorder spaces, agents and SSH machines in the sidebar by dragging. Agents are sorted by what needs you first; pin one (drag it to the top, or right-click > Pin to Top) to keep it there
 - Click the usage bar to choose the agents (Claude Code, Codex) and which comes first, the limits (5-hour, weekly, reset times), meters, and where the bar sits
 - `ring window` prints the open windows, spaces, tabs and panes as JSON (for scripts and agents)
-- An agent can direct helper agents: `ring agent start codex --task "..."` starts one in its own git worktree (a tab in the same space, listed under the agent in the sidebar), `ring asks` / `ring approve` / `ring deny` answer its permission dialogs (Settings > Agents: agents approve `safe` commands only, `all`, or `off`), `ring agent finish <t> --merge|--keep|--drop` ends it. At most 4 helpers per agent by default (`agent_helpers_max`). `ring skills ringmaster-orchestrate` is the guide agents get. Agents you started yourself message and steer each other only when you allow it: a message waits for Allow / Always for These Two / Deny in a notification, or link two agents ahead of time (right-click an agent > Link With, `ring link t2 t5`)
+- An agent can direct helper agents: `ring agent start codex --task "..."` starts one in its own git worktree (a tab in the same space, listed under the agent in the sidebar), `ring asks` / `ring approve` / `ring deny` answer its permission dialogs (Settings > Agents: agents approve `safe` commands only, `all`, or `off`), its answer comes back to the agent as a message when it is done, `ring helpers` shows you all of them with their answers and changes, to merge or drop, `ring agent finish <t> --merge|--keep|--drop` ends it. At most 4 helpers per agent by default (`agent_helpers_max`); more wait and start by themselves when one is finished. `ring agent review <t>` has another agent read a helper's work before it is merged. `ring skills ringmaster-orchestrate` is the guide agents get. Agents you started yourself message and steer each other only when you allow it: a message waits for Allow / Always for These Two / Deny in a notification, or link two agents ahead of time (right-click an agent > Link With, `ring link t2 t5`)
 - Windows come back on the display they were on, zoomed or full screen as you left them
 - Splits: Cmd+D right, Cmd+Shift+D down, Cmd+[ / Cmd+] and Cmd+Alt+arrows to move, Cmd+Ctrl+arrows to resize, Cmd+Ctrl+= equalize, Cmd+Shift+Enter zoom, Cmd+W close
 - Text reflows when a pane gets narrower or wider (scrollback included)
@@ -102,6 +120,7 @@ cp -R target/release/Ringmaster.app /Applications/
 - Key tables: modes like vim's (`keybind = resize/h=resize_split:left,10`, `keybind = ctrl+b=activate_key_table:resize`, `catch_all`); the active table is shown in the corner
 - Real italic and bold italic (JetBrains Mono ships them; slanted fallback for fonts without), programming ligatures (`font_ligatures`), color emoji
 - Images like Ghostty: kitty graphics protocol (PNG, RGB, RGBA; direct, file, temp-file or shared-memory transfer, zlib), animation, unicode placeholders (tmux), images under text; works with `viu`, `timg`, `chafa`, `kitten icat`, also after relaunch
+- SIXEL images and iTerm2's inline images (`img2sixel`, `gnuplot`, `imgcat`), in the same way: they scroll, reflow and come back after a relaunch. Right-click an image for Copy Image and Save Image As…; Settings > Terminal > Inline images turns them off ([docs](docs/images.md))
 - Emoji sequences (families, flags, skin tones) and combining marks in one cell
 - Transparent background (`background_opacity`, `background_blur`, `toggle_background_opacity`)
 - Asks before closing a split, tab or window where a program is still running (`confirm_close`)
@@ -116,12 +135,14 @@ cp -R target/release/Ringmaster.app /Applications/
 - Custom prompt for zsh and bash, without editing your dotfiles
 - Native macOS menu bar (Ringmaster, File, Edit, View, Window, Help) and right-click menu; shortcuts shown in menus follow your keybinds
 - Per-pane read-only mode, custom terminal titles, Secure Keyboard Entry, theme switching from the View menu, light/dark window (`set_window_theme`)
+- Settings taken over from Ghostty or Kitty: font, colors and theme, cursor, padding, shortcuts (Ringmaster > Import Settings; shows what changes first)
 - Ghostty's default macOS keybinds; works with non-Latin keyboard layouts
 
 ## Configuration
-Press **Cmd+,** to create and open `~/.config/ringmaster/`. **Cmd+Shift+,** reloads it.
+**Cmd+,** opens the settings; they are plain files in `~/.config/ringmaster/`, and **Open Config File** there makes and opens them. **Cmd+Shift+,** reloads them.
 
 - `config.toml`: font, theme, colors, shell, working directory, prompt, splits, mouse, window size. `ring +show-config` prints every option with comments.
+- Coming from Ghostty or Kitty: **Ringmaster > Import Settings** (also in the palette) reads their files, lists what would change (old → new, and what stays behind) and writes it into `config.toml`, `themes/` and `keybinds` after you agree. Kitty's `map` lines have a syntax of their own and stay behind.
 - `themes/<name>.toml`: your own colors (see `themes/example.toml.txt`).
 - Sidebar rows: `sidebar_space_row = "name | branch machine"` and `sidebar_agent_row = "agent | place"` pick what a row shows (before `|` the text, after it the dim detail); tokens are listed in `ring +show-config`, `$key` shows a terminal's label (`ring label t3 task="fix login"`).
 - `commands.toml`: quick commands (name, command, hotkey, folder, where it runs: tab, split, current or background). Make them in **+ > New Command…**; run them from the + menu, the palette or their hotkey.
@@ -135,7 +156,7 @@ Press **Cmd+,** to create and open `~/.config/ringmaster/`. **Cmd+Shift+,** relo
 font_family = "Fira Code"
 theme = "ember"
 shell = "bash"
-prompt = "ring"          # presets: ring, minimal, classic, arrow; or your own
+prompt = "ringmaster"    # presets: ringmaster, minimal, classic, arrow; or your own
 working_directory = "~/projects"
 ```
 

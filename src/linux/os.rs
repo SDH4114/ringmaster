@@ -11,6 +11,35 @@ use std::time::{Duration, Instant};
 
 use winit::window::Window;
 
+/// While it lives the computer doesn't fall asleep by itself (needs
+/// systemd). The screen may still turn off, and a closed lid still puts it
+/// to sleep.
+pub struct Awake(std::process::Child);
+
+impl Awake {
+    /// `why` is what `systemd-inhibit --list` shows.
+    pub fn hold(why: &str) -> Option<Awake> {
+        Command::new(tool(&["systemd-inhibit"])?)
+            .args(["--what=sleep:idle", "--who=Ringmaster", "--mode=block"])
+            // Ends when nobody holds its input any more, also when this
+            // process is killed.
+            .args([&format!("--why={why}"), "cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .map(Awake)
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
 /// A number that orders windows by when they were made.
 pub fn ns_id(window: &Window) -> usize {
     u64::from(window.id()) as usize
@@ -112,6 +141,54 @@ pub fn confirm_required(
     }
 }
 
+/// Two ways to go on and Cancel; `on_pick` gets which. No dialog tool = no.
+pub fn confirm_choice(
+    _window: &Window,
+    message: &str,
+    info: &str,
+    ways: [&str; 2],
+    on_pick: impl Fn(usize) + 'static,
+) {
+    let text = format!("{message}\n\n{info}");
+    let picked = match tool(&["zenity", "kdialog"]) {
+        // It prints the extra button, and ends like Cancel for it.
+        Some("zenity") => Command::new("zenity")
+            .args([
+                "--question",
+                "--title=Ringmaster",
+                "--no-wrap",
+                "--no-markup",
+            ])
+            .arg(format!("--text={text}"))
+            .arg(format!("--ok-label={}", ways[0]))
+            .arg(format!("--extra-button={}", ways[1]))
+            .arg("--cancel-label=Cancel")
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| match o.status.success() {
+                true => Some(0),
+                false => (String::from_utf8_lossy(&o.stdout).trim() == ways[1]).then_some(1),
+            }),
+        Some(_) => Command::new("kdialog")
+            .args(["--title", "Ringmaster", "--warningyesnocancel", &text])
+            .args(["--yes-label", ways[0], "--no-label", ways[1]])
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+            .and_then(|s| s.code())
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|c| *c < 2),
+        None => {
+            eprintln!("ring: cancelled, install zenity or kdialog to confirm");
+            None
+        }
+    };
+    if let Some(way) = picked {
+        on_pick(way);
+    }
+}
+
 /// `confirm_required` that also reports Cancel (and no dialog tool = no).
 pub fn confirm_answer(
     _window: &Window,
@@ -161,25 +238,171 @@ pub fn choose_folder(
     start: &std::path::Path,
     on_pick: impl Fn(std::path::PathBuf) + 'static,
 ) {
+    open_panel(start, "Folder for the new space", false, on_pick);
+}
+
+/// Like `choose_folder`, for a file.
+pub fn choose_file(
+    _window: &Window,
+    start: &std::path::Path,
+    message: &str,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
+    open_panel(start, message, true, on_pick);
+}
+
+/// The desktop's save dialog, for a new file `name`. `on_pick` isn't
+/// called on Cancel.
+pub fn choose_save(
+    _window: &Window,
+    start: &std::path::Path,
+    name: &str,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
+    let file = start.join(name);
+    let out = match tool(&["zenity", "kdialog"]) {
+        Some("zenity") => Command::new("zenity")
+            .args(["--file-selection", "--save", "--confirm-overwrite"])
+            .arg(format!("--filename={}", file.display()))
+            .stderr(Stdio::null())
+            .output(),
+        Some(_) => Command::new("kdialog")
+            .arg("--getsavefilename")
+            .arg(&file)
+            .stderr(Stdio::null())
+            .output(),
+        None => {
+            eprintln!("ring: no zenity or kdialog for a save dialog");
+            return;
+        }
+    };
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        let path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !path.is_empty() {
+            on_pick(std::path::PathBuf::from(path));
+        }
+    }
+}
+
+/// Puts a PNG on the clipboard (wl-copy or xclip).
+pub fn copy_picture(png: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let (program, args): (_, &[&str]) = match tool(&["wl-copy", "xclip"]) {
+        Some("wl-copy") => ("wl-copy", &["--type", "image/png"]),
+        Some(_) => (
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-i"],
+        ),
+        None => return Err("install wl-clipboard or xclip".into()),
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(png).map_err(|e| e.to_string())?;
+    }
+    match child.wait() {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err(format!("{program} didn't take it")),
+    }
+}
+
+/// Files copied in a file manager (`text/uri-list`).
+pub fn clipboard_files() -> Vec<std::path::PathBuf> {
+    let Some(out) = clipboard_as("text/uri-list") else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("file://"))
+        .map(|p| std::path::PathBuf::from(percent_decode(p)))
+        .collect()
+}
+
+/// A picture in the clipboard, as PNG.
+pub fn clipboard_picture() -> Option<Vec<u8>> {
+    clipboard_as("image/png").filter(|d| d.starts_with(b"\x89PNG"))
+}
+
+/// The clipboard as `kind`, when it has that.
+fn clipboard_as(kind: &str) -> Option<Vec<u8>> {
+    let mut cmd = match tool(&["wl-paste", "xclip"])? {
+        "wl-paste" => {
+            let mut c = Command::new("wl-paste");
+            c.args(["--no-newline", "--type", kind]);
+            c
+        }
+        _ => {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", kind, "-o"]);
+            c
+        }
+    };
+    let out = cmd.stderr(Stdio::null()).output().ok()?;
+    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && let (Some(h), Some(l)) = (
+                b.get(i + 1).copied().and_then(hex),
+                b.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[test]
+fn file_urls_decode() {
+    assert_eq!(percent_decode("/a%20b/%D1%84.png"), "/a b/ф.png");
+    assert_eq!(percent_decode("/100%"), "/100%");
+}
+
+fn open_panel(
+    start: &std::path::Path,
+    message: &str,
+    files: bool,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
     let mut start = start.to_string_lossy().into_owned();
     if !start.ends_with('/') {
         start.push('/');
     }
     let out = match tool(&["zenity", "kdialog"]) {
         Some("zenity") => Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--directory",
-                "--title=Folder for the new space",
-            ])
+            .arg("--file-selection")
+            .args((!files).then_some("--directory"))
+            .arg(format!("--title={message}"))
             .arg(format!("--filename={start}"))
             .stderr(Stdio::null())
             .output(),
         Some(_) => Command::new("kdialog")
             .args([
                 "--title",
-                "Folder for the new space",
-                "--getexistingdirectory",
+                message,
+                if files {
+                    "--getopenfilename"
+                } else {
+                    "--getexistingdirectory"
+                },
             ])
             .arg(&start)
             .stderr(Stdio::null())

@@ -17,6 +17,7 @@ use muda::{
 use crate::engine::action::{Action, CloseTabMode, SplitTarget, TabTarget};
 use crate::engine::keybind::{KeyName, Keybinds, Trigger, mods};
 use crate::engine::layout::Direction;
+use crate::importer::Source;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FileOp {
@@ -52,6 +53,7 @@ pub fn file_menu(
     target: FileTarget,
     dir: bool,
     git: bool,
+    apps: &[String],
 ) -> (Menu, HashMap<MenuId, Command>) {
     use FileOp::*;
     let mut b = Builder {
@@ -114,30 +116,52 @@ pub fn file_menu(
         actions.extend([
             ("Stage File", Stage),
             ("Unstage File", Unstage),
+            ("Review Changes", Review(R::File)),
             ("Staged Diff", Review(R::FileStaged)),
             ("Unstaged Diff", Review(R::FileUnstaged)),
             ("File History", Review(R::FileHistory)),
             ("Blame", Review(R::Blame)),
         ]);
     }
+    let at = actions.iter().position(|(_, op)| *op == Reveal);
     let entries: Vec<_> = actions
         .into_iter()
         .map(|(label, op)| b.command(label, Command::File(target.clone(), op)))
         .collect();
-    let items: Vec<_> = entries
+    let mut items: Vec<_> = entries
         .iter()
         .map(|entry| entry as &dyn IsMenuItem)
         .collect();
+    let apps: Vec<_> = apps
+        .iter()
+        .map(|a| b.command(a, Command::OpenIn(a.clone(), target.path.clone())))
+        .collect();
+    let apps: Vec<_> = apps.iter().map(|a| a as &dyn IsMenuItem).collect();
+    let open_in = submenu("Open In", &apps);
+    if !apps.is_empty() {
+        items.insert(at.unwrap_or(0), &open_in);
+    }
     (
         Menu::with_items(&items).expect("valid file menu"),
         b.commands,
     )
 }
 
+/// What to do with an image in a terminal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PictureOp {
+    Copy,
+    Save,
+}
+
 /// What a menu item does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// The image with this number in this pane.
+    Picture(PictureOp, u64, u32),
     File(FileTarget, FileOp),
+    /// This path in the app with this name.
+    OpenIn(String, std::path::PathBuf),
     Action(Action),
     /// Switch theme for this session.
     Theme(String),
@@ -179,6 +203,8 @@ pub struct ContextState {
     pub read_only: bool,
     pub panes: usize,
     pub zoomed: bool,
+    /// The image under the mouse: its pane and its number there.
+    pub picture: Option<(u64, u32)>,
 }
 
 /// US-layout key code for a trigger key (menus match physical keys, so the
@@ -296,6 +322,7 @@ pub fn trigger_label(t: &Trigger) -> String {
         }
     }
     match &t.key {
+        KeyName::Char(' ') => out.push_str("Space"),
         KeyName::Char(c) => out.extend(c.to_uppercase()),
         KeyName::Named(n) => out.push_str(match n.as_str() {
             "arrow_up" => "↑",
@@ -393,10 +420,13 @@ impl MenuBar {
             }),
         );
         let updates = b.action("Check for Updates…", Action::CheckForUpdates);
-        let settings = b.action("Settings…", Action::Settings);
+        let settings = b.action("Settings…", Action::Settings(String::new()));
         let reload = b.action("Reload Configuration", Action::ReloadConfig);
         let open_file = b.action("Open Config File", Action::OpenConfig);
         let folder = b.command("Open Config Folder", Command::OpenConfigFolder);
+        let ghostty = b.action("From Ghostty…", Action::ImportSettings(Source::Ghostty));
+        let kitty = b.action("From Kitty…", Action::ImportSettings(Source::Kitty));
+        let import = submenu("Import Settings", &[&ghostty, &kitty]);
         let secure_input = b.check("Secure Keyboard Entry", Command::ToggleSecureInput, false);
         let install_cli = b.action("Install ring Command…", Action::InstallCli);
         let restart_core = b.action("Restart Core…", Action::RestartCore);
@@ -411,6 +441,7 @@ impl MenuBar {
                 &open_file,
                 &reload,
                 &folder,
+                &import,
                 &sep(),
                 &install_cli,
                 &restart_core,
@@ -595,12 +626,23 @@ impl MenuBar {
             b.action("Next Agent", Action::GotoAgent(1)),
         ];
         let float = b.action("Float on Top", Action::ToggleWindowFloatOnTop);
+        let schedules = b.action("Schedules…", Action::Schedules);
+        let extensions = b.action(
+            "MCP, Skills and Plugins…",
+            Action::Extensions(Default::default()),
+        );
+        let resources = b.action("Resources…", Action::Resources(false));
+        let spending = b.action("Spending…", Action::Spending);
         let window = submenu(
             "Window",
             &[
                 &PredefinedMenuItem::minimize(None),
                 &PredefinedMenuItem::maximize(Some("Zoom")),
                 &float,
+                &schedules,
+                &extensions,
+                &resources,
+                &spending,
                 &sep(),
                 &tab_items[0],
                 &tab_items[1],
@@ -679,6 +721,12 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
     let copy = b.action_enabled("Copy", Action::CopyToClipboard, state.has_selection);
     let paste = b.action("Paste", Action::PasteFromClipboard);
     let select_all = b.action("Select All", Action::SelectAll);
+    let send = if state.has_selection {
+        "Send Selection to Agent…"
+    } else {
+        "Send Last Output to Agent…"
+    };
+    let send = b.action(send, Action::SendToAgent(None, None));
     let [right, left, down, up] = split_items(&mut b);
     let several = state.panes > 1;
     let zoom = b.check(
@@ -700,42 +748,74 @@ pub fn context_menu(keybinds: &Keybinds, state: &ContextState) -> (Menu, HashMap
         state.read_only,
     );
     let rename = b.command("Change Terminal Title…", Command::RenameTerminal);
-    let settings = b.action("Settings…", Action::Settings);
-    let menu = Menu::with_items(&[
-        &copy,
-        &paste,
-        &select_all,
-        &sep(),
+    let settings = b.action("Settings…", Action::Settings(String::new()));
+    let picture = state.picture.map(|(pane, image)| {
+        (
+            b.command("Copy Image", Command::Picture(PictureOp::Copy, pane, image)),
+            b.command(
+                "Save Image As…",
+                Command::Picture(PictureOp::Save, pane, image),
+            ),
+            sep(),
+        )
+    });
+    let mut items: Vec<&dyn IsMenuItem> = Vec::new();
+    if let Some((copy, save, line)) = &picture {
+        items.extend([copy as &dyn IsMenuItem, save, line]);
+    }
+    let lines: [_; 5] = std::array::from_fn(|_| sep());
+    items.extend([&copy as &dyn IsMenuItem, &paste, &select_all]);
+    #[cfg(target_os = "macos")]
+    let dictate = b.action("Dictate", Action::ToggleDictation);
+    #[cfg(target_os = "macos")]
+    items.push(&dictate);
+    items.extend([
+        &send as &dyn IsMenuItem,
+        &lines[0],
         &right,
         &left,
         &down,
         &up,
-        &sep(),
+        &lines[1],
         &zoom,
         &equalize,
         &close,
-        &sep(),
+        &lines[2],
         &clear,
         &reset,
         &read_only,
-        &sep(),
+        &lines[3],
         &rename,
-        &sep(),
+        &lines[4],
         &settings,
-    ])
-    .expect("menu items are valid");
+    ]);
+    let menu = Menu::with_items(&items).expect("menu items are valid");
     (menu, b.commands)
 }
 
-/// Right-click menu of a space in the sidebar. `repo`: its folder is in
-/// a git repo; `worktree`: it is a worktree checkout (can be deleted).
-pub fn space_menu(
-    keybinds: &Keybinds,
-    repo: bool,
-    worktree: bool,
-    preset: Option<(&str, bool)>,
-    muted: bool,
-) -> (Menu, HashMap<MenuId, Command>) {
+/// What the menu of a space depends on.
+#[derive(Default)]
+pub struct SpaceFacts {
+    /// Its folder is in a Git repository.
+    pub repo: bool,
+    /// It is a worktree checkout, not the main one: it can be deleted.
+    pub worktree: bool,
+    /// The preset it is from, and whether that opens on launch.
+    pub preset: Option<(String, bool)>,
+    pub muted: bool,
+    pub pinned: bool,
+    pub asleep: bool,
+    /// Servers in its terminals.
+    pub ports: Vec<u16>,
+    /// Apps its folder opens in, and its pages on the web.
+    pub apps: Vec<String>,
+    pub links: Vec<(String, String)>,
+}
+
+/// Right-click menu of a space in the sidebar.
+pub fn space_menu(keybinds: &Keybinds, space: &SpaceFacts) -> (Menu, HashMap<MenuId, Command>) {
+    let (repo, worktree, muted) = (space.repo, space.worktree, space.muted);
+    let preset = space.preset.as_ref().map(|(n, on)| (n.as_str(), *on));
     let mut b = Builder {
         keybinds,
         commands: HashMap::new(),
@@ -748,17 +828,27 @@ pub fn space_menu(
     let rename = b.action("Rename Space…", Action::RenameSpace);
     let new_tab = b.action("New Tab", Action::NewTab);
     let new_wt = b.action_enabled("New Worktree…", Action::NewWorktree, repo);
+    let from = b.action_enabled(
+        "New Worktree From…",
+        Action::WorkspaceFrom(String::new()),
+        repo,
+    );
     let open_wt = b.action_enabled("Open Worktree…", Action::OpenWorktree, repo);
     let del_wt = b.action_enabled(
         "Delete Worktree Checkout…",
         Action::DeleteWorktree,
         worktree,
     );
+    let clean = b.action_enabled("Clean Up Worktrees…", Action::CleanWorktrees, repo);
     let up = b.action("Move Space Up", Action::MoveSpace(-1));
     let down = b.action("Move Space Down", Action::MoveSpace(1));
     let new_space = b.action("New Space", Action::NewSpace);
     let close = b.action("Close Space", Action::CloseSpace);
     let to_window = b.action("Move Space to Window…", Action::MoveSpacePicker);
+    let sleep = ["Put Space to Sleep", "Wake Space"][usize::from(space.asleep)];
+    let sleep = b.action(sleep, Action::ToggleSpaceSleep);
+    let pin = ["Pin Space", "Unpin Space"][usize::from(space.pinned)];
+    let pin = b.action(pin, Action::ToggleSpacePin);
     let archive = b.action("Archive Space…", Action::ArchiveSpace);
     let archived = b.action("Archived Spaces…", Action::ArchivedSpaces);
     let save = b.action(
@@ -784,8 +874,45 @@ pub fn space_menu(
     let note = b.action("Workspace Note…", Action::WorkspaceNote);
     let status = b.action("Workspace Status…", Action::WorkspaceStatus);
     let nested = b.action("Find Nested Repositories…", Action::FindRepositories);
-    let mut items: Vec<&dyn IsMenuItem> =
-        vec![&rename, &new_tab, &note, &status, &mute, &nested, &save];
+    let mut open: Vec<MenuItem> = space
+        .ports
+        .iter()
+        .take(5)
+        .map(|p| b.action(&format!("Open localhost:{p}"), Action::OpenPort(*p)))
+        .collect();
+    if cfg!(target_os = "macos") {
+        for p in space.ports.iter().take(5) {
+            let open_tab = Action::OpenBrowser(format!("localhost:{p}"));
+            open.push(b.action(&format!("Open localhost:{p} in a Tab"), open_tab));
+        }
+    }
+    for (name, link) in &space.links {
+        open.push(b.action(&format!("Open {name}"), Action::OpenLink(link.clone())));
+    }
+    let apps: Vec<MenuItem> = space
+        .apps
+        .iter()
+        .map(|a| b.action(a, Action::OpenIn(a.clone())))
+        .collect();
+    let apps: Vec<&dyn IsMenuItem> = apps.iter().map(|i| i as _).collect();
+    let open_in = submenu("Open In", &apps);
+    let s0 = sep();
+    let mut items: Vec<&dyn IsMenuItem> = open.iter().map(|i| i as _).collect();
+    if !apps.is_empty() {
+        items.push(&open_in);
+    }
+    if !items.is_empty() {
+        items.push(&s0);
+    }
+    items.extend([
+        &rename as &dyn IsMenuItem,
+        &new_tab,
+        &note,
+        &status,
+        &mute,
+        &nested,
+        &save,
+    ]);
     if let Some(l) = &launch {
         items.push(l);
     }
@@ -793,19 +920,53 @@ pub fn space_menu(
         items.push(d);
     }
     let (s1, s2) = (sep(), sep());
-    items.extend([&s1 as &dyn IsMenuItem, &new_wt, &open_wt, &del_wt, &s2]);
+    items.extend([
+        &s1 as &dyn IsMenuItem,
+        &new_wt,
+        &from,
+        &open_wt,
+        &del_wt,
+        &clean,
+        &s2,
+    ]);
     let s3 = sep();
     items.extend([
-        &up as &dyn IsMenuItem,
+        &pin as &dyn IsMenuItem,
+        &up,
         &down,
         &s3,
         &new_space,
         &to_window,
+        &sleep,
         &archive,
         &archived,
         &close,
     ]);
     let menu = Menu::with_items(&items).expect("menu items are valid");
+    (menu, b.commands)
+}
+
+/// Right-click menu of the sidebar's Tools: of one of them, or (None) of
+/// their heading. `setting` is `sidebar_tools` as it is now.
+pub fn tools_menu(
+    keybinds: &Keybinds,
+    setting: &str,
+    tool: Option<&crate::tools::Tool>,
+) -> (Menu, HashMap<MenuId, Command>) {
+    let mut b = Builder {
+        keybinds,
+        commands: HashMap::new(),
+        next: 4000,
+    };
+    let (label, rest) = match tool {
+        Some(t) => ("Hide This Tool", crate::tools::toggle(setting, t.word)),
+        None => ("Hide Tools", String::new()),
+    };
+    let rest = toml::Value::String(rest).to_string();
+    let hide = b.command(label, Command::Setting("sidebar_tools".into(), rest));
+    let settings = Action::Settings(crate::tools::SETTINGS.into());
+    let customize = b.action("Customize…", settings);
+    let menu = Menu::with_items(&[&hide, &sep(), &customize]).expect("menu items are valid");
     (menu, b.commands)
 }
 
@@ -950,7 +1111,7 @@ pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId
     // Reordering is a drag in the bar itself; the menu only says so.
     let how = b.command(
         "Drag an Agent in the Bar to Move It",
-        Command::Action(Action::Settings),
+        Command::Action(Action::Settings(String::new())),
     );
     how.set_enabled(false);
     let five = b.check(
@@ -977,12 +1138,14 @@ pub fn usage_menu(keybinds: &Keybinds, st: &UsageState) -> (Menu, HashMap<MenuId
         st.meters,
     );
     let docks = dock_items(&mut b, crate::dock::Block::Usage, st.at);
+    let history = b.action("Show History…", Action::Spending);
     let hide = b.command("Hide Usage Bar", set("usage_bar", "false".into()));
-    let settings = b.action("Settings…", Action::Settings);
+    let settings = b.action("Settings…", Action::Settings(String::new()));
     let (s1, s2, s3, s4) = (sep(), sep(), sep(), sep());
     let mut items: Vec<&dyn IsMenuItem> = agents.iter().map(|i| i as &dyn IsMenuItem).collect();
     items.extend([
         &how as &dyn IsMenuItem,
+        &history,
         &s1,
         &five,
         &week,
@@ -1028,6 +1191,7 @@ pub fn pane_menu(
     let to_space = b.action("Move to Space…", Action::MoveToSpace(Some(pane)));
     let to_new_space = b.action("Move to New Space", Action::MoveToNewSpace(Some(pane)));
     let last_output = b.action("Copy Last Command Output", Action::CopyLastOutput);
+    let send = b.action("Send to Agent…", Action::SendToAgent(None, None));
     let fork = b.action(
         "Fork Agent into New Worktree",
         Action::ForkAgent(Some(pane)),
@@ -1036,6 +1200,7 @@ pub fn pane_menu(
         "Hand Off to Another Agent…",
         Action::HandOff(Some(pane), None),
     );
+    let view = b.action("Switch Between Chat and Terminal", Action::ToggleChat);
     let rename = b.command("Change Terminal Title…", Command::RenameTerminal);
     let read_only = b.check(
         "Terminal Read-only",
@@ -1060,10 +1225,12 @@ pub fn pane_menu(
         &to_space,
         &to_new_space,
         &sep(),
+        &view,
         &fork,
         &hand_off,
         &sep(),
         &last_output,
+        &send,
         &rename,
         &read_only,
         &sep(),
@@ -1081,12 +1248,14 @@ pub fn agent_menu(
     key: &str,
     pinned: bool,
     others: &[(String, String, bool)],
+    helpers: bool,
 ) -> (Menu, HashMap<MenuId, Command>) {
     let mut b = Builder {
         keybinds,
         commands: HashMap::new(),
         next: 8000,
     };
+    let its = b.action("Helpers…", Action::Helpers(Some(key.to_string())));
     let pin = b.command(
         if pinned { "Unpin" } else { "Pin to Top" },
         Command::Pin(key.to_string(), !pinned),
@@ -1103,12 +1272,14 @@ pub fn agent_menu(
         .collect();
     let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i as &dyn IsMenuItem).collect();
     let link = submenu("Link With", &refs);
-    let menu = if others.is_empty() {
-        Menu::with_items(&[&pin])
-    } else {
-        Menu::with_items(&[&pin, &link])
+    let mut all: Vec<&dyn IsMenuItem> = vec![&pin];
+    if helpers {
+        all.push(&its);
     }
-    .expect("menu items are valid");
+    if !others.is_empty() {
+        all.push(&link);
+    }
+    let menu = Menu::with_items(&all).expect("menu items are valid");
     (menu, b.commands)
 }
 

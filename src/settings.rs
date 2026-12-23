@@ -14,6 +14,8 @@ pub enum Kind {
         min: f64,
         max: f64,
     },
+    /// Text that is typed; what is shown while there is none.
+    Text(&'static str),
 }
 
 #[derive(Clone, Debug)]
@@ -29,12 +31,24 @@ pub const GALLERY: &str = "Themes";
 /// The section that lists quick commands (edit, delete, new) instead of
 /// option rows.
 pub const COMMANDS: &str = "Commands";
+/// The section about agents: its footer opens agents.toml.
+pub const AGENTS: &str = "Agents";
+pub const WORKTREES: &str = "Worktrees";
+/// The section about speaking instead of typing (macOS).
+pub const DICTATION: &str = "Dictation";
 /// The section for the right end of the tab row (`tab_bar_status`).
 pub const STATUS: &str = "Status Bar";
 
 pub struct Section {
     pub title: &'static str,
     pub items: Vec<Item>,
+}
+
+/// Which section `name` means: its title in small letters, `status_bar`.
+pub fn section_at(name: &str) -> Option<usize> {
+    let known = sections(Vec::new(), Vec::new(), Vec::new());
+    let small = |s: &Section| s.title.to_lowercase().replace(' ', "_");
+    known.iter().position(|s| small(s) == name)
 }
 
 fn choice(values: &[&str]) -> Kind {
@@ -60,6 +74,24 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
         Section {
             title: "General",
             items: vec![
+                item(
+                    "interface",
+                    "Interface",
+                    "app: chats and buttons · terminal: all as text",
+                    choice(&["app", "terminal"]),
+                ),
+                item(
+                    "view_text_size",
+                    "Text size in chats and screens",
+                    "In percent of the interface's text",
+                    num(10.0, 70.0, 250.0),
+                ),
+                item(
+                    "chat_width",
+                    "Width of chats",
+                    "full: the whole pane · column: a column in the middle",
+                    choice(&["full", "column"]),
+                ),
                 item(
                     "window_save_state",
                     "Reopen windows",
@@ -184,12 +216,21 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     choice(&["auto", "always", "never"]),
                 ),
                 item(
+                    "pull_request_status",
+                    "Pull request status",
+                    "How they stand, in Changes and in chats, asked through your gh or glab",
+                    Kind::Bool,
+                ),
+                item(
                     "padding",
                     "Padding",
                     "Space around the terminal text, points",
                     num(2.0, 0.0, 40.0),
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(tool_rows())
+            .collect(),
         },
         Section {
             title: STATUS,
@@ -204,6 +245,18 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "status:space",
                     "Space",
                     "The current space's name",
+                    Kind::Bool,
+                ),
+                item(
+                    "status:resources",
+                    "Resources",
+                    "CPU and memory of everything in the terminals",
+                    Kind::Bool,
+                ),
+                item(
+                    "status:awake",
+                    "Kept awake",
+                    "Says so while the computer is kept from sleeping (see Agents)",
                     Kind::Bool,
                 ),
                 item("status:time", "Clock", "The time of day", Kind::Bool),
@@ -274,10 +327,16 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "When each limit starts over",
                     Kind::Bool,
                 ),
+                item(
+                    "spending_history",
+                    "Spending history",
+                    "What each turn of a chat used, on this computer (Window > Spending…)",
+                    Kind::Bool,
+                ),
             ],
         },
         Section {
-            title: "Agents",
+            title: AGENTS,
             items: vec![
                 item(
                     "agent_toasts",
@@ -322,6 +381,42 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     num(5.0, 0.0, 600.0),
                 ),
                 item(
+                    "agent_view",
+                    "Agents open as",
+                    "auto: as General > Interface · chat · terminal: the agent's own",
+                    choice(&["auto", "chat", "terminal"]),
+                ),
+                item(
+                    "continue_after_limit",
+                    "Go on after a usage limit",
+                    "A chat that hit the plan's limit goes on by itself when it resets",
+                    Kind::Bool,
+                ),
+                item(
+                    "chat_idle_stop",
+                    "Stop idle chat agents",
+                    "After this many minutes; the next message starts it again (0 = never)",
+                    num(15.0, 0.0, 1440.0),
+                ),
+                item(
+                    "chat_snapshots",
+                    "Undo for chats",
+                    "Keeps the project's files before and after each turn (not ignored ones)",
+                    Kind::Bool,
+                ),
+                item(
+                    "chat_diagrams",
+                    "Diagrams in chats",
+                    "Draws Mermaid diagrams and charts in answers; off shows their code",
+                    Kind::Bool,
+                ),
+                item(
+                    "keep_awake",
+                    "Keep the computer awake",
+                    "agents: while one works · on: while Ringmaster is open",
+                    choice(&crate::config::KEEP_AWAKE),
+                ),
+                item(
                     "agent_approvals",
                     "Agents approve helpers",
                     "safe: listed commands only (agent_safe_commands) · all · off: only you",
@@ -330,14 +425,65 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "agent_helpers_max",
                     "Helpers per agent",
-                    "Most helper agents one agent runs at once (ring agent start)",
+                    "Most helper agents one agent has at once; more wait for a place",
                     num(1.0, 1.0, 16.0),
+                ),
+            ],
+        },
+        Section {
+            title: WORKTREES,
+            items: vec![
+                item(
+                    "branch_prefix",
+                    "Branch prefix",
+                    "Before the names of branches Ringmaster makes, me/ for example",
+                    Kind::Text("None"),
+                ),
+                item(
+                    "worktree_teardown",
+                    "Teardown scripts",
+                    "A project's own, before its worktree is deleted · ask: shows it first",
+                    choice(&crate::projectsetup::TEARDOWN),
+                ),
+                item(
+                    "worktree_cleanup",
+                    "Clean up automatically",
+                    "ask: says which could go · auto: removes merged or pushed ones",
+                    choice(&crate::trees::clean::MODES),
+                ),
+                item(
+                    "worktree_cleanup_days",
+                    "Untouched for",
+                    "Days. Changes, unpushed work, own files, pinned or locked: always stay",
+                    num(1.0, 1.0, 365.0),
                 ),
             ],
         },
         Section {
             title: COMMANDS,
             items: Vec::new(),
+        },
+        Section {
+            title: crate::shortcuts::SECTION,
+            items: Vec::new(),
+        },
+        #[cfg(target_os = "macos")]
+        Section {
+            title: DICTATION,
+            items: vec![
+                item(
+                    "dictation_language",
+                    "Language",
+                    "Speech becomes text on this Mac; nothing is recorded or sent",
+                    choice(&[crate::dictation::SYSTEM]),
+                ),
+                item(
+                    "dictation_silence",
+                    "Stop after a silence",
+                    "Seconds without a word until the microphone goes off (0 = never)",
+                    num(1.0, 0.0, 60.0),
+                ),
+            ],
         },
         Section {
             title: "Cursor",
@@ -364,6 +510,23 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
             ],
         },
         Section {
+            title: "Editor",
+            items: vec![
+                item(
+                    "editor_autosave",
+                    "Autosave",
+                    "focus: when you leave the file or pane · delay: 1 s after typing",
+                    choice(&crate::config::EDITOR_AUTOSAVE),
+                ),
+                item(
+                    "editor_format_on_save",
+                    "Format on save",
+                    "With rustfmt, prettier, ruff… if installed, or your [formatters]",
+                    Kind::Bool,
+                ),
+            ],
+        },
+        Section {
             title: "Terminal",
             items: vec![
                 item(
@@ -383,6 +546,12 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                     "clear_to_scrollback",
                     "Clear keeps history",
                     "clear at a prompt moves the screen up",
+                    Kind::Bool,
+                ),
+                item(
+                    "inline_images",
+                    "Inline images",
+                    "Pictures sent as SIXEL or by imgcat",
                     Kind::Bool,
                 ),
                 item(
@@ -420,15 +589,55 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
     ]
 }
 
+/// A switch for each row of the sidebar's Tools.
+fn tool_rows() -> impl Iterator<Item = Item> {
+    let here = crate::tools::TOOLS.iter().filter(|t| t.here());
+    here.map(|t| item(t.key, t.title, t.help, Kind::Bool))
+}
+
+/// Settings at the Tools switches: the section and the first of them.
+pub fn tools_at(sections: &[Section]) -> Option<(usize, usize)> {
+    let tool = |i: &Item| i.key.starts_with("tool:");
+    let mut all = sections.iter().enumerate();
+    all.find_map(|(n, s)| Some((n, s.items.iter().position(tool)?)))
+}
+
+/// The first row shown of a list with room for `fit` rows, so that the
+/// selected one is in view.
+pub fn top_row(top: usize, selected: usize, fit: usize) -> usize {
+    let least = (selected + 1).saturating_sub(fit.max(1));
+    top.clamp(least, selected.max(least))
+}
+
+/// The wheel went `lines` down: the first row shown and the selected one,
+/// which stays in view.
+pub fn wheel(
+    (top, selected): (usize, usize),
+    fit: usize,
+    total: usize,
+    lines: isize,
+) -> (usize, usize) {
+    let fit = fit.max(1);
+    let most = total.saturating_sub(fit);
+    let top = top_row(top, selected, fit);
+    let top = top.saturating_add_signed(lines).min(most);
+    (top, selected.clamp(top, top + fit - 1))
+}
+
 /// Every config key Settings changes, for Reset to Defaults: options
 /// only (quick commands, machines, keybinds and spaces stay).
 pub fn reset_keys() -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = sections(Vec::new(), Vec::new(), Vec::new())
         .iter()
         .flat_map(|s| s.items.iter().map(|i| i.key))
-        .filter(|k| !k.starts_with("status:") && !k.starts_with("usage:"))
+        .filter(|k| {
+            !["status:", "usage:", "tool:"]
+                .iter()
+                .any(|p| k.starts_with(p))
+        })
         .collect();
     keys.extend(["tab_bar_status", "tab_bar_command_interval", "usage_order"]);
+    keys.push("sidebar_tools");
     keys.extend(crate::usage::AGENTS.iter().map(|(id, _)| usage_key(id)));
     keys
 }
@@ -464,13 +673,19 @@ pub fn reset() -> Result<(), String> {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let new = remove_keys(&text, &reset_keys());
     toml::from_str::<toml::Value>(&new).map_err(|e| format!("config.toml: {e}"))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, new).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    crate::config::replace(&path, &new)
 }
 
 /// The words of `tab_bar_status` a Status row turns on and off.
-const STATUS_WORDS: [&str; 5] = ["zoom", "space", "time", "host", "command"];
+const STATUS_WORDS: [&str; 7] = [
+    "zoom",
+    "space",
+    "resources",
+    "awake",
+    "time",
+    "host",
+    "command",
+];
 
 /// Whether `word` is in `status` (`time` also as `time:<format>`).
 fn status_has(status: &str, word: &str) -> bool {
@@ -482,14 +697,19 @@ fn status_has(status: &str, word: &str) -> bool {
 /// `status` with `word` on or off, in the usual order (other words kept
 /// where they are, a `time:<format>` kept as it is).
 fn status_toggle(status: &str, word: &str) -> String {
-    let mut words: Vec<String> = status.split_whitespace().map(str::to_string).collect();
-    if status_has(status, word) {
+    toggle_word(status, word, &STATUS_WORDS)
+}
+
+/// A list of words with `word` on or off, `known` being their usual order.
+pub fn toggle_word(list: &str, word: &str, known: &[&str]) -> String {
+    let mut words: Vec<String> = list.split_whitespace().map(str::to_string).collect();
+    if status_has(list, word) {
         words.retain(|w| w != word && !w.starts_with(&format!("{word}:")));
     } else {
         // Before the first known word that comes after it, else at the end.
         let rank = |w: &str| {
             let k = w.split_once(':').map_or(w, |(k, _)| k);
-            STATUS_WORDS.iter().position(|s| *s == k)
+            known.iter().position(|s| *s == k)
         };
         let mine = rank(word);
         let at = words
@@ -509,6 +729,10 @@ pub fn change(cfg: &Config, item: &Item, delta: i32) -> (&'static str, String) {
             "tab_bar_status",
             toml_string(&status_toggle(&cfg.tab_bar_status, word)),
         );
+    }
+    if let Some(word) = item.key.strip_prefix("tool:") {
+        let words = crate::tools::toggle(&cfg.sidebar_tools, word);
+        return ("sidebar_tools", toml_string(&words));
     }
     if let Some(id) = item.key.strip_prefix("usage:") {
         let on = crate::usage::picked(cfg, id);
@@ -586,6 +810,8 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "usage_codex" => b(cfg.usage_codex),
         "usage_opencode" => b(cfg.usage_opencode),
         "usage_agy" => b(cfg.usage_agy),
+        "spending_history" => b(cfg.spending_history),
+        k if k.starts_with("tool:") => b(status_has(&cfg.sidebar_tools, &k[5..])),
         k if k.starts_with("usage:") => b(crate::usage::picked(cfg, &k[6..])),
         "usage_style" => cfg.usage_style.clone(),
         "usage_resets" => b(cfg.usage_resets),
@@ -595,7 +821,26 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "desktop_notifications" => b(cfg.desktop_notifications),
         "theme_follow_system" => b(cfg.theme_follow_system),
         "update_check" => b(cfg.update_check),
+        "pull_request_status" => b(cfg.pull_request_status),
         "command_notify_after" => n(cfg.command_notify_after as f64),
+        "agent_view" => cfg.agent_view.clone(),
+        "interface" => cfg.interface.clone(),
+        "view_text_size" => n(cfg.view_text_size as f64),
+        "chat_width" => cfg.chat_width.clone(),
+        "continue_after_limit" => b(cfg.continue_after_limit),
+        "chat_idle_stop" => n(cfg.chat_idle_stop as f64),
+        "chat_snapshots" => b(cfg.chat_snapshots),
+        "branch_prefix" => cfg.branch_prefix.clone(),
+        "chat_diagrams" => b(cfg.chat_diagrams),
+        "worktree_teardown" => cfg.worktree_teardown.clone(),
+        "worktree_cleanup" => cfg.worktree_cleanup.clone(),
+        "worktree_cleanup_days" => n(cfg.worktree_cleanup_days as f64),
+        "dictation_language" => match cfg.dictation_language.as_str() {
+            "" => crate::dictation::SYSTEM.to_string(),
+            l => l.to_string(),
+        },
+        "dictation_silence" => n(cfg.dictation_silence as f64),
+        "keep_awake" => cfg.keep_awake.clone(),
         "agent_approvals" => cfg.agent_approvals.clone(),
         "agent_helpers_max" => n(cfg.agent_helpers_max as f64),
         "sound_done" => cfg.sound_done.clone(),
@@ -606,10 +851,13 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "copy_on_select" => b(cfg.copy_on_select),
         "cursor_click_to_move" => b(cfg.cursor_click_to_move),
         "clear_to_scrollback" => b(cfg.clear_to_scrollback),
+        "inline_images" => b(cfg.inline_images),
         "scrollback_restore" => b(cfg.scrollback_restore),
         "option_as_alt" => b(cfg.option_as_alt),
         "mouse_reporting" => b(cfg.mouse_reporting),
         "clipboard_write" => b(cfg.clipboard_write),
+        "editor_autosave" => cfg.editor_autosave.clone(),
+        "editor_format_on_save" => b(cfg.editor_format_on_save),
         "shell_integration" => b(cfg.shell_integration),
         "shell_cursor" => b(cfg.shell_cursor),
         "tab_bar_command_interval" => n(cfg.tab_bar_command_interval),
@@ -646,6 +894,7 @@ pub fn font_choices(available: &[String], current: &str) -> Vec<String> {
 pub fn step(kind: &Kind, now: &str, delta: i32) -> String {
     match kind {
         Kind::Bool => (now != "on").to_string(),
+        Kind::Text(_) => toml_string(now),
         Kind::Choice(values) => {
             let n = values.len().max(1) as i32;
             let i = values.iter().position(|v| v == now).map_or(0, |i| i as i32);
@@ -667,6 +916,14 @@ pub fn step(kind: &Kind, now: &str, delta: i32) -> String {
             }
         }
     }
+}
+
+/// The line of config.toml for a typed value, or why it can't be one.
+pub fn typed(key: &str, text: &str) -> Result<String, String> {
+    if key == "branch_prefix" {
+        crate::branchname::check_prefix(text)?;
+    }
+    Ok(toml_string(text))
 }
 
 /// `theme = <this>` for a theme picked by name.
@@ -722,9 +979,7 @@ pub fn save(key: &str, value: &str) -> Result<(), String> {
     let new = upsert(&text, key, value);
     // Never write a file that no longer parses.
     toml::from_str::<toml::Value>(&new).map_err(|e| format!("config.toml: {e}"))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, new).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    crate::config::replace(&path, &new)
 }
 
 #[cfg(test)]
@@ -824,6 +1079,10 @@ mod tests {
         assert_eq!(status_toggle("zoom time", "space"), "zoom space time");
         assert_eq!(status_toggle("time:%H:%M", "time"), "");
         assert_eq!(status_toggle("time:%H:%M", "zoom"), "zoom time:%H:%M");
+        assert_eq!(
+            status_toggle("zoom space time", "resources"),
+            "zoom space resources time"
+        );
         assert_eq!(status_toggle("time hello", "host"), "time hello host");
         assert_eq!(status_toggle("", "command"), "command");
         assert!(status_has("zoom time:%R", "time"));
@@ -833,8 +1092,54 @@ mod tests {
         assert_eq!(current(&cfg, "status:host"), "off");
         assert_eq!(
             change(&cfg, &it, 1),
-            ("tab_bar_status", "\"zoom space time host\"".to_string())
+            (
+                "tab_bar_status",
+                "\"zoom space awake time host\"".to_string()
+            )
         );
+    }
+
+    #[test]
+    fn a_wrong_prefix_is_refused() {
+        assert_eq!(typed("branch_prefix", "haos/").unwrap(), "\"haos/\"");
+        assert_eq!(typed("branch_prefix", "").unwrap(), "\"\"");
+        let e = typed("branch_prefix", "my work/").unwrap_err();
+        assert!(e.ends_with("it has a space in it"), "{e}");
+    }
+
+    #[test]
+    fn tool_rows_toggle_words_of_sidebar_tools() {
+        let mut cfg = Config::default();
+        let it = item("tool:spending", "", "", Kind::Bool);
+        assert_eq!(current(&cfg, it.key), "on");
+        cfg.sidebar_tools = "helpers extensions".into();
+        assert_eq!(current(&cfg, it.key), "off");
+        let want = "\"helpers spending extensions\"".to_string();
+        assert_eq!(change(&cfg, &it, 1), ("sidebar_tools", want));
+        assert!(reset_keys().contains(&"sidebar_tools"));
+        assert!(reset_keys().iter().all(|k| !k.contains(':')));
+        let all = sections(Vec::new(), Vec::new(), Vec::new());
+        let (section, first) = tools_at(&all).unwrap();
+        assert_eq!(all[section].title, "Layout");
+        assert_eq!(all[section].items[first].key, "tool:schedules");
+        let last = all[section].items.last().map(|i| i.key);
+        assert_eq!(last, Some("tool:extensions"));
+    }
+
+    #[test]
+    fn the_wheel_moves_a_long_list() {
+        // Room for 5 of 12 rows.
+        assert_eq!(wheel((0, 0), 5, 12, 1), (1, 1));
+        assert_eq!(wheel((1, 3), 5, 12, 1), (2, 3), "selected and in view");
+        assert_eq!(wheel((2, 3), 5, 12, 99), (7, 7));
+        assert_eq!(wheel((7, 11), 5, 12, -99), (0, 4));
+        assert_eq!(wheel((0, 2), 5, 3, 1), (0, 2), "all of it shows");
+        assert_eq!(wheel((0, 0), 0, 0, 1), (0, 0));
+        // Keys and clicks move the list only as far as they must.
+        assert_eq!(top_row(3, 5, 5), 3);
+        assert_eq!(top_row(3, 8, 5), 4);
+        assert_eq!(top_row(3, 1, 5), 1);
+        assert_eq!(top_row(9, 0, 5), 0);
     }
 
     #[test]
@@ -871,7 +1176,7 @@ mod tests {
         ) {
             for it in s.items {
                 let now = current(&cfg, it.key);
-                if !matches!(it.kind, Kind::Choice(_)) {
+                if !matches!(it.kind, Kind::Choice(_) | Kind::Text(_)) {
                     assert!(!now.is_empty(), "{} has no value", it.key);
                 }
                 let (key, v) = change(&cfg, &it, 1);

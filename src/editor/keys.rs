@@ -60,6 +60,10 @@ pub enum Event {
         px: u32,
     },
     Paste(String),
+    /// The pane got or lost the focus (mode 1004).
+    Focus(bool),
+    /// The terminal's answer to an OSC query: `11;rgb:1010/0f0f/0d0d`.
+    Osc(String),
 }
 
 /// Bytes in, events out; keeps a partial sequence for the next read.
@@ -118,17 +122,16 @@ impl Decoder {
         }
     }
 
-    /// A lone Esc that waited: it was the Esc key.
+    /// A lone Esc that waited: it was the Esc key. The same for `Esc ]`,
+    /// which could have started an answer: Alt+].
     pub fn flush(&mut self) -> Vec<Event> {
-        if self.buf == b"\x1b" {
-            self.buf.clear();
-            return vec![Event::Key(Key {
-                key: K::Esc,
-                mods: 0,
-                text: None,
-            })];
-        }
-        Vec::new()
+        let k = match &self.buf[..] {
+            b"\x1b" => key(K::Esc, 0),
+            b"\x1b]" => key(K::Char(']'), m::ALT),
+            _ => return Vec::new(),
+        };
+        self.buf.clear();
+        vec![k]
     }
 
     pub fn pending(&self) -> bool {
@@ -183,6 +186,7 @@ fn parse(b: &[u8]) -> Parsed {
             };
             Parsed::Event(3, key(k, 0))
         }
+        b']' if b.len() == 2 || b[2].is_ascii_digit() => osc(b),
         // Esc + key: Alt (legacy).
         _ => match plain(&b[1..]) {
             Parsed::Event(n, Event::Key(mut k)) => {
@@ -193,6 +197,28 @@ fn parse(b: &[u8]) -> Parsed {
             Parsed::Need => Parsed::Need,
             _ => Parsed::Event(1, key(K::Esc, 0)),
         },
+    }
+}
+
+/// `ESC ] text`, ended by BEL or `ESC \`.
+fn osc(b: &[u8]) -> Parsed {
+    /// Longer than any answer to what the programs here ask.
+    const LONGEST: usize = 1024;
+    let text = &b[2..];
+    let Some(end) = text.iter().position(|c| *c == 7 || *c == 0x1b) else {
+        return if b.len() > LONGEST {
+            Parsed::Skip(b.len())
+        } else {
+            Parsed::Need
+        };
+    };
+    let said = Event::Osc(String::from_utf8_lossy(&text[..end]).into_owned());
+    match (text[end], text.get(end + 1)) {
+        (7, _) => Parsed::Event(2 + end + 1, said),
+        (_, None) => Parsed::Need,
+        (_, Some(b'\\')) => Parsed::Event(2 + end + 2, said),
+        // Cut short by the next sequence.
+        _ => Parsed::Skip(2 + end),
     }
 }
 
@@ -269,6 +295,7 @@ fn csi(b: &[u8]) -> Parsed {
         return Parsed::Skip(n); // releases
     }
     let k = match fin {
+        b'I' | b'O' if body.is_empty() => return Parsed::Event(n, Event::Focus(fin == b'I')),
         b'A' => K::Up,
         b'B' => K::Down,
         b'C' => K::Right,
@@ -408,6 +435,39 @@ mod tests {
             mods,
             text: text.map(String::from),
         })
+    }
+
+    #[test]
+    fn answers_of_the_terminal_are_no_keys() {
+        let mut d = Decoder::default();
+        // Cut anywhere, with keys around and the device attributes after.
+        let bytes = b"j\x1b]10;rgb:e0/d0/c0\x1b\\\x1b]11;rgb:10/11/12\x07\x1b[?62;22ck";
+        let mut got = Vec::new();
+        for b in bytes.chunks(3) {
+            got.extend(d.feed(b));
+        }
+        assert_eq!(
+            got,
+            [
+                key_ev(K::Char('j'), 0, Some("j")),
+                Event::Osc("10;rgb:e0/d0/c0".into()),
+                Event::Osc("11;rgb:10/11/12".into()),
+                key_ev(K::Char('k'), 0, Some("k")),
+            ]
+        );
+        // A slow answer (ssh) is waited for.
+        assert!(d.feed(b"\x1b]11;rgb:10/1").is_empty());
+        assert!(d.flush().is_empty() && d.pending());
+        assert_eq!(d.feed(b"1/12\x07"), [Event::Osc("11;rgb:10/11/12".into())]);
+        // Alt+] of a terminal without the kitty protocol.
+        assert!(d.feed(b"\x1b]").is_empty());
+        assert_eq!(d.flush(), [k(K::Char(']'), m::ALT)]);
+        assert_eq!(
+            d.feed(b"\x1b]a"),
+            [k(K::Char(']'), m::ALT), key_ev(K::Char('a'), 0, Some("a"))]
+        );
+        assert_eq!(one(b"\x1b[I"), Event::Focus(true));
+        assert_eq!(one(b"\x1b[O"), Event::Focus(false));
     }
 
     #[test]

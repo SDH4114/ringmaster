@@ -112,12 +112,64 @@ impl Drop for CoreTerm {
         if let Ok(mut r) = self.routes.lock() {
             r.remove(&self.id);
         }
-        if !self.keep.get() {
+        // A crash drops every pane too, and the agents in them must go on:
+        // the next launch finds them in the core.
+        if !self.keep.get() && !std::thread::panicking() {
             // Closing a pane ends its terminal (like closing a shell).
             self.client.cast(Op::Rm {
                 t: self.id.clone(),
                 from: None,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    /// A pane of the terminal `t1`, and the core's end of its connection.
+    fn pane() -> (CoreTerm, UnixStream) {
+        let (window, core) = UnixStream::pair().unwrap();
+        core.set_nonblocking(true).unwrap();
+        let term = CoreTerm {
+            id: "t1".into(),
+            client: Arc::new(Client::open(window, |_| {}).unwrap()),
+            pid: 0,
+            keep: Cell::new(false),
+            routes: CoreRoutes::default(),
+        };
+        (term, core)
+    }
+
+    /// What the core was told so far.
+    fn told(core: &mut UnixStream) -> String {
+        let mut buf = [0; 4096];
+        let n = core.read(&mut buf).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    #[test]
+    fn closing_a_pane_ends_its_terminal() {
+        let (term, mut core) = pane();
+        drop(term);
+        assert!(told(&mut core).contains("\"rm\""));
+        let (term, mut core) = pane();
+        term.keep.set(true);
+        drop(term);
+        assert_eq!(told(&mut core), "");
+    }
+
+    #[test]
+    fn a_crash_of_the_window_leaves_the_terminals_running() {
+        let (term, mut core) = pane();
+        let crash = std::thread::spawn(move || {
+            let _term = term;
+            panic!("a crash this test asks for");
+        });
+        assert!(crash.join().is_err());
+        assert_eq!(told(&mut core), "");
     }
 }

@@ -288,11 +288,21 @@ fn question_above(above: &[(bool, &str)]) -> String {
 }
 
 const MARK: &str = "ring-found:";
+const PATH_MARK: &str = "ring-path:";
+
+/// The shell's PATH as the probe printed it.
+pub fn parse_path(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(PATH_MARK))
+        .rfind(|p| !p.is_empty())
+        .map(str::to_string)
+}
 
 /// The shell script that prints `ring-found:<cmd>` for each installed one.
 pub fn probe_script(commands: &[&str]) -> String {
     format!(
-        "for c in {}; do command -v \"$c\" >/dev/null 2>&1 && echo \"{MARK}$c\"; done",
+        "echo \"{PATH_MARK}$PATH\"; for c in {}; do command -v \"$c\" >/dev/null 2>&1 && echo \"{MARK}$c\"; done",
         commands.join(" ")
     )
 }
@@ -308,17 +318,17 @@ pub fn parse_found(output: &str) -> Vec<String> {
 
 /// Which `KNOWN` commands the user's shell can run (`shell`: path of a
 /// POSIX shell; interactive + login so PATH from .zshrc counts). Gives up
-/// after `timeout` (an empty list).
-pub fn installed(shell: &str, timeout: Duration) -> Vec<String> {
+/// after `timeout` (an empty list). Also that shell's PATH, for agents
+/// started without one.
+pub fn installed(shell: &str, timeout: Duration) -> (Vec<String>, Option<String>) {
     let cmds: Vec<&str> = KNOWN.iter().map(|(_, c)| *c).collect();
-    let Ok(mut child) = Command::new(shell)
-        .args(["-lic", &probe_script(&cmds)])
+    let mut cmd = Command::new(shell);
+    cmd.args(["-lic", &probe_script(&cmds)])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return Vec::new();
+        .stderr(Stdio::null());
+    let Ok(mut child) = crate::procs::own_session(&mut cmd).spawn() else {
+        return (Vec::new(), None);
     };
     let start = Instant::now();
     loop {
@@ -329,13 +339,13 @@ pub fn installed(shell: &str, timeout: Duration) -> Vec<String> {
                     use std::io::Read;
                     let _ = so.read_to_string(&mut out);
                 }
-                return parse_found(&out);
+                return (parse_found(&out), parse_path(&out));
             }
             Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(30)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Vec::new();
+                return (Vec::new(), None);
             }
         }
     }

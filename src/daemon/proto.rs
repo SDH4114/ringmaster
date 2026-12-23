@@ -105,6 +105,10 @@ pub enum Op {
         /// its parent, or agents the user linked it with.
         #[serde(default)]
         from: Option<String>,
+        /// What the agent that started it hears instead of that it exited;
+        /// only from a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Forget a finished terminal (kills it first if it still runs).
     Rm {
@@ -182,6 +186,16 @@ pub enum Op {
     TrustProject {
         dir: String,
         summary: String,
+        /// The schedule it is for; none: a helper agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<String>,
+        /// The hash of the file it is in.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        hash: String,
+        /// The helper waits for a place: a yes is kept until it starts and
+        /// asks again, about the same file.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        later: bool,
     },
     /// A window app's answer to a `trust` query (`q` from the event).
     TrustAnswer {
@@ -206,6 +220,17 @@ pub enum Op {
         allow: bool,
         #[serde(default)]
         always: bool,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// schedules.toml changed; with `run`, that schedule starts now (only a
+    /// person starts one: refused when `from` is an agent).
+    Schedules {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<String>,
+        /// The old and the new name of one: its history goes along.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed: Option<(String, String)>,
         #[serde(default)]
         from: Option<String>,
     },
@@ -277,6 +302,9 @@ pub struct Run {
     /// a restored window pane whose terminal was gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
+    /// Labels it has from the start.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 fn yes() -> bool {
@@ -302,6 +330,9 @@ pub struct Info {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub status: Option<Report>,
+    /// When its state became what it is, seconds since the Unix epoch.
+    #[serde(default)]
+    pub status_at: u64,
     #[serde(default)]
     pub parent: Option<String>,
     #[serde(default)]
@@ -327,6 +358,9 @@ pub struct Info {
     /// Agents the user let it message and steer (`ring link`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
+    /// What came of a helper's last turn. Only in the answer to `Get`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

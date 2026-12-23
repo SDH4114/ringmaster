@@ -4,18 +4,27 @@
 mod activity;
 mod agents;
 mod agenttask;
+mod appview;
 mod archive;
 mod backend;
+mod branchname;
+mod browser;
 #[cfg(not(target_os = "macos"))]
 #[path = "linux/cg.rs"]
 mod cg;
+mod chat;
 mod checkpoint;
 mod chrome;
 mod config;
+mod conflicts;
+mod cut;
 mod daemon;
+mod diagram;
+mod dictation;
 mod dock;
 mod editor;
 mod engine;
+mod extensions;
 #[cfg(not(target_os = "macos"))]
 #[path = "linux/fc.rs"]
 mod fc;
@@ -23,7 +32,10 @@ mod filebrowser;
 mod gitreview;
 #[cfg(target_os = "macos")]
 mod glass;
+mod goto;
+mod helpers;
 mod icons;
+mod importer;
 mod machines;
 mod markdown;
 mod menu;
@@ -35,32 +47,49 @@ mod motion;
 mod muda;
 // The platform: AppKit on macOS, freedesktop tools on Linux.
 mod notice;
+mod openin;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(not(target_os = "macos"), path = "linux/os.rs")]
 mod os;
 mod palette;
 mod panels;
 mod popup;
+mod pr;
 #[cfg(target_os = "macos")]
 mod present;
 mod presets;
+mod procs;
+mod profiles;
 mod projects;
 mod projectsetup;
 mod quickcmd;
 mod rename;
+mod review;
+mod schedules;
 mod session;
 mod settings;
+mod shortcuts;
 mod sidebar;
+mod snapshots;
 mod sound;
 mod spaceform;
+mod spending;
 #[cfg_attr(not(target_os = "macos"), path = "linux/symbols.rs")]
 mod symbols;
 mod tabstatus;
+mod taskfolder;
+mod tips;
+mod tools;
+mod top;
+mod trees;
+mod tui;
 #[cfg_attr(not(target_os = "macos"), path = "linux/uifont.rs")]
 mod uifont;
 mod update;
 mod usage;
 mod viewer;
+#[cfg_attr(not(target_os = "macos"), path = "linux/webview.rs")]
+mod webview;
 mod wgpu_gpu;
 mod workspace;
 mod worktree;
@@ -77,7 +106,7 @@ macro_rules! win_ref {
     };
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -85,6 +114,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 include!("files_ui.rs");
 include!("workspace_ui.rs");
+include!("browser_ui.rs");
+include!("chat_ui.rs");
+include!("goto_ui.rs");
+include!("shortcuts_ui.rs");
+include!("send_ui.rs");
+include!("clean_ui.rs");
+include!("dictation_ui.rs");
+include!("picture_ui.rs");
+include!("limit_ui.rs");
+include!("tools_ui.rs");
 
 use backend::Backend;
 use std::time::{Duration, Instant};
@@ -160,6 +199,9 @@ fn animation_due(now: Instant, active: bool, next: &mut Option<Instant>, period:
     }
 }
 
+/// A pane to restore: its folder, core terminal, scrollback file, chat.
+type SavedPane = (PathBuf, Option<String>, Option<String>, Option<String>);
+
 fn dialog_check_needed(term: &Term, reported: bool) -> bool {
     !term.at_input
         || reported
@@ -172,8 +214,8 @@ fn dialog_check_needed(term: &Term, reported: bool) -> bool {
 enum UserEvent {
     Repositories(WindowId, workspace::SpaceId, Result<Vec<PathBuf>, String>),
     LocalOperation(WindowId, &'static str, Result<String, String>),
-    GitSync(WindowId, gitreview::SyncPlan),
-    CommitStaged(WindowId, PathBuf, String),
+    GitSync(WindowId, Vec<gitreview::SyncPlan>),
+    CommitStaged(WindowId, gitreview::Batch, String),
     IndexChanged(WindowId, Result<(), String>),
     FileResults(
         WindowId,
@@ -199,13 +241,27 @@ enum UserEvent {
     WindowQuery(u64),
     /// `ring agent start` asks the person to trust a project's setup:
     /// (query id, project folder, what ringmaster.toml asks for).
-    TrustQuery(u64, String, String),
+    TrustQuery(u64, String, String, String),
     /// A commit subject an agent drafted for a space (or why not).
     CommitDraft(WindowId, workspace::SpaceId, Result<String, String>),
     PtyOutput(PaneId, Vec<u8>),
     PtyExited(PaneId),
+    /// Saved sessions of one agent, for the open list of them.
+    ChatSessions(WindowId, Vec<chat::history::Saved>),
+    /// The files of the project Go To was opened in.
+    ProjectFiles(WindowId, PathBuf, Vec<String>),
+    /// The session of the agent in this pane is known: `ring chat <args>`
+    /// takes its place.
+    SwitchToChat(PaneId, String),
+    /// A file picked for the next message of this pane's chat.
+    ChatFile(PaneId, PathBuf),
+    /// The microphone, the recognizer or macOS, for dictation number `0`.
+    Dictation(u64, dictation::News),
+    DictationLanguages(Vec<dictation::Language>),
     /// A core terminal changed size (in order with its output).
     CoreResize(PaneId, usize, usize),
+    /// A web view has something to say.
+    Web,
     /// A menu item was chosen (menu bar or right-click menu).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Menu(muda::MenuId),
@@ -218,9 +274,15 @@ enum UserEvent {
     ConfirmClose(WindowId, Action),
     /// "Rename Space…" finished for the space of this window.
     SetSpaceName(WindowId, Option<String>),
-    /// "Delete" in the worktree sheet: (window, main checkout, checkout,
-    /// force).
-    DeleteWorktree(WindowId, PathBuf, PathBuf, bool),
+    /// What is in a checkout that is to be deleted, for the sheet that asks.
+    WorktreeSeen(WindowId, Result<Box<trees::Deletion>, String>),
+    /// The yes to it.
+    DeleteWorktree(WindowId, Box<trees::Doom>),
+    /// The project's teardown script ran in it: whether it worked.
+    TornDown(WindowId, Box<trees::Doom>, Result<(), String>),
+    WorktreeDeleted(Result<String, String>),
+    /// A look by the automatic cleanup is over.
+    Cleaned(Result<trees::clean::Outcome, String>),
     /// New output of the tab row's status command (from runner `0`).
     StatusText(u64, String),
     /// A folder picked for the New Space window.
@@ -231,6 +293,27 @@ enum UserEvent {
     Core(serde_json::Value),
     /// The connection to the core closed.
     CoreGone,
+    /// GitHub answered about a branch's pull request (`pr::brief`).
+    PullRequest,
+    /// The branch in this checkout has a name now, instead of its stand-in.
+    BranchNamed(PathBuf, String, Result<String, String>),
+    /// What the agent of this chat needs to repair a pull request.
+    PullRepair(PaneId, Result<(String, String), String>),
+    /// Servers found in the terminals, what everything there takes.
+    Ports(Vec<(PaneId, procs::Port)>),
+    Resources(String),
+    /// The branches of this repository, for the open list of what new work
+    /// can start from.
+    WorkBranches(PathBuf, Vec<pr::source::Item>),
+    /// Its pull requests and issues, for the same list.
+    WorkOnline(PathBuf, Result<Vec<pr::source::Item>, String>),
+    /// The one that was asked for by its number.
+    WorkFound(
+        WindowId,
+        PathBuf,
+        Result<pr::source::Item, String>,
+        Option<String>,
+    ),
     /// GitHub answered: a newer release (None = this is the newest);
     /// `manual`: asked by the user (says "up to date" too).
     UpdateChecked(Result<Option<update::Release>, String>, bool),
@@ -239,6 +322,8 @@ enum UserEvent {
     /// A template's agent started in the core (its terminal id), for this
     /// window, folder, as a new space.
     TemplateStarted(Result<String, String>, Option<WindowId>, PathBuf, bool),
+    /// The one that goes on for a chat at its usage limit started.
+    WentOn(Box<WentOn>),
 }
 
 /// An agent session continued in a new worktree once it is ready.
@@ -253,24 +338,67 @@ struct ForkTask {
     transcript: String,
 }
 
+/// The worktree a new workspace gets.
+struct NewTree {
+    /// Blank: named after its first message.
+    branch: String,
+    start: Option<String>,
+    only: Vec<String>,
+    /// A task over these repositories in the folder; none: it is one.
+    repos: Vec<PathBuf>,
+}
+
+/// A `ringmaster.toml` a new workspace is set up by.
+#[derive(Clone)]
+struct Setup {
+    /// Its repository in the folder of a task, blank for the workspace.
+    at: PathBuf,
+    config: projectsetup::Config,
+    prepared: bool,
+    /// Ran successfully: a retry (after the space couldn't open) doesn't
+    /// run it again.
+    done: bool,
+}
+
+/// What a new workspace is made for.
+#[derive(Clone, Default)]
+enum Why {
+    #[default]
+    Itself,
+    /// The agent to start there with the old session's context.
+    Fork(ForkTask),
+    /// An issue, a pull request or a branch.
+    Work(pr::source::Work),
+}
+
 #[derive(Clone)]
 struct WorkspaceCreation {
     preset: presets::Preset,
     source: PathBuf,
     branch: Option<String>,
     start: Option<String>,
+    /// The folders to check out, if not all.
+    only: Vec<String>,
     save: bool,
     parent: Option<workspace::SpaceId>,
-    config: Option<projectsetup::Config>,
+    repos: Vec<PathBuf>,
+    setups: Vec<Setup>,
     created: Option<PathBuf>,
-    prepared: bool,
-    /// Setup ran successfully: a retry (after the space couldn't open)
-    /// doesn't run it again.
-    setup_done: bool,
     /// Shared folders left out because the source didn't have them yet.
     skipped: Vec<String>,
-    /// Fork Agent: the agent to start there with the old session's context.
-    fork: Option<ForkTask>,
+    why: Why,
+    /// The first message for its agent, for the person to finish.
+    draft: Option<String>,
+}
+
+/// The open list of what new work can start from.
+struct Sources {
+    service: pr::hub::Service,
+    wid: WindowId,
+    root: PathBuf,
+    branches: Vec<pr::source::Item>,
+    /// None: GitHub is being asked. Err: why it has nothing.
+    online: Option<Result<(), String>>,
 }
 
 /// One shell: terminal state + parser + process.
@@ -295,10 +423,15 @@ struct Pane {
     /// The command running in its shell (OSC 133;C): when it started and
     /// its title.
     command: Option<(Instant, String)>,
+    /// The title of the last one, running or not.
+    ran: String,
     /// Name or command of a core terminal, for when it sets no title.
     label: Option<String>,
     /// Copy mode (vi keys over the scrollback), when on.
     copy: Option<engine::copymode::CopyMode>,
+    /// How the chat in `term.chat` is shown: scroll, open parts, the
+    /// message being written.
+    chat_view: std::cell::RefCell<ChatView>,
 }
 
 /// Search in a pane's scrollback (Ghostty's start_search & co).
@@ -312,6 +445,19 @@ struct Search {
     dirty: bool,
     /// The query changed: select the match nearest the bottom.
     reselect: bool,
+}
+
+impl Pane {
+    /// To the next match of the open search. False: none.
+    fn next_match(&mut self, older: bool) -> bool {
+        let Some(search) = &mut self.search else {
+            return false;
+        };
+        if self.term.chat.is_some() {
+            return self.chat_view.borrow_mut().next_match(older);
+        }
+        search.navigate(&mut self.term, older)
+    }
 }
 
 impl Search {
@@ -463,7 +609,7 @@ impl Pane {
         } else {
             s.app.as_str()
         };
-        match s.state.as_str() {
+        match s.shown() {
             "blocked" => {
                 let why = s.kind.as_deref().unwrap_or("needs you");
                 Some((4, "●", format!("{what}: {why}")))
@@ -474,6 +620,7 @@ impl Pane {
                 let pct = s.progress.map(|p| format!(" {p}%")).unwrap_or_default();
                 Some((1, "◌", format!("{what}: working{pct}")))
             }
+            "paused" => Some((1, "‖", format!("{what}: paused"))),
             _ => None,
         }
     }
@@ -574,6 +721,8 @@ struct Win {
     peek_prev: PaneId,
     /// The settings screen, when open: (section, selected row).
     settings: Option<(usize, usize)>,
+    /// Its Shortcuts section.
+    shortcuts: shortcuts::Page,
     /// No spaces or terminals left: the window stays open with an empty
     /// screen (Ringmaster doesn't quit). The book keeps one ghost tab whose
     /// panes are gone; the next new tab replaces it.
@@ -610,6 +759,15 @@ struct Win {
     /// Terminal mode: just the panes, like Ghostty (no sidebar, tab row,
     /// usage bar, pane headers or lists; they come back as they were).
     bare: bool,
+    /// How far the sidebar's rows are scrolled; the row in front in the
+    /// last picture (a new one comes into view), and an agent a key went to.
+    side_scroll: sidebar::Scroll,
+    side_current: Option<sidebar::Click<Spot, PaneId>>,
+    side_agent: Option<PaneId>,
+    side_clicked: Option<Instant>,
+    /// The first settings row shown, and how many fit.
+    settings_top: usize,
+    settings_fit: usize,
     /// The sidebar folding to the left (false) or opening (true) since.
     side_slide: Option<(Instant, bool)>,
     /// The Files and Changes lists, when open (each its own block; both
@@ -633,10 +791,73 @@ struct PanelView {
     rows: Vec<panels::Row>,
     /// Its folder (repo top for Changes), or why it shows nothing.
     root: Option<PathBuf>,
+    /// The merge that waits there (Changes).
+    stopped: Option<panels::Stopped>,
+    /// The repositories of a folder that is none itself, and the one that
+    /// was picked; None is all of them (Changes).
+    repos: Vec<panels::Repo>,
+    repo: Option<PathBuf>,
+    /// The folders its checkout is limited to (Files).
+    only: Option<Vec<String>>,
     note: String,
     /// Folders expanded (Files).
     open: std::collections::HashSet<PathBuf>,
     scroll: usize,
+}
+
+impl PanelView {
+    /// What changed in `dir`. In a folder with several repositories that is
+    /// all of them, or the one that was picked: `root` says which.
+    fn changes(&mut self, dir: &std::path::Path) -> Result<(PathBuf, Vec<panels::Row>), String> {
+        let one = match taskfolder::read(dir) {
+            Some(_) => Err(String::new()),
+            None => panels::changes(dir),
+        };
+        let Err(why) = one else {
+            self.repos.clear();
+            return one;
+        };
+        let all = taskfolder::repos(dir);
+        if all.is_empty() {
+            return Err(why);
+        }
+        if all.len() > taskfolder::MOST {
+            let n = all.len();
+            return Err(format!("{n} repositories: open one as a space"));
+        }
+        self.repo = self
+            .repo
+            .take()
+            .filter(|r| all.iter().any(|a| dir.join(a) == *r));
+        let (repos, rows) = panels::changes_of(dir, &all, self.repo.as_deref());
+        self.repos = repos;
+        Ok((self.repo.clone().unwrap_or(dir.into()), rows))
+    }
+
+    /// Changes of several repositories, none of them picked.
+    fn several(&self) -> bool {
+        !self.repos.is_empty() && self.repo.is_none()
+    }
+
+    /// The repository this file is in, of several.
+    fn repo_of(&self, path: &std::path::Path) -> Option<&panels::Repo> {
+        self.repos.iter().find(|r| path.starts_with(&r.path))
+    }
+
+    /// The files in the list, without the headings.
+    fn files(&self) -> usize {
+        self.rows.iter().filter(|r| !r.dir).count()
+    }
+}
+
+/// The color of what is said about a pull request.
+fn pull_color(tone: pr::brief::Tone, palette: &[u32], quiet: u32) -> u32 {
+    match tone {
+        pr::brief::Tone::Bad => palette[9],
+        pr::brief::Tone::Busy => palette[11],
+        pr::brief::Tone::Good => palette[10],
+        pr::brief::Tone::Quiet => quiet,
+    }
 }
 
 /// The block a list sits in.
@@ -678,6 +899,8 @@ struct Toast {
     action: Option<Action>,
     /// An Allow button: the agent in `target` asks for a permission.
     allow: bool,
+    /// Or a button that does `action`.
+    button: Option<&'static str>,
     /// Or an agent's message to another agent waits (core ask id).
     peer: Option<u64>,
     until: Instant,
@@ -723,6 +946,8 @@ enum Ui {
     CmdFormClose,
     /// The find bar of a pane.
     Find(PaneId, chrome::FindHit),
+    /// A browser pane's toolbar, notes and page.
+    Web(PaneId, chrome::WebHit),
     FormClose,
     /// A floating pane's terminal (clicks go to the pane, not the
     /// interface under it).
@@ -1009,19 +1234,22 @@ impl Win {
                     v.root = None;
                     v.note = "Changes on SSH hosts are not available yet".into();
                 }
-                panels::Kind::Changes => match panels::changes(&dir) {
+                panels::Kind::Changes => match v.changes(&dir) {
                     Ok((top, rows)) => {
-                        v.note = if rows.is_empty() {
+                        v.note = if rows.iter().all(|r| r.dir) {
                             "No changes".into()
                         } else {
                             String::new()
                         };
+                        v.stopped = panels::Stopped::of(&top, &rows);
                         v.root = Some(top);
                         v.rows = rows;
                     }
                     Err(e) => {
                         v.note = e;
                         v.root = None;
+                        v.repos.clear();
+                        v.stopped = None;
                         v.rows.clear();
                     }
                 },
@@ -1050,6 +1278,7 @@ impl Win {
                         continue;
                     }
                     let root = browser.current().unwrap().to_path_buf();
+                    v.only = worktree::only_at(&root);
                     if v.root.as_ref() != Some(&root) {
                         v.open.clear();
                         v.scroll = 0;
@@ -1319,10 +1548,13 @@ impl Win {
     fn relayout(&mut self) {
         self.layout.divider = self.renderer.scale().round().max(1.0) as usize;
         for (id, rect) in self.rects() {
-            let (cols, rows) = self.renderer.grid_size(rect.w, rect.h);
-            let cell = (self.renderer.cell_w, self.renderer.cell_h);
+            let Some(term) = self.panes.get(&id).map(|p| &p.term) else {
+                continue;
+            };
+            let (cols, rows) = self.renderer.grid_of(term, rect.w, rect.h);
+            let (cw, ch, _) = self.renderer.cell_of(term);
             if let Some(p) = self.panes.get_mut(&id) {
-                p.term.cell_px = cell;
+                p.term.set_cell_px((cw, ch));
             }
             if let Some(p) = self.panes.get_mut(&id)
                 && (cols, rows) != (p.term.cols(), p.term.rows())
@@ -1332,12 +1564,7 @@ impl Win {
                 if p.pty.answers_queries() {
                     p.term.resize(cols, rows);
                 }
-                p.pty.resize(
-                    cols as u16,
-                    rows as u16,
-                    self.renderer.cell_w as u16,
-                    self.renderer.cell_h as u16,
-                );
+                p.pty.resize(cols as u16, rows as u16, cw as u16, ch as u16);
             }
         }
         self.window.request_redraw();
@@ -1465,20 +1692,24 @@ impl Win {
 
     /// Title of tab `tid`, without its agent mark.
     fn tab_title(&self, tid: workspace::TabId) -> String {
-        let (over, focused) = if tid == self.book.current {
-            (self.title_override.clone(), self.focused)
-        } else {
-            match self.book.parked().find(|(t, _)| *t == tid) {
-                Some((_, t)) => (t.title_override.clone(), t.focused),
-                None => return String::new(),
-            }
+        let Some(focused) = self.tab_focus(tid) else {
+            return String::new();
         };
-        over.unwrap_or_else(|| {
+        self.tab_name(tid).unwrap_or_else(|| {
             self.panes
                 .get(&focused)
                 .map(Pane::title)
                 .unwrap_or_else(|| "Ringmaster".into())
         })
+    }
+
+    /// The person's own name for tab `tid`.
+    fn tab_name(&self, tid: workspace::TabId) -> Option<String> {
+        if tid == self.book.current {
+            return self.title_override.clone();
+        }
+        let (_, tab) = self.book.parked().find(|(t, _)| *t == tid)?;
+        tab.title_override.clone()
     }
 
     /// The focused pane of tab `tid` (shown or parked).
@@ -1547,6 +1778,8 @@ impl Win {
                     dir: dir.to_string_lossy().into_owned(),
                     machine: s.machine.clone(),
                     preset: s.preset.clone(),
+                    asleep: s.asleep.clone(),
+                    pinned: s.pinned,
                 })
             })
             .collect()
@@ -1568,6 +1801,12 @@ impl Win {
     /// The shown tab is a space's placeholder (not the empty window).
     fn shown_ghost(&self) -> bool {
         !self.empty && self.peek.is_none() && self.is_ghost(self.book.current)
+    }
+
+    /// The space being looked at was put to sleep.
+    fn asleep(&self) -> bool {
+        let space = self.book.space(self.book.current_space());
+        !self.empty && space.is_some_and(|s| s.asleep.is_some())
     }
 
     /// Drops space `sid`'s placeholder tabs once it has a real one.
@@ -1720,6 +1959,8 @@ struct App {
     /// sidebar does when clicked.
     /// What Ringmaster drew under the mouse (to redraw its hover once).
     hover_ui: Option<Rect>,
+    /// The button the mouse rests on, and its tooltip.
+    tip: tips::Rest<TipFor>,
     /// Dragging the sidebar's edge, or a split divider (its index).
     sidebar_drag: bool,
     /// The sidebar's width (columns) when its edge was grabbed: a drag
@@ -1757,10 +1998,29 @@ struct App {
     /// Scrollback to show in the next new shell (a restored pane whose
     /// terminal is gone; `scrollback_restore`).
     history_next: Option<Vec<u8>>,
+    /// The next new pane runs `ring chat` with these arguments.
+    chat_next: Option<Vec<String>>,
+    /// PATH of the user's login shell, once known (launchd's is short).
+    login_path: Arc<std::sync::Mutex<Option<String>>>,
+    /// The chat a mouse drag began in.
+    chat_drag: Option<PaneId>,
+    /// The sessions the list shows (agents answer one by one).
+    chat_sessions: Vec<chat::history::Saved>,
+    /// The folders they are of, and when the agents were asked.
+    sessions_of: Option<(SessionsOf, Instant)>,
+    /// The cursor and the highlighted part over a chat.
+    chat_cursor: Option<(CursorIcon, Option<Rect>)>,
     /// The next pane runs on this SSH machine (opening a machine space).
     machine_next: Option<String>,
     /// Commands to type into new panes once their shell is ready.
     pending_type: HashMap<PaneId, (String, Instant)>,
+    /// First messages for agents in terminals: pasted, not sent, once the
+    /// agent takes text.
+    drafts: HashMap<PaneId, Draft>,
+    sources: Option<Sources>,
+    /// What GitHub had the last time, by repository: the next list starts
+    /// with it.
+    online: HashMap<PathBuf, Vec<pr::source::Item>>,
     /// Restart Core is waiting for the old core to go.
     restart_after_core: bool,
     /// Agent commands the user's shell has (None until checked).
@@ -1771,6 +2031,10 @@ struct App {
     /// The menu bar is built for a program that takes ⌘ keys (the focused
     /// pane set mode ?7502): only the shortcuts Ringmaster keeps.
     program_keys: bool,
+    /// Browser panes: the web view and what the window knows of each.
+    browsers: HashMap<PaneId, Browser>,
+    /// The keys that stay Ringmaster's in a page; empty = not looked up yet.
+    web_keys: Rc<HashSet<engine::keybind::Trigger>>,
     /// The next pane is local whatever space is current (a new space or
     /// window being made).
     local_next: bool,
@@ -1805,6 +2069,29 @@ struct App {
     scroll_pixels: f64,
     /// Panes with new output, looked at for a permission dialog then.
     dialog_due: HashMap<PaneId, Instant>,
+    /// What the programs in the terminals use and listen on.
+    glance: Glance,
+    /// Pull requests of chats whose checks run.
+    watches: Vec<PullWatch>,
+    /// When a chat at its usage limit was told who could go on instead.
+    others_at: HashMap<PaneId, Instant>,
+    /// How often a name was looked for, for the branch in this folder, and
+    /// whether that goes on now.
+    naming: HashMap<PathBuf, (u8, bool)>,
+    /// Worktrees whose teardown script runs now.
+    tearing: HashSet<PathBuf>,
+    /// When worktrees are looked through next; None while it is off or
+    /// at work.
+    clean_next: Option<Instant>,
+    cleaning: bool,
+    /// Held while Ringmaster is open (`keep_awake = "on"`); while agents
+    /// work the core keeps the computer awake and says so.
+    awake: Option<os::Awake>,
+    core_awake: bool,
+    /// Somebody speaks instead of typing; how many times that was started.
+    dictation: Option<Dictation>,
+    dictations: u64,
+    spoken_here: std::cell::RefCell<SpokenHere>,
     /// Sub-pixel remainder of wheel reports in pixels (mode 7503), x and y.
     wheel_px: (f64, f64),
     resize_deadline: Option<Instant>,
@@ -1844,6 +2131,8 @@ struct App {
     quick: Option<WindowId>,
     /// Running the close the user already confirmed (no second question).
     confirmed: bool,
+    /// What `import_settings` found and asked about.
+    importing: Option<importer::Plan>,
     /// toggle_background_opacity: show the window opaque for now.
     opaque_override: bool,
     /// Actions of the registered `global:` hotkeys.
@@ -1856,11 +2145,15 @@ struct App {
     /// The last key press: output right after it (the echo) is drawn at
     /// once, not paced.
     key_at: Option<Instant>,
+    /// The last mouse press.
+    press_at: Option<Instant>,
     pending_bytes: Vec<u8>,
     /// Active key tables, innermost last; true = one-shot.
     key_tables: Vec<(String, bool)>,
     /// Command palette entries (built once).
     palette_entries: Vec<(String, Action)>,
+    /// The commands and keys of Settings > Shortcuts, while it is shown.
+    shortcuts: Option<Shortcuts>,
     /// Last text selected with the mouse (paste_from_selection).
     selection_clip: Option<String>,
     /// Link under the mouse while Cmd is held: pane, where, URL.
@@ -1906,6 +2199,7 @@ impl App {
             activity: Default::default(),
             core_refresh_at: None,
             hover_ui: None,
+            tip: Default::default(),
             sidebar_drag: false,
             side_drag_from: 0,
             split_drag: None,
@@ -1939,12 +2233,23 @@ impl App {
                 ok
             },
             history_next: None,
+            chat_next: None,
+            login_path: Default::default(),
+            chat_drag: None,
+            chat_sessions: Vec::new(),
+            sessions_of: None,
+            chat_cursor: None,
             machine_next: None,
             pending_type: HashMap::new(),
+            drafts: HashMap::new(),
+            sources: None,
+            online: HashMap::new(),
             restart_after_core: false,
             agents_found: Arc::new(std::sync::Mutex::new(None)),
             recording_key: false,
             program_keys: false,
+            browsers: HashMap::new(),
+            web_keys: Rc::default(),
             local_next: false,
             env_next: None,
             workspace_retry: Default::default(),
@@ -1960,6 +2265,18 @@ impl App {
             last_click: None,
             scroll_pixels: 0.0,
             dialog_due: HashMap::new(),
+            glance: Glance::default(),
+            watches: Vec::new(),
+            others_at: HashMap::new(),
+            naming: HashMap::new(),
+            tearing: HashSet::new(),
+            clean_next: None,
+            cleaning: false,
+            awake: None,
+            dictation: None,
+            dictations: 0,
+            spoken_here: Default::default(),
+            core_awake: false,
             wheel_px: (0.0, 0.0),
             resize_deadline: None,
             blink_off: false,
@@ -1990,12 +2307,15 @@ impl App {
             global_actions: Vec::new(),
             opaque_override: false,
             confirmed: false,
+            importing: None,
             pending_keys: Vec::new(),
             key_at: None,
+            press_at: None,
             key_log: std::collections::VecDeque::new(),
             pending_bytes: Vec::new(),
             key_tables: Vec::new(),
             palette_entries: palette::with_plugins(),
+            shortcuts: None,
             mouse_held: None,
             last_motion: None,
             theme_name: String::new(),
@@ -2032,13 +2352,18 @@ impl App {
     ) -> Result<(PaneId, Pane), String> {
         // A space on an SSH machine runs ssh instead of a local shell.
         let machine = existing.is_none().then(|| self.spawn_machine()).flatten();
+        let chat = match (&existing, &machine) {
+            (None, None) => self.chat_next.take(),
+            _ => None,
+        };
         let cfg = &self.user.config;
-        let mut spec = match &machine {
-            Some(target) => {
+        let mut spec = match (&machine, &chat) {
+            (Some(target), _) => {
                 let home = dirs::home_dir().unwrap_or(cwd);
                 daemon::server::default_spec(&self.user, &machines::ssh_argv(target), home)
             }
-            None => shell::build(
+            (None, Some(args)) => self.chat_spec(args.clone(), cwd),
+            (None, None) => shell::build(
                 &ShellOptions {
                     shell: &cfg.shell,
                     login: cfg.shell_login,
@@ -2066,7 +2391,7 @@ impl App {
             spec.env.extend(env.clone());
         }
         let launch = presets::Launch {
-            command: String::new(),
+            command: chat.as_deref().map(program_command).unwrap_or_default(),
             cwd: machine
                 .is_none()
                 .then(|| spec.cwd.to_string_lossy().into_owned()),
@@ -2074,7 +2399,7 @@ impl App {
         };
         let id = self.next_id;
         self.next_id += 1;
-        let history = if existing.is_none() {
+        let history = if existing.is_none() && chat.is_none() {
             self.history_next.take()
         } else {
             None
@@ -2111,6 +2436,7 @@ impl App {
         .map_err(|e| format!("pty reader: {e}"))?;
         let mut term = Term::new(cols, rows, cfg.scrollback_lines);
         term.clear_to_scrollback = cfg.clear_to_scrollback;
+        term.inline_images = cfg.inline_images;
         let mut parser = Parser::new();
         if let Some(h) = &history {
             parser.advance(&mut term, h);
@@ -2129,7 +2455,9 @@ impl App {
             status_seen: false,
             asked_on_screen: None,
             command: None,
+            ran: String::new(),
             copy: None,
+            chat_view: Default::default(),
             label: None,
         };
         Ok((id, pane))
@@ -2162,6 +2490,7 @@ impl App {
                 Ok(p) => {
                     // The terminal still runs: it has its own scrollback.
                     self.history_next = None;
+                    self.chat_next = None;
                     return Ok(p);
                 }
                 Err(e) => eprintln!("ring: reattach: {e}; starting a new shell"),
@@ -2214,10 +2543,17 @@ impl App {
                 && let Some(q) = ev["q"].as_u64()
             {
                 let text = |k: &str| ev[k].as_str().unwrap_or_default().to_string();
-                let _ = proxy.send_event(UserEvent::TrustQuery(q, text("dir"), text("summary")));
+                let _ = proxy.send_event(UserEvent::TrustQuery(
+                    q,
+                    text("dir"),
+                    text("summary"),
+                    text("schedule"),
+                ));
                 return;
             }
-            if ev["ev"] == "exit"
+            // "removed": by somebody else (`ring rm`); a pane that is closed
+            // here has no route any more.
+            if matches!(ev["ev"].as_str(), Some("exit" | "removed"))
                 && let Some(pane) = ev["t"].as_str().and_then(pane_of)
             {
                 let _ = proxy.send_event(UserEvent::PtyExited(pane));
@@ -2317,6 +2653,11 @@ impl App {
             self.user.config.scrollback_lines,
         );
         term.clear_to_scrollback = self.user.config.clear_to_scrollback;
+        term.inline_images = self.user.config.inline_images;
+        // The cells the core sized the images for.
+        if let (Some(w @ 1..), Some(h @ 1..)) = (v["cell"][0].as_u64(), v["cell"][1].as_u64()) {
+            term.set_cell_px((w as usize, h as usize));
+        }
         let mut parser = Parser::new();
         if let Some(snap) = v["snapshot"].as_str().and_then(engine::grid::base64_decode) {
             parser.advance(&mut term, &snap);
@@ -2345,7 +2686,9 @@ impl App {
             status_seen: false,
             asked_on_screen: None,
             command: None,
+            ran: String::new(),
             copy: None,
+            chat_view: Default::default(),
             label: v["info"]["name"]
                 .as_str()
                 .or(v["info"]["command"].as_str())
@@ -2504,6 +2847,7 @@ impl App {
             peek: None,
             peek_prev: 0,
             settings: None,
+            shortcuts: shortcuts::Page::default(),
             empty: false,
             retired: false,
             normal_frame: None,
@@ -2518,6 +2862,12 @@ impl App {
             output_next: None,
             occluded: false,
             bare: quick.is_none() && self.ui.terminal_mode,
+            side_scroll: Default::default(),
+            side_current: None,
+            side_agent: None,
+            side_clicked: None,
+            settings_top: 0,
+            settings_fit: 0,
             side_slide: None,
             files: (quick.is_none() && self.ui.is_open(dock::Block::Files))
                 .then(PanelView::default),
@@ -2969,6 +3319,22 @@ impl App {
         if let Some(e) = edit {
             pal.edit(e);
             w.window.request_redraw();
+            self.palette_typed();
+            return true;
+        }
+        if self.modifiers.alt_key()
+            && named == Some(NamedKey::Enter)
+            && let Some(keys) = &pal.keys
+        {
+            let chosen = pal.key_hits().get(pal.selected).map(|&i| keys[i].0.clone());
+            if let Some(chosen) = chosen {
+                w.palette = None;
+                self.show_shortcut(event_loop, &chosen);
+            }
+            return true;
+        }
+        if cmd && named == Some(NamedKey::Enter) && pal.list == palette::List::Sources {
+            self.source_at_once();
             return true;
         }
         if cmd {
@@ -2978,6 +3344,7 @@ impl App {
             {
                 pal.insert(&text.replace(['\n', '\r'], " "));
                 w.window.request_redraw();
+                self.palette_typed();
                 return true;
             }
             return false; // Cmd shortcuts still work (and Cmd+Shift+P closes it).
@@ -2988,7 +3355,7 @@ impl App {
             return false;
         };
         match named {
-            Some(NamedKey::Escape) => w.palette = None,
+            Some(NamedKey::Escape) => w.close_palette(),
             Some(NamedKey::ArrowDown) => {
                 pal.selected = (pal.selected + 1).min(count.saturating_sub(1));
             }
@@ -3009,6 +3376,9 @@ impl App {
                         .filter(|t| !t.chars().any(char::is_control))
                 {
                     pal.insert(t);
+                    self.palette_typed();
+                    self.redraw_all();
+                    return true;
                 }
             }
         }
@@ -3052,8 +3422,8 @@ impl App {
                 places[i].to.clone()
             });
             // Adding a machine: what was typed, when nothing matches.
-            if jump.is_none() && pal.typed_machine && !pal.query.trim().is_empty() {
-                jump = Some(sidebar::Click::Machine(pal.query.trim().to_string()));
+            if jump.is_none() && !pal.query.trim().is_empty() {
+                jump = pal.typed.map(|to| to(pal.query.trim()));
             }
         } else if let Some(keys) = &pal.keys {
             run = pal.key_hits().get(pal.selected).map(|&i| keys[i].2.clone());
@@ -3076,10 +3446,15 @@ impl App {
                 sidebar::Click::Archived => sidebar::Click::Archived,
                 sidebar::Click::Member(s, p) => sidebar::Click::Member(s, p),
                 sidebar::Click::Folder(f) => sidebar::Click::Folder(f),
+                sidebar::Click::Chat(a, d) => sidebar::Click::Chat(a, d),
+                sidebar::Click::From(what) => sidebar::Click::From(what),
+                sidebar::Click::Act(a) => sidebar::Click::Act(a),
+                sidebar::Click::Link(l) => sidebar::Click::Link(l),
                 sidebar::Click::Machine(m) => sidebar::Click::Machine(m),
                 sidebar::Click::AddMachine => sidebar::Click::AddMachine,
                 sidebar::Click::StopTerminal(t) => sidebar::Click::StopTerminal(t),
                 sidebar::Click::StopBackground => sidebar::Click::StopBackground,
+                sidebar::Click::ToggleTools => sidebar::Click::ToggleTools,
                 sidebar::Click::AgentActivity => sidebar::Click::AgentActivity,
                 sidebar::Click::NewAgent => sidebar::Click::NewAgent,
                 sidebar::Click::Open(t) => sidebar::Click::Open(t),
@@ -3575,8 +3950,11 @@ impl App {
                 sp.dir = Some(PathBuf::from(&p.dir));
                 sp.machine = p.machine.clone();
                 sp.preset = p.preset.clone();
+                sp.asleep = p.asleep.clone();
+                sp.pinned = p.pinned;
                 sp.env = p.env.clone();
             }
+            w.book.arrange();
         }
         self.redraw_all();
     }
@@ -3771,7 +4149,11 @@ impl App {
                 })
             })
             .collect();
-        json!({ "version": env!("CARGO_PKG_VERSION"), "windows": windows })
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "windows": windows,
+        })
     }
 
     /// All open windows (not the quick terminal) as a saved session.
@@ -3814,6 +4196,7 @@ impl App {
                     .get(&pid)
                     .and_then(|p| p.pty.core_id())
                     .map(String::from),
+                chat: w.panes.get(&pid).and_then(saved_program),
             };
             let mut tabs = Vec::new();
             let mut spaces = Vec::new();
@@ -3830,6 +4213,8 @@ impl App {
                     dir: space.dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
                     collapsed: space.collapsed,
                     muted: space.muted,
+                    pinned: space.pinned,
+                    asleep: space.asleep.clone(),
                 });
                 for tid in w.book.tabs_of(space.id) {
                     let (layout, focused, title) = if tid == w.book.current {
@@ -3921,11 +4306,11 @@ impl App {
                 let tree = tab
                     .layout
                     .to_tree()
-                    .map(&mut |l| (folder(l.cwd), l.terminal, l.history));
-                let leaves: Vec<(PathBuf, Option<String>, Option<String>)> =
-                    tree.leaves().into_iter().cloned().collect();
-                let (cwd, attach, history) = leaves[0].clone();
+                    .map(&mut |l| (folder(l.cwd), l.terminal, l.history, l.chat));
+                let leaves: Vec<SavedPane> = tree.leaves().into_iter().cloned().collect();
+                let (cwd, attach, history, chat) = leaves[0].clone();
                 self.history_next = history.as_deref().and_then(session::read_history);
+                self.chat_next = chat.as_deref().map(chat_words);
                 // Panes of a machine space start ssh again (unless their
                 // core terminal still runs).
                 let machine = saved.spaces.get(tab.space).and_then(|s| s.machine.clone());
@@ -3965,6 +4350,8 @@ impl App {
                             sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                             sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
                             sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
+                            sp.pinned = saved.spaces.get(tab.space).is_some_and(|s| s.pinned);
+                            sp.asleep = saved.spaces.get(tab.space).and_then(|s| s.asleep.clone());
                         }
                         sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
                         sp.env = saved_env.clone();
@@ -4008,6 +4395,8 @@ impl App {
                         sp.preset = saved.spaces.get(tab.space).and_then(|s| s.preset.clone());
                         sp.collapsed = saved.spaces.get(tab.space).is_some_and(|s| s.collapsed);
                         sp.muted = saved.spaces.get(tab.space).is_some_and(|s| s.muted);
+                        sp.pinned = saved.spaces.get(tab.space).is_some_and(|s| s.pinned);
+                        sp.asleep = saved.spaces.get(tab.space).and_then(|s| s.asleep.clone());
                         // Older sessions kept no folder: the first
                         // terminal's is the space's from now on (its name).
                         sp.dir = saved_dir.clone().or_else(|| Some(cwd.clone()));
@@ -4051,6 +4440,7 @@ impl App {
                         s.parent = Some(psid);
                     }
                 }
+                w.book.arrange();
                 if let Some(t) = shown.get(saved.selected) {
                     w.show_tab(*t);
                 }
@@ -4063,6 +4453,7 @@ impl App {
         self.env_next = None;
         // Saved scrollbacks are shown once; the next Quit saves them anew.
         self.history_next = None;
+        self.chat_next = None;
         session::clear_history();
         any
     }
@@ -4072,7 +4463,7 @@ impl App {
     fn fill_layout(
         &mut self,
         wid: WindowId,
-        tree: &Tree<(PathBuf, Option<String>, Option<String>)>,
+        tree: &Tree<SavedPane>,
         focused: usize,
         floating: &[session::SavedFloat],
     ) -> Result<(), String> {
@@ -4090,8 +4481,9 @@ impl App {
         };
         let mut ids = vec![first];
         let mut panes = Vec::new();
-        for (cwd, terminal, history) in &leaves[1..] {
+        for (cwd, terminal, history, chat) in &leaves[1..] {
             self.history_next = history.as_deref().and_then(session::read_history);
+            self.chat_next = chat.as_deref().map(chat_words);
             let (id, pane) = self.pane_or_shell(cols, rows, cwd.clone(), terminal.clone())?;
             ids.push(id);
             panes.push((id, pane));
@@ -4184,6 +4576,7 @@ impl App {
         self.focus_window(w);
         if let Some(win) = self.wins.get_mut(&w) {
             win.reveal(p);
+            win.side_agent = Some(p);
         }
         self.redraw_all();
         true
@@ -4211,6 +4604,10 @@ impl App {
         } else {
             Vec::new()
         };
+        let show_keys = self.settings_shows(wid, shortcuts::SECTION);
+        if show_keys {
+            self.load_shortcuts();
+        }
         // Logos of what runs in each pane of this window.
         let pane_icons: HashMap<PaneId, &'static icons::Icon> = self
             .wins
@@ -4227,6 +4624,15 @@ impl App {
         } else {
             Vec::new()
         };
+        self.side_row_to_show(wid, &side_rows);
+        let tip = self.tip_now(wid);
+        let pane_tools: HashMap<PaneId, &'static str> = self
+            .wins
+            .get(&wid)
+            .into_iter()
+            .flat_map(|w| &w.panes)
+            .filter_map(|(id, p)| Some((*id, tools::symbol(pane_tool(p, &self.core_infos)?)?)))
+            .collect();
         let mouse = (self.mouse.x, self.mouse.y);
         let tick = self.tick();
         let now = Instant::now();
@@ -4285,6 +4691,7 @@ impl App {
             sidebar::Tone,
             Option<&'static icons::Icon>,
             bool,
+            Option<&'static str>,
         );
         let toast_list: Vec<ToastView> = self
             .toasts
@@ -4293,9 +4700,25 @@ impl App {
                 let icon = t
                     .target
                     .and_then(|_| icons::find(t.title.split(' ').next().unwrap_or("")));
-                (t.id, t.title.clone(), t.body.clone(), t.tone, icon, t.allow)
+                (
+                    t.id,
+                    t.title.clone(),
+                    t.body.clone(),
+                    t.tone,
+                    icon,
+                    t.allow,
+                    t.button,
+                )
             })
             .collect();
+        // The branch's pull request, above the changes.
+        let changes_root = self
+            .wins
+            .get(&wid)
+            .and_then(|w| w.changes.as_ref().filter(|v| !v.several())?.root.clone())
+            .filter(|_| self.user.config.pull_request_status);
+        let pull_request = changes_root.map_or(pr::brief::Found::Nothing, |r| self.pr_brief(&r));
+        let repo_words = self.repo_words(wid);
         let Some(w) = win!(self) else { return };
         let size = w.window.inner_size();
         let (width, height) = (size.width as usize, size.height as usize);
@@ -4310,6 +4733,7 @@ impl App {
         let focused_rect = w.rect_of(w.focused);
         let side_rect = w.sidebar_rect();
         let ghost_shown = w.shown_ghost();
+        let asleep = w.asleep();
         let usage_rect = w.usage_rect();
         let bar_rect = w.tab_bar_rect();
         type BarTab = (
@@ -4317,6 +4741,7 @@ impl App {
             String,
             Option<&'static str>,
             Option<&'static icons::Icon>,
+            Option<&'static str>,
         );
         let bar_tabs: Vec<BarTab> = if bar_rect.is_some() && !w.empty {
             w.book
@@ -4336,6 +4761,7 @@ impl App {
                         w.tab_title(t),
                         w.mark_of(&panes).map(|b| b.1),
                         urgent.or_else(|| panes.iter().find_map(|id| pane_icons.get(id).copied())),
+                        panes.iter().find_map(|id| pane_tools.get(id).copied()),
                     )
                 })
                 .collect()
@@ -4351,6 +4777,8 @@ impl App {
             let ctx = tabstatus::Ctx {
                 zoomed: w.zoomed,
                 space: &space,
+                resources: &self.glance.total,
+                awake: self.awake.is_some() || self.core_awake,
                 command: &status_command,
                 host: &status_host,
                 now: unix_now(),
@@ -4429,15 +4857,20 @@ impl App {
             .filter(|(id, _)| {
                 w.panes
                     .get(id)
+                    // A chat asks in its own card.
+                    .filter(|p| p.term.chat.is_none())
                     .and_then(|p| p.badge())
                     .is_some_and(|b| b.0 >= 3)
             })
             .copied()
             .collect();
-        let cell = (w.renderer.cell_w, w.renderer.cell_h);
         for p in w.panes.values_mut() {
-            p.term.cell_px = cell;
-            if let Some(search) = &mut p.search {
+            let (cw, ch, _) = w.renderer.cell_of(&p.term);
+            p.term.set_cell_px((cw, ch));
+            if p.term.chat.is_some() {
+                let query = p.search.as_ref().map_or("", |s| &s.query);
+                p.chat_view.borrow_mut().find(query);
+            } else if let Some(search) = &mut p.search {
                 search.refresh(&mut p.term);
             }
         }
@@ -4446,6 +4879,11 @@ impl App {
         } else {
             w.layout.dividers(w.area())
         };
+        // The chat under the mouse (not under a menu or a list).
+        let covered = w.popup.is_some() || w.palette.is_some() || w.settings.is_some();
+        let chat_hover = (self.hover_ui.is_none() && !covered)
+            .then(|| w.pane_at(mouse.0, mouse.1).map(|(id, _)| id))
+            .flatten();
         let theme = &self.user.theme;
         let cfg = &self.user.config;
         let mut scene = std::mem::take(&mut w.scene);
@@ -4495,11 +4933,63 @@ impl App {
                 .copied()
                 .collect()
         };
+        let chat_local = w
+            .book
+            .space(w.book.current_space())
+            .is_none_or(|s| s.machine.is_none());
+        let browsers = &self.browsers;
+        // Clickable parts of browser panes, added after what is under them.
+        let web_hits = std::cell::RefCell::new(Vec::new());
         let draw_pane = |frame: &mut Frame, renderer: &mut Renderer, id: PaneId, rect: Rect| {
             let Some(pane) = w.panes.get(&id) else {
                 return;
             };
             let focused = id == w.focused;
+            if let Some(page) = &pane.term.web {
+                let mut p: chrome::Painter<'_, '_, Ui> = chrome::Painter {
+                    clip: None,
+                    r: renderer,
+                    frame,
+                    c: chrome::Colors::of(theme),
+                    hover: Some(mouse),
+                    tick,
+                    hits: Vec::new(),
+                    glass: false,
+                };
+                draw_browser(&mut p, rect, id, page, browsers.get(&id));
+                web_hits.borrow_mut().append(&mut p.hits);
+                return;
+            }
+            if let Some(chat) = &pane.term.chat {
+                let mut p: chrome::Painter<'_, '_, Ui> = chrome::Painter {
+                    clip: None,
+                    r: renderer,
+                    frame,
+                    c: chrome::Colors::of(theme),
+                    hover: (chat_hover == Some(id)).then_some(mouse),
+                    tick,
+                    hits: Vec::new(),
+                    glass: false,
+                };
+                let mut view = pane.chat_view.borrow_mut();
+                view.dock.speech.mic = mic_of(self.dictation.as_ref(), id);
+                view.diagrams = cfg.chat_diagrams;
+                view.zoom = cfg.view_zoom();
+                view.wide = cfg.chat_width != "column";
+                let active = focused && w.has_focus;
+                let now = chat::host::now_ms();
+                view.draw(&mut p, rect, chat, theme, active, chat_local, now);
+                if view.alive {
+                    spins.set(true);
+                }
+                if several && !focused {
+                    let dim = (1.0 - cfg.unfocused_split_opacity).clamp(0.0, 1.0);
+                    let Rect { x, y, w, h } = rect;
+                    let alpha = (dim * 255.0) as u8;
+                    frame.shade(rect, x, y, w, h, theme.background, alpha);
+                }
+                return;
+            }
             let opts = DrawOptions {
                 theme,
                 cursor_shape: cfg.cursor_shape(),
@@ -4520,7 +5010,37 @@ impl App {
                     .filter(|(p, _, _)| *p == id)
                     .map(|(_, span, _)| *span),
             };
-            renderer.draw(frame, rect, &pane.term, &opts);
+            if let Some((m, px)) = renderer.app_metrics(&pane.term) {
+                let mut p: chrome::Painter<'_, '_, Ui> = chrome::Painter {
+                    clip: None,
+                    r: renderer,
+                    frame,
+                    c: chrome::Colors::of(theme),
+                    hover: None,
+                    tick,
+                    hits: Vec::new(),
+                    glass: false,
+                };
+                let found = |at: Point| {
+                    let hit = search::match_at(opts.matches, at).is_some();
+                    hit.then(|| opts.current_match.is_some_and(|c| c.contains(at)))
+                };
+                let look = appview::Opts {
+                    theme,
+                    focused: opts.focused,
+                    cursor: !(opts.focused && opts.cursor_blink_off),
+                    bold_is_bright: opts.bold_is_bright,
+                    found: &found,
+                };
+                appview::draw(&mut p, rect, &pane.term, m, px, &look);
+                if opts.opacity < 1.0 {
+                    let alpha = ((1.0 - opts.opacity.clamp(0.0, 1.0)) * 255.0) as u8;
+                    let Rect { x, y, w, h } = rect;
+                    frame.shade(rect, x, y, w, h, theme.background, alpha);
+                }
+            } else {
+                renderer.draw(frame, rect, &pane.term, &opts);
+            }
             if let Some(copy) = &pane.copy {
                 let top = pane.term.view_to_line(0);
                 if let Some(row) = copy.cursor.line.checked_sub(top)
@@ -4617,6 +5137,7 @@ impl App {
                 );
             };
             let mut p = chrome::Painter {
+                clip: None,
                 r: &mut w.renderer,
                 frame: &mut frame,
                 c: chrome::Colors::of(theme),
@@ -4649,6 +5170,7 @@ impl App {
                 p.frame.set_layer(0);
             }
             pane_hits.append(&mut p.hits);
+            pane_hits.append(&mut web_hits.borrow_mut());
             drop(p);
             for (id, rect) in &floats {
                 // Its whole frame, header included: a soft shadow and an
@@ -4680,6 +5202,7 @@ impl App {
                 );
                 draw_pane(&mut frame, &mut w.renderer, *id, *rect);
                 let mut p = chrome::Painter {
+                    clip: None,
                     r: &mut w.renderer,
                     frame: &mut frame,
                     c: chrome::Colors::of(theme),
@@ -4694,9 +5217,11 @@ impl App {
                 let line = p.c.line;
                 p.outline(whole, px, line);
                 pane_hits.append(&mut p.hits);
+                pane_hits.append(&mut web_hits.borrow_mut());
             }
         }
         let places = w.places;
+        let mut side_scroll = w.side_scroll;
         // Something still sliding into place: draw the next frame soon.
         let mut sliding = side_moving;
         // Everything from here (the interface) is drawn above the glass.
@@ -4704,6 +5229,7 @@ impl App {
         {
             let current = w.book.current;
             let mut p = chrome::Painter {
+                clip: None,
                 r: &mut w.renderer,
                 frame: &mut frame,
                 c: chrome::Colors::of(theme),
@@ -4789,10 +5315,10 @@ impl App {
                     &|i| names.get(i).map(|(id, _)| Ui::UsageItem(id)),
                 );
             };
-            let draw_side = |p: &mut chrome::Painter<'_, '_, Ui>, side: Rect| {
+            let mut draw_side = |p: &mut chrome::Painter<'_, '_, Ui>, side: Rect| {
                 let footer = [
                     ("Go To", Ui::Act(Action::GotoPicker)),
-                    ("Settings", Ui::Act(Action::Settings)),
+                    ("Settings", Ui::Act(Action::Settings(String::new()))),
                 ];
                 chrome::sidebar(
                     p,
@@ -4801,11 +5327,15 @@ impl App {
                     &footer,
                     &|c| Ui::Side(c.clone()),
                     Ui::Grip(dock::Block::Sidebar),
+                    &mut side_scroll,
                 )
                 .into_iter()
                 .filter_map(|(i, r)| {
                     let row = side_rows.get(i)?;
-                    if row.kind == sidebar::Kind::Agent && row.tone == sidebar::Tone::Working {
+                    if r.h > 0
+                        && row.kind == sidebar::Kind::Agent
+                        && row.tone == sidebar::Tone::Working
+                    {
                         spins.set(true);
                     }
                     Some((r, row.drag.clone()?))
@@ -4829,11 +5359,15 @@ impl App {
                     .iter()
                     .enumerate()
                     .map(|(i, r)| chrome::ListRow {
+                        word: repo_words
+                            .get(&r.path)
+                            .filter(|_| r.dir && kind == panels::Kind::Changes)
+                            .map(|(word, tone)| (word.as_str(), pull_color(*tone, pal, p.c.dim))),
                         mark: &r.mark,
                         mark_color: match r.mark.trim_end_matches(['✓', '±']) {
                             "M" | "R" => pal[11],
                             "A" | "??" => pal[10],
-                            "D" => pal[9],
+                            "D" | "U" => pal[9],
                             _ => theme.foreground,
                         },
                         icon: Some(if r.dir {
@@ -4861,7 +5395,7 @@ impl App {
                     panels::Kind::Changes => chrome::CHANGES_SYMBOL,
                 };
                 let title = match kind {
-                    panels::Kind::Changes => format!("CHANGES  {}", rows.len()),
+                    panels::Kind::Changes => format!("CHANGES  {}", view.files()),
                     panels::Kind::Files => "FILES".to_string(),
                 };
                 let rect = if kind == panels::Kind::Files {
@@ -4879,6 +5413,7 @@ impl App {
                         p,
                         rect,
                         [
+                            Ui::Act(Action::ReviewChanges(String::new())),
                             Ui::Act(Action::GitCommit),
                             Ui::Act(Action::DraftCommit),
                             Ui::Act(Action::GitSync(gitreview::Sync::Pull)),
@@ -4887,6 +5422,51 @@ impl App {
                     )
                 } else {
                     rect
+                };
+                let row = match &pull_request {
+                    pr::brief::Found::Pr(b) if kind == panels::Kind::Changes => Some((
+                        format!("{}  {}", b.name(), b.title),
+                        b.word.as_str(),
+                        pull_color(b.tone, pal, p.c.dim),
+                    )),
+                    pr::brief::Found::CanOpen if kind == panels::Kind::Changes => {
+                        Some(("Create Pull Request…".into(), "", p.c.dim))
+                    }
+                    pr::brief::Found::CanOpenMerge if kind == panels::Kind::Changes => {
+                        Some(("Create Merge Request…".into(), "", p.c.dim))
+                    }
+                    _ => None,
+                };
+                let rect = match row.filter(|_| view.root.is_some()) {
+                    Some((text, word, color)) => {
+                        let open = Ui::Act(Action::PullRequest(String::new()));
+                        let symbol = chrome::PULL_SYMBOL;
+                        chrome::panel_row(p, rect, symbol, &text, word, color, Some(open))
+                    }
+                    None => rect,
+                };
+                let stopped = view.stopped.as_ref().filter(|_| view.root.is_some());
+                let rect = match stopped.filter(|_| kind == panels::Kind::Changes) {
+                    Some(s) => {
+                        let color = if s.left > 0 { pal[9] } else { pal[10] };
+                        let open = Ui::Act(Action::ReviewConflicts);
+                        let symbol = chrome::CONFLICT_SYMBOL;
+                        let (title, word) = (s.title(), s.word());
+                        chrome::panel_row(p, rect, symbol, &title, &word, color, Some(open))
+                    }
+                    None => rect,
+                };
+                let only = view.only.as_ref().filter(|_| view.root.is_some());
+                let rect = match only.filter(|_| kind == panels::Kind::Files) {
+                    Some(only) => {
+                        let text = match only.is_empty() {
+                            true => "Not everything is checked out".into(),
+                            false => format!("Only {}", only.join(", ")),
+                        };
+                        let (symbol, color) = (chrome::ONLY_SYMBOL, p.c.dim);
+                        chrome::panel_row(p, rect, symbol, &text, "", color, None)
+                    }
+                    None => rect,
                 };
                 chrome::side_list(
                     p,
@@ -4942,11 +5522,12 @@ impl App {
                 let chips: Vec<chrome::TabChip> = bar_tabs
                     .iter()
                     .zip(shifts)
-                    .map(|((t, title, mark, icon), shift)| chrome::TabChip {
+                    .map(|((t, title, mark, icon, symbol), shift)| chrome::TabChip {
                         title,
                         current: *t == current,
                         agent: mark.map(|m| (m, sidebar::mark_tone(m))),
                         icon: *icon,
+                        symbol: *symbol,
                         shift,
                         lifted: lifted == Some(*t),
                     })
@@ -4980,6 +5561,9 @@ impl App {
                             Ui::Act(Action::TogglePanel(panels_kind_name(panels::Kind::Changes))),
                         ),
                     ][..if w.bare { 1 } else { 3 }],
+                    status_items
+                        .contains(&tabstatus::Item::Resources)
+                        .then_some(Ui::Act(Action::Resources(false))),
                 );
             }
             for kind in PANEL_KINDS {
@@ -4992,7 +5576,19 @@ impl App {
                     &mut p,
                     pane_area,
                     "No terminals open",
+                    chrome::OPEN_HERE,
                     &[("New Terminal", Ui::Act(Action::NewTab))],
+                );
+            } else if ghost_shown && asleep {
+                chrome::empty_screen(
+                    &mut p,
+                    pane_area,
+                    "This space is asleep",
+                    "Its tabs open again, agents go on with their conversations.",
+                    &[
+                        ("Wake Up", Ui::Act(Action::ToggleSpaceSleep)),
+                        ("Close Space", Ui::Act(Action::CloseSpace)),
+                    ],
                 );
             } else if ghost_shown {
                 // A space with no terminals stays (a project folder).
@@ -5000,6 +5596,7 @@ impl App {
                     &mut p,
                     pane_area,
                     "No terminals in this space",
+                    chrome::OPEN_HERE,
                     &[
                         ("New Terminal", Ui::Act(Action::NewTab)),
                         ("Start Agent", Ui::NewMenu),
@@ -5054,6 +5651,7 @@ impl App {
                     Ui::GripCorner(b),
                 );
             }
+            w.side_scroll = side_scroll;
             w.side_drags = side_drags
                 .into_iter()
                 .map(|(r, d)| {
@@ -5154,7 +5752,11 @@ impl App {
                 let Some(s) = w.panes.get(id).and_then(|p| p.search.as_ref()) else {
                     continue;
                 };
-                let (pos, total) = s.position();
+                let chat = w.panes.get(id).filter(|p| p.term.chat.is_some());
+                let (pos, total) = match chat {
+                    Some(p) => p.chat_view.borrow().found(),
+                    None => s.position(),
+                };
                 let view = chrome::FindView {
                     query: &s.query,
                     cursor: s.cursor,
@@ -5175,16 +5777,20 @@ impl App {
                 }
                 p.frame.set_motion(255, (0, 0));
             }
+            dictation_bar(self.dictation.as_ref(), &mut p, wid, &rects);
             if w.has_focus && !toast_list.is_empty() {
                 let views: Vec<chrome::Toast> = toast_list
                     .iter()
-                    .map(|(_, title, body, tone, icon, allow)| chrome::Toast {
-                        title,
-                        body,
-                        tone: *tone,
-                        icon: *icon,
-                        allow: *allow,
-                    })
+                    .map(
+                        |(_, title, body, tone, icon, allow, button)| chrome::Toast {
+                            title,
+                            body,
+                            tone: *tone,
+                            icon: *icon,
+                            allow: *allow,
+                            button: *button,
+                        },
+                    )
                     .collect();
                 let ids: Vec<u64> = toast_list.iter().map(|t| t.0).collect();
                 // Each slides in from the right as it comes.
@@ -5315,13 +5921,20 @@ impl App {
             w.renderer.draw_panel(&mut frame, rect, &lines, theme);
         }
         if let Some(pal) = &w.palette {
-            // (title, keys or detail) per row, and the question if any.
-            type Row = (String, String, Option<&'static icons::Icon>);
-            let rows: Vec<Row> = if let Some(places) = &pal.places {
+            let row = |title, detail, icon| chrome::PaletteRow {
+                title,
+                detail,
+                icon,
+                ..Default::default()
+            };
+            let rows: Vec<chrome::PaletteRow> = if let Some(places) = &pal.places {
+                let grouped = pal.pool.is_some();
                 pal.place_hits()
                     .iter()
-                    .map(|&i| {
-                        (
+                    .map(|&i| chrome::PaletteRow {
+                        head: pal.heads.get(i).cloned().flatten(),
+                        symbol: places[i].symbol().filter(|_| grouped),
+                        ..row(
                             places[i].title.clone(),
                             places[i].detail.clone(),
                             places[i].icon,
@@ -5332,7 +5945,7 @@ impl App {
                 pal.key_hits()
                     .iter()
                     .map(|&i| {
-                        (
+                        row(
                             keys[i].1.clone(),
                             menu::trigger_text_label(&keys[i].0),
                             None,
@@ -5354,10 +5967,12 @@ impl App {
                             .map(menu::trigger_label)
                             .unwrap_or_default();
                         let icon = match action {
-                            Action::StartAgent(cmd) => icons::find(cmd),
+                            Action::StartAgent(cmd)
+                            | Action::AgentTerminal(cmd)
+                            | Action::StartChat(cmd) => icons::find(cmd),
                             _ => None,
                         };
-                        (title.to_string(), keys, icon)
+                        row(title.to_string(), keys, icon)
                     })
                     .collect()
             };
@@ -5366,6 +5981,7 @@ impl App {
                 .as_ref()
                 .map(|a| format!("{}   Enter · Esc", a.label));
             let mut p = chrome::Painter {
+                clip: None,
                 r: &mut w.renderer,
                 frame: &mut frame,
                 c: chrome::Colors::of(theme),
@@ -5383,11 +5999,16 @@ impl App {
                 full,
                 &pal.query,
                 pal.cursor,
-                label.as_deref().or(pal.caption),
+                label.as_deref().or(pal.caption.as_deref()),
                 &rows,
                 pal.selected,
                 if pal.places.is_some() {
-                    chrome::PaletteMode::Places
+                    match pal.list {
+                        palette::List::Places => chrome::PaletteMode::Places,
+                        palette::List::Sessions => chrome::PaletteMode::Sessions,
+                        palette::List::Sources => chrome::PaletteMode::Sources,
+                        palette::List::Anything => chrome::PaletteMode::Anything,
+                    }
                 } else if pal.keys.is_some() {
                     chrome::PaletteMode::Keys
                 } else if pal.ask.is_some() {
@@ -5417,6 +6038,7 @@ impl App {
                 })
                 .collect();
             let mut p = chrome::Painter {
+                clip: None,
                 r: &mut w.renderer,
                 frame: &mut frame,
                 c: chrome::Colors::of(theme),
@@ -5425,10 +6047,30 @@ impl App {
                 hits: std::mem::take(&mut w.hits),
                 glass: glass_on,
             };
-            let footer = [
+            let agents = titles.get(section).is_some_and(|t| *t == settings::AGENTS);
+            let file = match agents {
+                true => ("Open Agents File", Ui::Act(Action::OpenAgents)),
+                false => ("Open Config File", Ui::Act(Action::OpenConfig)),
+            };
+            let mut footer = vec![
                 ("Reset to Defaults…", Ui::Act(Action::ResetSettings)),
-                ("Keyboard Shortcuts", Ui::Act(Action::KeybindHelp)),
-                ("Open Config File", Ui::Act(Action::OpenConfig)),
+                file,
+                ("Done", Ui::SettingsClose),
+            ];
+            if titles
+                .get(section)
+                .is_some_and(|t| *t == settings::WORKTREES)
+            {
+                let clean = Ui::Act(Action::CleanWorktrees);
+                footer.insert(2, ("Clean Up Worktrees…", clean));
+            }
+            if agents {
+                let more = Ui::Act(Action::Extensions(Default::default()));
+                footer.insert(2, ("MCP, Skills, Plugins…", more));
+            }
+            let keys_file = Ui::Set(chrome::SetHit::Keys(shortcuts::view::Hit::OpenFile));
+            let keys_footer = [
+                ("Open Keybinds File", keys_file),
                 ("Done", Ui::SettingsClose),
             ];
             let l = w.appear.look("settings", now, (0, pt(16.0)), calm);
@@ -5461,20 +6103,39 @@ impl App {
                     place: c.open.label(),
                 })
                 .collect();
-            chrome::settings(
+            let keys = self.shortcuts.as_ref().filter(|_| show_keys);
+            let shown = keys.map_or(Vec::new(), |k| w.shortcuts.shown(&k.rows));
+            let lines = keys.map_or(Vec::new(), |k| shortcuts::lines(&k.rows, &shown));
+            let list = keys.map(|k| shortcuts::view::List {
+                page: &w.shortcuts,
+                rows: &k.rows,
+                shown: &shown,
+                lines: &lines,
+                problem: k.problem.as_deref(),
+            });
+            let body = match &list {
+                Some(list) => chrome::SetBody::Keys(list),
+                None if show_commands => chrome::SetBody::Commands(&command_cards),
+                None if gallery => chrome::SetBody::Themes(&cards),
+                None => chrome::SetBody::Rows(&views),
+            };
+            let room = chrome::settings(
                 &mut p,
                 full,
                 titles,
                 section,
-                &views,
-                &cards,
-                show_commands.then_some(&command_cards[..]),
+                &body,
                 selected,
+                &mut w.settings_top,
                 &Ui::Set,
-                &footer,
+                if show_keys { &keys_footer } else { &footer },
                 Ui::SettingsClose,
                 Ui::None,
             );
+            if show_keys {
+                w.shortcuts.room = room;
+            }
+            w.settings_fit = room;
             if let Some(m) = mark {
                 w.appear
                     .keep("settings", p.frame.drawn_since(m), (0, pt(16.0)));
@@ -5486,6 +6147,19 @@ impl App {
         // out over everything, taking no clicks.
         for (drawn, l) in w.appear.leaving(now, calm) {
             frame.replay(drawn, l.fade, l.shift);
+        }
+        if let Some(tip) = &tip {
+            let mut p = chrome::Painter {
+                clip: None,
+                r: &mut w.renderer,
+                frame: &mut frame,
+                c: chrome::Colors::of(theme),
+                hover: Some(mouse),
+                tick,
+                hits: Vec::new(),
+                glass: glass_on,
+            };
+            draw_tip(&mut p, &w.hits, tip);
         }
         let opacity = if self.opaque_override {
             1.0
@@ -5551,6 +6225,13 @@ impl App {
             if FIRST.swap(false, Ordering::Relaxed) {
                 startup_mark("first frame drawn");
             }
+        }
+        // What the window shows, for looking at the interface in tests.
+        if !gpu
+            && let Some(path) = frame_file()
+            && let Err(e) = save_frame(std::path::Path::new(&path), &w.pixels, width, height)
+        {
+            eprintln!("ring: RING_FRAME_PNG: {e}");
         }
         if std::env::var_os("RING_FRAME_TIMES").is_some() {
             let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
@@ -5632,11 +6313,24 @@ impl App {
         let Some(p) = w.panes.get_mut(&id) else {
             return;
         };
+        let was = w.renderer.cell_of(&p.term);
         p.parser.advance(&mut p.term, bytes);
+        // One of Ringmaster's screens came or went: its cells have another
+        // size.
+        if w.renderer.cell_of(&p.term) != was {
+            w.relayout();
+        }
+        let Some(p) = w.panes.get_mut(&id) else {
+            return;
+        };
+        self.glance.printed(Instant::now());
         // OSC 133 says this is a shell prompt, not an agent dialog.
         // Don't inspect the foreground process on each output chunk; the
         // delayed check does that once per burst when a program is running.
-        if dialog_check_needed(&p.term, p.status.is_some() || p.asked_on_screen.is_some()) {
+        // A chat reports what it asks itself.
+        if p.term.chat.is_none()
+            && dialog_check_needed(&p.term, p.status.is_some() || p.asked_on_screen.is_some())
+        {
             self.dialog_due
                 .entry(id)
                 .or_insert_with(|| Instant::now() + DIALOG_CHECK);
@@ -5667,6 +6361,9 @@ impl App {
         }
         if self.pending_type.contains_key(&id) {
             self.flush_typed(Instant::now());
+        }
+        if let Some(d) = self.drafts.get_mut(&id) {
+            d.look = Some(Instant::now() + DRAFT_QUIET);
         }
         let Some(w) = win!(self) else { return };
         let Some(p) = w.panes.get_mut(&id) else {
@@ -5724,18 +6421,28 @@ impl App {
         let Some(p) = w.panes.get_mut(&id) else {
             return;
         };
-        let before = p.status.as_ref().map(|s| s.state.clone());
-        let after = report.state.clone();
+        let before = p.status.as_ref().map(|s| s.shown().to_string());
+        let after = report.shown().to_string();
         // The agent's own report replaces one made from its screen.
         p.asked_on_screen = None;
+        let report = report.keep_session(p.status.as_ref());
         p.status = (after != "clear").then_some(report);
         p.status_seen = looking;
         let became = |s: &str| after == s && before.as_deref() != Some(s);
+        let busy = |s: &str| matches!(s, "working" | "blocked");
+        let turn_over = before.as_deref().is_some_and(busy) && !busy(&after);
+        let became_busy = became("working");
         // Tell the user when an agent needs them or finished, unless they
         // are looking at it.
-        let news = !looking && (became("blocked") || became("done") || became("error"));
+        let news = !looking
+            && ["blocked", "done", "error", "paused"]
+                .into_iter()
+                .any(became);
         let app = p.status.as_ref().map(|s| s.app.clone()).unwrap_or_default();
         let msg = p.status.as_ref().map(|s| s.msg.clone()).unwrap_or_default();
+        // It stopped at its plan's usage limit, and says until when.
+        let kind = p.status.as_ref().and_then(|s| s.kind.as_deref());
+        let at_limit = kind == Some("limit");
         // A permission dialog: the toast and the notification get Allow.
         let asks = after == "blocked" && p.asks_permission();
         let fallback = p.term.title.clone();
@@ -5752,9 +6459,19 @@ impl App {
             self.activity
                 .record(id, before.as_deref(), report, &place, looking);
         }
-        // Answered (in the terminal or by a button): its notification goes.
+        // Answered (in the terminal or by a button): its notification goes,
+        // or the toast in its place.
         if before.as_deref() == Some("blocked") && after != "blocked" {
             os::withdraw(&id.to_string());
+            let asks = |t: &Toast| t.target == Some((wid, id)) && t.tone == sidebar::Tone::Alert;
+            self.toasts.retain(|t| !asks(t));
+            self.redraw_all();
+        }
+        if turn_over {
+            self.watch_pulls(id);
+        }
+        if turn_over || became_busy {
+            self.name_branch(id);
         }
         if !news {
             return;
@@ -5771,7 +6488,7 @@ impl App {
         if muted || !wanted {
             return;
         }
-        sound::play(if after == "done" {
+        sound::play(if after == "done" || after == "paused" {
             &cfg.sound_done
         } else {
             &cfg.sound_blocked
@@ -5791,6 +6508,7 @@ impl App {
         let body = match (after.as_str(), msg.is_empty()) {
             ("done", true) => "Finished".to_string(),
             ("done", false) => format!("Finished: {msg}"),
+            _ if at_limit => msg.clone(),
             ("error", true) => "Failed".to_string(),
             ("error", false) => format!("Failed: {msg}"),
             (_, false) => msg.clone(),
@@ -5828,6 +6546,7 @@ impl App {
             };
             let title = match after.as_str() {
                 "done" => format!("{app} finished"),
+                _ if at_limit => format!("{app} stopped at its limit"),
                 "error" => format!("{app} failed"),
                 _ => format!("{app} needs you"),
             };
@@ -5866,6 +6585,7 @@ impl App {
                 target,
                 action: None,
                 allow: false,
+                button: None,
                 peer: None,
                 until: Instant::now() + Duration::from_secs(secs),
             },
@@ -5911,7 +6631,7 @@ impl App {
 
     /// An agent's `ring agent start` waits on this: the person trusts (or
     /// not) the project's ringmaster.toml setup for the helper's worktree.
-    fn ask_trust(&mut self, q: u64, dir: &str, summary: &str) {
+    fn ask_trust(&mut self, q: u64, dir: &str, summary: &str, schedule: &str) {
         let Some(core) = self.core.clone() else {
             return;
         };
@@ -5931,14 +6651,24 @@ impl App {
         let Some(w) = wid.and_then(|id| self.wins.get(&id)) else {
             return answer(false);
         };
-        os::notify("An agent asks to run project setup", dir);
+        let (whom, why, yes) = match schedule {
+            "" => {
+                os::notify("An agent asks to run project setup", dir);
+                let why = "An agent started a helper here.".to_string();
+                ("a helper agent".to_string(), why, "Trust and Start")
+            }
+            name => {
+                let why = format!("Every run of \u{201c}{name}\u{201d} gets a new worktree.");
+                ("a schedule".to_string(), why, "Trust")
+            }
+        };
         os::confirm_answer(
             &w.window,
-            &format!("Trust project settings in {dir} for a helper agent?"),
+            &format!("Trust project settings in {dir} for {whom}?"),
             &format!(
-                "An agent started a helper here. ringmaster.toml asks for:\n{summary}\nOnly continue if you trust this project."
+                "{why} ringmaster.toml asks for:\n{summary}\nOnly continue if you trust this project."
             ),
-            "Trust and Start",
+            yes,
             answer,
         );
     }
@@ -6107,6 +6837,16 @@ impl App {
     /// else); Deny presses Esc while a dialog shows. Otherwise the pane is
     /// shown with a note.
     fn answer_agent(&mut self, pane: PaneId, allow: bool) {
+        let chat = self
+            .wins
+            .values()
+            .find_map(|w| w.panes.get(&pane))
+            .and_then(|p| p.term.chat.as_ref())
+            .and_then(|c| c.yes_no(allow, ""));
+        if let Some(a) = chat {
+            self.chat_send(pane, &a);
+            return;
+        }
         let dialog = self
             .wins
             .values()
@@ -6199,6 +6939,15 @@ impl App {
     fn on_core_event(&mut self, ev: &serde_json::Value) {
         if ev["ev"] == "peer_ask" {
             self.on_peer_ask(ev);
+        }
+        if ev["ev"] == "scheduled" {
+            let text = |k: &str| ev[k].as_str().unwrap_or_default();
+            self.show_scheduled(text("t"), PathBuf::from(text("folder")));
+        }
+        if ev["ev"] == "awake" {
+            self.core_awake = ev["on"] == true;
+            self.redraw_all();
+            return;
         }
         // An agent answered its helper's permission dialog: say so.
         if ev["ev"] == "answered"
@@ -6313,15 +7062,16 @@ impl App {
             .into_iter()
             .filter_map(|id| {
                 let p = w.panes.get(&id)?;
-                let icon = match &p.status {
-                    Some(s) if !s.app.is_empty() => s.app.clone(),
+                let icon = match (&p.status, pane_tool(p, &self.core_infos)) {
+                    (Some(s), _) if !s.app.is_empty() => s.app.clone(),
+                    (_, Some(tool)) => tool.into(),
                     _ => pane_program(p, &self.core_infos).unwrap_or_default(),
                 };
                 let detail = p
                     .status
                     .as_ref()
                     .filter(|s| s.state != "idle")
-                    .map(|s| sidebar::state_words(&s.state).to_string())
+                    .map(|s| sidebar::state_words(s.shown()).to_string())
                     .unwrap_or_default();
                 Some(sidebar::PaneInfo {
                     id,
@@ -6335,6 +7085,42 @@ impl App {
             .collect()
     }
 
+    /// What the headings of Changes say about their repositories: branch,
+    /// a merge that stopped, how the pull request stands.
+    fn repo_words(&self, wid: WindowId) -> HashMap<PathBuf, (String, pr::brief::Tone)> {
+        use pr::brief::{Found, Tone};
+        let view = self.wins.get(&wid).and_then(|w| w.changes.as_ref());
+        let repos = view.map(|v| v.repos.as_slice()).unwrap_or_default();
+        let mut words = HashMap::new();
+        for r in repos {
+            let found = match self.user.config.pull_request_status {
+                true => self.pr_brief(&r.path),
+                false => Found::Nothing,
+            };
+            let branch = || sidebar::git_branch_cached(&r.path).unwrap_or_default();
+            let word = match (&r.error, &r.stopped, found) {
+                (Some(e), ..) => (e.lines().next().unwrap_or_default().into(), Tone::Bad),
+                (_, Some(s), _) => (s.title(), Tone::Bad),
+                (_, _, Found::Pr(b)) => (format!("{} {}", b.name(), b.word), b.tone),
+                _ => (branch(), Tone::Quiet),
+            };
+            words.insert(r.path.clone(), word);
+        }
+        words
+    }
+
+    /// What is known about the pull request of the branch in `root`; a new
+    /// answer draws the windows again.
+    fn pr_brief(&self, root: &std::path::Path) -> pr::brief::Found {
+        let Some(branch) = sidebar::git_branch_cached(root) else {
+            return pr::brief::Found::Nothing;
+        };
+        let tx = self.proxy.clone();
+        pr::brief::cached(root, &branch, move || {
+            let _ = tx.send_event(UserEvent::PullRequest);
+        })
+    }
+
     fn sidebar_rows(&self, current: WindowId) -> Vec<sidebar::Row<Spot, PaneId>> {
         use sidebar::{AgentInfo, BackgroundInfo, Click, SpaceInfo, TabInfo};
         let mut ids: Vec<(usize, WindowId)> = self
@@ -6346,8 +7132,9 @@ impl App {
         let home = dirs::home_dir()
             .map(|h| h.to_string_lossy().into_owned())
             .unwrap_or_else(|| "\0".into());
-        let wants_sync =
-            sidebar::RowLayout::parse(&self.user.config.sidebar_space_row).uses("sync");
+        let shown = sidebar::RowLayout::parse(&self.user.config.sidebar_space_row);
+        let (wants_sync, wants_pr) = (shown.uses("sync"), shown.uses("pr"));
+        let wants_ports = shown.uses("ports");
         let mut spaces = Vec::new();
         for (_, id) in ids {
             let w = &self.wins[&id];
@@ -6369,13 +7156,15 @@ impl App {
                         let icon = pane
                             .and_then(|p| match &p.status {
                                 Some(s) if !s.app.is_empty() => Some(s.app.clone()),
-                                _ => pane_program(p, &self.core_infos),
+                                _ => pane_tool(p, &self.core_infos)
+                                    .map(String::from)
+                                    .or_else(|| pane_program(p, &self.core_infos)),
                             })
                             .unwrap_or_default();
                         let detail = pane
                             .and_then(|p| p.status.as_ref())
                             .filter(|s| s.state != "idle")
-                            .map(|s| sidebar::state_words(&s.state).to_string())
+                            .map(|s| sidebar::state_words(s.shown()).to_string())
                             .unwrap_or_default();
                         TabInfo {
                             window: (id, *t),
@@ -6411,6 +7200,18 @@ impl App {
                 if space.muted {
                     fields.push(("muted".into(), "muted".into()));
                 }
+                if space.pinned {
+                    fields.push(("pinned".into(), "pinned".into()));
+                }
+                if space.asleep.is_some() {
+                    fields.push(("asleep".into(), "asleep".into()));
+                }
+                if wants_ports {
+                    let ports = self.glance.ports.iter();
+                    let ports = ports.filter(|(id, _)| all.contains(id));
+                    let text = top::numbers(ports.map(|(_, p)| p.number));
+                    fields.push(("ports".into(), text));
+                }
                 if let Some(d) = &dir {
                     let path = d.to_string_lossy();
                     fields.push(("folder".into(), sidebar::short_place(&path)));
@@ -6424,20 +7225,39 @@ impl App {
                         if wants_sync && let Some(sync) = sidebar::git_sync_cached(d) {
                             fields.push(("sync".into(), sync));
                         }
+                        let task = wants_pr.then(|| taskfolder::read(d)).flatten();
+                        let roots = match &task {
+                            Some(t) => t.repos.iter().map(|r| d.join(r)).collect(),
+                            None => vec![d.clone()],
+                        };
+                        let pulls = roots.iter().filter(|_| wants_pr);
+                        let pulls = pulls.filter_map(|r| match self.pr_brief(r) {
+                            pr::brief::Found::Pr(b) => Some(b.short()),
+                            _ => None,
+                        });
+                        let pulls = pulls.collect::<Vec<_>>().join(" ");
+                        if !pulls.is_empty() {
+                            fields.push(("pr".into(), pulls));
+                        }
                     }
                 }
-                spaces.push(SpaceInfo {
+                let info = SpaceInfo {
                     fields,
-                    child: space.parent.is_some(),
+                    child: space.group().is_some(),
                     name: w.space_label(space.id),
                     at: (id, at),
                     current: is_current,
                     mark: w.mark_of(&all).map(|b| b.1),
                     tabs,
                     expanded: !space.collapsed,
-                });
+                };
+                spaces.push((info, w.book.at_top(space)));
             }
         }
+
+        // The pinned ones of every window; the rest keeps its order.
+        spaces.sort_by_key(|s| !s.1);
+        let spaces: Vec<SpaceInfo<Spot, PaneId>> = spaces.into_iter().map(|s| s.0).collect();
 
         let mut agents = Vec::new();
         let mut shown = self.undoable_terminals();
@@ -6465,7 +7285,7 @@ impl App {
                             if quiet {
                                 String::new()
                             } else {
-                                s.state.clone()
+                                s.shown().to_string()
                             },
                             app,
                         )
@@ -6500,10 +7320,11 @@ impl App {
                 let place = match w.tab_of_pane(*pid) {
                     Some(t) => {
                         let space = w.book.tab(t).map(|t| t.space).unwrap_or(0);
-                        let tab = w.tab_title(t);
                         let space = w.space_label(space);
                         fields.push(("space".into(), space.clone()));
-                        fields.push(("tab".into(), tab.clone()));
+                        fields.push(("tab".into(), w.tab_title(t)));
+                        // Beside another agent its own title says more.
+                        let tab = w.tab_name(t).unwrap_or_else(|| p.title());
                         if tab == space || tab.contains(&app) || tab.is_empty() {
                             space
                         } else {
@@ -6554,7 +7375,7 @@ impl App {
                     state: i
                         .status
                         .as_ref()
-                        .map(|s| s.state.clone())
+                        .map(|s| s.shown().to_string())
                         .filter(|s| s != "idle")
                         .unwrap_or_default(),
                     app,
@@ -6612,7 +7433,14 @@ impl App {
             space: sidebar::RowLayout::parse(&self.user.config.sidebar_space_row),
             agent: sidebar::RowLayout::parse(&self.user.config.sidebar_agent_row),
         };
-        let mut rows = sidebar::build(&spaces, &agents, &background, &machines, &layouts);
+        let mut rows = self.tool_rows();
+        rows.extend(sidebar::build(
+            &spaces,
+            &agents,
+            &background,
+            &machines,
+            &layouts,
+        ));
         sidebar::show_archived(&mut rows, archived_count(false));
         rows
     }
@@ -6694,7 +7522,6 @@ impl App {
             .and_then(|f| f.parent().map(std::path::Path::to_path_buf))
             .filter(|d| d.is_dir())
             .unwrap_or(here);
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ring"));
         // Pictures and PDFs open in the viewer.
         let tool = if line.is_none() && file.as_deref().is_some_and(viewer::handles) {
             "view"
@@ -6717,15 +7544,41 @@ impl App {
             .as_ref()
             .and_then(|f| f.file_name())
             .map_or("Editor".to_string(), |n| n.to_string_lossy().into_owned());
-        let mut spec = daemon::server::default_spec(&self.user, &argv, cwd.clone());
+        self.open_tool(argv, name, cwd);
+    }
+
+    /// Opens a tab with one of Ringmaster's own programs (`ring edit`...),
+    /// straight in the core, without a shell. One that is open in this
+    /// space is shown instead.
+    fn open_tool(&mut self, argv: Vec<String>, name: String, cwd: PathBuf) {
+        if let Some(id) = self.open_already(&argv, &cwd) {
+            self.show_pane(id);
+            let pane = win!(self).and_then(|w| w.panes.get_mut(&id));
+            if let (Some(p), Some(go)) = (pane, tui::tool::go_to(&argv)) {
+                p.pty.write(go.as_bytes());
+            }
+            return;
+        }
+        self.start_tool(argv, name, cwd);
+    }
+
+    /// The same in a new tab in any case.
+    fn start_tool(&mut self, argv: Vec<String>, name: String, cwd: PathBuf) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ring"));
+        // An error would close the tab at once.
+        let mut held = argv.clone();
+        if held.get(2).is_none_or(|a| a != editor::HOLD_ERRORS) {
+            held.insert(2, editor::HOLD_ERRORS.to_string());
+        }
+        let mut spec = daemon::server::default_spec(&self.user, &held, cwd.clone());
         spec.program = exe;
-        spec.argv = argv.clone();
+        spec.argv = held;
         let started = if self.user.config.core {
             self.core_client().and_then(|c| {
                 c.call(daemon::proto::Op::Run(daemon::proto::Run {
                     spec: Some(spec),
                     cwd: Some(cwd.to_string_lossy().into_owned()),
-                    name: Some(name),
+                    name: Some(name.clone()),
                     window: true,
                     notify: false,
                     ..Default::default()
@@ -6748,7 +7601,7 @@ impl App {
             }),
         };
         if let Err(e) = opened {
-            self.error_toast("Couldn't open the editor", &e);
+            self.error_toast(&format!("Couldn't open {name}"), &e);
         }
         self.redraw_all();
     }
@@ -6835,7 +7688,7 @@ impl App {
                     urgency,
                     palette::Place {
                         tab: None,
-                        title: format!("{mark} {}", p.title()),
+                        title: format!("{mark} {}", p.title()).trim_start().into(),
                         detail: {
                             // Space, tab, folder and status, each once.
                             let title = p.title();
@@ -6859,15 +7712,9 @@ impl App {
             let state = i
                 .status
                 .as_ref()
-                .map(|s| s.state.clone())
+                .map(|s| s.shown().to_string())
                 .unwrap_or_default();
-            let urgency = match state.as_str() {
-                "blocked" => 4,
-                "error" => 3,
-                "done" => 2,
-                "working" => 1,
-                _ => 0,
-            };
+            let urgency = sidebar::urgency(&state);
             out.push((
                 urgency,
                 palette::Place {
@@ -6911,6 +7758,9 @@ impl App {
 
     /// Runs what a sidebar row does.
     fn sidebar_click(&mut self, event_loop: &ActiveEventLoop, click: sidebar::Click<Spot, PaneId>) {
+        if let Some(w) = win!(self) {
+            w.side_clicked = Some(Instant::now());
+        }
         use sidebar::Click;
         match click {
             Click::Window((w, tab)) => {
@@ -7003,6 +7853,14 @@ impl App {
             }
             Click::Member(s, p) => self.open_member(s, p),
             Click::Folder(path) => self.show_folder_space(PathBuf::from(path)),
+            Click::Chat(args, dir) => self.continue_session(&args, PathBuf::from(dir)),
+            Click::From(what) => {
+                self.workspace_from(&what);
+            }
+            Click::Act(action) => {
+                self.perform(event_loop, &action);
+            }
+            Click::Link(l) => open_outside(&l),
             Click::Machine(target) => self.show_machine_space(&target),
             Click::StopTerminal(t) => {
                 self.perform(event_loop, &Action::StopTerminal(t));
@@ -7013,6 +7871,7 @@ impl App {
             Click::AddMachine => {
                 self.perform(event_loop, &Action::AddMachine);
             }
+            Click::ToggleTools => self.toggle_tools(),
             Click::AgentActivity => self.show_feed(activity::View::History),
             Click::NewAgent => self.show_new_menu(true),
             Click::CloseSpace((w, tab)) => {
@@ -7089,6 +7948,7 @@ impl App {
             Request::CommandStart => {
                 if let Some(p) = w.panes.get_mut(&id) {
                     p.command = Some((Instant::now(), p.title()));
+                    p.ran = p.term.title.clone();
                 }
             }
             Request::Prompt => {
@@ -7360,8 +8220,9 @@ impl App {
         let Some(client) = self.core.clone() else {
             return;
         };
-        if let Ok(v) = client.call(daemon::proto::Op::Hello)
-            && let Some(version) = v["version"].as_str()
+        let hello = client.call(daemon::proto::Op::Hello).unwrap_or_default();
+        self.core_awake = hello["awake"] == true;
+        if let Some(version) = hello["version"].as_str()
             && version != env!("CARGO_PKG_VERSION")
         {
             self.push_toast(
@@ -7447,9 +8308,18 @@ impl App {
     /// its title, split direction and what runs in each pane (an agent's
     /// app, else the program in front, else a shell). Saved, and the space
     /// becomes that preset.
-    fn capture_space_preset(&self, name: &str) -> Result<presets::Preset, String> {
+    /// `sessions`: agents come back with the conversation they have now.
+    fn capture_space_preset(&self, name: &str, sessions: bool) -> Result<presets::Preset, String> {
         let w = win_ref!(self).ok_or("no window")?;
         let sid = w.book.current_space();
+        if let Some(id) = w.book.space(sid).and_then(|s| s.asleep.as_ref()) {
+            if !sessions {
+                return Err("the space is asleep: wake it first".into());
+            }
+            let mut preset = archive::find_in(&archive::sleeping(), id)?.preset;
+            preset.name = name.to_string();
+            return Ok(preset);
+        }
         let dir = w.space_cwd(sid).ok_or("this space has no folder")?;
         let home = dirs::home_dir().unwrap_or_default();
         let dir_text = match dir.strip_prefix(&home) {
@@ -7480,13 +8350,30 @@ impl App {
                         return presets::Launch::default();
                     };
                     let mut launch = p.launch.clone();
+                    if let Some(page) = &p.term.web {
+                        launch.command = format!("{}{}", browser::COMMAND, page.url);
+                    } else if let Some(c) = &p.term.chat {
+                        let args = if sessions { c.again() } else { c.id().into() };
+                        launch.command = format!("{CHAT_COMMAND}{args}");
+                    } else if let Some(s) = p.status.as_ref()
+                        && sessions
+                        && !s.session.is_empty()
+                    {
+                        let id = pane_profile(p).unwrap_or_else(|| s.app.clone());
+                        launch.command = terminal_command(&id, &s.app, &s.session);
+                    }
                     if launch.command.is_empty() {
                         launch.command = p
                             .status
                             .as_ref()
                             .map(|s| s.app.clone())
                             .filter(|s| !s.is_empty())
-                            .or_else(|| p.pty.running_program())
+                            // Its name alone doesn't bring a program back
+                            // (`node server.js` is `node` here).
+                            .or_else(|| {
+                                let name = p.pty.running_program();
+                                name.filter(|n| !sessions || agents::is_agent(n))
+                            })
                             .unwrap_or_default();
                     }
                     if w.book.space(sid).is_some_and(|s| s.machine.is_none()) {
@@ -7521,7 +8408,7 @@ impl App {
     }
 
     fn save_space_preset(&mut self, name: &str) {
-        let preset = match self.capture_space_preset(name) {
+        let preset = match self.capture_space_preset(name, false) {
             Ok(p) => p,
             Err(e) => {
                 self.error_toast("Couldn't save the preset", &e);
@@ -7564,6 +8451,10 @@ impl App {
                 return;
             }
         };
+        // A program doesn't turn on the microphone.
+        if action == Action::ToggleDictation {
+            return self.error_toast("ring do", "Only you can start dictation");
+        }
         let pane = t.and_then(|t| {
             self.wins.iter().find_map(|(wid, w)| {
                 w.panes
@@ -7572,9 +8463,15 @@ impl App {
                     .map(|(id, _)| (*wid, *id))
             })
         });
+        // A tab an agent opens for its helper stays behind the one the
+        // person looks at, whichever that is.
+        let mut back = None;
         match pane {
             Some((wid, id)) => {
                 self.active = Some(wid);
+                if let (Action::OpenTerminal(_), Some(w)) = (&action, self.wins.get(&wid)) {
+                    back = Some((wid, w.book.current, w.focused));
+                }
                 if let Some(w) = self.wins.get_mut(&wid)
                     && !w.layout.panes().contains(&id)
                     && let Some(tab) = w.tab_of_pane(id)
@@ -7597,6 +8494,14 @@ impl App {
             }
         }
         self.perform(event_loop, &action);
+        if let Some((wid, tab, focused)) = back
+            && let Some(w) = self.wins.get_mut(&wid)
+        {
+            w.show_tab(tab);
+            if w.layout.panes().contains(&focused) {
+                w.set_focus(focused);
+            }
+        }
         self.redraw_all();
     }
 
@@ -7679,11 +8584,14 @@ impl App {
         &mut self,
         preset: presets::Preset,
         source: PathBuf,
-        branch: Option<String>,
-        start: Option<String>,
+        tree: Option<NewTree>,
         save: bool,
-        fork: Option<ForkTask>,
+        why: Why,
     ) {
+        let (branch, start, only, repos) = match tree {
+            Some(t) => (Some(t.branch), t.start, t.only, t.repos),
+            None => (None, None, Vec::new(), Vec::new()),
+        };
         let Some(wid) = self.active else { return };
         if self.workspace_busy.contains(&wid) {
             self.error_toast(
@@ -7692,7 +8600,7 @@ impl App {
             );
             return;
         }
-        let source = if branch.is_some() {
+        let source = if branch.is_some() && repos.is_empty() {
             match worktree::toplevel(&source) {
                 Ok(path) => path,
                 Err(e) => {
@@ -7703,13 +8611,22 @@ impl App {
         } else {
             source
         };
-        let config = match projectsetup::load(&source) {
-            Ok(config) => config,
-            Err(e) => {
-                self.error_toast("Project settings", &e);
-                return;
+        let mut setups = Vec::new();
+        for at in std::iter::once(&PathBuf::new()).chain(&repos) {
+            match projectsetup::load(&source.join(at)) {
+                Ok(Some(config)) => setups.push(Setup {
+                    at: at.clone(),
+                    config,
+                    prepared: false,
+                    done: false,
+                }),
+                Ok(None) => {}
+                Err(e) => {
+                    self.error_toast("Project settings", &e);
+                    return;
+                }
             }
-        };
+        }
         let parent = branch.as_ref().and_then(|_| {
             let w = win_ref!(self)?;
             let source_space = w
@@ -7726,23 +8643,32 @@ impl App {
             source,
             branch,
             start,
+            only,
             save,
             parent,
-            config,
+            repos,
+            setups,
             created: None,
-            prepared: false,
-            setup_done: false,
             skipped: Vec::new(),
-            fork,
+            why,
+            draft: None,
         });
-        if request.config.as_ref().is_some_and(|c| !c.is_empty()) {
+        let asking: Vec<&Setup> = request
+            .setups
+            .iter()
+            .filter(|s| !s.config.is_empty())
+            .collect();
+        if !asking.is_empty() {
             let Some(w) = self.wins.get(&wid) else { return };
             let proxy = self.proxy.clone();
-            let config = request.config.as_ref().unwrap();
             let message = format!("Trust project settings in {}?", request.source.display());
+            let of = |s: &&Setup| {
+                let file = s.at.join("ringmaster.toml");
+                format!("{} asks for:\n{}", file.display(), s.config.trust_summary())
+            };
             let details = format!(
-                "ringmaster.toml asks for:\n{}\nOnly continue if you trust this project.",
-                config.trust_summary()
+                "{}\nOnly continue if you trust this project.",
+                asking.iter().map(of).collect::<Vec<_>>().join("\n\n")
             );
             os::confirm_required(
                 &w.window,
@@ -7765,6 +8691,7 @@ impl App {
         let root = worktree::expand(&self.user.config.worktree_dir);
         let proxy = self.proxy.clone();
         let shell = self.login_shell();
+        let prefix = self.user.config.branch_prefix.clone();
         self.push_toast(
             "Preparing workspace".into(),
             request.preset.name.clone(),
@@ -7777,42 +8704,86 @@ impl App {
                 let path = match &request.created {
                     Some(path) => path.clone(),
                     None => match &request.branch {
-                        Some(branch) => worktree::add_from(
-                            &request.source,
-                            branch,
-                            &root,
-                            request.start.as_deref(),
-                        )?,
+                        Some(branch) if !request.repos.is_empty() => {
+                            let own = request.setups.iter().find(|s| s.at.as_os_str().is_empty());
+                            let own = own.map(|s| s.config.clone()).unwrap_or_default();
+                            taskfolder::make(&taskfolder::New {
+                                from: &request.source,
+                                branch,
+                                root: &root,
+                                start: request.start.as_deref(),
+                                starts: &own.start_from,
+                                repos: &request.repos,
+                                skip: &[own.copy_files, own.shared_dirs].concat(),
+                            })?
+                        }
+                        Some(none) if none.is_empty() => {
+                            let name = branchname::stand_in(&request.source, &root, &prefix)?;
+                            let (start, only) = (request.start.as_deref(), &request.only);
+                            let source = &request.source;
+                            let path = worktree::add_from(source, &name, &root, start, only)?;
+                            branchname::mark(&path, &name);
+                            request.preset.name = name.clone();
+                            request.branch = Some(name);
+                            path
+                        }
+                        Some(branch) => {
+                            let (start, only) = (&request.start, &request.only);
+                            check_out(&request.source, branch, &root, start, only, &request.why)?
+                        }
                         None => request.source.clone(),
                     },
                 };
                 request.created = Some(path.clone());
-                if let Some(config) = &request.config {
+                if let (Why::Work(w), Some(branch)) = (&request.why, &request.branch)
+                    && let Some(n) = w.issue
+                    && request.draft.is_none()
+                {
+                    pr::source::note(&path, branch, pr::source::Note::Issue, n);
+                    let hub = pr::hub::of(&path);
+                    let short = |_| pr::source::short_draft(hub.service(), n);
+                    request.draft =
+                        Some(hub.issue(n).map_or_else(short, |i| pr::source::draft(&i)));
+                }
+                let runs = |s: &Setup| {
+                    s.config
+                        .setup
+                        .as_ref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                };
+                // Started from the Dock, the app's PATH lacks the user's
+                // tools (npm, pnpm...): use the login shell's.
+                let waiting = request.setups.iter().any(|s| runs(s) && !s.done);
+                let login_path = match request.branch.is_some() && waiting {
+                    true => agenttask::login_path(&shell),
+                    false => None,
+                };
+                for s in &mut request.setups {
+                    let (source, dest) = (request.source.join(&s.at), path.join(&s.at));
+                    let of = |e: String| match s.at.as_os_str().is_empty() {
+                        true => e,
+                        false => format!("{}: {e}", s.at.display()),
+                    };
                     if request.branch.is_some() {
-                        if !request.prepared {
-                            request.skipped =
-                                projectsetup::prepare(&request.source, &path, config)?;
-                            request.prepared = true;
+                        if !s.prepared {
+                            let skipped =
+                                projectsetup::prepare(&source, &dest, &s.config).map_err(of)?;
+                            let at = |f: String| s.at.join(f).display().to_string();
+                            request.skipped.extend(skipped.into_iter().map(at));
+                            s.prepared = true;
                         }
-                        // Started from the Dock, the app's PATH lacks the
-                        // user's tools (npm, pnpm...): use the login shell's.
-                        if !request.setup_done {
-                            let login_path = config
-                                .setup
-                                .as_ref()
-                                .filter(|s| !s.trim().is_empty())
-                                .and_then(|_| agenttask::login_path(&shell));
-                            projectsetup::run_setup(
-                                &request.source,
-                                &path,
-                                &request.preset.name,
-                                config,
-                                login_path.as_deref(),
-                            )?;
-                            request.setup_done = true;
+                        if !s.done {
+                            let name = &request.preset.name;
+                            let path = login_path.as_deref();
+                            projectsetup::run_setup(&source, &dest, name, &s.config, path)
+                                .map_err(of)?;
+                            s.done = true;
                         }
                     }
-                    request.preset.env.extend(config.env.clone());
+                    // A repository's own variables are for its setup only.
+                    if s.at.as_os_str().is_empty() {
+                        request.preset.env.extend(s.config.env.clone());
+                    }
                 }
                 Ok(path)
             }))
@@ -7822,6 +8793,16 @@ impl App {
     }
 
     fn open_space_from(&mut self, preset: &presets::Preset, saved: Option<&str>) -> bool {
+        self.open_tabs_from(preset, saved, None)
+    }
+
+    /// The tabs of `preset`: in the space `into`, else in a new one.
+    fn open_tabs_from(
+        &mut self,
+        preset: &presets::Preset,
+        saved: Option<&str>,
+        into: Option<workspace::SpaceId>,
+    ) -> bool {
         let folder = preset.folder();
         if preset.machine.is_none() && !folder.is_dir() {
             self.error_toast(
@@ -7877,7 +8858,10 @@ impl App {
                             .map(worktree::expand)
                             .unwrap_or_else(|| folder.clone())
                     };
-                    let (id, mut pane) = self.open_pane(cols, rows, cwd, None)?;
+                    self.chat_next = program_args(&launch.command);
+                    let made = self.open_pane(cols, rows, cwd, None);
+                    self.chat_next = None;
+                    let (id, mut pane) = made?;
                     pane.launch.command = launch.command.clone();
                     panes.push((id, pane));
                 }
@@ -7912,7 +8896,8 @@ impl App {
                 return false;
             }
         };
-        let mut space = None;
+        let (own, _) = profiles::load();
+        let mut space = into;
         let mut first = None;
         let mut commands = Vec::new();
         let Some(w) = win!(self) else { return false };
@@ -7920,7 +8905,14 @@ impl App {
         for (title, layout, panes, launches) in staged {
             let focused = panes[0].0;
             for ((id, pane), launch) in panes.into_iter().zip(launches) {
-                commands.push((id, launch.command));
+                // A chat or a browser runs already.
+                if program_args(&launch.command).is_none() {
+                    let line = match preset.machine {
+                        Some(_) => launch.command,
+                        None => profiles::shell_line(&own, &launch.command),
+                    };
+                    commands.push((id, line));
+                }
                 w.panes.insert(id, pane);
             }
             let state = TabState {
@@ -7972,6 +8964,9 @@ impl App {
         {
             return;
         }
+        if self.dictation_key(event) {
+            return;
+        }
         if self.popup_key(event_loop, event) {
             return;
         }
@@ -7996,6 +8991,12 @@ impl App {
         if self.copy_mode_key(event) {
             return;
         }
+        if self.pending_keys.is_empty() && self.key_tables.is_empty() && self.browser_key(event) {
+            return;
+        }
+        if self.pending_keys.is_empty() && self.key_tables.is_empty() && self.chat_key(event) {
+            return;
+        }
         let mods = input::mods_bits(self.modifiers);
         let key_plain = event.key_without_modifiers();
         let physical = input::physical_char(event.physical_key);
@@ -8012,13 +9013,11 @@ impl App {
         .into_iter()
         .flatten()
         .collect();
-        // A program that asked for ⌘ keys (mode ?7502) gets them, except
-        // the few Ringmaster keeps (quit, windows, tabs...).
-        let to_program = mods & engine::keybind::mods::SUPER != 0
-            && win_ref!(self)
-                .and_then(|w| w.panes.get(&w.focused))
-                .is_some_and(|p| p.term.program_keys)
-            && !candidates.iter().any(engine::keybind::kept_from_programs);
+        // A program that asked for ⌘ keys (mode ?7502, or by name) gets
+        // them, except the few Ringmaster keeps (quit, windows, tabs...).
+        let to_program = win_ref!(self)
+            .and_then(|w| w.panes.get(&w.focused))
+            .is_some_and(|p| p.term.takes_key(mods, &candidates));
         let binding = if is_modifier_key(&event.logical_key) || to_program {
             // Shift/Ctrl/... alone never end or break a key sequence.
             None
@@ -8036,6 +9035,9 @@ impl App {
             }
         };
         if let Some(binding) = binding {
+            if matches!(binding.action, Action::CloseSurface) && self.close_panel() {
+                return;
+            }
             let performed = self.perform(event_loop, &binding.action);
             let consumed = (performed || !binding.performable) && !binding.unconsumed;
             if consumed {
@@ -8046,6 +9048,10 @@ impl App {
             return;
         }
 
+        // A chat took what it knows; the rest means nothing to it.
+        if self.chat_focused().is_some() {
+            return;
+        }
         let hide_mouse = self.user.config.mouse_hide_while_typing;
         self.taken_keys.remove(&event.physical_key);
         let bytes = self.encode_key(event, &key_plain, physical, mods);
@@ -8229,13 +9235,13 @@ impl App {
             Key::Named(NamedKey::Escape) => p.search = None,
             // Enter / ↑: older matches; Shift+Enter / ↓: newer ones.
             Key::Named(NamedKey::Enter) => {
-                search.navigate(&mut p.term, !shift);
+                p.next_match(!shift);
             }
             Key::Named(NamedKey::ArrowUp) => {
-                search.navigate(&mut p.term, true);
+                p.next_match(true);
             }
             Key::Named(NamedKey::ArrowDown) => {
-                search.navigate(&mut p.term, false);
+                p.next_match(false);
             }
             _ if paste => {
                 let Some(t) = pbpaste() else { return true };
@@ -8266,6 +9272,21 @@ impl App {
         if let Action::MenuItem(id) = action {
             self.on_menu(event_loop, &muda::MenuId::new(id.as_str()));
             return true;
+        }
+        match action {
+            Action::ToggleDictation => return self.toggle_dictation(),
+            // Whatever else is done ends it first.
+            _ => self.settle_dictation(),
+        }
+        if let Some(done) = self.browser_action(action) {
+            return done;
+        }
+        if let Some(done) = self.chat_action(action) {
+            return done;
+        }
+        // Plugins may have been turned on or off since it was filled.
+        if matches!(action, Action::ToggleCommandPalette) {
+            self.palette_entries = palette::with_plugins();
         }
         // A new window/tab/space while an empty window exists (shown or
         // hidden by its red button) fills that window instead.
@@ -8301,9 +9322,11 @@ impl App {
                 Action::Quit
                 | Action::CloseAllWindows
                 | Action::ToggleCommandPalette
-                | Action::Settings
+                | Action::Settings(_)
                 | Action::KeybindHelp
                 | Action::OpenConfig
+                | Action::OpenAgents
+                | Action::ImportSettings(_)
                 | Action::ReloadConfig
                 | Action::SetWindowTheme(_)
                 | Action::CheckForUpdates
@@ -8324,8 +9347,25 @@ impl App {
                 | Action::StopTerminal(_)
                 | Action::PeekTerminal(_)
                 | Action::OpenTerminal(_)
+                | Action::GotoTerminal(_)
+                | Action::Resources(_)
+                | Action::Schedules
+                | Action::NewSchedule
+                | Action::ReviewChanges(_)
+                | Action::PullRequest(_)
+                | Action::CleanWorktrees
+                | Action::ChatHistory
+                | Action::Spending
+                | Action::Extensions(_)
+                | Action::Helpers(_)
+                | Action::OpenPort(_)
+                | Action::OpenBrowser(_)
+                | Action::OpenLink(_)
+                | Action::KeepAwake(_)
                 | Action::StopBackground
                 | Action::StartAgent(_)
+                | Action::StartChat(_)
+                | Action::AgentTerminal(_)
                 | Action::EditFile(_)
                 | Action::ResetSettings
                 | Action::RunCommand(_)
@@ -8343,6 +9383,7 @@ impl App {
                 | Action::SpaceMenu
                 | Action::NewSpaceDialog
                 | Action::NewWorktree
+                | Action::WorkspaceFrom(_)
                 | Action::ArchivedSpaces
                 | Action::RestoreArchive(_)
                 | Action::RetryWorkspaceSetup
@@ -8426,6 +9467,11 @@ impl App {
             }
             Action::Crash => panic!("crash action"),
             Action::NewWindow => return self.new_window(event_loop, false),
+            // A terminal in a space that sleeps: its own come back.
+            Action::NewTab if win_ref!(self).is_some_and(|w| w.asleep() && w.shown_ghost()) => {
+                self.wake_space();
+                return true;
+            }
             Action::NewTab | Action::NewSpace => {
                 if win_ref!(self).is_none() || self.active == self.quick {
                     // No window (or the quick terminal): a new window.
@@ -8470,6 +9516,8 @@ impl App {
                 self.stop_terminals(std::slice::from_ref(t));
                 return true;
             }
+            // A terminal has one pane: a second one would never change.
+            Action::OpenTerminal(t) if self.pane_of_terminal(t).is_some() => return true,
             Action::OpenTerminal(t) => {
                 self.refresh_core_infos();
                 // In the space the action runs in (`ring do --t <agent>`),
@@ -8490,6 +9538,54 @@ impl App {
                     Err(e) => self.error_toast("Couldn't show the helper", &e),
                 }
                 self.on_core_event(&serde_json::Value::Null);
+                return true;
+            }
+            Action::GotoTerminal(t) => {
+                self.goto_terminal(event_loop, t);
+                return true;
+            }
+            Action::Schedules | Action::NewSchedule => {
+                self.schedules(*action == Action::NewSchedule);
+                return true;
+            }
+            Action::Settings(at) if at == tools::SETTINGS => {
+                self.customize_tools();
+                return true;
+            }
+            Action::Spending => {
+                self.spending();
+                return true;
+            }
+            Action::Extensions(tab) => {
+                self.extensions(*tab);
+                return true;
+            }
+            Action::Helpers(at) => {
+                self.helpers(at.as_deref());
+                return true;
+            }
+            Action::Resources(ports) => {
+                self.resources(*ports);
+                return true;
+            }
+            Action::OpenIn(app) => {
+                self.open_in(app);
+                return true;
+            }
+            Action::OpenLink(link) => {
+                open_outside(link);
+                return true;
+            }
+            Action::OpenPort(port) => {
+                self.open_port(*port);
+                return true;
+            }
+            Action::DictationLanguage(code) => {
+                self.dictation_language(code);
+                return true;
+            }
+            Action::KeepAwake(mode) => {
+                self.keep_awake(mode);
                 return true;
             }
             Action::PeekTerminal(t) => {
@@ -8700,12 +9796,29 @@ impl App {
                 self.draft_commit();
                 return true;
             }
+            Action::ReviewChanges(options) => {
+                self.review_changes(options);
+                return true;
+            }
+            Action::PullRequest(number) => {
+                self.pull_request(number);
+                return true;
+            }
+            Action::WorkspaceFrom(what) => return self.workspace_from(what),
             Action::ForkAgent(pane) => {
                 self.fork_agent(*pane);
                 return true;
             }
             Action::HandOff(pane, to) => {
                 self.hand_off(*pane, to.as_deref());
+                return true;
+            }
+            Action::GoOnWith(pane, to) => {
+                self.go_on_with(*pane, to);
+                return true;
+            }
+            Action::SendToAgent(to, piece) => {
+                self.send_to_agent(to.as_deref(), piece.as_deref().cloned());
                 return true;
             }
             Action::MoveSpacePicker => {
@@ -8767,6 +9880,21 @@ impl App {
                     "Notifications on"
                 };
                 self.push_toast(title.into(), label, "done", None);
+                return true;
+            }
+            Action::ToggleSpacePin => {
+                self.toggle_space_pin();
+                return true;
+            }
+            Action::ToggleSpaceSleep => {
+                match win_ref!(self).is_some_and(Win::asleep) {
+                    true => self.wake_space(),
+                    false => self.sleep_space(event_loop),
+                }
+                return true;
+            }
+            Action::ReviewConflicts => {
+                self.review_conflicts(None);
                 return true;
             }
             Action::ResolveConflicts(agent) => {
@@ -8854,26 +9982,33 @@ impl App {
                 let _ = client.call(daemon::proto::Op::Stop);
                 return true;
             }
-            Action::StartAgent(cmd) => {
+            Action::StartAgent(cmd) | Action::AgentTerminal(cmd) => {
+                if matches!(action, Action::StartAgent(_)) && self.opens_as_chat(cmd) {
+                    self.start_chat(cmd);
+                    return true;
+                }
                 let cwd = if win_ref!(self).is_some_and(|w| !w.empty) {
                     self.inherited_cwd(self.user.config.tab_inherit_cwd)
                 } else {
                     self.user.config.start_dir()
                 };
-                let space = win_ref!(self).is_none_or(|w| w.empty);
-                match self.new_tab(cwd, None, space) {
-                    // The shell reads it once it's ready (typed ahead), so
-                    // the tab stays a shell after the agent exits.
-                    Ok(id) => self.type_into(id, cmd),
-                    Err(e) => self.error_toast("Couldn't start it", &e),
-                }
-                self.redraw_all();
+                self.agent_terminal(cmd, cwd, false);
+                return true;
+            }
+            Action::StartChat(args) => {
+                self.start_chat(args);
+                return true;
+            }
+            Action::ToggleChat => return self.toggle_chat(),
+            Action::ChatHistory => {
+                self.chat_history();
                 return true;
             }
             Action::EditFile(path) => {
                 self.open_editor(path);
                 return true;
             }
+            Action::ImportSettings(from) => return self.import_settings(*from),
             Action::ResetSettings => {
                 if !self.confirmed {
                     let (Some(wid), Some(w)) = (self.active, win_ref!(self)) else {
@@ -9005,7 +10140,7 @@ impl App {
                     .collect();
                 let Some(w) = win!(self) else { return false };
                 let mut pal = palette::Palette::goto(places);
-                pal.typed_machine = true;
+                pal.typed = Some(|t| sidebar::Click::Machine(t.to_string()));
                 w.popup = None;
                 w.palette = Some(pal);
                 w.window.request_redraw();
@@ -9022,12 +10157,36 @@ impl App {
                 self.redraw_all();
                 return true;
             }
-            Action::DeleteWorktree => return self.ask_delete_worktree(false),
+            Action::DeleteWorktree => return self.ask_delete_worktree(),
+            Action::CleanWorktrees => {
+                self.clean_worktrees();
+                return true;
+            }
+            Action::CleanWorktreesAt(what) => {
+                self.show_cleaned(what);
+                return true;
+            }
+            Action::OpenFolder(path) => {
+                self.show_folder_space(PathBuf::from(path));
+                return true;
+            }
+            Action::FolderGone(path) => {
+                let path = PathBuf::from(path);
+                // Only what isn't there any more: this is no way to end
+                // somebody's terminals.
+                if !path.exists() {
+                    self.close_folder(event_loop, &path);
+                }
+                return true;
+            }
             Action::CloseSpace => {
                 let Some(wid) = self.active else { return false };
                 let Some(sid) = win_ref!(self).map(|w| w.book.current_space()) else {
                     return false;
                 };
+                if !self.confirmed && self.ask_close_asleep() {
+                    return true;
+                }
                 self.close_space(event_loop, wid, sid, true);
                 return true;
             }
@@ -9072,6 +10231,7 @@ impl App {
                 let saving = matches!(action, Action::Quit)
                     && session::enabled(&self.user.config.window_save_state);
                 if saving {
+                    self.keep_drafts(Instant::now(), true);
                     // Quitting leaves core terminals running; relaunching
                     // reattaches them. Without a saved session nothing
                     // would, so they end with the window like local shells.
@@ -9148,12 +10308,7 @@ impl App {
                 return true;
             }
             Action::GotoPicker => {
-                let places = self.places(None);
-                if let Some(w) = win!(self) {
-                    w.popup = None;
-                    w.palette = Some(palette::Palette::goto(places));
-                    w.window.request_redraw();
-                }
+                self.go_to();
                 return true;
             }
             Action::ToggleSidebar => {
@@ -9461,6 +10616,21 @@ impl App {
                 pbcopy(&w.title());
                 true
             }
+            Action::OpenAgents => {
+                let path = profiles::path();
+                let made = match path.exists() {
+                    true => Ok(()),
+                    false => config::ensure_starter_files()
+                        .and_then(|_| std::fs::write(&path, profiles::STARTER)),
+                };
+                match made.and_then(|()| open_text_command().arg(&path).spawn()) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        self.error_toast("Couldn't open agents.toml", &e.to_string());
+                        false
+                    }
+                }
+            }
             Action::OpenConfig => match config::ensure_starter_files() {
                 Ok(path) => open_text_command().arg(path).spawn().is_ok(),
                 Err(e) => {
@@ -9579,11 +10749,8 @@ impl App {
                 let Some(p) = w.focused_pane() else {
                     return false;
                 };
-                let Some(search) = &mut p.search else {
-                    return false;
-                };
                 // "next" walks up into older output, like Ghostty.
-                let moved = search.navigate(&mut p.term, *next);
+                let moved = p.next_match(*next);
                 w.window.request_redraw();
                 moved
             }
@@ -9612,10 +10779,12 @@ impl App {
                 self.save_ui();
                 true
             }
-            Action::Settings => {
-                w.settings = match w.settings {
-                    Some(_) => None,
-                    None => Some((0, 0)),
+            Action::Settings(section) => {
+                w.shortcuts = shortcuts::Page::default();
+                w.settings = match (w.settings, settings::section_at(section)) {
+                    (_, Some(at)) => Some((at, 0)),
+                    (Some(_), None) => None,
+                    (None, None) => Some((0, 0)),
                 };
                 // Settings covers the window: no menu or palette over it.
                 w.palette = None;
@@ -9686,8 +10855,15 @@ impl App {
             | Action::OpenTerminal(_)
             | Action::StopBackground
             | Action::StartAgent(_)
+            | Action::StartChat(_)
+            | Action::AgentTerminal(_)
+            | Action::ToggleChat
+            | Action::ToggleDictation
+            | Action::DictationLanguage(_)
+            | Action::ChatHistory
             | Action::EditFile(_)
             | Action::ResetSettings
+            | Action::ImportSettings(_)
             | Action::RunCommand(_)
             | Action::NewCommand
             | Action::EditCommand(_)
@@ -9709,12 +10885,20 @@ impl App {
             | Action::GitSync(_)
             | Action::GitCommit
             | Action::DraftCommit
+            | Action::ReviewChanges(_)
+            | Action::PullRequest(_)
+            | Action::WorkspaceFrom(_)
+            | Action::ReviewConflicts
             | Action::ResolveConflicts(_)
             | Action::ToggleSpaceMute
+            | Action::ToggleSpacePin
+            | Action::ToggleSpaceSleep
             | Action::MoveToSpace(_)
             | Action::CopyLastOutput
+            | Action::SendToAgent(..)
             | Action::ForkAgent(_)
             | Action::HandOff(..)
+            | Action::GoOnWith(..)
             | Action::MoveSpacePicker
             | Action::MoveSpaceToWindow(_)
             | Action::MoveTo(..)
@@ -9732,6 +10916,22 @@ impl App {
             | Action::DeleteSpacePreset(_)
             | Action::OpenWorktree
             | Action::DeleteWorktree
+            | Action::CleanWorktrees
+            | Action::CleanWorktreesAt(_)
+            | Action::GotoTerminal(_)
+            | Action::Resources(_)
+            | Action::Schedules
+            | Action::NewSchedule
+            | Action::Spending
+            | Action::Extensions(_)
+            | Action::Helpers(_)
+            | Action::OpenPort(_)
+            | Action::OpenBrowser(_)
+            | Action::OpenIn(_)
+            | Action::OpenLink(_)
+            | Action::KeepAwake(_)
+            | Action::OpenFolder(_)
+            | Action::FolderGone(_)
             | Action::CloseSpace
             | Action::GotoTab(_)
             | Action::CloseTab(_)
@@ -9768,7 +10968,8 @@ impl App {
 
     /// (Re)registers `global:` keybinds as system-wide hotkeys.
     fn register_globals(&mut self) {
-        let globals = self.user.keybinds.globals();
+        let mut globals = self.user.keybinds.globals();
+        globals.retain(|_| !self.recording_key);
         let triggers: Vec<_> = globals.iter().map(|(t, _)| t.clone()).collect();
         self.global_actions = globals.into_iter().map(|(_, b)| b.action).collect();
         let proxy = self.proxy.clone();
@@ -9832,27 +11033,46 @@ impl App {
             Entry::separator(),
             Entry::heading("Start an agent"),
         ];
-        for (i, (name, cmd)) in agents::KNOWN.iter().enumerate() {
-            // Still checking: the usual ones, enabled.
-            let ok = match &found {
-                Some(f) => f.iter().any(|c| c == cmd),
-                None => i < agents::ALWAYS_LISTED,
+        if cfg!(target_os = "macos") {
+            let browser = Entry {
+                symbol: Some("globe"),
+                ..item("Browser", Action::OpenBrowser(String::new()))
             };
-            if !ok && i >= agents::ALWAYS_LISTED {
-                continue;
-            }
-            let mut e = Entry::item(
-                if ok {
-                    name.to_string()
+            entries.insert(1, browser);
+        }
+        let (own, bad) = profiles::load();
+        for l in profiles::listed(&own, found.as_deref()) {
+            let name = match l.there {
+                true => l.name,
+                false => format!("{} — not installed", l.name),
+            };
+            let mut e = Entry::item(name, Action::StartAgent(l.id.clone()));
+            e.enabled = l.there;
+            e.icon = icons::find(&l.agent);
+            // The other view by its button.
+            if l.there && chat::supports(&l.agent) && self.spawn_machine().is_none() {
+                if self.opens_as_chat(&l.id) {
+                    e.detail = "chat".into();
+                    e.edit = Some(Action::AgentTerminal(l.id));
+                    e.edit_symbol = "terminal";
                 } else {
-                    format!("{name} — not installed")
-                },
-                Action::StartAgent(cmd.to_string()),
-            );
-            e.enabled = ok;
-            e.icon = icons::find(cmd);
+                    e.edit = Some(Action::StartChat(l.id));
+                    e.edit_symbol = "bubble.left";
+                }
+            }
             entries.push(e);
         }
+        for b in bad {
+            entries.push(Entry::hint(format!("agents.toml: {b}")));
+        }
+        entries.push(Entry {
+            symbol: Some("clock.arrow.circlepath"),
+            ..item("Continue a Session…", Action::ChatHistory)
+        });
+        entries.push(Entry {
+            symbol: Some("calendar.badge.clock"),
+            ..item("Schedule a Prompt…", Action::NewSchedule)
+        });
         // The user's agent templates (role + command).
         let templates: Vec<daemon::templates::Template> = daemon::templates::list()
             .into_iter()
@@ -9926,9 +11146,14 @@ impl App {
             .and_then(|w| w.book.space(w.book.current_space()))
             .is_none_or(|s| s.machine.is_none());
         let repo = local
-            && self
-                .space_folder()
-                .is_some_and(|d| worktree::toplevel(&d).is_ok());
+            && self.space_folder().is_some_and(|d| {
+                worktree::toplevel(&d).is_ok() || !taskfolder::repos(&d).is_empty()
+            });
+        let on = match self.space_folder().filter(|_| repo) {
+            Some(d) => pr::hub::guess(&d),
+            None => pr::hub::Service::GitHub,
+        };
+        let from = format!("issue, {}, branch", on.request());
         let mut out = vec![
             item(
                 "New Space…",
@@ -9952,11 +11177,25 @@ impl App {
             );
             wt.enabled = repo;
             out.push(wt);
+            let mut from = item(
+                "New Worktree From…",
+                &from,
+                chrome::PULL_SYMBOL,
+                Action::WorkspaceFrom(String::new()),
+            );
+            from.enabled = repo;
+            out.push(from);
         }
         if all {
             let mut open = item("Open Worktree…", "", "folder", Action::OpenWorktree);
             open.enabled = repo;
             out.push(open);
+            out.push(item(
+                "Clean Up Worktrees…",
+                "which can go",
+                "wand.and.sparkles",
+                Action::CleanWorktrees,
+            ));
         }
         out
     }
@@ -10142,7 +11381,27 @@ impl App {
         w.space_form = None;
         w.cmd_form = Some(form);
         w.window.request_redraw();
-        self.set_recording(true);
+        self.set_recording();
+    }
+
+    /// ⌘W with something open over the terminal closes that, like Esc, and
+    /// not the terminal behind it.
+    fn close_panel(&mut self) -> bool {
+        let Some(w) = win!(self) else { return false };
+        if w.cmd_form.is_some() {
+            self.close_command_form();
+            return true;
+        }
+        let closed = w.popup.take().is_some()
+            || w.palette.take().is_some()
+            || w.space_form.take().is_some()
+            || w.notice.take().is_some()
+            || w.settings.take().is_some()
+            || (w.panes.get(&w.focused)).is_some_and(|p| p.chat_view.borrow_mut().close_larger());
+        if closed {
+            w.window.request_redraw();
+        }
+        closed
     }
 
     fn close_command_form(&mut self) {
@@ -10153,18 +11412,22 @@ impl App {
             }
             w.window.request_redraw();
         }
-        if !self.wins.values().any(|w| w.cmd_form.is_some()) {
-            self.set_recording(false);
-        }
+        self.set_recording();
     }
 
-    /// While the Quick Command window is open the menu bar has no
-    /// shortcuts, so the hotkey field sees ⌘ keys (a menu shortcut never
-    /// reaches the window); Ringmaster's own bindings still run them.
-    fn set_recording(&mut self, on: bool) {
+    /// While a key is recorded (the Quick Command window, Settings >
+    /// Shortcuts) the menu bar has no shortcuts and no hotkey works
+    /// everywhere: the window would never see those keys. Ringmaster's own
+    /// bindings still run them.
+    fn set_recording(&mut self) {
+        let on = self.wins.values().any(|w| {
+            let shortcut = w.settings.is_some() && w.shortcuts.recording.is_some();
+            w.has_focus && (w.cmd_form.is_some() || shortcut)
+        });
         if self.recording_key != on {
             self.recording_key = on;
             self.install_menu_bar();
+            self.register_globals();
         }
     }
 
@@ -10366,22 +11629,23 @@ impl App {
     }
 
     fn open_space_form(&mut self) {
-        let found = self.agents_found.lock().ok().and_then(|f| f.clone());
-        let agents: Vec<(String, String)> = agents::KNOWN
-            .iter()
-            .enumerate()
-            .filter(|(i, (_, cmd))| match &found {
-                Some(f) => f.iter().any(|c| c == cmd),
-                None => *i < agents::ALWAYS_LISTED,
-            })
-            .map(|(_, (n, c))| (n.to_string(), c.to_string()))
-            .collect();
+        let agents = self.agents_here();
+        let agents = agents.into_iter().map(|l| (l.name, l.id)).collect();
         let home = dirs::home_dir().unwrap_or_default();
         let folder = self
             .space_folder()
             .unwrap_or_else(|| self.user.config.start_dir());
+        // The next task is made of the originals too.
+        let folder = taskfolder::read(&folder).map_or(folder, |t| t.from);
         let form = spaceform::SpaceForm::new(&spaceform::tilde(&folder, &home), agents)
             .with_recent(spaceform::load_recent(&recent_folders_path()));
+        let chats = self.user.config.opens_chats();
+        let form = spaceform::SpaceForm {
+            chats,
+            prefix: self.user.config.branch_prefix.trim().to_string(),
+            profiles: profiles::load().0,
+            ..form
+        };
         if win_ref!(self).is_none() {
             return;
         }
@@ -10405,6 +11669,11 @@ impl App {
                 return;
             }
             chrome::FormHit::Focus(field) => f.focus = field,
+            chrome::FormHit::RepoAt(i) => (f.focus, f.repo_at) = (Field::Repos, i),
+            chrome::FormHit::Repo(i) => {
+                f.focus = Field::Repos;
+                f.toggle_repo(i);
+            }
             chrome::FormHit::Step(field, d) => {
                 f.focus = field;
                 f.step(field, d);
@@ -10430,36 +11699,57 @@ impl App {
     fn form_run(&mut self, event_loop: &ActiveEventLoop, field: spaceform::Field) {
         use spaceform::Field;
         let Some(w) = win!(self) else { return };
-        let Some(f) = &w.space_form else { return };
+        if w.space_form.is_none() {
+            return;
+        }
         match field {
             Field::Cancel => w.space_form = None,
             Field::Empty => {
                 w.space_form = None;
                 self.perform(event_loop, &Action::NewSpace);
             }
-            _ => {
-                let preset = match f.to_preset() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        // The window says what's missing; stay open.
-                        w.window.request_redraw();
-                        self.error_toast("Couldn't create workspace", &e);
-                        return;
-                    }
-                };
-                let (save, make_worktree) = (f.save, f.worktree);
-                let folder = f.folder_path();
-                let branch = make_worktree.then(|| f.branch_name().to_string());
-                let start = make_worktree
-                    .then(|| f.start.query.trim().to_string())
-                    .filter(|s| !s.is_empty() && s != "HEAD");
-                let typed = f.folder.query.trim().to_string();
-                w.space_form = None;
-                let _ = spaceform::remember(&recent_folders_path(), &typed);
-                self.create_workspace(preset, folder, branch, start, save, None);
-            }
+            _ => self.create_from_form(),
         }
         self.redraw_all();
+    }
+
+    fn create_from_form(&mut self) {
+        let Some(w) = win!(self) else { return };
+        let Some(f) = &w.space_form else { return };
+        let mut preset = match f.to_preset() {
+            Ok(p) => p,
+            Err(e) => {
+                // The window says what's missing; stay open.
+                w.window.request_redraw();
+                self.error_toast("Couldn't create workspace", &e);
+                return;
+            }
+        };
+        let (save, make_worktree) = (f.save, f.worktree);
+        let folder = f.folder_path();
+        let start = Some(f.start.query.trim().to_string());
+        let tree = make_worktree.then(|| NewTree {
+            branch: f.branch_name(),
+            start: start.filter(|s| !s.is_empty() && s != "HEAD"),
+            // `to_preset` has checked them.
+            only: f.only_folders().unwrap_or_default(),
+            repos: f.picked_repos(),
+        });
+        let typed = f.folder.query.trim().to_string();
+        let why = match f.work.clone().filter(|_| make_worktree) {
+            Some(work) => Why::Work(work),
+            None => Why::Itself,
+        };
+        w.space_form = None;
+        let _ = spaceform::remember(&recent_folders_path(), &typed);
+        let (all, _) = profiles::load();
+        for cmd in preset.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            let agent = profiles::agent_of(&all, cmd);
+            if self.user.config.opens_chats() && chat::supports(&agent) {
+                *cmd = format!("{CHAT_COMMAND}{cmd}");
+            }
+        }
+        self.create_workspace(preset, folder, tree, save, why);
     }
 
     /// Keys in the New Space window: Tab/arrows move, ←→ change, Space
@@ -10550,7 +11840,7 @@ impl App {
         };
         let on_text = matches!(
             f.focus,
-            Field::Name | Field::Folder | Field::Branch | Field::Start
+            Field::Name | Field::Folder | Field::Branch | Field::Start | Field::Only
         );
         match named {
             Some(NamedKey::Escape) => w.space_form = None,
@@ -10580,12 +11870,14 @@ impl App {
                     self.form_run(event_loop, field);
                     return true;
                 }
-                f.step(field, 1);
+                match field {
+                    Field::Repos => f.toggle_repo(f.repo_at),
+                    _ => f.step(field, 1),
+                }
             }
             _ => {
                 if f.focus == Field::Folder {
-                    f.refs.clear();
-                    f.start_at = None;
+                    f.moved();
                 } else if f.focus == Field::Start {
                     f.start_at = None;
                 }
@@ -10666,6 +11958,12 @@ impl App {
     fn on_right_click(&mut self) {
         // A menu swallows mouse events; don't let an old drag continue.
         self.drag = None;
+        if self.mic_under_mouse().is_some() {
+            return self.dictation_menu();
+        }
+        if self.tools_menu() {
+            return;
+        }
         // On a space or a tab: show it, then its menu.
         match self.ui_hit().map(|h| h.1) {
             Some(Ui::PanelRow(kind, index)) => {
@@ -10687,7 +11985,9 @@ impl App {
                     root,
                     path: row.path.clone(),
                 };
-                let (menu, commands) = menu::file_menu(&self.user.keybinds, target, row.dir, git);
+                let apps = self.open_in_apps();
+                let (menu, commands) =
+                    menu::file_menu(&self.user.keybinds, target, row.dir, git, &apps);
                 self.context_commands = commands;
                 menu::show_context_menu(&menu, &window);
                 return;
@@ -10702,6 +12002,9 @@ impl App {
                     .filter(|s| s.machine.is_none())
                     .and_then(|_| self.space_folder());
                 let top = folder.as_deref().and_then(|d| worktree::toplevel(d).ok());
+                let task = folder.as_deref().filter(|_| top.is_none());
+                let several = task.is_some_and(|d| !taskfolder::repos(d).is_empty());
+                let task = folder.as_deref().and_then(taskfolder::read).is_some();
                 let worktree = folder
                     .as_deref()
                     .and_then(|d| worktree::list(d).ok())
@@ -10715,13 +12018,23 @@ impl App {
                     let muted = win_ref!(self)
                         .and_then(|w| w.book.space(w.book.current_space()))
                         .is_some_and(|s| s.muted);
-                    menu::space_menu(
-                        &self.user.keybinds,
-                        top.is_some(),
-                        worktree,
-                        preset.as_ref().map(|(n, on)| (n.as_str(), *on)),
+                    let space = menu::SpaceFacts {
+                        repo: top.is_some() || several,
+                        worktree: worktree || task,
+                        preset,
                         muted,
-                    )
+                        pinned: win_ref!(self)
+                            .and_then(|w| w.book.space(w.book.current_space()))
+                            .is_some_and(|s| s.pinned),
+                        asleep: win_ref!(self).is_some_and(Win::asleep),
+                        ports: self.ports_in(&self.space_panes()),
+                        apps: match &folder {
+                            Some(_) => self.open_in_apps(),
+                            None => Vec::new(),
+                        },
+                        links: self.space_links(),
+                    };
+                    menu::space_menu(&self.user.keybinds, &space)
                 };
                 self.context_commands = commands;
                 if let Some(w) = win_ref!(self) {
@@ -10763,7 +12076,9 @@ impl App {
             {
                 let pinned = self.ui.pinned.contains(&key);
                 let others = self.link_choices(&key);
-                let (menu, commands) = menu::agent_menu(&self.user.keybinds, &key, pinned, &others);
+                let helpers = helpers::look::has(&self.core_infos, &key);
+                let (menu, commands) =
+                    menu::agent_menu(&self.user.keybinds, &key, pinned, &others, helpers);
                 self.context_commands = commands;
                 if let Some(w) = win_ref!(self) {
                     let window = w.window.clone();
@@ -10783,6 +12098,7 @@ impl App {
                     read_only: p.read_only,
                     panes: w.layout.len(),
                     zoomed: w.zoomed,
+                    picture: None,
                 };
                 let (menu, commands) = menu::pane_menu(
                     &self.user.keybinds,
@@ -10818,12 +12134,15 @@ impl App {
             w.set_focus(id);
             w.window.request_redraw();
         }
+        let picture = self.picture_under_mouse();
+        let Some(w) = win!(self) else { return };
         let Some(p) = w.panes.get(&id) else { return };
         let state = menu::ContextState {
             has_selection: p.term.selection.is_some(),
             read_only: p.read_only,
             panes: w.layout.len(),
             zoomed: w.zoomed,
+            picture,
         };
         let (context, commands) = menu::context_menu(&self.user.keybinds, &state);
         self.context_commands = commands;
@@ -10842,7 +12161,9 @@ impl App {
         let Some(command) = command else { return };
         match command {
             menu::Command::Action(action) => {
-                self.perform(event_loop, &action);
+                if !matches!(action, Action::CloseSurface) || !self.close_panel() {
+                    self.perform(event_loop, &action);
+                }
             }
             menu::Command::Theme(name) => {
                 // Picked by hand: it no longer follows the appearance.
@@ -10853,6 +12174,12 @@ impl App {
                 self.perform(event_loop, &Action::ToggleReadonly);
             }
             menu::Command::File(target, op) => self.file_command(target, op),
+            menu::Command::Picture(op, pane, image) => self.picture_command(op, pane, image),
+            menu::Command::OpenIn(app, path) => {
+                if let Err(e) = openin::open(&app, &path, &self.user.config.open_in) {
+                    self.error_toast("Open In", &e);
+                }
+            }
             menu::Command::RenameTerminal => self.ask_title(false),
             menu::Command::RenameTab => self.ask_title(true),
             menu::Command::ToggleSecureInput => {
@@ -11260,112 +12587,6 @@ impl App {
         true
     }
 
-    /// Asks, then deletes the current space's worktree checkout and closes
-    /// the space. `force` after git refused because of changes.
-    fn ask_delete_worktree(&mut self, force: bool) -> bool {
-        if win_ref!(self)
-            .and_then(|w| w.book.space(w.book.current_space()))
-            .is_some_and(|s| s.machine.is_some())
-        {
-            self.error_toast(
-                "Worktrees",
-                "Worktree management over SSH is not supported yet.",
-            );
-            return false;
-        }
-        let Some(dir) = self.space_folder() else {
-            return false;
-        };
-        let (top, list) =
-            match worktree::toplevel(&dir).and_then(|t| Ok((t, worktree::list(&dir)?))) {
-                Ok(x) => x,
-                Err(e) => {
-                    self.error_toast("Not a git repository", &e);
-                    return false;
-                }
-            };
-        let Some(wt) = list.iter().find(|w| w.path == top) else {
-            return false;
-        };
-        if wt.main {
-            self.error_toast(
-                "Can't delete this checkout",
-                "It is the repository's main checkout.",
-            );
-            return false;
-        }
-        let Some(wid) = self.active else { return false };
-        let Some(w) = win_ref!(self) else {
-            return false;
-        };
-        let main = list[0].path.clone();
-        let path = wt.path.clone();
-        let proxy = self.proxy.clone();
-        let (message, info, ok) = if force {
-            (
-                "The checkout has changes.".to_string(),
-                format!(
-                    "{}\nDelete it anyway? Its changes are lost.",
-                    path.display()
-                ),
-                "Delete Anyway",
-            )
-        } else {
-            (
-                format!(
-                    "Delete the checkout of {}?",
-                    wt.branch.as_deref().unwrap_or("this worktree")
-                ),
-                format!(
-                    "{}\nThe folder is removed; the branch stays.",
-                    path.display()
-                ),
-                "Delete",
-            )
-        };
-        os::confirm_required(&w.window, &message, &info, ok, move || {
-            let _ = proxy.send_event(UserEvent::DeleteWorktree(
-                wid,
-                main.clone(),
-                path.clone(),
-                force,
-            ));
-        });
-        true
-    }
-
-    fn delete_worktree(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        wid: WindowId,
-        main: PathBuf,
-        path: PathBuf,
-        force: bool,
-    ) {
-        self.active = Some(wid);
-        match worktree::remove(&main, &path, force) {
-            Ok(()) => {
-                // Its space goes too (its shells were in that folder).
-                let Some(w) = self.wins.get(&wid) else { return };
-                let doomed: Vec<workspace::SpaceId> = w
-                    .book
-                    .spaces
-                    .iter()
-                    .map(|s| s.id)
-                    .filter(|s| w.space_cwd(*s).is_some_and(|c| c.starts_with(&path)))
-                    .collect();
-                for sid in doomed {
-                    self.close_space(event_loop, wid, sid, false);
-                }
-            }
-            Err(_) if !force => {
-                // Git refuses when there are changes: ask again.
-                self.ask_delete_worktree(true);
-            }
-            Err(e) => self.error_toast("Delete worktree failed", &e),
-        }
-    }
-
     /// Closes every tab of space `sid` in window `wid`.
     fn close_space(
         &mut self,
@@ -11374,12 +12595,15 @@ impl App {
         sid: workspace::SpaceId,
         undoable: bool,
     ) {
-        let tabs = self
-            .wins
-            .get(&wid)
-            .map(|w| w.book.tabs_of(sid))
-            .unwrap_or_default();
-        for t in tabs {
+        let Some(w) = self.wins.get_mut(&wid) else {
+            return;
+        };
+        if let Some(id) = w.book.space_mut(sid).and_then(|s| s.asleep.take())
+            && let Err(e) = archive::remove_in(&archive::sleeping(), &id)
+        {
+            eprintln!("ring: {e}");
+        }
+        for t in w.book.tabs_of(sid) {
             self.close_tab(event_loop, wid, t, undoable, false);
         }
         self.redraw_all();
@@ -11409,6 +12633,9 @@ impl App {
                 Some(id) => UserEvent::SetSpaceName(id, value),
                 None => return,
             },
+            palette::Answer::Setting(key) => {
+                return self.type_setting(key, value.unwrap_or_default());
+            }
             palette::Answer::PresetName => {
                 if let Some(name) = value {
                     self.save_space_preset(&name);
@@ -11492,6 +12719,8 @@ impl App {
         self.set_usage_wanted();
         self.start_status_command();
         self.palette_entries = palette::with_plugins();
+        self.shortcuts = None;
+        self.web_keys = Rc::default();
         self.theme_name = self.configured_theme();
         self.theme_picked = false;
         self.install_menu_bar();
@@ -11499,11 +12728,13 @@ impl App {
         if let Some(core) = &self.core {
             let _ = core.call(daemon::proto::Op::Reload);
         }
+        self.hold_awake();
         let glass = self.glass_wanted();
         let cfg = &self.user.config;
         for w in self.wins.values_mut() {
             for p in w.panes.values_mut() {
                 p.term.clear_to_scrollback = cfg.clear_to_scrollback;
+                p.term.inline_images = cfg.inline_images;
                 p.term.set_scrollback_limit(cfg.scrollback_lines);
             }
             set_window_look(
@@ -11539,12 +12770,12 @@ impl App {
         let w = win_ref!(self)?;
         let rect = w.rect_of(pane)?;
         let p = w.panes.get(&pane)?;
-        Some(w.renderer.cell_at(
-            self.mouse.x - rect.x as f64,
-            self.mouse.y - rect.y as f64,
-            p.term.cols(),
-            p.term.rows(),
-        ))
+        let (x, y) = (self.mouse.x - rect.x as f64, self.mouse.y - rect.y as f64);
+        let (cols, rows) = (p.term.cols(), p.term.rows());
+        Some(match w.renderer.app_metrics(&p.term) {
+            Some((m, _)) => m.cell_at(x, y, cols, rows),
+            None => w.renderer.cell_at(x, y, cols, rows),
+        })
     }
 
     /// The link under the mouse: pane, where it is, URL.
@@ -11683,6 +12914,15 @@ impl App {
         if id != w.focused {
             w.set_focus(id);
         }
+        // Around a page there is no text to select.
+        if w.panes.get(&id).is_some_and(|p| p.term.web.is_some()) {
+            w.window.request_redraw();
+            return;
+        }
+        if w.panes.get(&id).is_some_and(|p| p.term.chat.is_some()) {
+            self.chat_mouse_press(id);
+            return;
+        }
         // Cmd+click opens a link.
         if self.modifiers.super_key()
             && self.user.config.link_url
@@ -11775,8 +13015,8 @@ impl App {
         let rect = w.rect_of(pane)?;
         let p = w.panes.get(&pane)?;
         let (cols, rows) = (p.term.cols(), p.term.rows());
-        let pad = w.renderer.padding_px() as f64;
-        let (cw, ch) = (w.renderer.cell_w as f64, w.renderer.cell_h as f64);
+        let (cw, ch, pad) = w.renderer.cell_of(&p.term);
+        let (cw, ch, pad) = (cw as f64, ch as f64, pad as f64);
         let x = (self.mouse.x - rect.x as f64 - pad) / cw;
         let y = (self.mouse.y - rect.y as f64 - pad) / ch;
         let dir = if y < 0.0 {
@@ -11926,6 +13166,14 @@ impl App {
         if kind == panels::Kind::Files {
             view.selected = i;
         }
+        if row.dir && kind == panels::Kind::Changes {
+            // Its buttons and rows are for this repository; again: for all.
+            let path = Some(row.path).filter(|p| view.repo.as_ref() != Some(p));
+            view.repo = path;
+            view.scroll = 0;
+            w.refresh_panels();
+            return;
+        }
         if row.dir {
             if let Some(browser) = view.browsers.get_mut(&sid).filter(|b| !b.filter.is_empty()) {
                 if let Err(e) = browser.visit(&row.path) {
@@ -11943,17 +13191,19 @@ impl App {
             w.refresh_panels();
             return;
         }
-        let cwd = view
-            .root
-            .clone()
+        let repo = view.repo_of(&row.path).map(|r| r.path.clone());
+        let cwd = repo
+            .or_else(|| view.root.clone())
             .unwrap_or_else(|| self.user.config.start_dir());
         if kind == panels::Kind::Files {
             view.keyboard = false;
             self.open_editor_at(&row.path.to_string_lossy(), row.line);
             return;
         }
-        let cmd = panels::preview_command(kind, &row);
-        if let Err(e) = self.peek_command(&cmd, cwd, &row.text) {
+        if row.mark == "U" {
+            return self.review_conflicts(Some(&row.path));
+        }
+        if let Err(e) = self.review("", Some(&row.path), cwd, true) {
             self.error_toast("Couldn't show it", &e);
         }
     }
@@ -11989,6 +13239,10 @@ impl App {
         let fonts = settings::font_choices(system_fonts, &self.user.config.font_family);
         let mut sections = settings::sections(config::list_themes(&dir), fonts, sounds.clone());
         settings::sort_usage_rows(&mut sections, &self.user.config.usage_order);
+        let items = sections.iter_mut().flat_map(|s| &mut s.items);
+        if let Some(i) = items.into_iter().find(|i| i.key == "dictation_language") {
+            i.kind = settings::Kind::Choice(self.dictation_choices());
+        }
         sections
     }
 
@@ -12301,6 +13555,10 @@ impl App {
         let Some(item) = sections.get(section).and_then(|s| s.items.get(row)) else {
             return;
         };
+        if let settings::Kind::Text(_) = item.kind {
+            let now = settings::current(&self.user.config, item.key);
+            return self.ask_setting(item.key, item.title, now);
+        }
         let (key, value) = settings::change(&self.user.config, item, delta);
         if let Err(e) = settings::save(key, &value) {
             eprintln!("ring: settings: {e}");
@@ -12374,6 +13632,7 @@ impl App {
             chrome::SetHit::Section(i) => {
                 *section = i;
                 *row = 0;
+                w.shortcuts = shortcuts::Page::default();
                 let wid = w.window.id();
                 let first = self.settings_first_row(wid);
                 if let Some((_, row)) = self.wins.get_mut(&wid).and_then(|w| w.settings.as_mut()) {
@@ -12405,6 +13664,7 @@ impl App {
             chrome::SetHit::NewCommand => {
                 self.perform(event_loop, &Action::NewCommand);
             }
+            chrome::SetHit::Keys(h) => self.shortcuts_hit(h),
         }
         self.redraw_all();
     }
@@ -12412,6 +13672,9 @@ impl App {
     /// Keys while the settings screen is open.
     fn settings_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) -> bool {
         use winit::keyboard::NamedKey;
+        if self.shortcuts_key(event) {
+            return true;
+        }
         if self.modifiers.super_key() {
             return false;
         }
@@ -12565,17 +13828,16 @@ impl App {
             Ui::Form(h) => self.form_click(event_loop, h),
             Ui::CmdForm(h) => self.cmd_form_click(event_loop, h),
             Ui::CmdFormClose => self.close_command_form(),
+            Ui::Web(id, h) => self.web_click(id, h),
             Ui::Find(id, h) => {
                 let Some(w) = win!(self) else { return };
-                if let Some(p) = w.panes.get_mut(&id)
-                    && let Some(s) = &mut p.search
-                {
+                if let Some(p) = w.panes.get_mut(&id) {
                     match h {
                         chrome::FindHit::Older => {
-                            s.navigate(&mut p.term, true);
+                            p.next_match(true);
                         }
                         chrome::FindHit::Newer => {
-                            s.navigate(&mut p.term, false);
+                            p.next_match(false);
                         }
                         chrome::FindHit::Close => p.search = None,
                         chrome::FindHit::Field => {}
@@ -12610,9 +13872,44 @@ impl App {
                     return;
                 };
                 let Some(pane) = w.panes.get(&id) else { return };
-                let agent = pane_agent(pane, &self.core_infos).is_some();
+                let agent = pane_agent(pane, &self.core_infos);
+                let can = agent.as_deref().is_some_and(chat::supports);
+                let shown = pane.term.chat.is_some();
                 w.set_focus(id);
-                let entries = popup::pane_menu(id, w.layout.is_floating(id), agent);
+                let chat = (shown || can).then_some(shown);
+                let floats = w.layout.is_floating(id);
+                let mut entries = popup::pane_menu(id, floats, agent.is_some(), chat);
+                if dictation::system::AVAILABLE {
+                    let dictate = popup::Entry::item("Dictate", Action::ToggleDictation);
+                    entries.push(popup::Entry {
+                        symbol: Some("mic"),
+                        ..dictate
+                    });
+                }
+                let ports = self.ports_in(&[id]);
+                if !ports.is_empty() {
+                    entries.insert(0, popup::Entry::separator());
+                }
+                for port in ports.into_iter().take(5).rev() {
+                    let label = format!("Open localhost:{port}");
+                    let entry = popup::Entry::item(&label, Action::OpenPort(port));
+                    entries.insert(
+                        0,
+                        popup::Entry {
+                            symbol: Some("safari"),
+                            ..entry
+                        },
+                    );
+                    if cfg!(target_os = "macos") {
+                        let label = format!("Open localhost:{port} in a Tab");
+                        let open = Action::OpenBrowser(format!("localhost:{port}"));
+                        let entry = popup::Entry {
+                            symbol: Some("globe"),
+                            ..popup::Entry::item(&label, open)
+                        };
+                        entries.insert(1, entry);
+                    }
+                }
                 self.place_popup(entries, false, Some(rect));
             }
             Ui::PaneAct(id, action) => {
@@ -12650,6 +13947,9 @@ impl App {
                                 | Action::GitCommit
                                 | Action::GitSync(_)
                                 | Action::DraftCommit
+                                | Action::ReviewChanges(_)
+                                | Action::PullRequest(_)
+                                | Action::ReviewConflicts
                                 | Action::ResolveConflicts(None)
                         )
                     })
@@ -12668,7 +13968,7 @@ impl App {
             }
             Ui::PaletteClose => {
                 if let Some(w) = win!(self) {
-                    w.palette = None;
+                    w.close_palette();
                     w.window.request_redraw();
                 }
             }
@@ -12740,6 +14040,10 @@ impl App {
     }
 
     fn on_mouse_release(&mut self) {
+        if let Some(id) = self.chat_drag.take() {
+            self.chat_mouse_release(id);
+            return;
+        }
         if self.mouse_held == Some(mouse_button::LEFT) {
             self.report_mouse(mouse_button::LEFT, MouseAction::Release);
             self.mouse_held = None;
@@ -13294,7 +14598,12 @@ impl App {
         if p.read_only {
             return;
         }
-        paste(p, &panels::drop_text(path));
+        if p.term.chat.is_some() {
+            self.chat_attach(id, path);
+        } else {
+            paste(p, &panels::drop_text(path));
+        }
+        let Some(w) = win!(self) else { return };
         if w.peek != Some(id) {
             w.reveal(id);
         }
@@ -13735,7 +15044,7 @@ impl App {
                     }
                     _ => None,
                 };
-                w.book.move_space_to(sid, before);
+                w.book.drag_space(sid, before);
             }
             sidebar::Drag::Machine(target) => {
                 let mut list = self.user.config.machines.clone();
@@ -13897,6 +15206,7 @@ impl App {
         if let Some(w) = win_ref!(self) {
             w.window.set_cursor_visible(true);
         }
+        self.tip_moved();
         if self.sidebar_drag {
             self.drag_sidebar();
             return;
@@ -13917,7 +15227,7 @@ impl App {
             return;
         }
         // Not while selecting or reporting a drag to a program.
-        let busy = self.drag.is_some() || self.mouse_held.is_some();
+        let busy = self.drag.is_some() || self.mouse_held.is_some() || self.chat_drag.is_some();
         let want = if busy {
             None
         } else if self.over_sidebar_edge() {
@@ -13946,7 +15256,7 @@ impl App {
         }
         // Over Ringmaster's own interface: highlight what's under the mouse
         // (redraw when that changes) and show a hand over clickable parts.
-        let hit = if self.drag.is_none() {
+        let hit = if self.drag.is_none() && self.chat_drag.is_none() {
             self.ui_hit()
         } else {
             None
@@ -13964,6 +15274,10 @@ impl App {
             }
         }
         if hit.is_some() {
+            self.chat_cursor = None;
+            return;
+        }
+        if self.chat_mouse_move() {
             return;
         }
         self.update_hover_link();
@@ -13984,6 +15298,13 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.shortcuts_wheel(delta)
+            || self.palette_wheel(delta)
+            || self.settings_wheel(delta)
+            || self.sidebar_wheel(delta)
+        {
+            return;
+        }
         let Some(w) = win!(self) else { return };
         if let Some(kind) = w.panel_at(self.mouse.x, self.mouse.y) {
             let rows = match delta {
@@ -14000,6 +15321,10 @@ impl App {
         let Some((id, _)) = w.pane_at(self.mouse.x, self.mouse.y) else {
             return;
         };
+        if w.panes.get(&id).is_some_and(|p| p.term.chat.is_some()) {
+            self.chat_wheel(id, delta);
+            return;
+        }
         let cell_h = w.renderer.cell_h as f64;
         let speed = self.user.config.mouse_scroll_multiplier.clamp(0.01, 100.0);
         if self.pixel_wheel(id, delta, cell_h * speed, speed) {
@@ -14069,6 +15394,7 @@ fn make_renderer(cfg: &config::Config, scale: f32) -> Result<Renderer, String> {
         adjust("adjust_cell_width", &cfg.adjust_cell_width),
         adjust("adjust_cell_height", &cfg.adjust_cell_height),
     );
+    r.app_zoom = cfg.app_look().then(|| cfg.view_zoom());
     Ok(r)
 }
 
@@ -14088,6 +15414,10 @@ fn with_term(w: &mut Win, f: impl FnOnce(&mut Term)) -> bool {
 }
 
 fn paste(p: &mut Pane, text: &str) {
+    if p.term.chat.is_some() {
+        p.chat_view.borrow_mut().dock.type_text(text);
+        return;
+    }
     // Newlines become Enter; strip a nested "end paste" marker so pasted
     // text can't break out of bracketed paste.
     let text = text
@@ -14341,7 +15671,7 @@ fn row_target(w: &Win, drag: &sidebar::Drag<Spot>, y: f64) -> Option<DropHint> {
         match d {
             sidebar::Drag::Space((wid, tab)) if w.window.id() == *wid => {
                 let sid = w.book.tab(*tab)?.space;
-                Some(w.book.space(sid)?.parent)
+                Some(w.book.space(sid)?.group())
             }
             _ => None,
         }
@@ -14614,6 +15944,30 @@ fn notify(title: &str, body: &str) {
     }
 }
 
+fn frame_file() -> Option<std::ffi::OsString> {
+    std::env::var_os("RING_FRAME_PNG")
+}
+
+/// `RING_FRAME_PNG=file.png` (with `RING_RENDERER=cpu`): each frame as a
+/// picture, replacing the one before.
+fn save_frame(path: &std::path::Path, px: &[u32], w: usize, h: usize) -> Result<(), String> {
+    let part = path.with_extension("part");
+    let file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let bytes: Vec<u8> = px
+        .iter()
+        .take(w * h)
+        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+        .collect();
+    let mut out = enc.write_header().map_err(|e| e.to_string())?;
+    out.write_image_data(&bytes).map_err(|e| e.to_string())?;
+    out.finish().map_err(|e| e.to_string())?;
+    std::fs::rename(&part, path).map_err(|e| e.to_string())
+}
+
 fn pbpaste() -> Option<String> {
     let out = os::clipboard_command(true)?.output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -14628,6 +15982,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Which agents are installed, for the "+" menu (in the background:
         // a login shell takes a moment).
         let found = self.agents_found.clone();
+        let login_path = self.login_path.clone();
         let mut sh = shell::resolve_shell(&self.user.config.shell);
         if !sh
             .file_name()
@@ -14643,7 +15998,11 @@ impl ApplicationHandler<UserEvent> for App {
             move |list| proxy.send_event(UserEvent::Usage(list)).is_ok(),
         );
         std::thread::spawn(move || {
-            let list = agents::installed(&sh.to_string_lossy(), Duration::from_secs(8));
+            let (list, path) = agents::installed(&sh.to_string_lossy(), Duration::from_secs(8));
+            if let (Ok(mut p), Some(path)) = (login_path.lock(), path) {
+                chat::history::use_path(&path);
+                *p = Some(path);
+            }
             if let Ok(mut f) = found.lock() {
                 *f = Some(list);
             }
@@ -14687,6 +16046,7 @@ impl ApplicationHandler<UserEvent> for App {
                 startup_mark("menu bar");
                 self.register_globals();
                 self.start_status_command();
+                self.hold_awake();
                 self.place_saved_projects();
                 startup_mark("saved projects");
                 self.open_launch_presets(event_loop, restored);
@@ -14753,17 +16113,24 @@ impl ApplicationHandler<UserEvent> for App {
                     Err(e) => self.error_toast("Repositories", &e),
                 }
             }
-            UserEvent::GitSync(wid, plan) => {
-                self.run_local(wid, plan.action.label(), move || plan.run());
+            UserEvent::GitSync(wid, plans) => {
+                let title = plans.first().map_or("Git", |p| p.action.label());
+                self.run_local(wid, title, move || gitreview::run_all(&plans));
             }
-            UserEvent::CommitStaged(wid, root, message) => {
-                self.run_local(wid, "Git commit", move || {
-                    gitreview::commit(&root, &message)
-                });
+            UserEvent::CommitStaged(wid, batch, message) => {
+                self.run_local(wid, "Git commit", move || batch.commit(&message));
             }
             UserEvent::LocalOperation(wid, title, result) => {
                 if let Some(w) = self.wins.get_mut(&wid) {
                     w.refresh_panels();
+                    // A push starts its checks again.
+                    if let Some(v) = &w.changes {
+                        let several = v.repos.iter().map(|r| &r.path);
+                        v.root
+                            .iter()
+                            .chain(several)
+                            .for_each(|r| pr::brief::forget(r));
+                    }
                     // In the window that started it, not the front one.
                     let prev = self.active;
                     self.active = Some(wid);
@@ -14849,7 +16216,10 @@ impl ApplicationHandler<UserEvent> for App {
                                 }
                             }
                             self.workspace_retry.remove(&wid);
-                            if let Some(fork) = request.fork.take() {
+                            if let Some(text) = request.draft.take() {
+                                self.put_draft(text);
+                            }
+                            if let Why::Fork(fork) = std::mem::take(&mut request.why) {
                                 let branch = request.branch.clone().unwrap_or_default();
                                 let at = Some(path.join(&fork.sub))
                                     .filter(|d| d.is_dir())
@@ -14902,6 +16272,20 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PtyExited(id) => self.close_pane(event_loop, id, false),
             UserEvent::Reopen => self.on_reopen(event_loop),
             UserEvent::Notice(action, pane) => self.on_notice(&action, pane),
+            UserEvent::ChatSessions(wid, list) => self.on_chat_sessions(wid, list),
+            UserEvent::ProjectFiles(wid, root, f) => self.on_project_files(wid, root, f),
+            UserEvent::SwitchToChat(pane, args) => {
+                if self.activate_pane_window(pane) {
+                    self.switch_view(pane, Some(args));
+                }
+            }
+            UserEvent::ChatFile(pane, path) => {
+                if self.activate_pane_window(pane) {
+                    self.chat_attach(pane, &path);
+                }
+            }
+            UserEvent::Dictation(run, news) => self.on_dictation(run, news),
+            UserEvent::DictationLanguages(list) => self.on_dictation_languages(list),
             UserEvent::PeerNotice(action, id) => self.answer_peer(id, &action),
             UserEvent::StopTerminals(ids) => self.stop_terminals(&ids),
             UserEvent::Do(action, t) => self.do_action(event_loop, &action, t.as_deref()),
@@ -14911,7 +16295,9 @@ impl ApplicationHandler<UserEvent> for App {
                     drop(c.request(daemon::proto::Op::WindowState { q, state }));
                 }
             }
-            UserEvent::TrustQuery(q, dir, summary) => self.ask_trust(q, &dir, &summary),
+            UserEvent::TrustQuery(q, dir, summary, schedule) => {
+                self.ask_trust(q, &dir, &summary, &schedule)
+            }
             UserEvent::CommitDraft(wid, sid, result) => self.commit_drafted(wid, sid, result),
             UserEvent::Menu(id) => {
                 // Menu commands go to the window the user was typing in.
@@ -14927,9 +16313,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Core(ev) => self.on_core_event(&ev),
-            UserEvent::DeleteWorktree(wid, main, path, force) => {
-                self.delete_worktree(event_loop, wid, main, path, force);
+            UserEvent::WorktreeSeen(wid, seen) => self.confirm_delete_worktree(wid, seen),
+            UserEvent::DeleteWorktree(wid, doomed) => {
+                self.delete_worktree(event_loop, wid, doomed);
             }
+            UserEvent::Cleaned(r) => self.cleaned(event_loop, r),
+            UserEvent::TornDown(wid, doomed, r) => self.torn_down(event_loop, wid, doomed, r),
+            UserEvent::WorktreeDeleted(r) => match r {
+                Ok(text) => self.push_toast("Worktree deleted".into(), text, "done", None),
+                Err(e) => self.error_toast("The worktree stays", &e),
+            },
             UserEvent::FolderPicked(wid, path) => {
                 if let Some(w) = self.wins.get_mut(&wid)
                     && let Some(f) = &mut w.cmd_form
@@ -14947,6 +16340,7 @@ impl ApplicationHandler<UserEvent> for App {
                     f.folder.query = spaceform::tilde(&path, &home);
                     f.folder.cursor = f.folder.query.len();
                     f.focus = spaceform::Field::Agent;
+                    f.moved();
                     f.refresh_refs();
                     w.window.request_redraw();
                 }
@@ -14984,13 +16378,57 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::UpdateChecked(found, manual) => self.update_checked(found, manual),
+            // `about_to_wait` takes what the view heard.
+            UserEvent::Web => {}
+            UserEvent::PullRequest => self.redraw_all(),
+            UserEvent::BranchNamed(root, old, name) => self.on_branch_named(&root, &old, name),
+            UserEvent::PullRepair(pane, found) => self.on_pull_repair(pane, found),
+            UserEvent::Ports(found) => {
+                if self.glance.found(found, Instant::now()) {
+                    self.redraw_all();
+                }
+            }
+            UserEvent::Resources(text) => {
+                if self.glance.total != text {
+                    self.glance.total = text;
+                    self.redraw_all();
+                }
+            }
+            UserEvent::WorkBranches(root, list) => {
+                if let Some(s) = self.sources.as_mut().filter(|s| s.root == root) {
+                    s.branches = list;
+                }
+                self.fill_sources();
+            }
+            UserEvent::WorkOnline(root, found) => {
+                let said = found.map(|list| {
+                    self.online.insert(root.clone(), list);
+                });
+                if let Some(s) = self.sources.as_mut().filter(|s| s.root == root) {
+                    s.online = Some(said);
+                    // Known by now, whoever it is.
+                    s.service = pr::hub::guess(&root);
+                }
+                self.fill_sources();
+            }
+            UserEvent::WorkFound(wid, root, found, agent) => {
+                if self.wins.contains_key(&wid) {
+                    self.active = Some(wid);
+                    match found {
+                        Ok(item) => self.work_on(&root, &item, agent.as_deref()),
+                        Err(e) => self.error_toast("New worktree", &e),
+                    }
+                }
+            }
             UserEvent::UpdateInstalled(done) => self.update_installed(event_loop, done),
             UserEvent::TemplateStarted(id, wid, cwd, space) => {
                 self.template_started(id, wid, cwd, space)
             }
+            UserEvent::WentOn(w) => self.went_on(*w),
             UserEvent::CoreGone => {
                 eprintln!("ring: lost the connection to the core");
                 self.core = None;
+                self.core_awake = false;
                 // Its terminals are gone with it: close their panes like
                 // exited shells instead of leaving frozen screens.
                 let dead: Vec<PaneId> = self
@@ -15047,6 +16485,11 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         self.active = Some(id);
+        let pressed = ElementState::Pressed;
+        if matches!(event, WindowEvent::MouseInput { state, .. } if state == pressed) {
+            self.press_at = Some(Instant::now());
+        }
+        self.tip_event(&event);
         match event {
             WindowEvent::CloseRequested => {
                 // The red button closes this tab (asking first if needed).
@@ -15124,6 +16567,7 @@ impl ApplicationHandler<UserEvent> for App {
                         .or(Some(w.focused))
                 });
                 if let Some(id) = target {
+                    self.settle_dictation();
                     self.insert_path(id, &path);
                 }
             }
@@ -15160,6 +16604,7 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    self.dictation_press();
                     let in_files = matches!(
                         self.ui_hit(),
                         Some((_, Ui::Files(_) | Ui::PanelRow(panels::Kind::Files, _)))
@@ -15219,31 +16664,34 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
             WindowEvent::Occluded(hidden) => {
                 if let Some(w) = win!(self) {
-                    w.occluded = hidden;
+                    // Frames that go to a file are seen all the same.
+                    w.occluded = hidden && frame_file().is_none();
                     if !hidden {
                         w.window.request_redraw();
                     }
                 }
             }
-            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::RedrawRequested => {
+                self.draw();
+                self.sync_browsers();
+            }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_projects(false);
-        // A window closed with the Quick Command window open: menus get
-        // their shortcuts back.
-        if self.recording_key && !self.wins.values().any(|w| w.cmd_form.is_some()) {
-            self.set_recording(false);
-        }
+        self.sync_browsers();
+        // The window that recorded a key was closed or left: menus and
+        // hotkeys work again.
+        self.set_recording();
         // A program that takes ⌘ keys (`ring edit`) got or lost the focus:
         // menu shortcuts would eat its keys before the window sees them.
         let program_keys = self
             .key_win
             .and_then(|id| self.wins.get(&id))
             .and_then(|w| w.panes.get(&w.focused))
-            .is_some_and(|p| p.term.program_keys);
+            .is_some_and(|p| p.term.takes_cmd_keys() || p.term.chat.is_some());
         if program_keys != self.program_keys {
             self.program_keys = program_keys;
             self.install_menu_bar();
@@ -15293,7 +16741,15 @@ impl ApplicationHandler<UserEvent> for App {
             self.check_dialog(id);
         }
         let dialog_wake = self.dialog_due.values().min().copied();
-        let typed_wake = self.flush_typed(now);
+        let typed_wake = [
+            self.flush_typed(now),
+            self.flush_drafts(now),
+            self.keep_drafts(now, false),
+            self.dictation_tick(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         // Open panels follow the files: re-read every 2 seconds.
         let has_panel = |w: &Win| w.files.is_some() || w.changes.is_some();
         let panel_wake = self.wins.values().any(has_panel).then(|| {
@@ -15367,6 +16823,10 @@ impl ApplicationHandler<UserEvent> for App {
         };
         // The sidebar's view of the core: on events, and every few seconds
         // while shown (folders change without events).
+        let glance_wake = self.glance_at_programs(now);
+        let pulls_wake = self.glance_at_pulls(now);
+        let tip_wake = self.tip_tick(now);
+        self.glance_at_limits(now);
         let sidebar_shown = self.wins.values().any(|w| w.sidebar_cols > 0);
         if self.core.is_some() && sidebar_shown {
             if self.core_refresh_at.is_some_and(|t| now >= t) {
@@ -15449,8 +16909,10 @@ impl ApplicationHandler<UserEvent> for App {
             self.update_next = Some(now + Duration::from_secs(24 * 3600));
             self.check_updates(false);
         }
+        self.clean_tick(now);
         let wake = [
             self.update_next,
+            self.clean_next,
             follows.then_some(self.theme_check_at),
             self.sel_scroll_at,
             fullscreen_wake,
@@ -15466,6 +16928,9 @@ impl ApplicationHandler<UserEvent> for App {
             panel_wake,
             typed_wake,
             anim_wake,
+            glance_wake,
+            pulls_wake,
+            tip_wake,
         ]
         .into_iter()
         .flatten()
@@ -15533,8 +16998,33 @@ fn main() {
     if args.first().map(String::as_str) == Some("edit") {
         std::process::exit(editor::run(&args[1..]));
     }
-    if args.first().map(String::as_str) == Some("view") {
-        std::process::exit(viewer::run(&args[1..]));
+    let screen: Option<fn(&[String]) -> i32> = match args.first().map(String::as_str) {
+        Some("view") => Some(viewer::run),
+        Some("review") => Some(review::run),
+        Some("conflicts") => Some(conflicts::run),
+        Some("worktrees") => Some(trees::run),
+        Some("top") => Some(top::run),
+        Some("schedules") => Some(schedules::run),
+        Some("spending") => Some(spending::run),
+        Some("extensions") => Some(extensions::run),
+        Some("helpers") => Some(helpers::run),
+        Some("pr") => Some(pr::run),
+        _ => None,
+    };
+    if let Some(run) = screen {
+        // Opened by the window: an error would close the tab at once.
+        let hold = args.get(1).is_some_and(|a| a == editor::HOLD_ERRORS);
+        let code = run(&args[1 + usize::from(hold)..]);
+        if hold && code != 0 {
+            editor::wait_for_key();
+        }
+        std::process::exit(code);
+    }
+    if args.first().map(String::as_str) == Some("browse") {
+        std::process::exit(browser::run(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("chat") {
+        std::process::exit(chat::host::run(&args[1..]));
     }
     // Folders from when the app was Silk move first (CLI calls too).
     rename::migrate();
@@ -15655,6 +17145,34 @@ mod tests {
         }
         assert!(animation_due(now + period * 50, true, &mut next, period));
         assert_eq!(next, Some(now + period * 51));
+    }
+
+    #[test]
+    fn ports_are_looked_for_after_output() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut g = Glance::default();
+        g.printed(start);
+        g.printed(at(500));
+        assert_eq!(g.ports_due, Some(start + PORTS_SOON), "the first counts");
+        // Looked at; much is printed.
+        g.ports_due = None;
+        g.ports_seen = Some(at(700));
+        g.printed(at(800));
+        assert_eq!(g.ports_due, Some(at(700) + PORTS_EVERY));
+        // Nothing there: nobody looks again until something is printed.
+        g.ports_due = None;
+        assert!(!g.found(Vec::new(), at(900)) && g.ports_due.is_none());
+        let server = procs::Port {
+            number: 3000,
+            pid: 7,
+            open: false,
+        };
+        assert!(g.found(vec![(1, server)], at(900)));
+        assert!(!g.found(vec![(1, server)], at(901)));
+        assert_eq!(g.ports_due, Some(at(900) + PORTS_AGAIN));
+        g.printed(at(60_000));
+        assert!(g.ports_due < Some(at(60_000)), "a due look stays");
     }
 
     #[test]

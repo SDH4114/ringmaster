@@ -393,8 +393,10 @@ impl App {
             }
             Stage | Unstage => {
                 let proxy = self.proxy.clone();
+                let repo = view.repo_of(&path).map(|r| r.path.clone());
+                let root = repo.unwrap_or(target.root);
                 std::thread::spawn(move || {
-                    let result = panels::change_index(&target.root, &path, op == Stage);
+                    let result = panels::change_index(&root, &path, op == Stage);
                     let _ = proxy.send_event(UserEvent::IndexChanged(target.window, result));
                 });
             }
@@ -548,30 +550,164 @@ impl App {
             .map(PathBuf::from)
             .or_else(|| w.space_cwd(sid))
             .ok_or("Open a repository first")?;
-        worktree::toplevel(&dir)
+        let several = path.is_none() && taskfolder::read(&dir).is_some();
+        let e = match several {
+            true => String::new(),
+            false => match worktree::toplevel(&dir) {
+                Ok(top) => return Ok(top),
+                Err(e) => e,
+            },
+        };
+        // A folder with several repositories: the one picked in Changes,
+        // or the only one it can be about.
+        let repos = match path {
+            Some(_) => Vec::new(),
+            None => taskfolder::repos(&dir),
+        };
+        let view = w.changes.as_ref().filter(|v| !v.repos.is_empty());
+        if let Some(picked) = view.and_then(|v| v.repo.clone()) {
+            return Ok(picked);
+        }
+        let mut changed = view.iter().flat_map(|v| &v.repos).filter(|r| r.files > 0);
+        match (changed.next(), changed.next(), &repos[..]) {
+            (Some(one), None, _) => Ok(one.path.clone()),
+            (_, _, [one]) => Ok(dir.join(one)),
+            (_, _, []) => Err(e),
+            _ => Err("Pick a repository in Changes first".into()),
+        }
+    }
+
+    /// The repositories a commit or a push is for: with several in the
+    /// folder all of them, unless one is picked. Their folder comes first.
+    fn git_roots(&self) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        let view = win_ref!(self).and_then(|w| w.changes.as_ref());
+        if let Some(v) = view.filter(|v| v.several())
+            && let Some(dir) = &v.root
+        {
+            return Ok((dir.clone(), v.repos.iter().map(|r| r.path.clone()).collect()));
+        }
+        self.git_root(None).map(|root| (root.clone(), vec![root]))
+    }
+
+    /// What a commit takes now.
+    fn commit_batch(&self) -> Result<gitreview::Batch, String> {
+        let (dir, mut roots) = self.git_roots()?;
+        match roots.len() {
+            1 => Ok(gitreview::Batch::staged(roots.remove(0))),
+            _ => gitreview::Batch::plan(&dir, &roots),
+        }
     }
 
     fn git_view(&mut self, review: gitreview::Review, path: Option<&std::path::Path>) {
-        let result = self.git_root(path).and_then(|root| {
-            let cmd = gitreview::command(review, path)?;
-            self.peek_command(&cmd, root, "Git")
+        use gitreview::Review as R;
+        // Diffs show in the review, where they can be staged and commented.
+        let only = match review {
+            R::Staged | R::FileStaged => Some("--staged"),
+            R::Unstaged | R::FileUnstaged => Some("--unstaged"),
+            R::File => Some(""),
+            _ => None,
+        };
+        let result = self.git_root(path).and_then(|root| match only {
+            Some(option) => self.review(option, path, root, true),
+            None => {
+                let cmd = gitreview::command(review, path)?;
+                self.peek_command(&cmd, root, "Git")
+            }
         });
         if let Err(e) = result {
             self.error_toast("Git", &e);
         }
     }
 
-    fn ask_git_commit(&mut self) {
-        if let Err(e) = self.git_root(None) {
-            self.error_toast("Git", &e);
-            return;
+    /// `ring review`: over the tab (peek), or in a tab of its own.
+    fn review(
+        &mut self,
+        options: &str,
+        file: Option<&std::path::Path>,
+        root: PathBuf,
+        peek: bool,
+    ) -> Result<(), String> {
+        let mut argv = vec!["ring".to_string(), "review".to_string()];
+        argv.extend(options.split_whitespace().map(String::from));
+        if let Some(f) = file {
+            argv.push("--".into());
+            argv.push(f.to_str().ok_or("File name is not UTF-8")?.to_string());
         }
+        if !peek {
+            self.open_tool(argv, "Review".into(), root);
+            return Ok(());
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        argv[0] = exe.to_string_lossy().into_owned();
+        let words: Vec<String> = argv.iter().map(|a| panels::shell_quote(a)).collect();
+        let name = file
+            .and_then(|f| f.file_name())
+            .map_or("Review".into(), |n| n.to_string_lossy().into_owned());
+        self.peek_command(&words.join(" "), root, &name)
+    }
+
+    fn review_changes(&mut self, options: &str) {
+        let result = self
+            .git_root(None)
+            .and_then(|root| self.review(options, None, root, false));
+        if let Err(e) = result {
+            self.error_toast("Review", &e);
+        }
+    }
+
+    /// `ring conflicts`: what a merge or rebase stopped at, at this file.
+    fn review_conflicts(&mut self, file: Option<&std::path::Path>) {
+        let root = match self.git_root(file).or_else(|_| self.git_root(None)) {
+            Ok(root) => root,
+            Err(e) => return self.error_toast("Conflicts", &e),
+        };
+        let mut argv = vec!["ring".to_string(), "conflicts".to_string()];
+        if let Some(f) = file {
+            let Some(f) = f.to_str() else {
+                return self.error_toast("Conflicts", "File name is not UTF-8");
+            };
+            argv.extend(["--".to_string(), f.to_string()]);
+        }
+        self.open_tool(argv, "Conflicts".into(), root);
+    }
+
+    /// `ring pr`: the branch's pull request, or the one with this number.
+    fn pull_request(&mut self, number: &str) {
+        match self.git_root(None) {
+            Ok(root) => self.open_pull(number, root),
+            Err(e) => self.error_toast("Pull request", &e),
+        }
+    }
+
+    /// The same for the repository in `root`, also with an address.
+    fn open_pull(&mut self, which: &str, root: PathBuf) {
+        let mut argv = vec!["ring".to_string(), "pr".to_string()];
+        argv.extend(which.split_whitespace().map(String::from));
+        let on = match which.contains("://") {
+            true => pr::hub::Service::of_page(which),
+            false => pr::hub::guess(&root),
+        };
+        self.open_tool(argv, on.title().into(), root);
+    }
+
+    fn ask_git_commit(&mut self) {
+        self.ask_commit_message(String::new());
+    }
+
+    fn ask_commit_message(&mut self, message: String) {
+        let batch = match self.commit_batch() {
+            Ok(b) => b,
+            Err(e) => return self.error_toast("Git", &e),
+        };
+        let what = if batch.all { "all" } else { "staged" };
+        let title = match batch.roots.len() {
+            1 if !batch.all => "Commit staged changes · message".into(),
+            1 => format!("Commit all changes in {} · message", batch.names()),
+            n => format!("Commit {what} changes in {n} repositories · message"),
+        };
         if let Some(w) = win!(self) {
-            w.palette = Some(palette::Palette::asking(
-                "Commit staged changes · message".into(),
-                String::new(),
-                palette::Answer::Commit(w.book.current_space()),
-            ));
+            let to = palette::Answer::Commit(w.book.current_space());
+            w.palette = Some(palette::Palette::asking(title, message, to));
             w.window.request_redraw();
         }
     }
@@ -580,22 +716,30 @@ impl App {
         let Some(w) = win_ref!(self).filter(|w| w.book.current_space() == sid) else {
             return;
         };
-        let root = match self.git_root(None) {
-            Ok(root) => root,
+        let batch = match self.commit_batch() {
+            Ok(b) => b,
             Err(e) => {
                 self.error_toast("Git", &e);
                 return;
             }
         };
+        let title = match batch.all {
+            true => "Nothing is staged. Commit everything that changed?",
+            false => "Commit all staged changes?",
+        };
+        let mut place = batch.dir.display().to_string();
+        if batch.all || batch.roots.len() > 1 {
+            place.push_str(&format!("\n{}", batch.names()));
+        }
         let wid = w.window.id();
         let tx = self.proxy.clone();
         os::confirm_required(
             &w.window,
-            "Commit all staged changes?",
-            &format!("{}\n\n{}", root.display(), message),
+            title,
+            &format!("{place}\n\n{message}"),
             "Commit",
             move || {
-                let _ = tx.send_event(UserEvent::CommitStaged(wid, root.clone(), message.clone()));
+                let _ = tx.send_event(UserEvent::CommitStaged(wid, batch.clone(), message.clone()));
             },
         );
     }
@@ -604,25 +748,34 @@ impl App {
 impl App {
     fn confirm_git_sync(&mut self, action: gitreview::Sync) {
         let Some(w) = win_ref!(self) else { return };
-        let plan = match self
-            .git_root(None)
-            .and_then(|dir| gitreview::SyncPlan::prepare(&dir, action))
-        {
-            Ok(plan) => plan,
+        let found = self.git_roots().and_then(|(dir, roots)| match &roots[..] {
+            [one] => pr::local::sync(one, action).map(|p| (vec![p], Vec::new())),
+            _ => gitreview::sync_all(&dir, &roots, action),
+        });
+        let (plans, not) = match found {
+            Ok(found) => found,
             Err(e) => {
                 self.error_toast("Git", &e);
                 return;
             }
         };
+        let title = match &plans[..] {
+            [one] => one.question(),
+            all => format!("{} {} repositories?", action.label(), all.len()),
+        };
+        let mut info: Vec<String> = plans.iter().map(|p| p.description()).collect();
+        if !not.is_empty() {
+            info.push(format!("Left out:\n{}", not.join("\n")));
+        }
         let tx = self.proxy.clone();
         let wid = w.window.id();
         os::confirm_required(
             &w.window,
-            &format!("{} with origin?", action.label()),
-            &plan.description(),
+            &title,
+            &info.join("\n\n"),
             action.label(),
             move || {
-                let _ = tx.send_event(UserEvent::GitSync(wid, plan.clone()));
+                let _ = tx.send_event(UserEvent::GitSync(wid, plans.clone()));
             },
         );
     }
@@ -632,48 +785,42 @@ impl App {
     /// The shell agents are found and run through (interactive login, so
     /// PATH from rc files counts even when launched from the Dock).
     fn login_shell(&self) -> PathBuf {
-        let sh = shell::resolve_shell(&self.user.config.shell);
-        if sh
-            .file_name()
-            .is_some_and(|n| matches!(n.to_str(), Some("zsh" | "bash" | "sh")))
-        {
-            sh
-        } else {
-            // fish/nu/elvish don't take `-lic` scripts: zsh where it is
-            // (always on macOS), else sh.
-            let zsh = PathBuf::from("/bin/zsh");
-            if zsh.exists() {
-                zsh
-            } else {
-                PathBuf::from("/bin/sh")
-            }
+        shell::script_shell(&self.user.config.shell)
+    }
+
+    /// Agents that can be started, in the "+" menu's order, profiles of
+    /// agents.toml among them (empty until found).
+    fn installed_agents(&self) -> Vec<profiles::Listed> {
+        let found = self.found_agents();
+        let all = profiles::listed(&profiles::load().0, Some(&found));
+        match found.is_empty() {
+            true => Vec::new(),
+            false => all.into_iter().filter(|l| l.there).collect(),
         }
     }
 
-    /// Installed agents, in the "+" menu's order (empty until found).
-    fn installed_agents(&self) -> Vec<String> {
-        let found = self
-            .agents_found
-            .lock()
-            .ok()
-            .and_then(|f| f.clone())
-            .unwrap_or_default();
-        agents::KNOWN
-            .iter()
-            .map(|(_, cmd)| cmd.to_string())
-            .filter(|cmd| found.contains(cmd))
-            .collect()
+    /// The agents' own programs in the PATH (none until found).
+    fn found_agents(&self) -> Vec<String> {
+        let found = self.agents_found.lock().ok().and_then(|f| f.clone());
+        found.unwrap_or_default()
     }
 
     /// An agent in a new tab of the current space, in `cwd`, that gets
     /// `task` as its first message once its output settles.
     fn start_agent_task(&mut self, agent: &str, task: String, cwd: PathBuf) -> Result<(), String> {
+        let (all, bad) = profiles::load();
+        let name = profiles::name_of(&all, agent);
+        let own = all.iter().any(|p| p.id == agent);
+        profiles::pick((all, bad), agent)?;
         let run = daemon::proto::Run {
-            argv: vec![agent.to_string()],
+            argv: match own {
+                true => profiles::exec_words(agent),
+                false => vec![agent.to_string()],
+            },
             task: Some(task),
             ready_quiet: true,
             cwd: Some(cwd.to_string_lossy().into_owned()),
-            name: Some(agents::display_name(agent).to_string()),
+            name: Some(name),
             window: true,
             notify: false,
             answer_now: true,
@@ -739,18 +886,16 @@ impl App {
         let installed = self.installed_agents();
         let agent = match agent {
             Some(agent) => agent.to_string(),
-            None if installed.len() == 1 => installed[0].clone(),
+            None if installed.len() == 1 => installed[0].id.clone(),
             None if installed.is_empty() => {
                 return self.error_toast(TITLE, "No coding agent was found on this Mac.");
             }
             None => {
                 let mut entries = vec![popup::Entry::heading("Resolve conflicts with")];
-                for cmd in installed {
-                    let mut e = popup::Entry::item(
-                        agents::display_name(&cmd),
-                        Action::ResolveConflicts(Some(cmd.clone())),
-                    );
-                    e.icon = icons::find(&cmd);
+                for l in installed {
+                    let mut e =
+                        popup::Entry::item(l.name, Action::ResolveConflicts(Some(l.id)));
+                    e.icon = icons::find(&l.agent);
                     entries.push(e);
                 }
                 return self.place_popup(entries, true, None);
@@ -766,11 +911,11 @@ impl App {
     /// from the staged diff, then opens the commit prompt with it.
     fn draft_commit(&mut self) {
         const TITLE: &str = "Draft commit message";
-        let root = match self.git_root(None) {
-            Ok(root) => root,
+        let batch = match self.commit_batch() {
+            Ok(batch) => batch,
             Err(e) => return self.error_toast(TITLE, &e),
         };
-        let installed = self.installed_agents();
+        let installed = self.found_agents();
         let Some(agent) = agenttask::HEADLESS
             .iter()
             .find(|a| installed.iter().any(|i| i == *a))
@@ -784,62 +929,22 @@ impl App {
         let proxy = self.proxy.clone();
         self.push_toast(
             "Drafting commit message".into(),
-            format!("{} reads the staged diff", agents::display_name(&agent)),
+            {
+                let what = if batch.all { "whole" } else { "staged" };
+                format!("{} reads the {what} diff", agents::display_name(&agent))
+            },
             "working",
             None,
         );
         std::thread::spawn(move || {
             let result = (|| {
-                let git = |args: &[&str]| -> Result<String, String> {
-                    let out = std::process::Command::new("git")
-                        .arg("-C")
-                        .arg(&root)
-                        .args(["--no-pager", "-c", "color.ui=never"])
-                        .args(args)
-                        .output()
-                        .map_err(|e| e.to_string())?;
-                    if !out.status.success() {
-                        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-                    }
-                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-                };
-                let stat = git(&["diff", "--cached", "--stat"])?;
+                let (stat, diff) = batch.diff()?;
                 if stat.trim().is_empty() {
                     return Err("Nothing is staged.".to_string());
                 }
-                let diff = git(&["diff", "--cached", "--no-ext-diff"])?;
                 let prompt = agenttask::commit_prompt(&stat, &diff);
-                // A private folder of our own: on a shared /tmp a planted
-                // link could make the agent write somewhere else.
-                use std::os::unix::fs::DirBuilderExt;
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                let dir = std::env::temp_dir()
-                    .join(format!("ring-commit-{}-{nanos}", std::process::id()));
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&dir)
-                    .map_err(|e| e.to_string())?;
-                let out_file = dir.join("reply.txt");
-                let Some(command) = agenttask::headless_command(&agent, &out_file) else {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return Err("This agent has no non-interactive mode".to_string());
-                };
-                let reply = agenttask::run_in_login_shell(
-                    &shell,
-                    &command,
-                    &prompt,
-                    &root,
-                    Duration::from_secs(120),
-                );
-                // Codex writes its last message to the file; Claude prints it.
-                let written = std::fs::read_to_string(&out_file);
-                let _ = std::fs::remove_dir_all(&dir);
-                let reply = match written {
-                    Ok(text) => reply.map(|_| text),
-                    Err(_) => reply,
-                }?;
+                let limit = Duration::from_secs(120);
+                let reply = agenttask::ask_headless(&shell, &agent, &prompt, &batch.dir, limit)?;
                 agenttask::parse_subject(&reply)
                     .ok_or_else(|| "The agent gave no subject.".to_string())
             })();
@@ -860,12 +965,8 @@ impl App {
         if w.palette.is_some() {
             return self.push_toast("Commit message drafted".into(), message, "done", None);
         }
-        w.palette = Some(palette::Palette::asking(
-            "Commit staged changes · message".into(),
-            message,
-            palette::Answer::Commit(sid),
-        ));
-        w.window.request_redraw();
+        self.active = Some(wid);
+        self.ask_commit_message(message);
     }
 }
 
@@ -879,6 +980,16 @@ fn pane_agent(p: &Pane, infos: &[daemon::proto::Info]) -> Option<String> {
         .filter(|a| agents::is_agent(a))
 }
 
+/// The profile of agents.toml a pane's agent was started with.
+fn pane_profile(p: &Pane) -> Option<String> {
+    let chat = p.term.chat.as_ref();
+    let id = match chat {
+        Some(c) => c.profile.as_str(),
+        None => profiles::in_command(&p.launch.command)?,
+    };
+    (!id.is_empty()).then(|| id.to_string())
+}
+
 /// Continuing an agent's work elsewhere: in a fork (a new worktree) or
 /// with another agent in the same folder. The new session gets the end of
 /// the old one's terminal as its first message; the old one keeps running.
@@ -890,6 +1001,7 @@ impl App {
         let id = pane.unwrap_or(w.focused);
         let p = w.panes.get(&id).ok_or("That terminal is gone")?;
         let agent = pane_agent(p, &self.core_infos).ok_or("No coding agent runs in this terminal")?;
+        let agent = pane_profile(p).unwrap_or(agent);
         let text = agenttask::transcript_tail(&p.term.recent_text(2000), agenttask::TRANSCRIPT_BUDGET);
         if text.is_empty() {
             return Err("The terminal is empty: nothing to carry over".into());
@@ -922,13 +1034,17 @@ impl App {
             Ok(None) => return self.error_toast(TITLE, "The checkout has no branch (detached HEAD)."),
             Err(e) => return self.error_toast(TITLE, &e),
         };
-        let stem = format!("{}-fork", worktree::slug(&base));
+        // The prefix comes first, not in the middle too.
+        let prefix = self.user.config.branch_prefix.trim();
+        let bare = base.strip_prefix(prefix).unwrap_or(&base);
+        let name = format!("{}-fork", worktree::slug(bare));
+        let stem = branchname::prefixed(prefix, &name);
         let branch = (1..100)
             .map(|n| if n == 1 { stem.clone() } else { format!("{stem}-{n}") })
             .find(|b| !worktree::branch_exists(&root, b))
             .unwrap_or_else(|| format!("{stem}-{}", std::process::id()));
         let preset = presets::Preset {
-            name: branch.clone(),
+            name: branch.strip_prefix(prefix).unwrap_or(&branch).to_string(),
             dir: root.to_string_lossy().into_owned(),
             machine: None,
             env: Default::default(),
@@ -950,7 +1066,13 @@ impl App {
             base: base.clone(),
             transcript,
         };
-        self.create_workspace(preset, root, Some(branch), Some(base), false, Some(fork));
+        let tree = NewTree {
+            branch,
+            start: Some(base),
+            only: Vec::new(),
+            repos: Vec::new(),
+        };
+        self.create_workspace(preset, root, Some(tree), false, Why::Fork(fork));
     }
 
     /// Another agent takes over in this space's folder (a new tab); with
@@ -964,18 +1086,15 @@ impl App {
         let to = match to {
             Some(a) => a.to_string(),
             None => {
-                let others: Vec<String> =
-                    self.installed_agents().into_iter().filter(|a| *a != from).collect();
+                let mut others = self.installed_agents();
+                others.retain(|l| l.id != from);
                 if others.is_empty() {
                     return self.error_toast(TITLE, "No other coding agent was found on this Mac.");
                 }
                 let mut entries = vec![popup::Entry::heading("Hand off to")];
-                for cmd in others {
-                    let mut e = popup::Entry::item(
-                        agents::display_name(&cmd),
-                        Action::HandOff(pane, Some(cmd.clone())),
-                    );
-                    e.icon = icons::find(&cmd);
+                for l in others {
+                    let mut e = popup::Entry::item(l.name, Action::HandOff(pane, Some(l.id)));
+                    e.icon = icons::find(&l.agent);
                     entries.push(e);
                 }
                 return self.place_popup(entries, true, None);
@@ -990,7 +1109,8 @@ impl App {
         {
             return self.error_toast(TITLE, "Hand-off works on local projects only.");
         }
-        let task = agenttask::handoff_prompt(&agents::display_name(&from), &dir, &transcript);
+        let name = profiles::name_of(&profiles::load().0, &from);
+        let task = agenttask::handoff_prompt(&name, &dir, &transcript);
         if let Err(e) = self.start_agent_task(&to, task, dir) {
             self.error_toast(TITLE, &e);
         }

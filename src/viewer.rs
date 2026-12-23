@@ -1342,6 +1342,7 @@ impl View {
         let line = g.ch as f64 * 3.0;
         let screen = (g.ah - 2.0 * g.ch as f64).max(g.ch as f64);
         match e {
+            Event::Focus(_) | Event::Osc(_) => {}
             Event::Key(k) => {
                 let cmd = k.mods & m::SUPER != 0;
                 let shift = k.mods & m::SHIFT != 0;
@@ -1620,10 +1621,12 @@ pub fn run(args: &[String]) -> i32 {
     code
 }
 
-/// Alt screen, kitty keys (⌘ keys come too), mouse buttons, drags and
-/// wheel (in pixels where the terminal can: 7503); no cursor.
-const ENTER: &str =
-    "\x1b[?1049h\x1b[>29u\x1b[?7502h\x1b[?7503h\x1b[?1002h\x1b[?1006h\x1b[?25l\x1b[2J";
+/// Alt screen, kitty keys, the ⌘ keys for zoom and first/last page (the
+/// others stay Ringmaster's), mouse buttons, drags and wheel (in pixels
+/// where the terminal can: 7503); no cursor.
+const ENTER: &str = "\x1b[?1049h\x1b[>29u\
+    \x1b]7502;super+= super+shift+= super++ super+- super+0 super+arrow_up super+arrow_down\x1b\\\
+    \x1b[?7503h\x1b[?1002h\x1b[?1006h\x1b[?25l\x1b[2J";
 /// The editor's LEAVE doesn't know 7503.
 const PIXEL_WHEEL_OFF: &str = "\x1b[?7503l";
 

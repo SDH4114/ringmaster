@@ -16,7 +16,9 @@ pub const QUERY_REPLY: &str = "\x1b]7501;?:states=idle,working,done,blocked,erro
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub state: String,
-    /// permission, question or auth (when blocked).
+    /// permission, question or auth (when blocked), limit (at its plan's
+    /// usage limit: working = goes on by itself when it resets), queue (a
+    /// helper that waits for a place, idle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,6 +32,33 @@ pub struct Report {
     /// Child record id (a subagent); empty = the program itself.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// The agent's session, when it says (to continue it elsewhere).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+}
+
+impl Report {
+    /// The state for people: "paused" is an agent that waits for its usage
+    /// limit to reset, and needs nobody; "queued" one that hasn't started.
+    pub fn shown(&self) -> &str {
+        match (self.state.as_str(), self.kind.as_deref()) {
+            ("working", Some("limit")) => "paused",
+            ("idle", Some("queue")) => "queued",
+            (state, _) => state,
+        }
+    }
+
+    /// Most reports don't name the session: it stays the one said before
+    /// by the same agent.
+    pub fn keep_session(mut self, before: Option<&Report>) -> Report {
+        if self.session.is_empty()
+            && let Some(b) = before
+            && b.app == self.app
+        {
+            self.session = b.session.clone();
+        }
+        self
+    }
 }
 
 /// Parses the part after `7501;`. None for unknown states or junk.
@@ -50,6 +79,7 @@ pub fn parse(data: &str) -> Option<Report> {
             "title" => r.title = text(),
             "msg" => r.msg = text(),
             "id" => r.id = v.to_string(),
+            "session" => r.session = v.to_string(),
             _ => {}
         }
     }
@@ -73,6 +103,14 @@ mod tests {
             (Some("permission"), "a/b", "Apply?")
         );
         assert_eq!(parse("state=clear").unwrap().state, "clear");
+        let first = parse("state=idle:app=claude:session=ab-1").unwrap();
+        let next = parse("state=working:app=claude").unwrap();
+        assert_eq!(next.clone().keep_session(Some(&first)).session, "ab-1");
+        let other = Report {
+            app: "codex".into(),
+            ..first
+        };
+        assert_eq!(next.keep_session(Some(&other)).session, "");
         assert!(parse("state=bogus").is_none());
         assert!(parse("junk").is_none());
     }

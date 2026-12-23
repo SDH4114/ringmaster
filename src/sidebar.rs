@@ -21,6 +21,14 @@ pub enum Click<W, P> {
     /// A folder (a worktree checkout) as a space: shown if a space is
     /// already there, else opened.
     Folder(String),
+    /// Continue a saved session: `claude --resume ID`, in this folder.
+    Chat(String, String),
+    /// New work from this issue, pull request or branch (`issue/12`).
+    From(String),
+    /// Whatever has an action of its own.
+    Act(crate::engine::action::Action),
+    /// A page, in the browser.
+    Link(String),
     Member(crate::workspace::SpaceId, std::path::PathBuf),
     /// A space on this SSH machine: shown if there is one, else opened.
     Machine(String),
@@ -45,6 +53,8 @@ pub enum Click<W, P> {
     ToggleTab(W),
     /// Close this pane of a split tab (the × on its row).
     ClosePane(W, P),
+    /// Fold or unfold the Tools (their heading).
+    ToggleTools,
 }
 
 /// What dragging a row moves: rows reorder within their list.
@@ -84,6 +94,8 @@ pub enum Kind {
     /// An agent card: two lines (app and state, then where it is).
     Agent,
     Background,
+    /// One of Ringmaster's screens, under Tools.
+    Tool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,7 +116,7 @@ pub struct Row<W, P> {
     pub icon: String,
     /// Dragging it moves this.
     pub drag: Option<Drag<W>>,
-    /// An agent kept at the top.
+    /// An agent or a space kept at the top.
     pub pinned: bool,
     /// A space's chevron: unfolded or not, and what clicking it does.
     pub fold: Option<(bool, Click<W, P>)>,
@@ -112,6 +124,10 @@ pub struct Row<W, P> {
     pub add: Option<Click<W, P>>,
     /// A heading's text button left of its "+" (Spaces: Archived).
     pub extra: Option<(String, Click<W, P>)>,
+    /// A space that was put to sleep.
+    pub asleep: bool,
+    /// Its SF Symbol, when it isn't the one of its kind.
+    pub symbol: Option<&'static str>,
 }
 
 impl<W, P> Row<W, P> {
@@ -132,6 +148,8 @@ impl<W, P> Row<W, P> {
             fold: None,
             add: None,
             extra: None,
+            asleep: false,
+            symbol: None,
         }
     }
 }
@@ -150,6 +168,101 @@ pub fn show_archived<W, P>(rows: &mut [Row<W, P>], archived: usize) {
     }
 }
 
+/// The Tools section: Ringmaster's screens, picked by `sidebar_tools`, each
+/// with its key (`keys`). Nothing when none is picked.
+pub fn tools<W, P>(
+    setting: &str,
+    folded: bool,
+    keys: &dyn Fn(&crate::engine::action::Action) -> String,
+) -> Vec<Row<W, P>> {
+    let shown = crate::tools::shown(setting);
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    let mut head = Row::new(Kind::Heading, "Tools");
+    head.click = Some(Click::ToggleTools);
+    head.fold = Some((!folded, Click::ToggleTools));
+    let mut rows = vec![head];
+    for tool in shown.into_iter().filter(|_| !folded) {
+        let action = tool.action();
+        let mut row = Row::new(Kind::Tool, tool.title);
+        row.detail = keys(&action);
+        row.symbol = Some(tool.symbol);
+        row.click = Some(Click::Act(action));
+        rows.push(row);
+    }
+    rows
+}
+
+/// Where the rows are, from the first one's top: (top, height) of each, for
+/// text lines `ch` high. The second value is the height of all.
+pub fn places<W, P>(rows: &[Row<W, P>], ch: usize) -> (Vec<(usize, usize)>, usize) {
+    let mut y = 0;
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let h = match row.kind {
+            Kind::Agent => ch * 2 + ch / 2,
+            _ => ch + ch / 2,
+        };
+        if row.kind == Kind::Heading && i > 0 {
+            y += ch / 2;
+        }
+        out.push((y, h));
+        y += h;
+    }
+    (out, y)
+}
+
+/// How far the rows are scrolled up, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Scroll {
+    pub top: f64,
+    /// The farthest they go (0: all of them fit).
+    pub most: usize,
+    /// The row to bring into view with the next picture.
+    pub to: Option<usize>,
+}
+
+impl Scroll {
+    /// The wheel went `by` pixels down. False: nothing moves.
+    pub fn roll(&mut self, by: f64) -> bool {
+        let was = self.top;
+        self.top = (was + by).clamp(0.0, self.most as f64);
+        self.top != was
+    }
+
+    /// Rows `total` high in a view `page` high: never past their end, and
+    /// the row at `to` (its top and height) in view.
+    pub fn fit(&mut self, total: usize, page: usize, to: Option<(usize, usize)>) {
+        self.most = total.saturating_sub(page);
+        if let Some((y, h)) = to {
+            let least = (y + h).saturating_sub(page) as f64;
+            self.top = self.top.max(least).min(y as f64);
+        }
+        self.top = self.top.clamp(0.0, self.most as f64);
+        self.to = None;
+    }
+}
+
+/// How long after a click in the sidebar what came of it doesn't move the
+/// rows: the next one would be under the mouse.
+const CLICKED: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Scroll {
+    /// Another row is in front now. `clicked`: how long ago the mouse
+    /// clicked in the sidebar.
+    pub fn show(&mut self, row: Option<usize>, clicked: Option<std::time::Duration>) {
+        if clicked.is_none_or(|t| t > CLICKED) {
+            self.to = row;
+        }
+    }
+}
+
+/// The row of what is in front: the current space, terminal or pane.
+pub fn current<W, P>(rows: &[Row<W, P>]) -> Option<usize> {
+    rows.iter().position(|r| r.tone == Tone::Current)
+}
+
 /// Values a row can show, by token name (`name`, `branch`, `$label`...).
 pub type Fields = Vec<(String, String)>;
 
@@ -163,7 +276,7 @@ pub struct RowLayout {
     pub detail: Vec<String>,
 }
 
-pub const SPACE_ROW: &str = "name | branch sync machine muted";
+pub const SPACE_ROW: &str = "name | branch sync machine ports muted asleep";
 pub const AGENT_ROW: &str = "agent | place";
 
 impl RowLayout {
@@ -300,6 +413,7 @@ pub fn mark_for(state: &str) -> (&'static str, Tone) {
         "error" => ("✕", Tone::Alert),
         "done" => ("✓", Tone::Done),
         "working" => ("◌", Tone::Working),
+        "paused" => ("‖", Tone::Dim),
         _ => ("·", Tone::Dim),
     }
 }
@@ -346,6 +460,8 @@ pub fn build<W: Clone, P: Clone + PartialEq>(
             row.tone = Tone::Current;
         }
         row.detail = RowLayout::render(&layouts.space.detail, &fields);
+        let says = |key: &str| space.fields.iter().any(|(k, _)| k == key);
+        (row.asleep, row.pinned) = (says("asleep"), says("pinned"));
         row.indent = usize::from(space.child);
         row.click = Some(Click::Window(space.at.clone()));
         row.drag = Some(Drag::Space(space.at.clone()));
@@ -374,6 +490,7 @@ pub fn build<W: Clone, P: Clone + PartialEq>(
                 row.tone = Tone::Current;
             }
             row.icon = tab.icon.clone();
+            row.symbol = crate::tools::symbol(&tab.icon);
             row.detail = tab.detail.clone();
             row.indent = 1 + usize::from(space.child);
             row.click = Some(Click::Window(tab.window.clone()));
@@ -405,6 +522,7 @@ pub fn build<W: Clone, P: Clone + PartialEq>(
                         row.tone = Tone::Current;
                     }
                     row.icon = pane.icon.clone();
+                    row.symbol = crate::tools::symbol(&pane.icon);
                     row.detail = pane.detail.clone();
                     row.indent = indent;
                     row.click = Some(Click::Pane(tab.window.clone(), pane.id.clone()));
@@ -535,6 +653,7 @@ pub fn mark_tone(mark: &str) -> Tone {
         "●" | "✕" => Tone::Alert,
         "✓" => Tone::Done,
         "◌" => Tone::Working,
+        "‖" => Tone::Dim,
         _ => Tone::Normal,
     }
 }
@@ -544,7 +663,7 @@ pub fn urgency(state: &str) -> u8 {
         "blocked" => 4,
         "error" => 3,
         "done" => 2,
-        "working" => 1,
+        "working" | "paused" => 1,
         _ => 0,
     }
 }
@@ -671,24 +790,29 @@ pub fn git_sync_cached(dir: &std::path::Path) -> Option<String> {
     entry.1.clone()
 }
 
+/// Git's folder of the checkout `top`: `.git`, or where a worktree's
+/// `.git` file says.
+pub fn git_dir(top: &std::path::Path) -> Option<std::path::PathBuf> {
+    let git = top.join(".git");
+    if git.is_dir() {
+        return Some(git);
+    }
+    let text = std::fs::read_to_string(&git).ok()?;
+    Some(top.join(text.strip_prefix("gitdir:")?.trim()))
+}
+
 /// The git branch checked out in `dir` or a parent (reads `.git/HEAD`,
 /// following a worktree's `.git` file). None outside a repo; a short
-/// commit id when detached.
+/// commit id when detached. For the folder of a task that of its first
+/// repository: they are made on one branch.
 pub fn git_branch(dir: &std::path::Path) -> Option<String> {
+    if let Some(task) = crate::taskfolder::read(dir) {
+        let there = task.repos.iter().map(|r| dir.join(r));
+        return there.filter(|r| r.is_dir()).find_map(|r| git_branch(&r));
+    }
     let mut d = Some(dir);
     while let Some(here) = d {
-        let git = here.join(".git");
-        let head = if git.is_dir() {
-            std::fs::read_to_string(git.join("HEAD")).ok()
-        } else if git.is_file() {
-            // A worktree: "gitdir: <path>".
-            let text = std::fs::read_to_string(&git).ok()?;
-            let gitdir = text.strip_prefix("gitdir:")?.trim();
-            let gitdir = here.join(gitdir);
-            std::fs::read_to_string(gitdir.join("HEAD")).ok()
-        } else {
-            None
-        };
+        let head = git_dir(here).and_then(|g| std::fs::read_to_string(g.join("HEAD")).ok());
         if let Some(head) = head {
             let head = head.trim();
             return Some(match head.strip_prefix("ref: refs/heads/") {
@@ -704,6 +828,117 @@ pub fn git_branch(dir: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool_rows(setting: &str, folded: bool) -> Vec<Row<u8, u8>> {
+        tools(setting, folded, &|a| match a {
+            crate::engine::action::Action::Resources(_) => "⌥⌘E".into(),
+            _ => String::new(),
+        })
+    }
+
+    #[test]
+    fn tools_are_rows_with_their_keys_and_fold() {
+        use crate::engine::action::Action;
+        let rows = tool_rows("resources schedules", false);
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0].kind, &rows[0].text[..]), (Kind::Heading, "Tools"));
+        assert_eq!(rows[0].fold, Some((true, Click::ToggleTools)));
+        assert_eq!(rows[0].click, Some(Click::ToggleTools));
+        assert_eq!((rows[1].kind, &rows[1].text[..]), (Kind::Tool, "Resources"));
+        assert_eq!(rows[1].detail, "⌥⌘E");
+        assert_eq!(rows[1].click, Some(Click::Act(Action::Resources(false))));
+        assert_eq!(rows[2].click, Some(Click::Act(Action::Schedules)));
+        assert!(rows[2].symbol.is_some() && rows[2].detail.is_empty());
+        let folded = tool_rows("resources schedules", true);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].fold, Some((false, Click::ToggleTools)));
+        assert!(tool_rows("", false).is_empty());
+        assert!(tool_rows("kitchen", false).is_empty());
+    }
+
+    #[test]
+    fn rows_lie_one_under_the_other() {
+        let mut rows = tool_rows("resources", false);
+        rows.push(Row::new(Kind::Heading, "Agents"));
+        rows.push(Row::new(Kind::Agent, "claude"));
+        let (at, total) = super::places(&rows, 20);
+        assert_eq!(at, [(0, 30), (30, 30), (70, 30), (100, 50)]);
+        assert_eq!(total, 150);
+    }
+
+    #[test]
+    fn a_click_leaves_the_rows_where_they_are() {
+        let ms = std::time::Duration::from_millis;
+        let mut s = Scroll::default();
+        // It opened a tab, whose row is out of sight.
+        s.show(Some(9), Some(ms(300)));
+        assert_eq!(s.to, None);
+        // By key, also long after a click.
+        s.show(Some(9), Some(ms(5000)));
+        assert_eq!(s.to, Some(9));
+        s.show(Some(4), None);
+        assert_eq!(s.to, Some(4));
+    }
+
+    #[test]
+    fn scrolling_stays_within_the_rows() {
+        let mut s = Scroll::default();
+        s.fit(500, 200, None);
+        assert_eq!((s.top, s.most), (0.0, 300));
+        assert!(!s.roll(-10.0), "at the top");
+        assert!(s.roll(120.5) && s.roll(900.0));
+        assert_eq!(s.top, 300.0);
+        // Rows went away.
+        s.fit(260, 200, None);
+        assert_eq!(s.top, 60.0);
+        s.fit(100, 200, None);
+        assert_eq!((s.top, s.most), (0.0, 0));
+        assert!(!s.roll(5.0), "everything fits");
+    }
+
+    #[test]
+    fn a_row_comes_into_view_and_no_farther() {
+        let mut s = Scroll::default();
+        s.fit(500, 200, Some((300, 30)));
+        assert_eq!(s.top, 130.0, "at the lower edge");
+        s.fit(500, 200, Some((200, 30)));
+        assert_eq!(s.top, 130.0, "in view already");
+        s.fit(500, 200, Some((40, 30)));
+        assert_eq!(s.top, 40.0, "at the upper edge");
+        s.fit(500, 20, Some((40, 30)));
+        assert_eq!(s.top, 40.0, "taller than the view: its top");
+    }
+
+    #[test]
+    fn a_tab_with_a_screen_of_ringmaster_has_its_symbol() {
+        let tab = |icon: &str| TabInfo::<u32, u64> {
+            window: 1,
+            title: "x".into(),
+            current: false,
+            mark: None,
+            icon: icon.into(),
+            detail: String::new(),
+            panes: Vec::new(),
+            expanded: true,
+        };
+        let spaces = [SpaceInfo {
+            name: "ring".into(),
+            fields: Vec::new(),
+            at: 1,
+            current: false,
+            mark: None,
+            tabs: vec![tab("ring schedules"), tab("zsh")],
+            expanded: true,
+            child: false,
+        }];
+        let rows = build(&spaces, &[], &[], &[], &Layouts::default());
+        let symbols: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == Kind::Tab && r.text == "x")
+            .map(|r| r.symbol)
+            .collect();
+        assert_eq!(symbols, [Some("calendar.badge.clock"), None]);
+    }
 
     #[test]
     fn a_folded_space_hides_its_terminals() {
@@ -934,6 +1169,32 @@ mod tests {
     }
 
     #[test]
+    fn a_sleeping_space_says_so() {
+        let space = |asleep: bool| SpaceInfo::<u32, u64> {
+            name: "web".into(),
+            fields: match asleep {
+                true => vec![("asleep".into(), "asleep".into())],
+                false => vec![],
+            },
+            at: 1,
+            current: false,
+            mark: None,
+            tabs: vec![],
+            expanded: true,
+            child: false,
+        };
+        let rows = build(
+            &[space(true), space(false)],
+            &[],
+            &[],
+            &[],
+            &Layouts::default(),
+        );
+        assert_eq!((rows[1].asleep, rows[1].detail.as_str()), (true, "asleep"));
+        assert_eq!((rows[2].asleep, rows[2].detail.as_str()), (false, ""));
+    }
+
+    #[test]
     fn archived_button_only_with_archives() {
         let mut rows: Vec<Row<u32, u64>> = build(&[], &[], &[], &[], &Layouts::default());
         show_archived(&mut rows, 0);
@@ -967,6 +1228,18 @@ mod tests {
         std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
         assert_eq!(git_branch(&wt).as_deref(), Some("w"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_task_has_the_branch_of_its_repositories() {
+        use crate::taskfolder::tests::{acme, new};
+        let (t, a) = acme("branch");
+        assert_eq!(git_branch(&a), None);
+        let two = ["api", "tools"].map(Into::into);
+        let p = crate::taskfolder::make(&new(&a, &t.0.join("trees"), &two)).unwrap();
+        assert_eq!(git_branch(&p).as_deref(), Some("feat/x"));
+        std::fs::remove_dir_all(p.join("api")).unwrap();
+        assert_eq!(git_branch(&p).as_deref(), Some("feat/x"));
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub enum GitOp {
 }
 
 impl GitOp {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             GitOp::Merge => "merge",
             GitOp::Rebase => "rebase",
@@ -288,11 +288,12 @@ pub const HEADLESS: &[&str] = &["claude", "codex"];
 /// The shell command (prompt on stdin, reply on stdout) for `agent`'s
 /// non-interactive mode: no tools, no hooks (Ringmaster's own status hooks
 /// must not fire), nothing saved; `out` is where Codex writes its reply.
+/// "claude --model haiku" is Claude Code with that model.
 pub fn headless_command(agent: &str, out: &Path) -> Option<String> {
     let q = crate::panels::shell_quote;
     match agent {
-        "claude" => Some(format!(
-            "claude -p --no-session-persistence --output-format text --tools '' --strict-mcp-config --settings {}",
+        "claude" | "claude --model haiku" => Some(format!(
+            "{agent} -p --no-session-persistence --output-format text --tools '' --strict-mcp-config --settings {}",
             q(r#"{"disableAllHooks":true}"#)
         )),
         "codex" => Some(format!(
@@ -300,6 +301,40 @@ pub fn headless_command(agent: &str, out: &Path) -> Option<String> {
             q(&out.to_string_lossy())
         )),
         _ => None,
+    }
+}
+
+/// Asks `agent` once, without tools or a session; its reply.
+pub fn ask_headless(
+    shell: &Path,
+    agent: &str,
+    prompt: &str,
+    root: &Path,
+    limit: std::time::Duration,
+) -> Result<String, String> {
+    // A private folder of our own: on a shared /tmp a planted link could
+    // make the agent write somewhere else.
+    use std::os::unix::fs::DirBuilderExt;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("ring-ask-{}-{nanos}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| e.to_string())?;
+    let out_file = dir.join("reply.txt");
+    let Some(command) = headless_command(agent, &out_file) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("This agent has no non-interactive mode".to_string());
+    };
+    let reply = run_in_login_shell(shell, &command, prompt, root, limit);
+    // Codex writes its last message to the file; Claude prints it.
+    let written = std::fs::read_to_string(&out_file);
+    let _ = std::fs::remove_dir_all(&dir);
+    match written {
+        Ok(text) => reply.map(|_| text),
+        Err(_) => reply,
     }
 }
 
@@ -401,7 +436,7 @@ pub fn wait_unreaped(
 }
 
 /// SIGKILL to `child`'s process group (its pgid = its pid, made with
-/// `process_group(0)`); call before reaping it.
+/// `process_group(0)` or `procs::own_session`); call before reaping it.
 pub fn kill_group(child: &std::process::Child) {
     // SAFETY: kill(2) on our own unreaped child's process group.
     unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
@@ -426,16 +461,16 @@ pub fn run_in_login_shell(
     limit: std::time::Duration,
 ) -> Result<String, String> {
     use std::io::Write;
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let script = format!("printf '\\n{BEGIN}\\n'; ({command}); printf '\\n{END}%s\\n' \"$?\"");
-    let mut child = std::process::Command::new(shell)
-        .args(["-lic", &script])
+    let mut cmd = std::process::Command::new(shell);
+    cmd.args(["-lic", &script])
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
+        .stderr(Stdio::piped());
+    // A session of its own is a process group of its own too.
+    let mut child = crate::procs::own_session(&mut cmd)
         .spawn()
         .map_err(|e| format!("{}: {e}", shell.display()))?;
     let mut stdin = child.stdin.take();
@@ -498,7 +533,7 @@ pub fn transcript_tail(text: &str, budget: usize) -> String {
 }
 
 /// A fence longer than any backtick run in `text`.
-fn fence_for(text: &str) -> String {
+pub fn fence_for(text: &str) -> String {
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     "`".repeat((longest + 1).max(3))
 }
@@ -531,6 +566,25 @@ pub fn handoff_prompt(from: &str, dir: &Path, transcript: &str) -> String {
          {fence}text\n{transcript}\n{fence}\n",
         dir = dir.display(),
     )
+}
+
+/// The first message of an agent that goes on for one that is at its
+/// plan's usage limit. `waiting`: what the person had written for that one
+/// and it never got.
+pub fn limit_prompt(from: &str, dir: &Path, transcript: &str, waiting: &[String]) -> String {
+    let mut text = handoff_prompt(from, dir, transcript);
+    text.push_str(
+        "\nIt stopped only because the usage limit of its account was reached. \
+         That limit isn't yours, and it won't go on itself.\n",
+    );
+    if !waiting.is_empty() {
+        text.push_str("\nThese messages were still waiting for it; do them after that work:\n");
+    }
+    for m in waiting {
+        let fence = fence_for(m);
+        text.push_str(&format!("\n{fence}text\n{}\n{fence}\n", m.trim()));
+    }
+    text
 }
 
 /// PATH as the user's login shell sets it (rc files included): an app
@@ -668,6 +722,17 @@ mod tests {
             let kept = tail.trim_start_matches("[earlier output left out]\n");
             assert!(text.ends_with(kept), "budget {budget}: {kept:?}");
         }
+    }
+
+    #[test]
+    fn going_on_for_another_brings_what_waited() {
+        let p = limit_prompt("Claude Code", Path::new("/repo"), "ran the tests", &[]);
+        assert!(p.contains("ran the tests") && p.contains("usage limit"));
+        assert!(!p.contains("still waiting"));
+        let two = ["Update the docs".to_string(), "Run ```x```".to_string()];
+        let p = limit_prompt("Claude Code", Path::new("/repo"), "ran the tests", &two);
+        assert!(p.contains("```text\nUpdate the docs\n```\n"));
+        assert!(p.ends_with("````text\nRun ```x```\n````\n"));
     }
 
     #[test]

@@ -86,6 +86,10 @@ pub enum Action {
     CloseWindow,
     Quit,
     OpenConfig,
+    /// Opens agents.toml: how agents are started.
+    OpenAgents,
+    /// Takes over the settings of another terminal (asks first).
+    ImportSettings(crate::importer::Source),
     ReloadConfig,
     ToggleFullscreen,
     NewSplit(Direction),
@@ -168,8 +172,9 @@ pub enum Action {
     NewSpace,
     /// Every keyboard shortcut in a searchable list (Enter runs one).
     KeybindHelp,
-    /// The settings screen.
-    Settings,
+    /// The settings screen, or one section of it: `settings`,
+    /// `settings:shortcuts`.
+    Settings(String),
     /// A git worktree of a branch as a new space (asks the branch).
     NewWorktree,
     RetryWorkspaceSetup,
@@ -181,8 +186,24 @@ pub enum Action {
     ResolveConflicts(Option<String>),
     /// The commit message prompt, filled in by an agent from the staged diff.
     DraftCommit,
+    /// `review_changes[:options]`: the diff with comments (`ring review`).
+    ReviewChanges(String),
+    /// The conflicts of a stopped merge or rebase (`ring conflicts`).
+    ReviewConflicts,
+    /// `pull_request[:number]`: the branch's pull request (`ring pr`).
+    PullRequest(String),
+    /// A new worktree for something there is already: `workspace_from`
+    /// lists the choices, `:issue/12`, `:pull/3`, `:branch/feat/x`, a
+    /// number or an address names one. An agent after it (`:issue/12
+    /// claude`, or `none`) makes the worktree at once, without the window.
+    WorkspaceFrom(String),
     /// Mutes or unmutes agent notifications for the current space.
     ToggleSpaceMute,
+    /// Keeps the current space first in the sidebar, or not any more.
+    ToggleSpacePin,
+    /// Puts the space to sleep (its programs end, its tabs are kept), or
+    /// wakes it.
+    ToggleSpaceSleep,
     /// The current space with its tabs to another window (`ns_id`), or a
     /// new one (None): `move_space_to_new_window`.
     MoveSpaceToWindow(Option<usize>),
@@ -194,6 +215,14 @@ pub enum Action {
     /// Another agent takes over a pane's agent work in the same folder:
     /// `hand_off[:agent]` (no agent: pick one).
     HandOff(Option<u64>, Option<String>),
+    /// A chat at its usage limit goes on with this agent or profile. Only
+    /// from the menu a person opened: it has no name to call it by.
+    GoOnWith(u64, String),
+    /// The selection or the last command's output to an agent, unsent:
+    /// `send_to_agent` (pick one), `:t5` (a terminal), `:claude` (a new
+    /// one). `.1`: the text the menu was opened for; a program in a pane
+    /// brings its own with `offer_to_agent:<name>\n<text>`.
+    SendToAgent(Option<String>, Option<Box<crate::chat::said::Piece>>),
     /// The focused pane's last command output to the clipboard (needs
     /// shell integration marks): `copy_last_output`.
     CopyLastOutput,
@@ -218,8 +247,18 @@ pub enum Action {
     RestoreArchive(String),
     /// Pick one of the repo's worktrees to open as a space.
     OpenWorktree,
-    /// Delete the current space's worktree checkout (the branch stays).
+    /// Delete the current space's worktree checkout, after saying what goes
+    /// with it.
     DeleteWorktree,
+    /// `ring worktrees` in a tab: which checkouts can go (`clean_worktrees`).
+    CleanWorktrees,
+    /// The same with what the automatic cleanup asked about (`:picked`) or
+    /// removed (`:removed`).
+    CleanWorktreesAt(String),
+    /// The space of a folder, or a new one: `open_folder:/path`.
+    OpenFolder(String),
+    /// A folder was removed: its spaces close (`folder_gone:/path`).
+    FolderGone(String),
     /// Close every tab of the current space.
     CloseSpace,
     /// Show or hide a right-hand panel: `toggle_panel:changes|files`.
@@ -232,10 +271,57 @@ pub enum Action {
     PeekTerminal(String),
     /// A core terminal as a tab in the current space (`ring agent start`).
     OpenTerminal(String),
+    /// Show a core terminal where it is open, else as a tab in the space of
+    /// its folder: `goto_terminal:t5`.
+    GotoTerminal(String),
+    /// What the terminals use (`ring top`): `resources`; their servers:
+    /// `resources:ports`.
+    Resources(bool),
+    /// Agents that get a prompt at a time (`ring schedules`).
+    Schedules,
+    /// The same at the form of a new one.
+    NewSchedule,
+    /// What agents used, day by day (`ring spending`): `spending`.
+    Spending,
+    /// MCP servers, skills and plugins (`ring extensions`): `extensions`,
+    /// at one of them: `extensions:skills`.
+    Extensions(crate::extensions::view::Tab),
+    /// Agents that other agents started (`ring helpers`): `helpers`, at one
+    /// of them: `helpers:t5`.
+    Helpers(Option<String>),
+    /// Open the space's folder in another app: `open_in:Zed`; without a
+    /// name a menu of them, and of the space's pages on the web.
+    OpenIn(String),
+    /// Open a web address in the browser.
+    OpenLink(String),
+    /// Open a local server in the browser: `open_port:5173`.
+    OpenPort(u16),
+    /// Speak instead of typing, into the focused chat or terminal; again to
+    /// stop.
+    ToggleDictation,
+    /// The setting `dictation_language`: `dictation_language:ru-RU`; without
+    /// a code a menu.
+    DictationLanguage(String),
+    /// A browser pane: `open_browser` or `open_browser:localhost:5173`.
+    OpenBrowser(String),
+    /// When the computer may not fall asleep (the setting `keep_awake`):
+    /// `keep_awake:off|agents|on`.
+    KeepAwake(String),
     /// Stop every background terminal (asks first).
     StopBackground,
     /// A new tab that starts a program in its shell: `start_agent:claude`.
     StartAgent(String),
+    /// A new tab with a chat drawn by Ringmaster (`ring chat`):
+    /// `start_chat:claude`, with options as `start_chat:claude --resume ID`.
+    StartChat(String),
+    /// Like `start_agent`, but always the agent's own interface in a
+    /// terminal, whatever `agent_view` says: `agent_terminal:claude`.
+    AgentTerminal(String),
+    /// The focused agent as a chat instead of its terminal, or back, with
+    /// the same session.
+    ToggleChat,
+    /// Saved sessions of the agents in this folder, to continue one.
+    ChatHistory,
     /// A new tab with Ringmaster's editor (`ring edit`) on a file:
     /// `edit_file:src/main.rs` (relative to the focused terminal's
     /// folder); `edit_file` alone opens its file finder.
@@ -357,6 +443,10 @@ impl Action {
                 Some(p) => p.trim().parse().map_err(|_| format!("bad number in `{s}`")),
             }
         };
+        let folder = || match param {
+            Some(p) if p.starts_with('/') => Ok(p.to_string()),
+            _ => Err(format!("{name} needs a folder's whole path")),
+        };
         Ok(match name {
             "copy_to_clipboard" => Action::CopyToClipboard,
             "paste_from_clipboard" => Action::PasteFromClipboard,
@@ -384,6 +474,11 @@ impl Action {
             "close_window" => Action::CloseWindow,
             "quit" => Action::Quit,
             "open_config" => Action::OpenConfig,
+            "open_agents" => Action::OpenAgents,
+            "import_settings" => param
+                .and_then(|p| crate::importer::Source::parse(p.trim()))
+                .map(Action::ImportSettings)
+                .ok_or("import_settings needs ghostty or kitty")?,
             "reload_config" => Action::ReloadConfig,
             "reset_settings" => Action::ResetSettings,
             "toggle_fullscreen" => Action::ToggleFullscreen,
@@ -539,7 +634,12 @@ impl Action {
             "goto_picker" => Action::GotoPicker,
             "new_space" => Action::NewSpace,
             "keybind_help" => Action::KeybindHelp,
-            "settings" => Action::Settings,
+            "settings" => match param.unwrap_or_default().trim() {
+                p if p.is_empty() || crate::settings::section_at(p).is_some() => {
+                    Action::Settings(p.to_string())
+                }
+                p => return Err(format!("Settings has no section `{p}`")),
+            },
             "new_worktree" => Action::NewWorktree,
             "retry_workspace_setup" => Action::RetryWorkspaceSetup,
             "find_project_files" => Action::ProjectSearch(false),
@@ -557,10 +657,31 @@ impl Action {
             "git_push" => Action::GitSync(crate::gitreview::Sync::Push),
             "git_commit" => Action::GitCommit,
             "draft_commit" => Action::DraftCommit,
+            "review_changes" => Action::ReviewChanges(param.unwrap_or_default().to_string()),
+            "review_conflicts" => Action::ReviewConflicts,
+            "pull_request" => Action::PullRequest(param.unwrap_or_default().to_string()),
+            "workspace_from" => Action::WorkspaceFrom(param.unwrap_or_default().to_string()),
             "toggle_space_mute" => Action::ToggleSpaceMute,
+            "toggle_space_pin" => Action::ToggleSpacePin,
+            "toggle_space_sleep" => Action::ToggleSpaceSleep,
             "move_to_space" => Action::MoveToSpace(None),
+            "offer_to_agent" => match param.and_then(|p| p.split_once('\n')) {
+                Some((name, text)) if !text.trim().is_empty() => {
+                    let (name, text) = (name.trim().to_string(), text.to_string());
+                    let piece = crate::chat::said::Piece { name, text };
+                    Action::SendToAgent(None, Some(Box::new(piece)))
+                }
+                _ => return Err("offer_to_agent: a name, a line break, the text".into()),
+            },
             "copy_last_output" => Action::CopyLastOutput,
             "fork_agent" => Action::ForkAgent(None),
+            "send_to_agent" => Action::SendToAgent(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(String::from),
+                None,
+            ),
             "hand_off" => Action::HandOff(None, param.filter(|p| !p.is_empty()).map(String::from)),
             "move_space_to_window" => Action::MoveSpacePicker,
             "move_space_to_new_window" => Action::MoveSpaceToWindow(None),
@@ -574,6 +695,9 @@ impl Action {
             "git_history" => Action::GitReview(crate::gitreview::Review::History),
             "git_staged" => Action::GitReview(crate::gitreview::Review::Staged),
             "git_unstaged" => Action::GitReview(crate::gitreview::Review::Unstaged),
+            "git_branches" => Action::GitReview(crate::gitreview::Review::Branches),
+            "git_stashes" => Action::GitReview(crate::gitreview::Review::Stashes),
+            "git_summary" => Action::GitReview(crate::gitreview::Review::Summary),
             "archive_space" => Action::ArchiveSpace,
             "archived_spaces" => Action::ArchivedSpaces,
             "restore_archive" => Action::RestoreArchive(
@@ -584,6 +708,13 @@ impl Action {
             ),
             "open_worktree" => Action::OpenWorktree,
             "delete_worktree" => Action::DeleteWorktree,
+            "clean_worktrees" => match param.map(str::trim).unwrap_or_default() {
+                "" => Action::CleanWorktrees,
+                p @ ("picked" | "removed") => Action::CleanWorktreesAt(p.into()),
+                p => return Err(format!("clean_worktrees: {p} isn't picked or removed")),
+            },
+            "open_folder" => Action::OpenFolder(folder()?),
+            "folder_gone" => Action::FolderGone(folder()?),
             "close_space" => Action::CloseSpace,
             "add_machine" => Action::AddMachine,
             "stop_background" => Action::StopBackground,
@@ -649,6 +780,22 @@ impl Action {
                     .ok_or_else(|| format!("`{s}` needs a command"))?
                     .to_string(),
             ),
+            "start_chat" => Action::StartChat(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs an agent"))?
+                    .to_string(),
+            ),
+            "agent_terminal" => Action::AgentTerminal(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a command"))?
+                    .to_string(),
+            ),
+            "toggle_chat" => Action::ToggleChat,
+            "chat_history" => Action::ChatHistory,
             "peek_terminal" => Action::PeekTerminal(
                 param
                     .map(str::trim)
@@ -663,6 +810,58 @@ impl Action {
                     .ok_or_else(|| format!("`{s}` needs a terminal id"))?
                     .to_string(),
             ),
+            "goto_terminal" => Action::GotoTerminal(
+                param
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("`{s}` needs a terminal id"))?
+                    .to_string(),
+            ),
+            "schedules" => Action::Schedules,
+            "new_schedule" => Action::NewSchedule,
+            "spending" => Action::Spending,
+            "extensions" => match param.map(str::trim).unwrap_or_default() {
+                "" => Action::Extensions(Default::default()),
+                p => Action::Extensions(
+                    crate::extensions::view::Tab::parse(p)
+                        .ok_or_else(|| format!("`{p}` in `{s}` is not mcp, skills or plugins"))?,
+                ),
+            },
+            "helpers" => {
+                let at = param.map(str::trim).filter(|p| !p.is_empty());
+                Action::Helpers(at.map(String::from))
+            }
+            "resources" => match param.map(str::trim).unwrap_or_default() {
+                "" => Action::Resources(false),
+                "ports" => Action::Resources(true),
+                p => return Err(format!("`{p}` in `{s}` is not `ports`")),
+            },
+            "open_in" => Action::OpenIn(param.map(str::trim).unwrap_or_default().to_string()),
+            "open_link" => match param.map(str::trim).unwrap_or_default() {
+                l if l.starts_with("https://") || l.starts_with("http://") => {
+                    Action::OpenLink(l.to_string())
+                }
+                _ => return Err(format!("`{s}` needs a web address")),
+            },
+            "open_browser" => Action::OpenBrowser(param.unwrap_or_default().to_string()),
+            "open_port" => Action::OpenPort(
+                param
+                    .and_then(|p| p.trim().parse().ok())
+                    .filter(|p| *p > 0)
+                    .ok_or_else(|| format!("`{s}` needs a port number"))?,
+            ),
+            "toggle_dictation" => Action::ToggleDictation,
+            "dictation_language" => {
+                let code = param.map(str::trim).unwrap_or_default();
+                if !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    return Err(format!("`{s}` needs a language like ru-RU"));
+                }
+                Action::DictationLanguage(code.to_string())
+            }
+            "keep_awake" => match param.map(str::trim).unwrap_or_default() {
+                p if crate::config::KEEP_AWAKE.contains(&p) => Action::KeepAwake(p.to_string()),
+                _ => return Err(format!("`{s}` needs `off`, `agents` or `on`")),
+            },
             "stop_terminal" => Action::StopTerminal(
                 param
                     .map(str::trim)
@@ -783,6 +982,15 @@ mod tests {
             Ok(Action::MoveToNewSpace(None))
         );
         assert_eq!(
+            Action::parse("settings"),
+            Ok(Action::Settings(String::new()))
+        );
+        assert_eq!(
+            Action::parse("settings:status_bar"),
+            Ok(Action::Settings("status_bar".into()))
+        );
+        assert!(Action::parse("settings:nowhere").is_err());
+        assert_eq!(
             Action::parse("copy_last_output"),
             Ok(Action::CopyLastOutput)
         );
@@ -795,6 +1003,23 @@ mod tests {
             Ok(Action::MoveSpaceToWindow(None))
         );
         assert_eq!(Action::parse("fork_agent"), Ok(Action::ForkAgent(None)));
+        assert_eq!(
+            Action::parse("send_to_agent"),
+            Ok(Action::SendToAgent(None, None))
+        );
+        assert_eq!(
+            Action::parse("send_to_agent:t5"),
+            Ok(Action::SendToAgent(Some("t5".into()), None))
+        );
+        let piece = crate::chat::said::Piece {
+            name: "a.rs:2-3".into(),
+            text: "x: 1,\ny: 2".into(),
+        };
+        assert_eq!(
+            Action::parse("offer_to_agent:a.rs:2-3\nx: 1,\ny: 2"),
+            Ok(Action::SendToAgent(None, Some(Box::new(piece))))
+        );
+        assert!(Action::parse("offer_to_agent:a.rs").is_err());
         assert_eq!(Action::parse("hand_off"), Ok(Action::HandOff(None, None)));
         assert_eq!(
             Action::parse("hand_off:codex"),
@@ -804,11 +1029,103 @@ mod tests {
             Action::parse("toggle_space_mute"),
             Ok(Action::ToggleSpaceMute)
         );
+        assert_eq!(
+            Action::parse("toggle_space_pin"),
+            Ok(Action::ToggleSpacePin)
+        );
         assert_eq!(Action::parse("draft_commit"), Ok(Action::DraftCommit));
+        assert_eq!(
+            Action::parse("review_changes:--staged"),
+            Ok(Action::ReviewChanges("--staged".into()))
+        );
+        assert_eq!(
+            Action::parse("pull_request:12"),
+            Ok(Action::PullRequest("12".into()))
+        );
+        assert_eq!(
+            Action::parse("workspace_from:https://github.com/o/r/pull/3"),
+            Ok(Action::WorkspaceFrom(
+                "https://github.com/o/r/pull/3".into()
+            ))
+        );
+        assert_eq!(
+            Action::parse("review_conflicts"),
+            Ok(Action::ReviewConflicts)
+        );
         assert_eq!(
             Action::parse("resolve_conflicts"),
             Ok(Action::ResolveConflicts(None))
         );
+        assert_eq!(Action::parse("clean_worktrees"), Ok(Action::CleanWorktrees));
+        assert_eq!(
+            Action::parse("clean_worktrees:picked"),
+            Ok(Action::CleanWorktreesAt("picked".into()))
+        );
+        assert!(Action::parse("clean_worktrees:all").is_err());
+        assert_eq!(Action::parse("resources"), Ok(Action::Resources(false)));
+        assert_eq!(Action::parse("schedules"), Ok(Action::Schedules));
+        assert_eq!(Action::parse("new_schedule"), Ok(Action::NewSchedule));
+        assert_eq!(Action::parse("spending"), Ok(Action::Spending));
+        use crate::extensions::view::Tab;
+        assert_eq!(
+            Action::parse("extensions"),
+            Ok(Action::Extensions(Tab::Mcp))
+        );
+        assert_eq!(
+            Action::parse("extensions:plugins"),
+            Ok(Action::Extensions(Tab::Plugins))
+        );
+        assert!(Action::parse("extensions:x").is_err());
+        assert_eq!(Action::parse("helpers"), Ok(Action::Helpers(None)));
+        assert_eq!(
+            Action::parse("helpers:t5"),
+            Ok(Action::Helpers(Some("t5".into())))
+        );
+        assert_eq!(
+            Action::parse("resources:ports"),
+            Ok(Action::Resources(true))
+        );
+        assert!(Action::parse("resources:disk").is_err());
+        assert_eq!(Action::parse("open_port:5173"), Ok(Action::OpenPort(5173)));
+        assert!(Action::parse("open_port").is_err() && Action::parse("open_port:0").is_err());
+        let open = |s: &str| Ok(Action::OpenBrowser(s.into()));
+        assert_eq!(Action::parse("open_browser"), open(""));
+        assert_eq!(
+            Action::parse("open_browser:localhost:5173"),
+            open("localhost:5173")
+        );
+        assert_eq!(Action::parse("open_in"), Ok(Action::OpenIn("".into())));
+        let zed = Action::OpenIn("VS Code".into());
+        assert_eq!(Action::parse("open_in:VS Code"), Ok(zed));
+        let link = Action::OpenLink("https://example.com/a:b".into());
+        assert_eq!(Action::parse("open_link:https://example.com/a:b"), Ok(link));
+        assert!(Action::parse("open_link:file:///etc").is_err());
+        assert_eq!(
+            Action::parse("goto_terminal:t5"),
+            Ok(Action::GotoTerminal("t5".into()))
+        );
+        assert!(Action::parse("goto_terminal:").is_err());
+        assert_eq!(
+            Action::parse("keep_awake:agents"),
+            Ok(Action::KeepAwake("agents".into()))
+        );
+        assert!(Action::parse("keep_awake").is_err());
+        assert_eq!(
+            Action::parse("toggle_dictation"),
+            Ok(Action::ToggleDictation)
+        );
+        assert_eq!(
+            Action::parse("dictation_language:ru-RU"),
+            Ok(Action::DictationLanguage("ru-RU".into()))
+        );
+        assert!(Action::parse("dictation_language:\"x").is_err());
+        // A folder's name may hold a colon.
+        assert_eq!(
+            Action::parse("open_folder:/w/a: b"),
+            Ok(Action::OpenFolder("/w/a: b".into()))
+        );
+        assert!(Action::parse("folder_gone").is_err());
+        assert!(Action::parse("folder_gone:trees").is_err());
         assert_eq!(
             Action::parse("resolve_conflicts:claude"),
             Ok(Action::ResolveConflicts(Some("claude".into())))
@@ -906,6 +1223,12 @@ mod tests {
             Action::parse("inspector:toggle"),
             Ok(Action::Inspector(None))
         );
+        assert_eq!(
+            Action::parse("import_settings:kitty"),
+            Ok(Action::ImportSettings(crate::importer::Source::Kitty))
+        );
+        assert!(Action::parse("import_settings").is_err());
+        assert!(Action::parse("import_settings:xterm").is_err());
         assert_eq!(
             Action::parse("check_for_updates"),
             Ok(Action::CheckForUpdates)

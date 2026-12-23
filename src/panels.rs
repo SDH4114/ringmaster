@@ -24,6 +24,44 @@ pub struct Row {
     pub line: Option<usize>,
 }
 
+/// What Git calls files with conflicts; their mark is `U`.
+const UNMERGED: [&str; 7] = ["DD", "AU", "UD", "UA", "DU", "AA", "UU"];
+
+/// A merge or rebase that stopped, or files in conflict without one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stopped {
+    pub op: Option<crate::agenttask::GitOp>,
+    /// Files with conflicts.
+    pub left: usize,
+}
+
+impl Stopped {
+    pub fn of(top: &Path, rows: &[Row]) -> Option<Stopped> {
+        let git = crate::sidebar::git_dir(top);
+        let op = git.and_then(|g| crate::agenttask::paused_op(&g));
+        let left = rows.iter().filter(|r| r.mark == "U").count();
+        (op.is_some() || left > 0).then_some(Stopped { op, left })
+    }
+
+    pub fn title(&self) -> String {
+        match self.op {
+            Some(op) => {
+                let name = op.name();
+                format!("{}{} stopped", name[..1].to_uppercase(), &name[1..])
+            }
+            None => "Conflicts".into(),
+        }
+    }
+
+    pub fn word(&self) -> String {
+        match self.left {
+            0 => "to continue".into(),
+            1 => "1 file".into(),
+            n => format!("{n} files"),
+        }
+    }
+}
+
 /// Parses `git status --porcelain=v1 -z` into (code, path) pairs; a rename
 /// keeps the new path.
 #[cfg(test)]
@@ -49,6 +87,7 @@ fn parse_status_bytes(z: &[u8]) -> Vec<(String, &[u8])> {
         let xy = xy.trim();
         let code = match xy {
             "??" => "??".to_string(),
+            _ if UNMERGED.contains(&xy) => "U".to_string(),
             _ => {
                 // Index status if staged, else the worktree's.
                 let mut c = xy.chars().filter(|c| *c != ' ');
@@ -59,10 +98,7 @@ fn parse_status_bytes(z: &[u8]) -> Vec<(String, &[u8])> {
             // -z puts the old path in the next field.
             parts.next();
         }
-        let mark = if staged
-            && xy != "??"
-            && !matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
-        {
+        let mark = if staged && xy != "??" && !UNMERGED.contains(&xy) {
             format!("{}{}", code, if xy.len() == 1 { "✓" } else { "±" })
         } else {
             code
@@ -103,6 +139,60 @@ pub fn changes(dir: &Path) -> Result<(PathBuf, Vec<Row>), String> {
         })
         .collect();
     Ok((top, rows))
+}
+
+/// A repository of a folder that is none itself, in Changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Repo {
+    pub path: PathBuf,
+    /// Changed files.
+    pub files: usize,
+    pub stopped: Option<Stopped>,
+    /// Why Git can't tell.
+    pub error: Option<String>,
+}
+
+/// The changes of the repositories `repos` in `dir`, each under a heading
+/// (a row that is a folder). With `only` one, the others are headings.
+pub fn changes_of(dir: &Path, repos: &[PathBuf], only: Option<&Path>) -> (Vec<Repo>, Vec<Row>) {
+    let all: Vec<_> = std::thread::scope(|s| {
+        let asked: Vec<_> = repos
+            .iter()
+            .map(|r| s.spawn(move || changes(&dir.join(r))))
+            .collect();
+        let failed = |_| Err("Git stopped unexpectedly".to_string());
+        asked
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(failed))
+            .collect()
+    });
+    let (mut out, mut rows) = (Vec::new(), Vec::new());
+    for (name, found) in repos.iter().zip(all) {
+        let path = dir.join(name);
+        let open = only.is_none_or(|o| o == path);
+        rows.push(Row {
+            mark: if open { "▾" } else { "▸" }.into(),
+            text: name.display().to_string(),
+            depth: 0,
+            path: path.clone(),
+            dir: true,
+            line: None,
+        });
+        let (files, error) = match found {
+            Ok((_, files)) => (files, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        out.push(Repo {
+            stopped: Stopped::of(&path, &files),
+            path,
+            files: files.len(),
+            error,
+        });
+        if open {
+            rows.extend(files.into_iter().map(|r| Row { depth: 1, ..r }));
+        }
+    }
+    (out, rows)
 }
 
 /// Why Files can't list `dir`, said so the user can fix it (None: it can).
@@ -213,19 +303,6 @@ fn natural_name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     x.len().cmp(&y.len()).then_with(|| a.cmp(&b))
 }
 
-/// The shell command that shows a row: a change as its diff (a new file
-/// as itself), a file in `less`.
-pub fn preview_command(kind: Kind, row: &Row) -> String {
-    let q = shell_quote(&row.path.to_string_lossy());
-    if let Some(line) = row.line {
-        return format!("less -R +{line} -- {q}");
-    }
-    match (kind, row.mark.as_str()) {
-        (Kind::Changes, "??") | (Kind::Files, _) => format!("less -R -- {q}"),
-        (Kind::Changes, _) => format!("git -c color.ui=always diff HEAD -- {q} | less -R"),
-    }
-}
-
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -248,6 +325,43 @@ pub fn drop_text(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_repositories_under_a_heading_each() {
+        use crate::taskfolder::tests::{acme, git, put};
+        let (_t, a) = acme("changes");
+        put(&a, "api/src/main.rs", "fn main() { }\n");
+        put(&a, "api/new.rs", "");
+        put(&a, "tools/x.sh", "");
+        git(&a.join("tools"), &["add", "-A"]);
+        let all = crate::taskfolder::repos(&a);
+        let said = |rows: &[Row]| -> Vec<String> {
+            let row = |r: &Row| format!("{} {} {}", r.depth, r.mark, r.text);
+            rows.iter().map(row).collect()
+        };
+        let (repos, rows) = changes_of(&a, &all, None);
+        let files: Vec<usize> = repos.iter().map(|r| r.files).collect();
+        assert_eq!(files, [2, 0, 1]);
+        let expected = [
+            "0 ▾ api",
+            "1 M src/main.rs",
+            "1 ?? new.rs",
+            "0 ▾ packages/web",
+            "0 ▾ tools",
+            "1 A✓ x.sh",
+        ];
+        assert_eq!(said(&rows), expected);
+        assert_eq!(rows[1].path, a.join("api/src/main.rs"));
+        let (repos, rows) = changes_of(&a, &all, Some(&a.join("tools")));
+        assert_eq!(repos[0].files, 2, "counted all the same");
+        let expected = ["0 ▸ api", "0 ▸ packages/web", "0 ▾ tools", "1 A✓ x.sh"];
+        assert_eq!(said(&rows), expected);
+        // One that is broken doesn't hide the rest.
+        std::fs::remove_dir_all(a.join("api/.git/objects")).unwrap();
+        let (repos, rows) = changes_of(&a, &all, None);
+        assert!(repos[0].error.is_some() && repos[2].files == 1);
+        assert_eq!(rows.len(), 4);
+    }
 
     #[test]
     fn unreadable_folders_say_why() {
@@ -336,6 +450,33 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_merge_is_named_with_its_files() {
+        let all = "UU a\0AA b\0DU c\0UD d\0AU e\0UA f\0DD g\0A  h\0";
+        let marks: Vec<String> = parse_status(all).into_iter().map(|p| p.0).collect();
+        assert_eq!(marks.iter().filter(|m| *m == "U").count(), 7);
+        assert_eq!(marks[7], "A✓");
+
+        let t = crate::conflicts::look::tests::both("panel-stopped");
+        let of = || {
+            let (top, rows) = changes(&t.0).unwrap();
+            Stopped::of(&top, &rows)
+        };
+        assert_eq!(of(), None);
+        let git = |args: &[&str]| crate::worktree::git(&t.0, args);
+        assert!(git(&["merge", "-q", "feat/x"]).is_err());
+        let s = of().unwrap();
+        assert_eq!(
+            (s.title().as_str(), s.word().as_str()),
+            ("Merge stopped", "4 files")
+        );
+        git(&["checkout", "-q", "--ours", "a.txt", "pic.bin"]).unwrap();
+        git(&["add", "-A"]).unwrap();
+        assert_eq!(of().unwrap().word(), "to continue");
+        git(&["merge", "--abort"]).unwrap();
+        assert_eq!(of(), None);
+    }
+
+    #[test]
     fn a_non_utf8_path_keeps_its_bytes_and_the_rest_still_list() {
         let z = b" M bad\xff.txt\0?? ok.txt\0";
         assert_eq!(
@@ -383,26 +524,6 @@ mod tests {
         assert_eq!(rows[0].mark, "▾");
         assert_eq!(tree(&dir, &open, 2).len(), 2, "limit");
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn previews_quote_paths() {
-        let row = Row {
-            mark: "M".into(),
-            text: "it's.rs".into(),
-            depth: 0,
-            path: PathBuf::from("/r/it's.rs"),
-            dir: false,
-            line: None,
-        };
-        assert_eq!(
-            preview_command(Kind::Changes, &row),
-            "git -c color.ui=always diff HEAD -- '/r/it'\\''s.rs' | less -R"
-        );
-        assert_eq!(
-            preview_command(Kind::Files, &row),
-            "less -R -- '/r/it'\\''s.rs'"
-        );
     }
 }
 
@@ -646,7 +767,6 @@ mod file_operations_tests {
         assert!(rows[0].text.starts_with("src/file:2"));
         assert!(rows[0].text.ends_with("A.C!"));
         assert_eq!(search_text(&root, "  a.c", false, || false).unwrap(), rows);
-        assert!(preview_command(Kind::Files, &rows[0]).starts_with("less -R +2 -- "));
         assert_eq!(search_text(&root, "a.c", true, || false).unwrap().len(), 2);
         assert!(search_text(&root, "", true, || false).unwrap().is_empty());
         std::fs::write(root.join("many"), "a.c\n".repeat(3001)).unwrap();

@@ -23,10 +23,17 @@ pub trait Perform {
     fn osc(&mut self, data: &[u8]);
     /// `ESC _ <data> ST` (kitty graphics).
     fn apc(&mut self, _data: &[u8]) {}
+    /// `ESC P <params> q <data> ST` (SIXEL graphics).
+    fn sixel(&mut self, _params: &[u16], _data: &[u8]) {}
 }
 
 /// Longest APC string kept (a big image sent in one piece).
 const MAX_APC: usize = 64 * 1024 * 1024;
+/// Longest SIXEL image or iTerm2 file kept; the rest is dropped.
+const MAX_IMAGE: usize = 64 * 1024 * 1024;
+/// Bytes that no image is made of, after which it is over: the program
+/// died in the middle of it and what comes is somebody else's text.
+const MAX_JUNK: u8 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -40,6 +47,10 @@ enum State {
     StringIgnore,
     /// APC string, collected into `osc` until ST.
     Apc,
+    /// `ESC P`: parameters until the letter that says what it is.
+    Dcs,
+    /// SIXEL data, collected into `osc` until ST.
+    Sixel,
 }
 
 pub struct Parser {
@@ -53,6 +64,9 @@ pub struct Parser {
     osc: Vec<u8>,
     /// ESC seen inside an OSC/string: the next byte decides if it's ST.
     string_esc: bool,
+    /// The OSC is an iTerm2 file and its base64 has begun.
+    file: bool,
+    junk: u8,
     utf8: [u8; 4],
     utf8_len: usize,
     utf8_need: usize,
@@ -76,6 +90,8 @@ impl Parser {
             private: None,
             osc: Vec::new(),
             string_esc: false,
+            file: false,
+            junk: 0,
             utf8: [0; 4],
             utf8_len: 0,
             utf8_need: 0,
@@ -117,7 +133,11 @@ impl Parser {
                 self.state = State::Ground;
                 return;
             }
-            0x1B if !matches!(self.state, State::Osc | State::StringIgnore | State::Apc) => {
+            0x1B if !matches!(
+                self.state,
+                State::Osc | State::StringIgnore | State::Apc | State::Sixel
+            ) =>
+            {
                 self.enter_escape();
                 return;
             }
@@ -141,7 +161,7 @@ impl Parser {
                     self.string_esc = false;
                     if b == b'\\' {
                         p.apc(&self.osc);
-                        self.osc.clear();
+                        self.forget();
                         self.state = State::Ground;
                     } else {
                         self.osc.clear();
@@ -152,12 +172,14 @@ impl Parser {
                     self.string_esc = true;
                 } else if b == 0x07 {
                     p.apc(&self.osc);
-                    self.osc.clear();
+                    self.forget();
                     self.state = State::Ground;
                 } else if self.osc.len() < MAX_APC {
                     self.osc.push(b);
                 }
             }
+            State::Dcs => self.dcs(b),
+            State::Sixel => self.sixel(p, b),
             State::StringIgnore => {
                 if self.string_esc {
                     self.string_esc = false;
@@ -218,15 +240,19 @@ impl Parser {
             }
             b']' if self.intermediate_count == 0 => {
                 self.state = State::Osc;
-                self.osc.clear();
-                self.string_esc = false;
+                self.start_string();
             }
             b'_' if self.intermediate_count == 0 => {
                 self.state = State::Apc;
-                self.osc.clear();
-                self.string_esc = false;
+                self.start_string();
             }
-            b'P' | b'X' | b'^' if self.intermediate_count == 0 => {
+            b'P' if self.intermediate_count == 0 => {
+                self.state = State::Dcs;
+                self.start_string();
+                self.params = [0; MAX_PARAMS];
+                self.param_count = 0;
+            }
+            b'X' | b'^' if self.intermediate_count == 0 => {
                 self.state = State::StringIgnore;
                 self.string_esc = false;
             }
@@ -304,10 +330,110 @@ impl Parser {
         }
     }
 
+    fn start_string(&mut self) {
+        self.osc.clear();
+        self.string_esc = false;
+        self.file = false;
+        self.junk = 0;
+    }
+
+    /// The string was used; a long one gives its memory back.
+    fn forget(&mut self) {
+        self.osc.clear();
+        self.osc.shrink_to(1024 * 1024);
+    }
+
+    /// A byte that is in no image of this kind. True when there were so
+    /// many that this isn't one: it is dropped and `b` is text again.
+    fn is_text<P: Perform>(&mut self, p: &mut P, b: u8) -> bool {
+        self.junk += 1;
+        if self.junk < MAX_JUNK {
+            return false;
+        }
+        self.forget();
+        self.state = State::Ground;
+        self.ground(p, b);
+        true
+    }
+
+    /// The string that hasn't ended yet, from its ESC on: with a snapshot
+    /// of the screen and what comes next it makes the whole again.
+    pub fn unfinished(&self) -> Vec<u8> {
+        let mut out = match self.state {
+            State::Osc => b"\x1b]".to_vec(),
+            State::Apc => b"\x1b_".to_vec(),
+            State::Dcs | State::Sixel => {
+                let n = self.param_count.min(MAX_PARAMS);
+                let params: Vec<String> = self.params[..n].iter().map(u16::to_string).collect();
+                let q = if self.state == State::Sixel { "q" } else { "" };
+                format!("\x1bP{}{q}", params.join(";")).into_bytes()
+            }
+            _ => return Vec::new(),
+        };
+        out.extend_from_slice(&self.osc);
+        if self.string_esc {
+            out.push(0x1b);
+        }
+        out
+    }
+
+    fn dcs(&mut self, b: u8) {
+        match b {
+            0x00..=0x1F | 0x7F => {}
+            b'0'..=b'9' => {
+                self.param_count = self.param_count.max(1);
+                if let Some(v) = self.params.get_mut(self.param_count - 1) {
+                    *v = v.saturating_mul(10).saturating_add((b - b'0') as u16);
+                }
+            }
+            b';' => self.param_count = (self.param_count.max(1) + 1).min(MAX_PARAMS + 1),
+            b'q' => self.state = State::Sixel,
+            // Something else (a private or an intermediate byte, another
+            // letter): not for us.
+            _ => self.state = State::StringIgnore,
+        }
+    }
+
+    fn sixel<P: Perform>(&mut self, p: &mut P, b: u8) {
+        if self.string_esc {
+            self.string_esc = false;
+            if b == b'\\' {
+                self.end_sixel(p);
+            } else {
+                // Another sequence: the image was never finished.
+                self.forget();
+                self.enter_escape();
+                self.escape(p, b);
+            }
+            return;
+        }
+        match b {
+            0x1B => self.string_esc = true,
+            0x07 => self.end_sixel(p),
+            0x00..=0x20 | 0x7F => {}
+            b'!'..=b'$' | b'-' | b'0'..=b'9' | b';' | b'?'..=b'~' => {
+                if self.osc.len() < MAX_IMAGE {
+                    self.osc.push(b);
+                }
+            }
+            _ => {
+                self.is_text(p, b);
+            }
+        }
+    }
+
+    fn end_sixel<P: Perform>(&mut self, p: &mut P) {
+        let n = self.param_count.min(MAX_PARAMS);
+        p.sixel(&self.params[..n], &self.osc);
+        self.forget();
+        self.state = State::Ground;
+    }
+
     fn osc<P: Perform>(&mut self, p: &mut P, b: u8) {
         if self.string_esc {
             self.string_esc = false;
             p.osc(&self.osc);
+            self.forget();
             if b == b'\\' {
                 self.state = State::Ground;
             } else {
@@ -319,12 +445,29 @@ impl Parser {
         match b {
             0x07 => {
                 p.osc(&self.osc);
+                self.forget();
                 self.state = State::Ground;
             }
             0x1B => self.string_esc = true,
+            _ if self.file => match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => {
+                    if self.osc.len() < MAX_IMAGE {
+                        self.osc.push(b);
+                    }
+                }
+                b'\r' | b'\n' => {}
+                _ => {
+                    self.is_text(p, b);
+                }
+            },
             _ => {
                 if self.osc.len() < MAX_OSC {
                     self.osc.push(b);
+                    self.file = match b {
+                        b':' => self.osc.starts_with(b"1337;File="),
+                        b'=' => self.osc == b"1337;FilePart=",
+                        _ => false,
+                    };
                 }
             }
         }
@@ -359,6 +502,10 @@ mod tests {
         }
         fn osc(&mut self, data: &[u8]) {
             self.0.push(format!("osc{}", String::from_utf8_lossy(data)));
+        }
+        fn sixel(&mut self, params: &[u16], data: &[u8]) {
+            let data = String::from_utf8_lossy(data);
+            self.0.push(format!("six{params:?}{data}"));
         }
     }
 
@@ -404,8 +551,68 @@ mod tests {
     }
 
     #[test]
-    fn dcs_is_ignored() {
-        assert_eq!(run(b"\x1bPq#0;1\x1b\\a"), ["pa"]);
+    fn dcs_other_than_sixel_is_ignored() {
+        for s in ["$q\"p", "+q544e", "1;2|abc", ">|x", "1$r0m"] {
+            assert_eq!(run(format!("\x1bP{s}\x1b\\a").as_bytes()), ["pa"], "{s}");
+        }
+    }
+
+    #[test]
+    fn sixel_data_in_pieces() {
+        let bytes = b"\x1bP0;1;q#0;2;0;0;0~\r\n-~\x1b\\a";
+        let want = ["six[0, 1, 0]#0;2;0;0;0~-~", "pa"];
+        assert_eq!(run(bytes), want);
+        for cut in 1..bytes.len() {
+            let mut log = Log::default();
+            let mut parser = Parser::new();
+            parser.advance(&mut log, &bytes[..cut]);
+            // Somebody who joins in the middle gets the same.
+            let (mut late, mut other) = (Log::default(), Parser::new());
+            let rest = parser.unfinished();
+            if !rest.is_empty() {
+                other.advance(&mut late, &rest);
+                other.advance(&mut late, &bytes[cut..]);
+                assert_eq!(late.0, want, "joined at {cut}");
+            }
+            parser.advance(&mut log, &bytes[cut..]);
+            assert_eq!(log.0, want, "cut at {cut}");
+        }
+        assert_eq!(run(b"\x1bPq~\x07a"), ["six[]~", "pa"]);
+    }
+
+    #[test]
+    fn an_image_that_never_ends_lets_go() {
+        // The next sequence, CAN, or text that can't be part of one.
+        assert_eq!(run(b"\x1bPq~~\x1b[1mhi"), ["csi[1][]Nonem", "ph", "pi"]);
+        assert_eq!(run(b"\x1bPq~~\x18hi"), ["ph", "pi"]);
+        let text = b"user@host:~/work. (a, b) % ls /tmp\r\nfile.txt done";
+        for start in [
+            "\x1bPq~~",
+            "\x1b]1337;File=inline=1:iVBOR",
+            "\x1b]1337;FilePart=iVB",
+        ] {
+            let got = run(&[start.as_bytes(), text].concat());
+            assert!(
+                got.ends_with(&["pd", "po", "pn", "pe"].map(String::from)),
+                "{start:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn iterm_files_may_be_long_other_osc_not() {
+        let long = "A".repeat(100_000);
+        let got = run(format!("\x1b]1337;File=name=YQ==;inline=1:{long}\x07").as_bytes());
+        assert_eq!(
+            got[0].len(),
+            "osc1337;File=name=YQ==;inline=1:".len() + 100_000
+        );
+        let got = run(format!("\x1b]1337;FilePart={long}\x1b\\").as_bytes());
+        assert_eq!(got[0].len(), "osc1337;FilePart=".len() + 100_000);
+        assert_eq!(
+            run(format!("\x1b]2;{long}\x07").as_bytes())[0].len(),
+            3 + MAX_OSC
+        );
     }
 
     #[test]

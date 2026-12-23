@@ -7,6 +7,9 @@ use unicode_width::UnicodeWidthChar;
 use super::action::Adjust;
 use super::grapheme;
 use super::graphics::{self, Graphics};
+#[path = "inline.rs"]
+mod inline;
+use super::keybind;
 use super::parser::Perform;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -193,12 +196,18 @@ pub struct Term {
     autowrap: bool,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
-    /// The program takes ⌘ keys (private mode 7502, Ringmaster's own:
+    /// The program takes every ⌘ key (private mode 7502, Ringmaster's own:
     /// `ring edit`); see `keybind::kept_from_programs`.
-    pub program_keys: bool,
+    program_keys: bool,
+    /// The ⌘ keys a program takes by name (OSC 7502: `ring review`); the
+    /// others stay Ringmaster's.
+    named_keys: Vec<keybind::Trigger>,
     /// Wheel reports carry the distance in pixels (private mode 7503,
     /// Ringmaster's own: `ring view` scrolls smoothly with it).
     pub pixel_wheel: bool,
+    /// One of Ringmaster's own screens (private mode 7505): the window may
+    /// draw it as interface (appview.rs).
+    pub app_screen: bool,
     pub cursor_visible: bool,
     /// Shape requested by the app (DECSCUSR); None = use the config.
     pub cursor_shape: Option<CursorShape>,
@@ -223,6 +232,9 @@ pub struct Term {
     /// prompt without a new mark): the marks left are stale until the
     /// next OSC 133;A.
     prompt_lost: bool,
+    /// The shell draws its prompt again itself when the width changes
+    /// (`redraw=1` in its OSC 133;A: zsh).
+    redraws: bool,
     /// Where typing starts (OSC 133;B, the prompt's end): absolute line,
     /// column. None without that mark.
     input_start: Option<Point>,
@@ -236,8 +248,17 @@ pub struct Term {
     pub responses: Vec<u8>,
     /// Kitty graphics: images and where they're shown.
     pub graphics: Graphics,
+    /// The chat `ring chat` sends (`chat/wire.rs`): the window draws it
+    /// instead of the grid.
+    pub chat: Option<Box<crate::chat::model::Chat>>,
+    /// The web page `ring browse` keeps (`browser/wire.rs`): the window
+    /// draws it instead of the grid.
+    pub web: Option<Box<crate::browser::view::Page>>,
     /// Cell size in pixels (for image sizes), set by the window.
-    pub cell_px: (usize, usize),
+    cell_px: (usize, usize),
+    /// SIXEL and iTerm2 images are shown (`inline_images`).
+    pub inline_images: bool,
+    inline: inline::Inline,
     /// ED 2 at a shell prompt moves the screen into the scrollback
     /// instead of erasing it (`clear_to_scrollback`).
     pub clear_to_scrollback: bool,
@@ -271,7 +292,9 @@ impl Term {
             app_cursor: false,
             bracketed_paste: false,
             program_keys: false,
+            named_keys: Vec::new(),
             pixel_wheel: false,
+            app_screen: false,
             cursor_visible: true,
             cursor_shape: None,
             cursor_blink: None,
@@ -286,12 +309,17 @@ impl Term {
             selection: None,
             at_input: false,
             prompt_lost: false,
+            redraws: false,
             input_start: None,
             title: String::new(),
             title_changed: false,
             responses: Vec::new(),
             graphics: Graphics::default(),
+            chat: None,
+            web: None,
             cell_px: (10, 20),
+            inline_images: true,
+            inline: inline::Inline::default(),
             clear_to_scrollback: false,
         }
     }
@@ -487,6 +515,19 @@ impl Term {
     /// The whole terminal as bytes that rebuild it in a fresh `Term` of
     /// the same size: scrollback, screen(s), colors, cursor, modes, title.
     /// The core sends this to a window that attaches to a running terminal.
+    /// Whether a pressed key goes to the program and not to Ringmaster:
+    /// `keys` are its spellings (layout, physical), `with` its modifiers.
+    pub fn takes_key(&self, with: u8, keys: &[keybind::Trigger]) -> bool {
+        with & keybind::mods::SUPER != 0
+            && (self.program_keys || keys.iter().any(|k| self.named_keys.contains(k)))
+            && !keys.iter().any(keybind::kept_from_programs)
+    }
+
+    /// Whether it takes any: the menu bar would have them first.
+    pub fn takes_cmd_keys(&self) -> bool {
+        self.program_keys || !self.named_keys.is_empty()
+    }
+
     pub fn snapshot(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let (primary, alt) = if self.alt_active {
@@ -515,12 +556,18 @@ impl Term {
                 v
             }
         };
-        write_rows(&mut out, &lines, &places(false, 0));
+        let marks = Marks {
+            redrawn: self.redrawn_prompt().map(|y| self.scrollback.len() + y),
+            input: self.input_start.filter(|_| self.at_input),
+        };
+        write_rows(&mut out, &lines, marks, &places(false, 0));
         if let Some(alt) = alt {
             // The primary screen's cursor is lost; apps redraw anyway.
             out.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
             let rows: Vec<&Row> = alt.iter().collect();
-            write_rows(&mut out, &rows, &places(true, self.scrollback.len()));
+            // Lines of the alternate screen count from its top.
+            let places = places(true, 0);
+            write_rows(&mut out, &rows, Marks::default(), &places);
         }
         let on = |b: bool| if b { 'h' } else { 'l' };
         let mut modes = format!(
@@ -537,8 +584,27 @@ impl Term {
         if self.program_keys {
             modes.push_str("\x1b[?7502h");
         }
+        if !self.named_keys.is_empty() {
+            let keys: Vec<String> = self.named_keys.iter().map(|k| k.to_string()).collect();
+            modes.push_str(&format!("\x1b]7502;{}\x1b\\", keys.join(" ")));
+        }
         if self.pixel_wheel {
             modes.push_str("\x1b[?7503h");
+        }
+        if self.app_screen {
+            modes.push_str("\x1b[?7505h");
+        }
+        if let Some(chat) = &self.chat {
+            out.extend(crate::chat::wire::encode(&crate::chat::model::Op::Reset {
+                chat: chat.clone(),
+            }));
+        }
+        if let Some(page) = &self.web {
+            out.extend(crate::browser::wire::encode(
+                &crate::browser::wire::Op::Show {
+                    page: (**page).clone(),
+                },
+            ));
         }
         let mouse = match self.mouse_mode {
             MouseMode::Off => None,
@@ -569,6 +635,7 @@ impl Term {
             modes.push_str(&format!("\x1b]7;file://localhost{cwd}\x1b\\"));
         }
         out.extend_from_slice(modes.as_bytes());
+        out.extend(self.inline_snapshot());
         // Last: DECSTBM above moved the cursor home.
         out.extend_from_slice(
             format!("\x1b[{};{}H", self.cursor.y + 1, self.cursor.x + 1).as_bytes(),
@@ -598,7 +665,7 @@ impl Term {
         if lines.is_empty() {
             return out;
         }
-        write_rows(&mut out, &lines, &|_| Vec::new());
+        write_rows(&mut out, &lines, Marks::default(), &|_| Vec::new());
         out.extend_from_slice(b"\r\n");
         out
     }
@@ -630,6 +697,39 @@ impl Term {
         let text = self.text_range(start, end.min(total));
         let text = text.trim_end_matches(['\n', ' ']).to_string();
         (!text.is_empty()).then_some(text)
+    }
+
+    /// The last command, running or not: the prompt it was typed at and
+    /// what it has printed since (OSC 133 marks).
+    pub fn last_command(&self) -> Option<String> {
+        if self.prompt_lost || self.alt_active {
+            return None;
+        }
+        let prompts = self.prompt_lines();
+        // At the prompt the shell is showing now, or still printing.
+        let end = match self.at_input {
+            true => *prompts.last()?,
+            false => self.total_lines(),
+        };
+        // One that printed nothing began on the row of the prompt after it.
+        let marks = 0..(end + 1).min(self.total_lines());
+        let out = marks.rev().find(|&l| self.line(l).output)?;
+        if prompts.iter().any(|&p| p > out && p < end) {
+            return None;
+        }
+        let typed = prompts.iter().rev().find(|&&p| p <= out && p < end);
+        let text = self.text_range(typed.copied().unwrap_or(out), end);
+        let text = text.trim_start_matches('\n').trim_end();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    /// The row of the view the person has in mind: where the selection
+    /// ends, else the cursor's.
+    pub fn row_in_mind(&self) -> usize {
+        let top = self.view_to_line(0);
+        let end = self.selection.map(|s| s.ordered().1.line);
+        let end = end.filter(|l| (top..top + self.rows).contains(l));
+        end.map_or(self.cursor.y, |l| l - top)
     }
 
     /// Moves the view `n` prompts down (n > 0) or up (n < 0) from the
@@ -1154,11 +1254,12 @@ impl Term {
         if self.alt_active {
             return;
         }
+        let y = self.cursor.y;
+        self.input_moves_up(self.scrollback.len() + y);
         self.scrollback.clear();
         self.display_offset = 0;
         self.selection = None;
         let blank = Cell::default();
-        let y = self.cursor.y;
         self.screen.drain(..y);
         while self.screen.len() < self.rows {
             self.screen.push(Row::new(self.cols, blank));
@@ -1170,8 +1271,11 @@ impl Term {
     pub fn reset(&mut self) {
         let (cols, rows, limit) = (self.cols, self.rows, self.scrollback_limit);
         let title = std::mem::take(&mut self.title);
+        let (cell, images) = (self.cell_px, self.inline_images);
         *self = Term::new(cols, rows, limit);
         self.title = title;
+        self.set_cell_px(cell);
+        self.inline_images = images;
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -1197,8 +1301,20 @@ impl Term {
         self.selection = None;
     }
 
+    /// The screen row where the prompt begins, while the shell is at it
+    /// and draws it again itself when the width changes.
+    fn redrawn_prompt(&self) -> Option<usize> {
+        if !self.at_input || !self.redraws || self.alt_active {
+            return None;
+        }
+        (0..=self.cursor.y).rev().find(|&y| self.screen[y].prompt)
+    }
+
     /// Primary screen: re-wrap all text (scrollback included) to the new
     /// width, like Ghostty/iTerm, so narrowing never cuts lines off.
+    /// Only a prompt the shell draws again keeps its rows: zsh goes up from
+    /// the cursor by the rows it had at the old width, and wrapped anew it
+    /// would leave a copy of the prompt or erase the output above it.
     fn resize_reflow(&mut self, cols: usize, rows: usize) {
         let blank = Cell::default();
         // Blank rows below the cursor carry no content; they come back as
@@ -1208,8 +1324,10 @@ impl Term {
             .find(|&y| y <= self.cursor.y || !row_is_blank(&self.screen[y]))
             .unwrap_or(0);
         let sb_len = self.scrollback.len();
+        let prompt = self.redrawn_prompt().map(|y| sb_len + y);
         let mut all: Vec<Row> = self.scrollback.drain(..).collect();
         all.extend(self.screen.drain(..).take(last + 1));
+        let kept = prompt.map(|line| all.split_off(line));
         let cursor_x = self.cursor.x + self.cursor.pending_wrap as usize;
         // Images on the primary screen move with their text.
         let anchors: Vec<(usize, usize)> = self
@@ -1219,8 +1337,23 @@ impl Term {
             .filter(|p| !p.alt && !p.virtual_ && p.parent.is_none())
             .map(|p| (p.line, p.col))
             .collect();
-        let (mut wrapped, (cy, cx), moved) =
-            reflow_marks(all, (sb_len + self.cursor.y, cursor_x), &anchors, cols);
+        let cursor = (sb_len + self.cursor.y, cursor_x);
+        let (mut wrapped, (mut cy, mut cx), mut moved) = reflow_marks(all, cursor, &anchors, cols);
+        if let (Some(from), Some(kept)) = (prompt, kept) {
+            // The row that stood for a cursor after the text.
+            wrapped.pop();
+            let to = wrapped.len();
+            wrapped.extend(kept.into_iter().map(|mut row| {
+                row.cells.resize(cols, blank);
+                row
+            }));
+            (cy, cx) = (to + cursor.0 - from, cursor_x);
+            for (new, &(line, col)) in moved.iter_mut().zip(&anchors) {
+                if line >= from {
+                    *new = Some((to + line - from, col.min(cols - 1)));
+                }
+            }
+        }
         let moved: HashMap<(usize, usize), (usize, usize)> = anchors
             .iter()
             .zip(&moved)
@@ -1301,6 +1434,14 @@ impl Term {
         self.scrollback.push_back(row);
     }
 
+    /// `n` lines above where typing starts are gone.
+    fn input_moves_up(&mut self, n: usize) {
+        self.input_start = self.input_start.and_then(|p| {
+            let line = p.line.checked_sub(n)?;
+            Some(Point { line, ..p })
+        });
+    }
+
     /// Forgets the oldest scrollback line.
     fn drop_oldest(&mut self) {
         if self.scrollback.pop_front().is_none() {
@@ -1308,12 +1449,7 @@ impl Term {
         }
         self.graphics.drop_lines(1);
         // Absolute line indexes shifted by one.
-        self.input_start = self.input_start.and_then(|p| {
-            Some(Point {
-                line: p.line.checked_sub(1)?,
-                ..p
-            })
-        });
+        self.input_moves_up(1);
         if let Some(sel) = &mut self.selection {
             if sel.anchor.line == 0 || sel.head.line == 0 {
                 self.selection = None;
@@ -1361,6 +1497,12 @@ impl Term {
             self.screen.remove(bottom);
             self.screen.insert(top, Row::new(self.cols, blank));
         }
+        if n > 0 && !self.graphics.placements.is_empty() {
+            let sb = self.scrollback_len();
+            let alt = self.alt_active;
+            self.graphics
+                .scroll_region_down(sb + top, sb + bottom, n, alt);
+        }
     }
 
     fn linefeed(&mut self) {
@@ -1388,6 +1530,7 @@ impl Term {
     }
 
     fn erase_cells(&mut self, y: usize, from: usize, to: usize) {
+        self.wipe(y, from, to.min(self.cols));
         let blank = self.blank();
         let row = &mut self.screen[y];
         let to = to.min(self.cols);
@@ -1551,8 +1694,14 @@ impl Term {
             }
             1049 => self.set_alt_screen(on, true, true),
             2004 => self.bracketed_paste = on,
-            7502 => self.program_keys = on,
+            7502 => {
+                self.program_keys = on;
+                self.named_keys.clear();
+            }
             7503 => self.pixel_wheel = on,
+            7505 => self.app_screen = on,
+            80 => self.inline.display = on,
+            8452 => self.inline.right = on,
             9 | 1000 | 1002 | 1003 => {
                 self.mouse_mode = match (on, mode) {
                     (false, _) => MouseMode::Off,
@@ -1832,21 +1981,39 @@ fn sgr(cell: &Cell) -> String {
     s
 }
 
+/// What the shell said about the prompt it shows now.
+#[derive(Default)]
+struct Marks {
+    /// Its first row, if the shell draws it again on a resize.
+    redrawn: Option<usize>,
+    /// Where typing starts.
+    input: Option<Point>,
+}
+
+/// OSC 133;B: typing starts here.
+const TYPING: &[u8] = b"\x1b]133;B\x1b\\";
+
 /// Rows as printable bytes. A soft-wrapped row is printed full so the
 /// next one wraps onto a new row; other rows drop trailing blanks and end
 /// with CR LF (except the last).
 /// `before(i)`: bytes to send at the start of row `i` (the cursor is at
-/// its first column), e.g. image placements anchored there. Rows that
-/// continue a wrapped line get none (the cursor is still on the row
-/// above).
-fn write_rows(out: &mut Vec<u8>, rows: &[&Row], before: &dyn Fn(usize) -> Vec<u8>) {
+/// its first column), e.g. image placements anchored there.
+/// `marks`: the prompt the shell shows now, when it does.
+fn write_rows(out: &mut Vec<u8>, rows: &[&Row], marks: Marks, before: &dyn Fn(usize) -> Vec<u8>) {
     let mut last = Cell::default();
     out.extend_from_slice(b"\x1b[0m");
     for (i, row) in rows.iter().enumerate() {
         if i == 0 || !rows[i - 1].wrapped {
             out.extend(before(i));
         }
-        if row.prompt {
+        // Before the prompt: one that printed nothing shares its row with
+        // the prompt after it.
+        if row.output {
+            out.extend_from_slice(b"\x1b]133;C\x1b\\");
+        }
+        if marks.redrawn == Some(i) {
+            out.extend_from_slice(b"\x1b]133;A;redraw=1\x1b\\");
+        } else if row.prompt {
             out.extend_from_slice(b"\x1b]133;A\x1b\\");
         }
         let end = if row.wrapped {
@@ -1857,7 +2024,24 @@ fn write_rows(out: &mut Vec<u8>, rows: &[&Row], before: &dyn Fn(usize) -> Vec<u8
                 .rposition(|c| *c != Cell::default())
                 .map_or(0, |p| p + 1)
         };
-        for cell in &row.cells[..end] {
+        // The blank after the prompt's sign is part of the prompt.
+        let input = marks.input.filter(|p| p.line == i).map(|p| p.col);
+        let end = end.max(input.unwrap_or(0)).min(row.cells.len());
+        // On the row of a wrapped line the cursor arrives with its first
+        // character.
+        let mut late = match i > 0 && rows[i - 1].wrapped {
+            true => before(i),
+            false => Vec::new(),
+        };
+        for (x, cell) in row.cells[..end].iter().enumerate() {
+            if x == 1 && !late.is_empty() && cell.flags & flags::WIDE_SPACER == 0 {
+                out.push(b'\r');
+                out.append(&mut late);
+                out.extend_from_slice(b"\x1b[C");
+            }
+            if input == Some(x) {
+                out.extend_from_slice(TYPING);
+            }
             if cell.flags & flags::WIDE_SPACER != 0 {
                 continue;
             }
@@ -1869,6 +2053,9 @@ fn write_rows(out: &mut Vec<u8>, rows: &[&Row], before: &dyn Fn(usize) -> Vec<u8
             let mut text = String::new();
             grapheme::push(&mut text, cell.c);
             out.extend_from_slice(text.as_bytes());
+        }
+        if input == Some(end) {
+            out.extend_from_slice(TYPING);
         }
         if !row.wrapped && i + 1 < rows.len() {
             if last != Cell::default() {
@@ -1941,6 +2128,48 @@ fn arg0(params: &[u16], i: usize) -> usize {
     params.get(i).copied().unwrap_or(0) as usize
 }
 
+impl Term {
+    /// A chat's change, or the question whether chats are drawn here.
+    fn chat_apc(&mut self, body: &[u8]) {
+        use crate::chat::{model, wire};
+        if body == b"?" {
+            self.responses.extend(wire::encode(&model::Input::Hello));
+            return;
+        }
+        match wire::decode(body) {
+            Some(model::Op::Close) => self.chat = None,
+            Some(op @ model::Op::Reset { .. }) => {
+                self.chat.get_or_insert_default().apply(op);
+            }
+            Some(op) => {
+                if let Some(chat) = &mut self.chat {
+                    chat.apply(op);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+impl Term {
+    /// A browser's state, or the question whether pages are drawn here
+    /// (only the macOS window can).
+    fn web_apc(&mut self, body: &[u8]) {
+        use crate::browser::wire;
+        if body == b"?" {
+            if cfg!(target_os = "macos") {
+                self.responses.extend(wire::encode(&wire::Input::Hello));
+            }
+            return;
+        }
+        match crate::chat::wire::decode(body) {
+            Some(wire::Op::Show { page }) => self.web = Some(Box::new(page)),
+            Some(wire::Op::Close) => self.web = None,
+            None => {}
+        }
+    }
+}
+
 impl Perform for Term {
     fn print(&mut self, c: char) {
         if let Some((x, y)) = self.cluster_before_cursor()
@@ -1969,6 +2198,8 @@ impl Perform for Term {
         }
 
         let (x, y) = (self.cursor.x, self.cursor.y);
+        self.wipe(y, x, x + width);
+        self.graphics.asked = false;
         let mut cell = self.cursor.template;
         cell.c = c;
         cell.flags &= !flags::WIDE_SPACER;
@@ -2069,12 +2300,18 @@ impl Perform for Term {
                                 self.scroll_clear_at_prompt();
                             }
                             self.erase_rows(0, self.rows);
+                            // Ctrl-L: the shell draws its prompt here again,
+                            // without a mark.
+                            if self.at_input && self.prompt_lost {
+                                self.screen[y].prompt = true;
+                            }
                             let alt = self.alt_active;
                             self.graphics.clear_screen_lines(self.scrollback_len(), alt);
                         }
                         3 => {
                             let dropped = self.scrollback.len();
                             self.scrollback.clear();
+                            self.input_moves_up(dropped);
                             if !self.alt_active {
                                 self.graphics.drop_lines(dropped);
                             }
@@ -2120,8 +2357,7 @@ impl Perform for Term {
                 }
             }
             (None, [], b'c') if arg0(params, 0) == 0 => {
-                // Primary device attributes: "VT220 with ANSI color".
-                self.responses.extend_from_slice(b"\x1b[?62;22c");
+                self.device_attributes();
             }
             (Some(b'>'), [], b'c') => self.responses.extend_from_slice(b"\x1b[>0;0;0c"),
             (None, [], b'g') => match arg0(params, 0) {
@@ -2160,6 +2396,8 @@ impl Perform for Term {
                     self.goto(0, 0);
                 }
             }
+            (Some(b'?'), [], b'S') => self.graphics_attributes(params),
+            (None, [], b't') => self.report_size(arg0(params, 0)),
             (None, [], b's') => self.save_cursor(),
             (None, [], b'u') => self.restore_cursor(),
             // Kitty keyboard protocol: push / pop / set / query flags.
@@ -2230,6 +2468,14 @@ impl Perform for Term {
     }
 
     fn apc(&mut self, data: &[u8]) {
+        if let Some(body) = data.strip_prefix(crate::chat::wire::PREFIX.as_bytes()) {
+            self.chat_apc(body);
+            return;
+        }
+        if let Some(body) = data.strip_prefix(crate::browser::wire::PREFIX.as_bytes()) {
+            self.web_apc(body);
+            return;
+        }
         let Some(data) = data.strip_prefix(b"G") else {
             return;
         };
@@ -2259,6 +2505,10 @@ impl Perform for Term {
         }
     }
 
+    fn sixel(&mut self, params: &[u16], data: &[u8]) {
+        self.show_sixel(params, data);
+    }
+
     fn osc(&mut self, data: &[u8]) {
         let text = String::from_utf8_lossy(data);
         let (kind, rest) = text.split_once(';').unwrap_or((&text, ""));
@@ -2267,6 +2517,14 @@ impl Perform for Term {
                 self.title = rest.to_string();
                 self.title_changed = true;
             }
+            "7502" => {
+                let keys = rest
+                    .split(' ')
+                    .filter_map(|k| keybind::parse_trigger(k).ok());
+                let cmd = keys.filter(|k| k.mods & keybind::mods::SUPER != 0);
+                self.named_keys = cmd.take(64).collect();
+            }
+            "1337" => self.iterm(rest),
             "7501" if rest == "?" => {
                 self.responses
                     .extend_from_slice(super::status::QUERY_REPLY.as_bytes());
@@ -2305,11 +2563,16 @@ impl Perform for Term {
                     // A program that asked for ⌘ keys and was killed never
                     // gave them back; the shell's prompt does.
                     self.program_keys = false;
+                    self.named_keys.clear();
                     self.pixel_wheel = false;
+                    self.app_screen = false;
+                    self.chat = None;
+                    self.web = None;
                 }
                 if rest.starts_with('A') && !self.alt_active {
                     self.at_input = true;
                     self.prompt_lost = false;
+                    self.redraws = rest.split(';').any(|p| p == "redraw=1");
                     self.input_start = None;
                     self.screen[self.cursor.y].prompt = true;
                     // The shell is back in front: whatever ran is over.
@@ -2369,6 +2632,32 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+
+    #[test]
+    fn a_browsers_state_is_kept_and_snapshots_carry_it() {
+        use crate::browser::view::Page;
+        use crate::browser::wire::{self, Input, Op};
+        let mut term = term_with(20, 5, wire::QUERY.as_bytes());
+        let hello = wire::encode(&Input::Hello);
+        let drawn = if cfg!(target_os = "macos") {
+            hello
+        } else {
+            Vec::new()
+        };
+        assert_eq!(term.responses, drawn);
+        let page = Page::new("http://localhost:1/");
+        let show = wire::encode(&Op::Show { page: page.clone() });
+        Parser::new().advance(&mut term, &show);
+        assert_eq!(term.web.as_deref(), Some(&page));
+        let again = term_with(20, 5, &term.snapshot());
+        assert_eq!(again.web.as_deref(), Some(&page));
+        Parser::new().advance(&mut term, &wire::encode(&Op::Close));
+        assert_eq!(term.web, None);
+        // A shell's prompt takes over from a program that was killed.
+        let mut bytes = show;
+        bytes.extend(b"\x1b]133;A\x07");
+        assert_eq!(term_with(20, 5, &bytes).web, None);
     }
 
     #[test]
@@ -2768,15 +3057,49 @@ mod tests {
     }
 
     #[test]
+    fn a_program_takes_only_the_cmd_keys_it_names() {
+        use crate::engine::keybind::{mods, parse_trigger};
+        let takes = |t: &Term, s: &str| {
+            let key = parse_trigger(s).unwrap();
+            t.takes_key(key.mods, &[key])
+        };
+        let mut t = Term::new(10, 3, 100);
+        let mut p = crate::engine::parser::Parser::new();
+        assert!(!takes(&t, "super+c"));
+        // What isn't a ⌘ key or a key at all is left out.
+        p.advance(
+            &mut t,
+            b"\x1b]7502;super+c super+enter super+w junk ctrl+c\x1b\\",
+        );
+        let mut again = Term::new(10, 3, 100);
+        crate::engine::parser::Parser::new().advance(&mut again, &t.snapshot());
+        for t in [&t, &again] {
+            assert!(takes(t, "super+c") && takes(t, "super+enter"));
+            assert!(!takes(t, "super+p") && !takes(t, "super+alt+p"));
+            assert!(!takes(t, "super+w"), "closing stays the window's");
+            assert!(!takes(t, "ctrl+c"));
+            assert!(t.takes_cmd_keys());
+        }
+        p.advance(&mut t, b"\x1b[?7502h");
+        assert!(takes(&t, "super+p") && !takes(&t, "super+alt+p"));
+        assert!(t.takes_key(mods::SUPER, &[]), "a key without a name");
+        // A program that leaves, and one that was killed.
+        p.advance(&mut t, b"\x1b[?7502l");
+        assert!(!takes(&t, "super+c") && !t.takes_cmd_keys());
+        p.advance(&mut t, b"\x1b]7502;super+c\x1b\\\x1b]133;A\x07");
+        assert!(!takes(&t, "super+c"));
+    }
+
+    #[test]
     fn a_prompt_takes_cmd_keys_back_from_a_killed_program() {
         let mut t = Term::new(10, 3, 100);
         let mut p = crate::engine::parser::Parser::new();
-        p.advance(&mut t, b"\x1b[?1049h\x1b[?7502h\x1b[?7503h");
-        assert!(t.program_keys);
-        assert!(t.pixel_wheel);
+        p.advance(&mut t, b"\x1b[?1049h\x1b[?7502h\x1b[?7503h\x1b[?7505h");
+        assert!(t.takes_cmd_keys());
+        assert!(t.pixel_wheel && t.app_screen);
         p.advance(&mut t, b"\x1b]133;A\x07");
-        assert!(!t.program_keys);
-        assert!(!t.pixel_wheel);
+        assert!(!t.takes_cmd_keys());
+        assert!(!t.pixel_wheel && !t.app_screen);
     }
 
     #[test]
@@ -2803,6 +3126,117 @@ mod tests {
         assert_eq!(t.prompt_lines(), vec![1]);
         t.resize(5, 4);
         assert_eq!(t.prompt_lines(), vec![1]);
+    }
+
+    /// What zsh 5.9 prints when the width of its window changes (recorded):
+    /// it goes back to where the prompt began at the old width, erases
+    /// everything below and draws the prompt and the typed text again.
+    fn zsh_redraw(up: usize, line: &str) -> Vec<u8> {
+        let up = "\x1b[A".repeat(up);
+        format!("\r\r{up}\x1b[0m\x1b[27m\x1b[24m\x1b[J{line}").into_bytes()
+    }
+
+    fn all_text(t: &Term) -> Vec<String> {
+        let mut rows = t.lines_text();
+        while rows.last().is_some_and(|l| l.trim().is_empty()) {
+            rows.pop();
+        }
+        rows.iter().map(|l| l.trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn a_prompt_the_shell_draws_again_leaves_no_copy_after_a_resize() {
+        let line = format!("{} % ls -la", "p".repeat(30));
+        let mut t = term_with(
+            60,
+            8,
+            b"\x1b]133;A;redraw=1\x07$ ls\r\n\x1b]133;C\x07out\r\n",
+        );
+        let mut p = Parser::new();
+        p.advance(&mut t, format!("\x1b]133;A;redraw=1\x07{line}").as_bytes());
+        // Narrower: the prompt takes two rows now.
+        t.resize(20, 8);
+        p.advance(&mut t, &zsh_redraw(0, &line));
+        let wrapped = ["p".repeat(20), format!("{} % ls -la", "p".repeat(10))];
+        assert_eq!(all_text(&t), ["$ ls", "out", &wrapped[0], &wrapped[1]]);
+        // Wider again: one row, and the output above it is still there.
+        t.resize(60, 8);
+        p.advance(&mut t, &zsh_redraw(1, &line));
+        assert_eq!(all_text(&t), ["$ ls", "out", &line]);
+        // It is the same prompt: the marks are still right.
+        assert_eq!(t.prompt_lines(), vec![0, 2]);
+        assert_eq!(t.last_output().as_deref(), Some("out"));
+        // Two widths before zsh looks: it still counts from the first one.
+        t.resize(20, 8);
+        t.resize(34, 8);
+        p.advance(&mut t, &zsh_redraw(0, &line));
+        assert_eq!(
+            all_text(&t)[2..],
+            [line[..34].to_string(), line[34..].to_string()]
+        );
+    }
+
+    #[test]
+    fn a_prompt_of_two_lines_stays_whole_after_a_resize() {
+        let mut t = term_with(60, 6, b"out\r\n\x1b]133;A;redraw=1\x07first line\r\n> abc");
+        let mut p = Parser::new();
+        for (cols, up) in [(30, 1), (8, 1), (60, 2), (8, 1)] {
+            t.resize(cols, 6);
+            p.advance(&mut t, &zsh_redraw(up, "first line\r\n> abc"));
+            let first: &[&str] = if cols == 8 {
+                &["first li", "ne"]
+            } else {
+                &["first line"]
+            };
+            let rows = [&["out"], first, &["> abc"]].concat();
+            assert_eq!(all_text(&t), rows, "{cols} columns");
+        }
+        // Also in a pane that gets lower at the same time.
+        t.resize(20, 3);
+        p.advance(&mut t, &zsh_redraw(2, "first line\r\n> abc"));
+        assert_eq!(all_text(&t), ["out", "first line", "> abc"]);
+        assert_eq!((t.cursor.y, t.scrollback_len()), (1, 1));
+    }
+
+    #[test]
+    fn a_prompt_drawn_after_clearing_the_screen_is_known_too() {
+        let line = "p".repeat(30);
+        let mut t = term_with(
+            60,
+            4,
+            b"\x1b]133;A;redraw=1\x07$ ls\r\n\x1b]133;C\x07out\r\n",
+        );
+        let mut p = Parser::new();
+        p.advance(&mut t, format!("\x1b]133;A;redraw=1\x07{line}").as_bytes());
+        // Ctrl-L: the prompt comes back at the top, without a new mark.
+        p.advance(&mut t, format!("\x1b[H\x1b[2J{line}").as_bytes());
+        t.resize(20, 4);
+        p.advance(&mut t, &zsh_redraw(0, &line));
+        assert_eq!(all_text(&t), ["p".repeat(20), "p".repeat(10)]);
+        assert_eq!(t.last_output(), None, "its output was cleared");
+        // What a window attached later is told.
+        let mut copy = Term::new(20, 4, 100);
+        Parser::new().advance(&mut copy, &t.snapshot());
+        for t in [&mut t, &mut copy] {
+            t.resize(60, 4);
+            p.advance(t, &zsh_redraw(1, &line));
+            assert_eq!(all_text(t), [line.as_str()]);
+        }
+    }
+
+    #[test]
+    fn other_text_is_wrapped_as_before_whatever_the_prompt_does() {
+        // A shell that doesn't say it draws the prompt again: wrapped.
+        let line = "p".repeat(30);
+        let mut t = term_with(60, 4, format!("\x1b]133;A\x07{line}").as_bytes());
+        t.resize(20, 4);
+        assert_eq!(all_text(&t), ["p".repeat(20), "p".repeat(10)]);
+        // A command runs: its output and the prompt above it wrap.
+        let run = format!("\x1b]133;A;redraw=1\x07{line}\r\n\x1b]133;C\x07{line}");
+        let mut t = term_with(60, 8, run.as_bytes());
+        t.resize(20, 8);
+        let (a, b) = ("p".repeat(20), "p".repeat(10));
+        assert_eq!(all_text(&t), [&*a, &*b, &*a, &*b]);
     }
 
     #[test]
@@ -2858,7 +3292,7 @@ mod tests {
     fn snapshot_keeps_images_and_where_they_are() {
         let img = base64_encode(&[1, 2, 3]);
         let mut t = term_with(10, 3, b"a\r\n  ");
-        t.cell_px = (10, 20);
+        t.set_cell_px((10, 20));
         Parser::new().advance(
             &mut t,
             format!("\x1b_Ga=T,f=24,s=1,v=1,i=5,q=2;{img}\x1b\\\r\nb\r\nc\r\nd").as_bytes(),
@@ -2867,7 +3301,7 @@ mod tests {
         let p = t.graphics.placements[0];
         assert_eq!((p.line, p.col), (1, 2));
         let mut back = Term::new(10, 3, 100);
-        back.cell_px = (10, 20);
+        back.set_cell_px((10, 20));
         Parser::new().advance(&mut back, &t.snapshot());
         assert!(back.responses.is_empty(), "quiet");
         assert_eq!(back.graphics.images[&5].pixels()[0], 0xff010203);
@@ -2880,7 +3314,7 @@ mod tests {
     fn images_move_with_reflowed_text() {
         let img = base64_encode(&[1, 2, 3]);
         let mut t = term_with(10, 4, b"");
-        t.cell_px = (10, 20);
+        t.set_cell_px((10, 20));
         // An image after 8 characters of a 10-column line.
         let input = format!("abcdefgh\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1,q=2;{img}\x1b\\");
         Parser::new().advance(&mut t, input.as_bytes());
@@ -2978,6 +3412,55 @@ mod tests {
 
     /// A snapshot rebuilds the same text, colors, wraps, cursor and modes
     /// in a fresh terminal.
+    /// How far a click at the start of the cursor's row moves the cursor.
+    fn to_the_start(t: &Term) -> Option<isize> {
+        t.cursor_moves_to(Point {
+            line: t.scrollback_len() + t.cursor.y,
+            col: 0,
+        })
+    }
+
+    #[test]
+    fn typing_starts_where_it_did_when_the_text_above_is_cleared() {
+        let typed = b"a\r\nb\r\nc\r\nd\r\n\x1b]133;A\x07$ \x1b]133;B\x07ls -l";
+        let mut t = term_with(20, 4, typed);
+        assert!(t.scrollback_len() > 0);
+        assert_eq!(to_the_start(&t), Some(-5));
+        Parser::new().advance(&mut t, b"\x1b[3J");
+        assert_eq!(t.scrollback_len(), 0);
+        assert_eq!(to_the_start(&t), Some(-5), "ED 3");
+        let mut t = term_with(20, 4, typed);
+        t.clear_screen_and_scrollback();
+        assert_eq!(to_the_start(&t), Some(-5), "clear_screen");
+    }
+
+    #[test]
+    fn a_snapshot_knows_whether_a_command_runs() {
+        let again = |t: &Term| {
+            let mut back = Term::new(20, 4, 100);
+            Parser::new().advance(&mut back, &t.snapshot());
+            back
+        };
+        let prompt = "\x1b]133;A\x07$ \x1b]133;B\x07";
+        let run = format!("{prompt}make\r\n\x1b]133;C\x07one\r\ntwo\r\n");
+        let t = term_with(20, 4, run.as_bytes());
+        let back = again(&t);
+        assert!(!t.at_input && !back.at_input);
+        assert_eq!(back.last_command(), t.last_command());
+        assert_eq!(back.screen_text(), t.screen_text());
+
+        // Back at the prompt, with nothing typed and with something.
+        for typed in ["", "ls -l"] {
+            let t = term_with(20, 4, format!("{run}{prompt}{typed}").as_bytes());
+            let back = again(&t);
+            assert!(t.at_input && back.at_input);
+            assert_eq!(back.last_output().as_deref(), Some("one\ntwo"));
+            assert_eq!(to_the_start(&back), to_the_start(&t));
+            assert_eq!(to_the_start(&back), Some(-(typed.len() as isize)));
+            assert_eq!((back.cursor.x, back.cursor.y), (t.cursor.x, t.cursor.y));
+        }
+    }
+
     #[test]
     fn snapshot_round_trip() {
         let mut a = Term::new(10, 3, 100);
@@ -3085,6 +3568,41 @@ mod tests {
             b"\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07x\r\n\x1b]133;A\x07$ true\r\n\x1b]133;C\x07\x1b]133;A\x07$ ",
         );
         assert_eq!(quiet.last_output(), None);
+    }
+
+    #[test]
+    fn the_last_command_comes_with_the_line_it_was_typed_in() {
+        let ran = b"\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07a.rs\r\n\x1b]133;A\x07$ make\r\n\x1b]133;C\x07cc a.c\r\nerror: x\r\n";
+        let mut t = term_with(20, 6, ran);
+        // It runs: what it has printed so far.
+        assert_eq!(
+            t.last_command().as_deref(),
+            Some("$ make\ncc a.c\nerror: x")
+        );
+        assert_eq!(t.last_output().as_deref(), Some("a.rs"), "the finished one");
+        assert_eq!(t.row_in_mind(), 5, "the cursor's");
+        let at = |line: usize, col: usize| Point { line, col };
+        t.selection = Some(Selection {
+            anchor: at(4, 3),
+            head: at(1, 0),
+            block: false,
+        });
+        assert_eq!(t.row_in_mind(), 4, "the end of the selection");
+        t.selection = None;
+        // Done; what is being typed now doesn't belong to it.
+        Parser::new().advance(&mut t, b"\r\n\x1b]133;A\x07$ git sta");
+        assert_eq!(
+            t.last_command().as_deref(),
+            Some("$ make\ncc a.c\nerror: x")
+        );
+        // A command that printed nothing is still the last one.
+        Parser::new().advance(&mut t, b"\r\n\x1b]133;C\x07\x1b]133;A\x07$ ");
+        assert_eq!(t.last_command().as_deref(), Some("$ git sta"));
+        // Nothing has run, or a full-screen program is in front.
+        assert_eq!(term_with(20, 4, b"\x1b]133;A\x07$ ").last_command(), None);
+        assert_eq!(term_with(20, 4, b"no marks").last_command(), None);
+        Parser::new().advance(&mut t, b"\x1b[?1049hvim");
+        assert_eq!(t.last_command(), None);
     }
 
     #[test]

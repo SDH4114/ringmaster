@@ -8,7 +8,9 @@
 
 pub mod buffer;
 pub mod edit;
+pub mod format;
 pub mod keys;
+pub mod saving;
 pub mod screen;
 pub mod syntax;
 
@@ -40,12 +42,19 @@ Keys (⌘ needs Ringmaster or a kitty-protocol terminal):
   Ctrl+J join lines   Ctrl+T transpose   F9 sort lines
   ⌘K then ⌘U upper case, ⌘L lower case, ⌘D skip occurrence, ⌘X trim spaces,
            ⌘C copy with file and lines (for an agent)
+  ⌘> send the selection to an agent (in Ringmaster)
   ⌘P searches path parts in any order (parser src), with optional :line:column.
   Type :line in ⌘P to jump within the current file.
   Saving trims trailing spaces (not in Markdown) and ends the file with a newline.
+  ⌘⇧I format the file
+
+The status row has buttons: Save, Format, and Autosave (off, when you leave the
+file or the pane, a second after you stop typing). The same in Ringmaster's
+Settings > Editor, or in config.toml: editor_autosave, editor_format_on_save,
+and formatters of your own under [formatters].
 ";
 
-struct Pb;
+pub(crate) struct Pb;
 
 impl Clipboard for Pb {
     fn get(&mut self) -> String {
@@ -79,7 +88,7 @@ fn split_place(arg: &str) -> (PathBuf, Option<(usize, usize)>) {
     (path.into(), place)
 }
 
-fn place_suffix(arg: &str) -> (&str, Option<(usize, usize)>) {
+pub(crate) fn place_suffix(arg: &str) -> (&str, Option<(usize, usize)>) {
     let Some((prefix, last)) = arg.rsplit_once(':') else {
         return (arg, None);
     };
@@ -100,7 +109,13 @@ pub const HOLD_ERRORS: &str = "--hold-errors";
 
 /// Says `e` and waits for a key, for `--hold-errors`.
 fn hold_error(e: &str) {
-    print!("ring edit: {e}\r\nPress any key to close.");
+    print!("ring edit: {e}\r\n");
+    wait_for_key();
+}
+
+/// After an error, so that its pane doesn't close with it.
+pub fn wait_for_key() {
+    print!("Press any key to close.");
     let _ = std::io::stdout().flush();
     if let Ok(_restore) = raw_mode() {
         let _ = std::io::stdin().read(&mut [0u8; 16]);
@@ -130,9 +145,8 @@ pub(crate) struct Restore {
 }
 
 pub(crate) const ENTER: &str =
-    "\x1b[?1049h\x1b[>29u\x1b[?7502h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[6 q\x1b[2J";
-pub(crate) const LEAVE: &str =
-    "\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?7502l\x1b[<u\x1b[0 q\x1b[?25h\x1b[?1049l";
+    "\x1b[?1049h\x1b[?7505h\x1b[>29u\x1b[?7502h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[6 q\x1b[2J";
+pub(crate) const LEAVE: &str = "\x1b[?1004l\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?7502l\x1b[?7505l\x1b[<u\x1b[0 q\x1b[?25h\x1b[?1049l";
 
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -338,6 +352,13 @@ fn event_loop(ed: &mut Editor) -> i32 {
     let mut out = std::io::stdout();
     let mut stdin = std::io::stdin();
     let _ = out.write_all(ENTER.as_bytes());
+    // Focus in and out, for autosave.
+    let _ = out.write_all(b"\x1b[?1004h");
+    let _ = out.write_all(crate::tui::ASK_COLORS);
+    let mut settings = saving::PrefsFile::default();
+    if let Some(p) = settings.fresh() {
+        ed.saving.take(p);
+    }
     let mut screen = screen::Screen::default();
     let mut decoder = Decoder::default();
     let mut buf = vec![0u8; 64 * 1024];
@@ -359,6 +380,19 @@ fn event_loop(ed: &mut Editor) -> i32 {
         if out.write_all(&frame).and_then(|_| out.flush()).is_err() {
             return 1;
         }
+        if let Some(action) = ed.ask.take()
+            && let Err(e) = crate::tui::window::act(action)
+        {
+            ed.say(&e);
+        }
+        if let Some((key, value)) = ed.saving.set.take() {
+            match crate::settings::save(key, &value) {
+                // The window and its Settings read it again; without a
+                // window there is nobody to tell.
+                Ok(()) => drop(crate::tui::window::act("reload_config".into())),
+                Err(e) => ed.say(format!("Setting not saved: {e}")),
+            }
+        }
         if ed.quit {
             return 0;
         }
@@ -373,6 +407,9 @@ fn event_loop(ed: &mut Editor) -> i32 {
         let mut timeout = Duration::from_secs(2);
         if decoder.pending() {
             timeout = Duration::from_millis(25);
+        }
+        if let Some(t) = ed.wake(Instant::now()) {
+            timeout = timeout.min(t);
         }
         let ready = wait_input(Some(timeout));
         if RESIZED.swap(false, Ordering::Relaxed) {
@@ -394,6 +431,17 @@ fn event_loop(ed: &mut Editor) -> i32 {
             match e {
                 Event::Key(k) => ed.key(&k),
                 Event::Paste(t) => ed.paste_event(&t),
+                Event::Focus(false) => ed.left(),
+                // The theme may be another one now.
+                Event::Focus(true) => drop(out.write_all(crate::tui::ASK_COLORS)),
+                Event::Osc(s) => {
+                    if let Some(place) = crate::tui::tool::place(&s) {
+                        let (path, at) = split_place(place);
+                        ed.show(&path, at);
+                    } else {
+                        crate::tui::learn_color(&s, &mut ed.colors);
+                    }
+                }
                 Event::Mouse {
                     kind,
                     col,
@@ -406,7 +454,11 @@ fn event_loop(ed: &mut Editor) -> i32 {
         if last_disk.elapsed() >= Duration::from_secs(1) {
             last_disk = Instant::now();
             check_disk(ed);
+            if let Some(p) = settings.fresh() {
+                ed.saving.take(p);
+            }
         }
+        ed.tick(Instant::now());
     }
 }
 
