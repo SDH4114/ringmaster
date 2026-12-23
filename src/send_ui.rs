@@ -48,7 +48,7 @@ impl App {
             if let Some(t) = some(p.chat_view.borrow().selected()) {
                 return piece(format!("From a chat with {who}"), t);
             }
-            let said = c.last_answer().ok_or("This chat has no answer yet")?;
+            let said = c.last_text().ok_or("This chat has no answer yet")?;
             return piece(format!("Answer of {who}"), said.to_string());
         }
         let front = pane_program(p, &self.core_infos).map(|n| {

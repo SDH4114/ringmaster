@@ -45,6 +45,10 @@ pub struct Block {
     pub loose: bool,
 }
 
+/// More `>` than these are text: nobody means them, and each is a call
+/// deeper.
+const QUOTES: usize = 12;
+
 /// One open list while parsing: where its text starts.
 struct List {
     /// Columns before the item's text.
@@ -216,7 +220,7 @@ impl Parser {
                 continue;
             }
             // Quotes: the lines inside, one level deeper.
-            if raw.trim_start().starts_with('>') {
+            if self.quote < QUOTES && raw.trim_start().starts_with('>') {
                 self.end_item();
                 let mut inner = Vec::new();
                 while i < lines.len() && lines[i].trim_start().starts_with('>') {
@@ -413,6 +417,9 @@ fn is_word(c: Option<&char>) -> bool {
 
 fn spans(chars: &[char], style: &Span, out: &mut Vec<Span>) {
     let mut plain = String::new();
+    // Marks that nothing closes from here on: a text full of them isn't
+    // read to its end again for each.
+    let mut open_ended: Vec<String> = Vec::new();
     let flush = |plain: &mut String, out: &mut Vec<Span>| {
         if !plain.is_empty() {
             out.push(Span {
@@ -462,7 +469,11 @@ fn spans(chars: &[char], style: &Span, out: &mut Vec<Span>) {
             if pat.starts_with('_') && i > 0 && is_word(chars.get(i - 1)) {
                 return false;
             }
+            if open_ended.iter().any(|p| p == pat) {
+                return false;
+            }
             let Some(end) = closing(chars, open, pat) else {
+                open_ended.push(pat.to_string());
                 return false;
             };
             let after = end + pat.chars().count();
@@ -720,5 +731,23 @@ mod tests {
         let s = inline("See https://a.b/c_d. Or (https://e.f).");
         let links: Vec<&str> = s.iter().filter_map(|s| s.link.as_deref()).collect();
         assert_eq!(links, ["https://a.b/c_d", "https://e.f"]);
+    }
+
+    #[test]
+    fn a_wall_of_marks_is_only_text() {
+        // Read to the end for each mark, these took minutes.
+        for m in ["*a ", "**a _b ", "~~a "] {
+            let text = m.repeat(20_000);
+            let [b] = &parse(&text)[..] else {
+                panic!("one paragraph")
+            };
+            let Kind::Para(s) = &b.kind else {
+                panic!("text")
+            };
+            assert_eq!(s[0].text, text.trim_end());
+        }
+        // As many quotes as calls would fill the stack.
+        let deep = parse(&">".repeat(100_000));
+        assert_eq!(deep[0].quote, QUOTES);
     }
 }

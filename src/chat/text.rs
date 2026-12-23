@@ -277,7 +277,7 @@ impl<'a> Wrapper<'a> {
                 let first = rest.chars().next().unwrap_or(' ');
                 if first == '\n' {
                     self.word(&mut word);
-                    self.space = None;
+                    self.spaces();
                     self.end(Join::Break);
                     rest = &rest[1..];
                     continue;
@@ -304,12 +304,17 @@ impl<'a> Wrapper<'a> {
             }
         }
         self.word(&mut word);
-        // Trailing spaces keep their place (a caret may be after them).
+        self.spaces();
+        self.end(Join::Break);
+        self.rows
+    }
+
+    /// Spaces at the end of a line of the text keep their place: a caret
+    /// may be after them.
+    fn spaces(&mut self) {
         if let Some((s, look, w)) = self.space.take() {
             self.put(s, look, w);
         }
-        self.end(Join::Break);
-        self.rows
     }
 
     fn put(&mut self, text: String, look: Look, w: f32) {
@@ -362,9 +367,7 @@ impl<'a> Wrapper<'a> {
             };
             self.end(join);
         }
-        if let Some((s, look, sw)) = self.space.take() {
-            self.put(s, look, sw);
-        }
+        self.spaces();
         for ((text, look), w) in pieces.into_iter().zip(widths) {
             if self.x + w <= self.max {
                 self.put(text, look, w);

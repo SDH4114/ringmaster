@@ -727,14 +727,6 @@ impl Chat {
         })
     }
 
-    /// What the agent said last.
-    pub fn last_answer(&self) -> Option<&str> {
-        self.items.iter().rev().find_map(|i| match &i.kind {
-            Kind::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
-            _ => None,
-        })
-    }
-
     /// What was done since the person's last message (one sent into a turn
     /// is part of it).
     pub fn last_turn(&self) -> &[Item] {
@@ -800,16 +792,21 @@ impl Chat {
     /// that ended with item `end`, or all that is finished. The error is
     /// for the person.
     pub fn branch(&self, end: Option<&str>) -> Result<Vec<String>, &'static str> {
-        if !self.copies {
-            return Err("This agent can't copy a conversation");
-        }
         let n = match end {
             Some(id) => self.items.iter().position(|i| i.id == id),
             None => self.items.len().checked_sub(1),
         };
-        let Some(n) = n.filter(|_| !self.source().is_empty()) else {
+        self.branch_at(n.unwrap_or(usize::MAX))
+    }
+
+    /// The same for the item at a place, without looking for it.
+    pub fn branch_at(&self, n: usize) -> Result<Vec<String>, &'static str> {
+        if !self.copies {
+            return Err("This agent can't copy a conversation");
+        }
+        if n >= self.items.len() || self.source().is_empty() {
             return Err("Nothing was said yet");
-        };
+        }
         if let Some(at) = self.point(n + 1) {
             return Ok(self.copy_of(self.source(), at));
         }
@@ -828,11 +825,16 @@ impl Chat {
     /// stay, and the point the conversation is copied up to (None: a new
     /// one). The error is for the person.
     pub fn back_to(&self, id: &str) -> Result<(usize, Option<String>), &'static str> {
+        let n = self.items.iter().position(|i| i.id == id);
+        self.back_at(n.unwrap_or(usize::MAX))
+    }
+
+    /// The same for the item at a place, without looking for it.
+    pub fn back_at(&self, n: usize) -> Result<(usize, Option<String>), &'static str> {
         let mine = |i: &Item| matches!(i.kind, Kind::User { steer: false, .. });
-        let n = self.items.iter().position(|i| i.id == id && mine(i));
-        let Some(n) = n else {
+        if !self.items.get(n).is_some_and(mine) {
             return Err("That message is not here any more");
-        };
+        }
         match self.state {
             State::Idle | State::Ended => {}
             _ => return Err("Stop the turn first"),

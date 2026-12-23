@@ -350,13 +350,11 @@ impl Dock {
                 Ask::Plan { .. } => {}
             }
             let body = b.finish();
-            let n = self.options(chat).len();
             let rows: f32 = self
                 .options(chat)
                 .iter()
                 .map(|o| if o.1.is_empty() { pt(32.0) } else { pt(46.0) })
                 .sum();
-            let _ = n;
             // A long command scrolls away before the buttons do.
             let most = (area.h as f32 * 0.8 - h - rows - pt(66.0)).max(pt(60.0));
             let body_h = body.h.min(most);
@@ -1981,7 +1979,6 @@ impl Dock {
         Some(effects)
     }
 
-    /// Typed or pasted text.
     /// How many texts have their chip on screen.
     #[cfg(test)]
     pub fn pieces_shown(&self) -> usize {

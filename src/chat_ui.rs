@@ -310,7 +310,7 @@ impl App {
             Action::ScrollPageFractional(f) => self.with_chat(id, |v, _| v.pages(*f))?,
             Action::JumpToPrompt(n) => self.with_chat(id, |v, c| v.jump_message(*n, c))?,
             Action::CopyLastOutput => {
-                let said = self.with_chat(id, |_, c| c.last_answer().map(String::from))?;
+                let said = self.with_chat(id, |_, c| c.last_text().map(String::from))?;
                 match said {
                     Some(t) => {
                         pbcopy(&t);
@@ -602,7 +602,9 @@ impl App {
             None => cwd.join(&path),
         };
         if full.is_dir() {
-            open_path(&full, false);
+            // An app is a folder too: a link doesn't start one.
+            let folder = if full.extension().is_some() { full.parent() } else { None };
+            open_path(folder.unwrap_or(&full), false);
         } else if full.is_file() {
             self.open_editor_at(&full.to_string_lossy(), line);
         } else {

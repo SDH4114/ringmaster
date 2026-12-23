@@ -314,13 +314,13 @@ impl Core {
         }
     }
 
-    /// A lifecycle event for every subscriber (and the terminal's viewers).
     fn tell_schedules(&self, m: runner::Msg) {
         if let Some(to) = &self.schedules {
             let _ = to.send(m);
         }
     }
 
+    /// A lifecycle event for every subscriber (and the terminal's viewers).
     fn event(&self, id: u32, ev: Value) {
         if let Some(hooks) = &self.hooks
             && matches!(ev["ev"].as_str(), Some("created" | "exit" | "status"))

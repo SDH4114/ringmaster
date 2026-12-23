@@ -280,6 +280,8 @@ impl Field {
         let starts = self.starts(rows);
         let line = starts.iter().rposition(|s| *s <= at).unwrap_or(0);
         let from = starts.get(line).copied().unwrap_or(0).min(at);
+        // The lines may be those of the text before this key.
+        let from = self.now.text.floor_char_boundary(from);
         let ch = self.now.text[from..at].chars().count();
         let len = rows.get(line).map_or(0, |r| r.text().chars().count());
         (line, ch.min(len))
@@ -288,6 +290,7 @@ impl Field {
     /// The byte offset of a char of a wrapped line.
     pub fn of_row(&self, rows: &[Row], line: usize, ch: usize) -> usize {
         let from = self.starts(rows).get(line).copied().unwrap_or(0);
+        let from = self.now.text.floor_char_boundary(from);
         self.now.text[from..]
             .char_indices()
             .nth(ch)
@@ -305,11 +308,8 @@ impl Field {
             match r.join {
                 text::Join::Break => at += 1,
                 text::Join::Space => {
-                    at += self.now.text[at.min(self.now.text.len())..]
-                        .chars()
-                        .take_while(|c| *c == ' ' || *c == '\t')
-                        .map(char::len_utf8)
-                        .sum::<usize>();
+                    let rest = self.now.text.as_bytes().get(at..).unwrap_or_default();
+                    at += rest.iter().take_while(|b| b" \t".contains(b)).count();
                 }
                 text::Join::Word => {}
             }
@@ -400,5 +400,36 @@ mod tests {
         assert_eq!(f.text(), "look at @src/main.rs ");
         assert_eq!(f.word_after('@'), None);
         assert_eq!(field("a@b").word_after('@'), None, "an address");
+    }
+
+    #[test]
+    fn spaces_before_a_line_break_are_counted() {
+        let look = Look::new(26.0, 0);
+        let f = field("ab  \n\u{442}\u{435}\u{441}\u{442} \n\nz");
+        let rows = wrap(&[Run::new(f.text(), look)], 9999.0);
+        assert_eq!(rows.len(), 4);
+        for (line, start) in [(0, 0), (1, 5), (2, 15), (3, 16)] {
+            assert_eq!(f.at_row(&rows, start), (line, 0));
+            assert_eq!(f.of_row(&rows, line, 0), start);
+        }
+    }
+
+    #[test]
+    fn lines_of_an_older_text_break_nothing() {
+        let look = Look::new(26.0, 0);
+        let old = wrap(&[Run::new("a\nbbb\nccccccc\nd", look)], 9999.0);
+        let text = "\u{44f}\u{44f}\u{44f}\u{44f}\u{44f}";
+        for n in 0..=5 {
+            let mut f = field(&text[..2 * n]);
+            for at in 0..=n {
+                f.place(2 * at, false);
+                f.vertical(&old, true, false);
+                f.vertical(&old, false, false);
+            }
+            for line in 0..6 {
+                let at = f.of_row(&old, line, 1);
+                assert!(f.text().is_char_boundary(at));
+            }
+        }
     }
 }

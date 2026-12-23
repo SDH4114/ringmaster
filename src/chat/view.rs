@@ -289,7 +289,7 @@ impl View {
         while i < items.len() {
             let from = i;
             if let Kind::User { text, images, .. } = &items[i].kind {
-                let edit = chat.back_to(&items[i].id).is_ok();
+                let edit = chat.back_at(i).is_ok();
                 let parts = self.parts_open(&items[i].id);
                 out.push(RowSpec {
                     key: items[i].id.as_str().into(),
@@ -305,7 +305,7 @@ impl View {
                 match &items[i].kind {
                     Kind::User { steer: false, .. } => break,
                     Kind::End { ms, status, .. } => {
-                        end = Some((*ms, *status, &items[i]));
+                        end = Some((*ms, *status, i));
                         i += 1;
                         break;
                     }
@@ -346,15 +346,16 @@ impl View {
         chat: &'a Chat,
         turn: &'a str,
         work: &'a [Item],
-        end: Option<(u64, Status, &'a Item)>,
+        end: Option<(u64, Status, usize)>,
         last_turn: bool,
         out: &mut Vec<RowSpec<'a>>,
     ) {
-        let Some((ms, status, end)) = end else {
+        let Some((ms, status, at)) = end else {
             let live = last_turn && chat.state == State::Working;
             self.work(chat, work, live, out);
             return;
         };
+        let (end, there) = (&chat.items[at], chat.branch_at(at).is_ok());
         // The answer stays, the way to it folds.
         let answer = work
             .iter()
@@ -440,7 +441,6 @@ impl View {
         if !copy.is_empty() || !note.is_empty() {
             let key: Rc<str> = format!("foot:{}", end.id).into();
             let just = self.copied.as_ref().is_some_and(|(k, _)| *k == key);
-            let there = chat.branch(Some(&end.id)).is_ok();
             let branch = there.then_some(end.id.as_str());
             out.push(RowSpec {
                 key,
@@ -1223,6 +1223,13 @@ impl View {
         let working = chat.at_work();
         let tail = if working { s.pt(34.0) } else { 0.0 };
         let (above, all) = self.arrange(&rows, s, w, chat, local, tail);
+        // What is selected can be copied, seen or not.
+        if let Some((a, z)) = self.selection.as_ref().and_then(|x| self.span(x)) {
+            let at = |k: &Rc<str>| rows.iter().position(|r| r.key == *k);
+            for r in &rows[at(&a.key).unwrap_or(0)..=at(&z.key).unwrap_or(0)] {
+                self.block(r, s, w, chat, local);
+            }
+        }
         self.asks.clear();
         for r in &rows {
             if let What::Pulls(all) = &r.what
@@ -1985,39 +1992,17 @@ impl View {
 
     /// Selects the whole transcript.
     pub fn select_all(&mut self) {
-        let ends = |v: &View, k: &Rc<str>, last: bool| {
-            let lines = &v.cache.get(k)?.block.lines;
-            let i = if last {
-                lines.iter().rposition(|l| l.real)?
-            } else {
-                lines.iter().position(|l| l.real)?
-            };
-            Some(i)
+        let ends = self.order.first().zip(self.order.last());
+        let at = |key: &Rc<str>, n: usize| Pos {
+            key: key.clone(),
+            line: n,
+            ch: n,
         };
-        let first = self
-            .order
-            .iter()
-            .find_map(|k| Some((k.clone(), ends(self, k, false)?)));
-        let last = self
-            .order
-            .iter()
-            .rev()
-            .find_map(|k| Some((k.clone(), ends(self, k, true)?)));
-        if let (Some(a), Some(z)) = (first, last) {
-            self.selection = Some(Selection {
-                from: Pos {
-                    key: a.0,
-                    line: a.1,
-                    ch: 0,
-                },
-                to: Pos {
-                    key: z.0,
-                    line: z.1,
-                    ch: usize::MAX,
-                },
-                by: 1,
-            });
-        }
+        self.selection = ends.map(|(a, z)| Selection {
+            from: at(a, 0),
+            to: at(z, usize::MAX),
+            by: 1,
+        });
     }
 
     pub fn unselect(&mut self) {
@@ -3563,5 +3548,21 @@ mod tests {
         assert!(!d.field.is_empty(), "an earlier message");
         assert!(!d.unsent());
         assert_eq!(d.keep(&c, 0, true).tell, None);
+    }
+
+    #[test]
+    fn all_of_a_long_chat_is_copied() {
+        let mut c = chat();
+        for n in 0..60 {
+            put_item(&mut c, &format!("u{n}"), user(&format!("question {n}")));
+            put_item(&mut c, &format!("a{n}"), said(&format!("answer {n}")));
+        }
+        let mut v = View::default();
+        shot(&mut v, &c, "", &Theme::ringmaster(), 700);
+        v.select_all();
+        shot(&mut v, &c, "", &Theme::ringmaster(), 700);
+        let all = v.selected().unwrap();
+        assert!(all.starts_with("question 0"), "{}", &all[..40]);
+        assert!(all.ends_with("answer 59"));
     }
 }

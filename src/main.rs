@@ -6883,8 +6883,6 @@ impl App {
             .collect()
     }
 
-    /// What is known about the pull request of the branch in `root`; a new
-    /// answer draws the windows again.
     /// What the headings of Changes say about their repositories: branch,
     /// a merge that stopped, how the pull request stands.
     fn repo_words(&self, wid: WindowId) -> HashMap<PathBuf, (String, pr::brief::Tone)> {
@@ -6909,6 +6907,8 @@ impl App {
         words
     }
 
+    /// What is known about the pull request of the branch in `root`; a new
+    /// answer draws the windows again.
     fn pr_brief(&self, root: &std::path::Path) -> pr::brief::Found {
         let Some(branch) = sidebar::git_branch_cached(root) else {
             return pr::brief::Found::Nothing;
