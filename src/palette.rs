@@ -433,6 +433,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Clean Up Worktrees…", "clean_worktrees"),
     ("Helpers of Agents…", "helpers"),
     ("Schedules…", "schedules"),
+    ("MCP, Skills and Plugins…", "extensions"),
     ("Resources: CPU and Memory…", "resources"),
     ("Listening Ports…", "resources:ports"),
     ("Keep Awake: While Agents Work", "keep_awake:agents"),

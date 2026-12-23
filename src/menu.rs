@@ -616,6 +616,10 @@ impl MenuBar {
         ];
         let float = b.action("Float on Top", Action::ToggleWindowFloatOnTop);
         let schedules = b.action("Schedules…", Action::Schedules);
+        let extensions = b.action(
+            "MCP, Skills and Plugins…",
+            Action::Extensions(Default::default()),
+        );
         let resources = b.action("Resources…", Action::Resources(false));
         let window = submenu(
             "Window",
@@ -624,6 +628,7 @@ impl MenuBar {
                 &PredefinedMenuItem::maximize(Some("Zoom")),
                 &float,
                 &schedules,
+                &extensions,
                 &resources,
                 &sep(),
                 &tab_items[0],

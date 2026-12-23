@@ -3951,6 +3951,7 @@ pub fn command_symbol(title: &str) -> &'static str {
         _ if has("reset settings") => "arrow.counterclockwise",
         _ if has("what's new") => "sparkles",
         _ if has("schedules") => "calendar.badge.clock",
+        _ if has("mcp, skills") => "puzzlepiece.extension",
         _ if has("helpers") => "person.2",
         _ if has("resources") => "cpu",
         _ if has("review conflicts") => CONFLICT_SYMBOL,
@@ -6344,6 +6345,49 @@ pub mod tests {
         assert!(kinds.contains(&T::Tab(1, true)), "second section");
         assert!(kinds.contains(&T::New), "Close button");
         snapshot("settings", &buf, w, h);
+    }
+
+    #[test]
+    fn the_agents_section_has_a_button_for_extensions() {
+        let mut r = Renderer::new("JetBrains Mono", 14.0, 0.0, 2.0).expect("font");
+        let (w, h) = (r.ui_w * 120, r.ui_h * 30);
+        let mut buf = vec![0u32; w * h];
+        let theme = theme();
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let mut p = Painter {
+            clip: None,
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        let footer = [
+            ("Reset to Defaults…", T::Foot("reset")),
+            ("Open Agents File", T::Foot("agents")),
+            ("MCP, Skills, Plugins…", T::Foot("extensions")),
+            ("Done", T::Foot("done")),
+        ];
+        settings(
+            &mut p,
+            Rect { x: 0, y: 0, w, h },
+            &["General", "Agents"],
+            1,
+            &SetBody::Rows(&[]),
+            0,
+            &|_| T::None,
+            &footer,
+            T::None,
+            T::None,
+        );
+        let need = p.label_w("MCP, Skills, Plugins…", Style::Body);
+        let mut hits = p.hits.iter();
+        let b = hits.find(|(_, t)| *t == T::Foot("extensions"));
+        let b = b.expect("the button").0;
+        assert!(b.w >= need, "its name is cut: {} < {need}", b.w);
+        snapshot("settings_agents_footer", &buf, w, h);
     }
 
     #[test]
