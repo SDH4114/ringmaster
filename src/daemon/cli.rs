@@ -63,7 +63,7 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
   ring keys <t> <key>... enter, tab, esc, up, down, ctrl-c, or text
   ring wait [<t>] [--output TEXT] [--children all|any] [--timeout S]
                          until it stops working or exits / prints TEXT /
-                         your children are done
+                         your children are done; with what came of them
   ring attach <t>        take it over in this terminal (Ctrl+\\ detaches)
   ring interrupt <t>     stop its current turn (Esc for agents, else Ctrl+C)
   ring kill <t>          end it;  ring rm <t>  forget it
@@ -76,7 +76,8 @@ Agents directing helper agents (from inside a Ringmaster terminal):
   ring agent start <agent|template> --task T [--worktree BRANCH] [--name N]
                          a helper in its own git worktree (branch BRANCH,
                          default ring/<name>), as a tab in your space; it
-                         gets T as its first message. At most
+                         gets T as its first message, and its answer
+                         comes back to you as a message. At most
                          agent_helpers_max (config) helpers at once
                          <agent> may be a table of agents.toml
   ring agent exec <name> [arguments]
@@ -909,9 +910,15 @@ fn agent_cmd(rest: &[String]) -> Res {
                 Some(Err(e)) => return Err(bad(format!("template {what}: {e}"))),
                 None => None,
             };
-            if template.is_none() {
-                crate::profiles::resolve(what).map_err(bad)?;
-            }
+            // As the menus open it: a chat, where its kind of agent has
+            // one. Only a chat's answer reaches the caller word for word.
+            let chat = match template {
+                None => {
+                    let agent = crate::profiles::resolve(what).map_err(bad)?.agent;
+                    cfg.agent_view == "chat" && crate::chat::supports(&agent)
+                }
+                Some(_) => false,
+            };
             let base = what.rsplit('/').next().unwrap_or(what);
             let root = crate::worktree::expand(&cfg.worktree_dir);
             let taken = |name: &str| {
@@ -954,6 +961,10 @@ fn agent_cmd(rest: &[String]) -> Res {
                     vec![t.command.clone()],
                     super::templates::first_message(t, &task),
                 ),
+                None if chat => {
+                    let argv = crate::tui::window::ring(&["chat", what]).map_err(bad)?;
+                    (argv, task.clone())
+                }
                 None => {
                     let own = crate::profiles::load().0.iter().any(|p| p.id == *what);
                     let argv = match own {
@@ -963,18 +974,31 @@ fn agent_cmd(rest: &[String]) -> Res {
                     (argv, task.clone())
                 }
             };
-            let spec = setup.as_ref().map(|config| {
+            let spec = (setup.is_some() || chat).then(|| {
                 let mut spec = super::server::default_spec(&user, &argv, dir.clone());
-                spec.env.retain(|(key, _)| !config.env.contains_key(key));
+                let mut env = Vec::new();
+                if chat {
+                    // Itself, not through a shell; it finds the agent where
+                    // the caller would.
+                    spec.program = argv[0].clone().into();
+                    spec.argv = argv.clone();
+                    env.extend(std::env::var("PATH").ok().map(|p| ("PATH".to_string(), p)));
+                }
+                if let Some(config) = &setup {
+                    env.retain(|(key, _)| !config.env.contains_key(key));
+                    env.extend(config.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
                 spec.env
-                    .extend(config.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    .retain(|(key, _)| !env.iter().any(|(k, _)| k == key));
+                spec.env.extend(env);
                 spec
             });
             let run = Run {
                 spec,
                 argv,
                 task: Some(first),
-                ready_quiet: template.as_ref().is_none_or(|t| t.ready_quiet),
+                // A chat says when it is up.
+                ready_quiet: !chat && template.as_ref().is_none_or(|t| t.ready_quiet),
                 submit: template
                     .as_ref()
                     .map(|t| t.submit.clone())
@@ -1366,6 +1390,10 @@ fn wait_cmd(rest: &[String]) -> Res {
         match &info {
             Some(i) => println!("{reason}: {}", label(i)),
             None => println!("{reason}"),
+        }
+        for r in v["reports"].as_array().into_iter().flatten() {
+            let of = |key: &str| r[key].as_str().unwrap_or("");
+            println!("\n{} {} {}", of("t"), of("name"), of("text"));
         }
     }
     let exit = v["info"]["exit_code"].as_i64();

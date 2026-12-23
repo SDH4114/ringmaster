@@ -43,6 +43,16 @@ The menu has the agents that run, those of this space first, and new ones. A new
 
 `send_to_agent:t5` or `send_to_agent:claude` skip the menu.
 
+### Helpers of an agent
+
+An agent can start others with `ring agent start` (`ring skills ringmaster-orchestrate` tells it how). They open as chats too, each in its own worktree. When a helper finishes a turn, its answer comes to the agent that started it, with its branch; when it asks for a permission, fails or ends, the agent hears that. So an agent can hand out work, end its turn and go on when the answers arrive.
+
+- An answer waits until the agent's own turn is over. What needs it now (a helper that is stuck) goes into the running turn.
+- Nothing is sent while the agent asks *you* something: it would answer the question.
+- `ring wait --children any|all` gives the same news to an agent that waits, and then there is no message.
+- A helper in its own terminal interface can only say that it is done, not what its answer was.
+- `ring run --bg --no-notify` starts one that tells nothing.
+
 ### Going back, copies and side questions
 
 - **Change an earlier message:** the pencil beside it (under the mouse), `/rewind`, or Esc twice with nothing written. The message comes back into the field, what came after it turns pale and goes when you send. The agent goes on from there in a copy; the old chat stays among the saved sessions. When files were changed after that message, a row says how many go back with it; a click on it leaves them as they are.

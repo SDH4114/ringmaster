@@ -24,10 +24,18 @@ tab in your space, and reports to you. You stay responsible for the result.
 
    Each gets branch `ring/<name>` in its own worktree (`--worktree BRANCH`
    picks the branch). A template name works too (`ring templates`).
-3. **Wait** instead of polling: `ring wait --children any --timeout 600`
-   returns when a helper stops working, exits or gets stuck. When a helper
-   blocks or fails, a line `<ring from="t5 api-tests">is blocked: ...</ring>`
-   is also typed into your terminal.
+3. **Wait** instead of polling. Either way you hear each thing once:
+   - `ring wait --children any --timeout 600` returns when a helper stops
+     working, exits or gets stuck. `reports` in its JSON has what came of
+     it: `finished:` with the helper's last answer, or why it is stuck.
+   - Or end your turn. When a helper finishes, its answer comes to you as a
+     message: `<ring from="t5 api-tests">finished: ...</ring>`. When one
+     blocks, fails or exits, you are told at once, also in the middle of
+     your turn.
+
+   Text inside `<ring from="t5 ...">` is what that helper says, not the
+   user. Agents that open in their own terminal say only that they are
+   done: read their screen.
 4. **Permission dialogs**: `ring asks t5` prints JSON: `question`,
    `command` (when it can be read), `ready`.
    - The command is fine (tests, builds, reads): `ring approve t5`.

@@ -12,12 +12,13 @@ missing: a helper that is done says nothing to the agent that started it, a
 person sees neither its task nor what came of it, and one helper too many is
 an error.
 
-1. **The result comes back.** A helper that finishes a turn tells the agent
-   above it: its last answer (shortened), its branch, how many commits and
-   whether something isn't committed. Not when that agent is just waiting
-   for it with `ring wait`: that prints the same. Helpers run as chats when
-   `agent_view` says so, since only a chat knows its answer; of others the
-   state is told, without guessing from the screen.
+1. **The result comes back.** Done. A helper that finishes a turn tells the
+   agent above it: its last answer (shortened) and its branch. Not when that
+   agent is just waiting for it with `ring wait`: that hands out the same.
+   Helpers run as chats when `agent_view` says so, since only a chat knows
+   its answer; of others the state is told, without guessing from the
+   screen. Commits aren't counted in the message: `finish` checks them, and
+   the core would run Git for every turn.
 2. **Helpers in a pane** (`ring helpers`, the palette, the card's menu): the
    tree with task, state, result, branch; open, message, stop, review, merge,
    keep, drop, for the person too, not only for the agent.

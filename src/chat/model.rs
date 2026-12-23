@@ -952,10 +952,15 @@ impl Chat {
 
 /// A long output's start and end, with how much is left out between.
 pub fn shorten(s: &str) -> String {
-    if s.len() <= MAX_OUTPUT {
+    shorten_to(s, MAX_OUTPUT)
+}
+
+/// The same with `max` bytes at most, and the line between.
+pub fn shorten_to(s: &str, max: usize) -> String {
+    if s.len() <= max {
         return s.to_string();
     }
-    let half = MAX_OUTPUT / 2;
+    let half = max / 2;
     let mut a = half;
     while !s.is_char_boundary(a) {
         a -= 1;
