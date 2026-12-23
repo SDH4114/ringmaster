@@ -674,12 +674,19 @@ impl View {
                 Some(Button::new("Show Terminals", "Tab", Hit::Key('\t')).main()),
             ),
         };
+        let what = match self.page {
+            Page::Terminals => "Here: what each terminal's programs take.",
+            Page::Ports => "Here: the servers, and where they listen.",
+        };
         (0..n)
             .map(|r| {
                 let mut ink = Ink::new(w);
                 if r == n / 2 {
                     ink.to(w.saturating_sub(cells(text)) / 2, None);
                     ink.put(text, DIM, None);
+                } else if r == n / 2 + 1 && self.seen.is_some() {
+                    ink.to(w.saturating_sub(cells(what)) / 2, None);
+                    ink.put(&head(what, w.saturating_sub(1)), DIM, None);
                 } else if let Some(b) = next.as_ref().filter(|_| r == n / 2 + 2) {
                     ink.to(w.saturating_sub(24) / 2, None);
                     let button = std::slice::from_ref(b);
