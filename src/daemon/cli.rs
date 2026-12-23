@@ -31,6 +31,7 @@ pub const HELP: &str = "Terminals that keep running (the Ringmaster core):
   ring view <file> [page]     pictures and PDFs in this terminal (ring view --help)
   ring chat <agent>      talk to an agent in a chat Ringmaster draws
                          (ring chat --help; --list: saved sessions)
+  ring browse [URL]      a web page in a Ringmaster pane, with notes for an agent
   ring review            look through a diff, stage parts of it and comment on
                          lines for an agent (ring review --help)
   ring pr [NUMBER]       the branch's pull request: checks, comments, merge, or

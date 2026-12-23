@@ -7,6 +7,7 @@ mod agenttask;
 mod archive;
 mod backend;
 mod branchname;
+mod browser;
 #[cfg(not(target_os = "macos"))]
 #[path = "linux/cg.rs"]
 mod cg;
@@ -16628,6 +16629,9 @@ fn main() {
             editor::wait_for_key();
         }
         std::process::exit(code);
+    }
+    if args.first().map(String::as_str) == Some("browse") {
+        std::process::exit(browser::run(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("chat") {
         std::process::exit(chat::host::run(&args[1..]));
