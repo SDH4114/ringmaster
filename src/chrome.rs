@@ -2288,15 +2288,12 @@ pub fn space_form<H: Clone>(
                 text_field(p, cx, y, cwide, &f.name, focused, &hint);
             }
             Field::Branch => {
-                text_field(
-                    p,
-                    cx,
-                    y,
-                    cwide,
-                    &f.branch,
-                    focused,
-                    "branch name (defaults to Name)",
-                );
+                let hint = if f.names_itself() && f.name.query.trim().is_empty() {
+                    "blank: named after your first message"
+                } else {
+                    "branch name (defaults to Name)"
+                };
+                text_field(p, cx, y, cwide, &f.branch, focused, hint);
             }
             Field::Start => {
                 let buttons = 6 * cw;

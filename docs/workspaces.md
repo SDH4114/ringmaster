@@ -6,11 +6,17 @@ Open **Spaces + → New Worktree…**, or right-click a project's space.
 
 - **Folder:** the existing Git checkout to start from.
 - **Name:** the workspace's display name.
-- **Branch:** a new branch or an existing local branch; blank uses Name.
+- **Branch:** a new branch or an existing local branch; blank uses Name. With both blank and an agent that opens as a chat, the branch starts as `task-1` and is named after your first message (see below).
 - **Start from:** HEAD, a local/remote ref, tag or commit. The arrows cycle through known branches. No network fetch happens automatically. Existing local branches use their existing history; leave Start from at HEAD for those. A new branch doesn't follow the one it starts from, so `git push` never offers to push into `main`; it follows only the remote's branch of the same name.
 - Choose the agent, panels and tabs, then **Create**.
 
 Creation runs in the background. New worktrees appear under their source project's space when it is open. The worktree location still follows `worktree_dir` in Ringmaster's config.
+
+### A branch named after its task
+
+Leave Name and Branch blank and pick an agent. The worktree starts on a stand-in branch, `task-1`. When you send the first message in the chat, Claude Code (Haiku) or else Codex is asked once for a short name, without tools and without a session, and the branch and the space get it: `fix-login-redirect`, "Fix login redirect". Without either of them the name is made of the message's own words, if they are in Latin letters.
+
+The folder keeps its name, since the agent works in it. A branch that was pushed, renamed or made by hand is left alone, and so is a space you named yourself. If no name is found, the next two turns try again; after that `task-1` stays, and `git branch -m` renames it.
 
 ### Start from an issue, a pull request or a branch
 

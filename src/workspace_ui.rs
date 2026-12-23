@@ -94,6 +94,86 @@ fn check_out(
 }
 
 impl App {
+    // ---- a branch named after its work ----
+
+    /// A turn began or ended in this chat: a branch that has only a
+    /// stand-in for a name gets one from the chat's first message.
+    fn name_branch(&mut self, id: PaneId) {
+        let Some(w) = self.wins.values().find(|w| w.panes.contains_key(&id)) else {
+            return;
+        };
+        let Some(chat) = w.panes.get(&id).and_then(|p| p.term.chat.as_ref()) else {
+            return;
+        };
+        let space = w.tab_of_pane(id).and_then(|t| w.book.tab(t)).map(|t| t.space);
+        let machine = space.and_then(|s| w.book.space(s)).and_then(|s| s.machine.as_ref());
+        let root = PathBuf::from(&chat.cwd);
+        let branch = sidebar::git_branch_cached(&root).unwrap_or_default();
+        if machine.is_some() || !branchname::looks_like_stand_in(&branch) {
+            return;
+        }
+        let first = chat.items.iter().find_map(|i| match &i.kind {
+            chat::model::Kind::User { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        });
+        let Some(message) = first else { return };
+        // The agent may be at its limit now; three turns are enough to try.
+        let (tries, busy) = self.naming.entry(root.clone()).or_default();
+        if *tries >= 3 || *busy {
+            return;
+        }
+        (*tries, *busy) = (*tries + 1, true);
+        let installed = self.installed_agents();
+        let has = |a: &str| installed.iter().any(|i| i == a);
+        let agent = match () {
+            _ if has("claude") => Some("claude --model haiku"),
+            _ if has("codex") => Some("codex"),
+            _ => None,
+        };
+        let shell = self.login_shell();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Some(old) = branchname::waiting(&root) else {
+                return;
+            };
+            let limit = Duration::from_secs(60);
+            let name = agent
+                .and_then(|a| {
+                    let prompt = branchname::prompt(&message);
+                    agenttask::ask_headless(&shell, a, &prompt, &root, limit).ok()
+                })
+                .and_then(|reply| branchname::parse(&reply))
+                .or_else(|| branchname::from_words(&message));
+            let named = name
+                .ok_or_else(|| "no name in the message".to_string())
+                .and_then(|n| branchname::rename(&root, &old, &n));
+            let _ = proxy.send_event(UserEvent::BranchNamed(root, old, named));
+        });
+    }
+
+    fn on_branch_named(&mut self, root: &std::path::Path, old: &str, name: Result<String, String>) {
+        if let Some((_, busy)) = self.naming.get_mut(root) {
+            *busy = false;
+        }
+        let name = match name {
+            Ok(name) => name,
+            Err(e) => return eprintln!("ring: {}: naming {old}: {e}", root.display()),
+        };
+        self.naming.remove(root);
+        pr::brief::forget(root);
+        let real = |d: &std::path::Path| d.canonicalize().ok();
+        for w in self.wins.values_mut() {
+            for s in &mut w.book.spaces {
+                // One the person named keeps that.
+                let ours = s.name.as_deref().is_none_or(|n| n == old);
+                if ours && s.dir.as_deref().and_then(real) == real(root) {
+                    s.name = Some(branchname::title(&name));
+                }
+            }
+        }
+        self.redraw_all();
+    }
+
     // ---- what the terminals use and serve ----
 
     /// `ring top`: CPU and memory of every terminal, or their ports.

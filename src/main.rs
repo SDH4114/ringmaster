@@ -6,6 +6,7 @@ mod agents;
 mod agenttask;
 mod archive;
 mod backend;
+mod branchname;
 #[cfg(not(target_os = "macos"))]
 #[path = "linux/cg.rs"]
 mod cg;
@@ -263,6 +264,8 @@ enum UserEvent {
     CoreGone,
     /// GitHub answered about a branch's pull request (`pr::brief`).
     PullRequest,
+    /// The branch in this checkout has a name now, instead of its stand-in.
+    BranchNamed(PathBuf, String, Result<String, String>),
     /// What the agent of this chat needs to repair a pull request.
     PullRepair(PaneId, Result<(String, String), String>),
     /// Servers found in the terminals, what everything there takes.
@@ -1923,6 +1926,9 @@ struct App {
     glance: Glance,
     /// Pull requests of chats whose checks run.
     watches: Vec<PullWatch>,
+    /// How often a name was looked for, for the branch in this folder, and
+    /// whether that goes on now.
+    naming: HashMap<PathBuf, (u8, bool)>,
     /// Held while Ringmaster is open (`keep_awake = "on"`); while agents
     /// work the core keeps the computer awake and says so.
     awake: Option<os::Awake>,
@@ -2097,6 +2103,7 @@ impl App {
             dialog_due: HashMap::new(),
             glance: Glance::default(),
             watches: Vec::new(),
+            naming: HashMap::new(),
             awake: None,
             core_awake: false,
             wheel_px: (0.0, 0.0),
@@ -6063,6 +6070,7 @@ impl App {
         let became = |s: &str| after == s && before.as_deref() != Some(s);
         let busy = |s: &str| matches!(s, "working" | "blocked");
         let turn_over = before.as_deref().is_some_and(busy) && !busy(&after);
+        let became_busy = became("working");
         // Tell the user when an agent needs them or finished, unless they
         // are looking at it.
         let news = !looking
@@ -6096,6 +6104,9 @@ impl App {
         }
         if turn_over {
             self.watch_pulls(id);
+        }
+        if turn_over || became_busy {
+            self.name_branch(id);
         }
         if !news {
             return;
@@ -8193,6 +8204,15 @@ impl App {
                 let path = match &request.created {
                     Some(path) => path.clone(),
                     None => match &request.branch {
+                        Some(none) if none.is_empty() => {
+                            let name = branchname::stand_in(&request.source, &root)?;
+                            let start = request.start.as_deref();
+                            let path = worktree::add_from(&request.source, &name, &root, start)?;
+                            branchname::mark(&path, &name);
+                            request.preset.name = name.clone();
+                            request.branch = Some(name);
+                            path
+                        }
                         Some(branch) => {
                             check_out(&request.source, branch, &root, &request.start, &request.why)?
                         }
@@ -10949,6 +10969,8 @@ impl App {
             .unwrap_or_else(|| self.user.config.start_dir());
         let form = spaceform::SpaceForm::new(&spaceform::tilde(&folder, &home), agents)
             .with_recent(spaceform::load_recent(&recent_folders_path()));
+        let chats = self.user.config.agent_view != "terminal";
+        let form = spaceform::SpaceForm { chats, ..form };
         if win_ref!(self).is_none() {
             return;
         }
@@ -15583,6 +15605,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::UpdateChecked(found, manual) => self.update_checked(found, manual),
             UserEvent::PullRequest => self.redraw_all(),
+            UserEvent::BranchNamed(root, old, name) => self.on_branch_named(&root, &old, name),
             UserEvent::PullRepair(pane, found) => self.on_pull_repair(pane, found),
             UserEvent::Ports(found) => {
                 if self.glance.found(found, Instant::now()) {

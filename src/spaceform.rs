@@ -82,6 +82,8 @@ pub struct SpaceForm {
     pub tabs: usize,
     /// The issue, pull request or branch it is about.
     pub work: Option<Work>,
+    /// Agents open as chats here, where their first message is seen.
+    pub chats: bool,
 }
 
 /// Most tabs the window makes at once.
@@ -154,6 +156,7 @@ impl SpaceForm {
             worktree: false,
             tabs: 1,
             work: None,
+            chats: false,
         }
     }
 
@@ -281,6 +284,11 @@ impl SpaceForm {
         }
     }
 
+    /// The branch can get its name from the first message to the agent.
+    pub fn names_itself(&self) -> bool {
+        self.chats && crate::chat::supports(&self.agents[self.agent].1)
+    }
+
     pub fn refresh_refs(&mut self) {
         self.refs = if self.worktree {
             crate::worktree::refs(&self.folder_path()).unwrap_or_default()
@@ -299,8 +307,11 @@ impl SpaceForm {
             Some(format!("No folder {}", self.folder.query.trim()))
         } else if self.save && self.name().is_empty() {
             Some("A preset needs a name".into())
-        } else if self.worktree && self.branch_name().is_empty() {
-            Some("Enter a branch name".into())
+        } else if self.worktree && self.branch_name().is_empty() && !self.names_itself() {
+            Some(match self.chats && self.agent == 0 {
+                true => "Enter a branch name, or pick an agent that names it".into(),
+                false => "Enter a branch name".into(),
+            })
         } else {
             None
         }
@@ -462,6 +473,12 @@ mod tests {
         f.name.query = "feat/x".into();
         assert!(f.problem().is_none());
         assert!(!form().shows(Field::Recent), "no recent folders, no row");
+        // An agent whose first message is seen names the branch.
+        f.name.query.clear();
+        f.step(Field::Agent, 1);
+        assert!(f.problem().unwrap().contains("branch"));
+        f.chats = true;
+        assert!(f.problem().is_none() && f.branch_name().is_empty());
 
         let file = std::env::temp_dir().join(format!("ring-recent-{}", std::process::id()));
         let _ = std::fs::remove_file(&file);

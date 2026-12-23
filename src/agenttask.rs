@@ -288,11 +288,12 @@ pub const HEADLESS: &[&str] = &["claude", "codex"];
 /// The shell command (prompt on stdin, reply on stdout) for `agent`'s
 /// non-interactive mode: no tools, no hooks (Ringmaster's own status hooks
 /// must not fire), nothing saved; `out` is where Codex writes its reply.
+/// "claude --model haiku" is Claude Code with that model.
 pub fn headless_command(agent: &str, out: &Path) -> Option<String> {
     let q = crate::panels::shell_quote;
     match agent {
-        "claude" => Some(format!(
-            "claude -p --no-session-persistence --output-format text --tools '' --strict-mcp-config --settings {}",
+        "claude" | "claude --model haiku" => Some(format!(
+            "{agent} -p --no-session-persistence --output-format text --tools '' --strict-mcp-config --settings {}",
             q(r#"{"disableAllHooks":true}"#)
         )),
         "codex" => Some(format!(
