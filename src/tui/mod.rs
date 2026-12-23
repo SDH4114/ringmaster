@@ -848,7 +848,10 @@ fn lit(row: &str, range: &Range<usize>, (r, g, b): Rgb) -> String {
         if want && !on {
             // The main button stays in the accent, only brighter.
             let codes = sgr.trim_start_matches("\x1b[").trim_end_matches('m');
-            let accent = codes.split(';').take_while(|c| *c != "48").any(|c| c == "43");
+            let accent = codes
+                .split(';')
+                .take_while(|c| *c != "48")
+                .any(|c| c == "43");
             match accent {
                 true => out.push_str("\x1b[103m"),
                 false => out.push_str(&format!("\x1b[48;2;{r};{g};{b}m")),
@@ -1052,7 +1055,10 @@ mod tests {
     fn buttons_give_up_their_keys_then_move_behind_more() {
         let (row, hits) = bar(40, &three(), Some(9));
         assert_eq!(row, "  Run Now  r   Edit  e   Delete  d");
-        let texts: Vec<_> = hits.iter().map(|h| part(&row, &h.0).trim().to_string()).collect();
+        let texts: Vec<_> = hits
+            .iter()
+            .map(|h| part(&row, &h.0).trim().to_string())
+            .collect();
         assert_eq!(texts, ["Run Now  r", "Edit  e", "Delete  d"]);
         assert_eq!(hits.iter().map(|h| h.1).collect::<Vec<_>>(), [1, 2, 3]);
         // Without the keys first.
@@ -1135,10 +1141,16 @@ mod tests {
             let mut top = top;
             let hits = put_help(&mut rows, w, &Colors::default(), &LINES, &mut top);
             let text: Vec<String> = rows.iter().map(|r| plain(r)).collect();
-            (text.join("\n"), hits.iter().map(|h| h.2).collect::<Vec<_>>())
+            (
+                text.join("\n"),
+                hits.iter().map(|h| h.2).collect::<Vec<_>>(),
+            )
         };
         let (text, keys) = show(60, 20, 0);
-        assert!(text.contains("r    run") && !text.contains("wheel"), "{text}");
+        assert!(
+            text.contains("r    run") && !text.contains("wheel"),
+            "{text}"
+        );
         assert_eq!(keys, ['r', 'e', 'q']);
         let (text, keys) = show(60, 6, 0);
         assert!(text.contains("wheel") && keys == ['r'], "{text} {keys:?}");
@@ -1159,7 +1171,10 @@ mod tests {
         assert_eq!(press('\n').key, K::Enter);
         assert_eq!(press(' ').text.as_deref(), Some(" "));
         let d = press('D');
-        assert_eq!((d.key, d.mods, d.text.as_deref()), (K::Char('d'), m::SHIFT, Some("D")));
+        assert_eq!(
+            (d.key, d.mods, d.text.as_deref()),
+            (K::Char('d'), m::SHIFT, Some("D"))
+        );
     }
 
     #[test]

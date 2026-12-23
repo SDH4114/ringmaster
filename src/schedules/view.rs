@@ -7,8 +7,9 @@ use crate::chat::field::Field;
 use crate::editor::keys::{K, Key, MouseKind, m};
 use crate::profiles::Listed;
 use crate::tui::{
-    ACCENT, Colors, DIM, Entry, Ink, Spot, Title, byte_at, caret_at, cells, edit_key, head, is_yes,
-    latin, mix, overlay, prose, put_keys, put_message, put_question, put_row, tail, vertical,
+    ACCENT, Button, Colors, DIM, HelpLine, Ink, Presses, Spot, byte_at, caret_at, cells, edit_key,
+    head, is_yes, latin, light, mix, press, prose, put_buttons, put_help, put_message,
+    put_question, put_row, tail, vertical,
 };
 use std::ops::Range;
 use std::path::PathBuf;
@@ -46,12 +47,24 @@ enum Part {
     Check,
     Late,
     Save,
+    On,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Hit {
     Key(char),
+    /// Yes to the question.
+    Yes,
+    /// A line of the list of keys.
+    Help(char),
     Item(usize),
+    /// The switch of a schedule's row.
+    Turn(usize),
+    /// An example of the empty screen.
+    Example(usize),
+    /// A choice for when, and ‹ › of the agent, in the form.
+    When(usize),
+    Agent(bool),
     /// A part of the form; for text its row and where it starts.
     Part(Part, usize, usize),
 }
@@ -68,6 +81,7 @@ struct Form {
     late: Field,
     agent: String,
     worktree: bool,
+    on: bool,
     at: Part,
     touched: bool,
 }
@@ -104,21 +118,79 @@ pub struct View {
     follow: bool,
     size: (usize, usize),
     hits: Vec<Spot<Hit>>,
+    /// Where the mouse is.
+    pointer: Option<(usize, usize)>,
+    presses: Presses,
+    help_top: usize,
 }
 
 const NOTE_FOR: Duration = Duration::from_secs(6);
 
-const KEYS: &[(&str, &str)] = &[
-    ("↑ ↓  j k", "up, down"),
-    ("↩", "its runs; on a run: open its conversation"),
-    ("Space", "on or off"),
-    ("r", "run it now, without its check"),
-    ("n", "a new schedule"),
-    ("e", "change it"),
-    ("d", "delete it"),
-    ("f", "schedules.toml in the editor"),
-    ("q", "close"),
+const KEYS: &[HelpLine] = &[
+    ("↑ ↓  j k", "up, down", '\0'),
+    ("↩", "its runs; on a run: open its conversation", '\n'),
+    ("Space", "on or off", ' '),
+    ("r", "run it now, without its check", 'r'),
+    ("n", "a new schedule", 'n'),
+    ("e", "change it", 'e'),
+    ("y", "copy its prompt, or a run's answer", 'y'),
+    ("d", "delete it", 'd'),
+    ("f", "schedules.toml in the editor", 'f'),
+    ("q", "close", 'q'),
 ];
+
+/// What the empty screen offers to start from: name, when, prompt.
+const EXAMPLES: [(&str, &str, &str); 3] = [
+    (
+        "Review yesterday's commits",
+        "weekdays 09:00",
+        "Look through the commits of yesterday and tell me what looks wrong or risky.",
+    ),
+    (
+        "Run the tests and fix what fails",
+        "daily 18:30",
+        "Run the tests. If any of them fail, find the cause, fix it and run them again.",
+    ),
+    (
+        "Check for outdated dependencies",
+        "mon 10:00",
+        "List the dependencies that have newer versions and what updating them would \
+         change. Don't update anything.",
+    ),
+];
+
+/// The choices for when, as the form names them.
+const WHENS: [&str; 5] = ["Every Day", "Weekdays", "Weekly", "Hourly", "Custom"];
+
+/// Which of them a text is.
+fn when_kind(text: &str) -> Option<usize> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.as_slice() {
+        [_, _, _, _, _] => Some(4),
+        [w, ..] => ["daily", "weekdays", "weekly", "hourly"]
+            .iter()
+            .position(|k| w.eq_ignore_ascii_case(k)),
+        [] => None,
+    }
+}
+
+/// A valid text for a choice, at the time the old one says.
+fn when_text(kind: usize, old: &str) -> String {
+    let at = old.split_whitespace().last();
+    let at = at.filter(|t| When::parse(&format!("daily {t}")).is_ok());
+    let at = at.unwrap_or("09:00");
+    match kind {
+        0 => format!("daily {at}"),
+        1 => format!("weekdays {at}"),
+        2 => format!("weekly mon {at}"),
+        3 => "hourly :00".into(),
+        _ => {
+            let (h, m) = at.split_once(':').unwrap_or(("9", "0"));
+            let number = |t: &str| t.parse::<u32>().unwrap_or(0);
+            format!("{} {} * * 1-5", number(m), number(h))
+        }
+    }
+}
 
 fn field(text: &str) -> Field {
     let mut f = Field::default();
@@ -138,6 +210,7 @@ impl Form {
             late: field(&s.late.to_string()),
             agent: s.agent.clone(),
             worktree: s.worktree,
+            on: s.on,
             at: Part::Name,
             touched: false,
             old: old.then_some(s),
@@ -153,7 +226,7 @@ impl Form {
             Part::Start => &mut self.start,
             Part::Check => &mut self.check,
             Part::Late => &mut self.late,
-            Part::Agent | Part::Worktree | Part::Save => return None,
+            Part::Agent | Part::Worktree | Part::Save | Part::On => return None,
         })
     }
 
@@ -161,7 +234,8 @@ impl Form {
         use Part::*;
         let mut all = vec![Name, When, Agent, Folder, Prompt, Worktree];
         all.extend(self.worktree.then_some(Start));
-        all.extend([Check, Late, Save]);
+        // The switch stands above the name: after Save comes round to it.
+        all.extend([Check, Late, Save, On]);
         all
     }
 
@@ -176,6 +250,7 @@ impl Form {
             agent: self.agent.clone(),
             prompt: line(&self.prompt),
             worktree: self.worktree,
+            on: self.on,
             start: line(&self.start),
             check: line(&self.check),
             late: late.parse().map_err(bad)?,
@@ -209,6 +284,9 @@ impl View {
             follow: true,
             size: (80, 24),
             hits: Vec::new(),
+            pointer: None,
+            presses: Presses::default(),
+            help_top: 0,
         }
     }
 
@@ -429,7 +507,7 @@ impl View {
             K::Esc => self.form = None,
             K::Tab => self.next(!shift),
             K::Enter if cmd => self.save(),
-            K::Enter if matches!(at, Part::Worktree | Part::Save) => self.press(at),
+            K::Enter if matches!(at, Part::Worktree | Part::Save | Part::On) => self.press(at),
             K::Enter if at != Part::Prompt => self.next(true),
             K::Left | K::Right if at == Part::Agent => self.other_agent(k.key == K::Right),
             K::Char(' ') if f.text(at).is_none() => self.press(at),
@@ -490,6 +568,10 @@ impl View {
                 f.touched = true;
             }
             Part::Save => self.save(),
+            Part::On => {
+                f.on = !f.on;
+                f.touched = true;
+            }
             _ => {}
         }
     }
@@ -526,19 +608,44 @@ impl View {
 
     pub fn mouse(&mut self, kind: MouseKind, col: usize, row: usize) {
         match kind {
-            MouseKind::WheelDown => return self.scroll(3),
-            MouseKind::WheelUp => return self.scroll(-3),
+            MouseKind::WheelDown => return self.wheel(3),
+            MouseKind::WheelUp => return self.wheel(-3),
             MouseKind::Press => {}
+            // Moving, with a button or without one.
+            MouseKind::Drag => return self.pointer = Some((col, row)),
             _ => return,
         }
         self.message = None;
-        if !matches!(self.mode, Mode::Browse) {
-            return self.mode = Mode::Browse;
-        }
+        let twice = self.presses.again(col, row);
         let mut hits = self.hits.iter().rev();
         let hit = hits.find(|(r, c, _)| *r == row && c.contains(&col));
-        match hit.map(|h| h.2.clone()) {
-            Some(Hit::Key(c)) => self.letter(c),
+        let hit = hit.map(|h| h.2.clone());
+        match (&self.mode, &hit) {
+            (Mode::Browse, _) => {}
+            (Mode::Help, Some(Hit::Help(c))) => {
+                let c = *c;
+                self.mode = Mode::Browse;
+                return self.key(&press(c));
+            }
+            // A double click on what asked is no answer.
+            (Mode::Ask(..), _) if twice => return,
+            (Mode::Ask(..), Some(Hit::Yes)) => return self.key(&press('y')),
+            _ => return self.mode = Mode::Browse,
+        }
+        match hit {
+            Some(Hit::Key(c)) => self.key(&press(c)),
+            Some(Hit::Turn(i)) => {
+                self.go(i);
+                self.key(&press(' '));
+            }
+            Some(Hit::Example(i)) => self.example(i),
+            Some(Hit::When(i)) => self.choose_when(i),
+            Some(Hit::Agent(on)) => {
+                if let Some(f) = &mut self.form {
+                    f.at = Part::Agent;
+                }
+                self.other_agent(on);
+            }
             Some(Hit::Item(i)) => {
                 let again = i == self.index;
                 self.go(i);
@@ -561,7 +668,38 @@ impl View {
                     None => self.press(p),
                 }
             }
-            None => {}
+            Some(Hit::Yes | Hit::Help(_)) | None => {}
+        }
+    }
+
+    /// A form filled with an example: nothing is saved before Save.
+    fn example(&mut self, i: usize) {
+        let Some(&(name, when, prompt)) = EXAMPLES.get(i) else {
+            return;
+        };
+        self.edit(None);
+        if let Some(f) = &mut self.form {
+            f.name = field(name);
+            f.when = field(when);
+            f.prompt = field(prompt);
+        }
+    }
+
+    fn choose_when(&mut self, kind: usize) {
+        let Some(f) = &mut self.form else { return };
+        f.at = Part::When;
+        self.follow = true;
+        if when_kind(f.when.text()) != Some(kind) {
+            let text = when_text(kind, f.when.text());
+            f.when.set(&text);
+            f.touched = true;
+        }
+    }
+
+    fn wheel(&mut self, by: isize) {
+        match self.mode {
+            Mode::Help => self.help_top = self.help_top.saturating_add_signed(by.signum()),
+            _ => self.scroll(by),
         }
     }
 
@@ -622,12 +760,25 @@ impl View {
         rows.resize_with(h - 1, || Ink::new(w).done(None));
         rows.push(self.draw_foot(w, h - 1));
         if let Mode::Help = self.mode {
-            let l = KEYS.iter().map(|(k, t)| Entry {
-                left: format!("{k:<10}{t}"),
-                ..Entry::default()
-            });
-            overlay(&mut rows, w, &self.colors, Title::Text("Keys"), l.collect());
+            let hits = put_help(&mut rows, w, &self.colors, KEYS, &mut self.help_top);
+            let hits = hits.into_iter().map(|(r, c, k)| (r, c, Hit::Help(k)));
+            self.hits.extend(hits);
+        } else {
+            self.help_top = 0;
         }
+        let browse = matches!(self.mode, Mode::Browse);
+        light(
+            &mut rows,
+            &self.hits,
+            self.pointer,
+            &self.colors,
+            |h| match h {
+                Hit::Help(_) | Hit::Yes => true,
+                // A field isn't a button.
+                Hit::Part(p, ..) => browse && !is_text(*p),
+                _ => browse,
+            },
+        );
         let caret = caret.filter(|_| matches!(self.mode, Mode::Browse));
         (rows, caret)
     }
@@ -655,7 +806,8 @@ impl View {
         let bg = Some(mix(self.colors.bg, self.colors.fg, 0.07));
         let mut ink = Ink::new(w);
         if let Mode::Ask(text, _) = &self.mode {
-            put_question(&mut ink, w, text, "1;33", bg, &self.colors);
+            let (yes, _) = put_question(&mut ink, w, text, "1;33", bg, &self.colors);
+            self.hits.push((row, yes, Hit::Yes));
             return ink.done(bg);
         }
         if let Some((text, bad, _)) = &self.message {
@@ -666,33 +818,67 @@ impl View {
             ink.put(" Saving: the window may ask something…", ACCENT, bg);
             return ink.done(bg);
         }
-        if let Some(f) = &self.form {
-            let mut keys = vec![("⌘↩", "save"), ("Tab", "next"), ("Esc", "close")];
-            if f.at == Part::Agent {
-                keys.insert(0, ("← →", "another agent"));
-            }
-            put_keys(&mut ink, &keys, bg);
-            return ink.done(bg);
-        }
-        let turn = match self.at() {
-            Some(s) if s.on => "turn off",
-            _ => "turn on",
-        };
-        let keys = match self.cursor {
-            None => vec![("n", "new"), ("?", "keys")],
-            Some(Item::Run(_)) => vec![("↩", "open"), ("r", "run now"), ("?", "keys")],
-            Some(Item::Schedule(_)) => vec![
-                ("↩", "runs"),
-                ("Space", turn),
-                ("r", "run now"),
-                ("e", "change"),
-                ("?", "keys"),
-            ],
-        };
-        put_keys(&mut ink, &keys, bg);
-        self.hits.push((row, 0..w, Hit::Key('?')));
+        // A form has no list of keys: it would type them.
+        let more = self.form.is_none().then_some(Hit::Key('?'));
+        let hits = put_buttons(&mut ink, &self.buttons(), more, &self.colors, bg);
+        self.hits.extend(hits.into_iter().map(|(c, h)| (row, c, h)));
         ink.done(bg)
     }
+
+    /// What can be done now, the most wanted first.
+    fn buttons(&self) -> Vec<Button<Hit>> {
+        let key = |label: &str, key, c| Button::new(label, key, Hit::Key(c));
+        if let Some(f) = &self.form {
+            let mut all = vec![
+                Button::new("Save", "⌘↩", Hit::Part(Part::Save, 0, 0)).main(),
+                key("Cancel", "Esc", '\x1b'),
+            ];
+            if f.at == Part::Agent {
+                all.push(key("Previous Agent", "←", '←'));
+                all.push(key("Next Agent", "→", '→'));
+            }
+            return all;
+        }
+        let new = key("New Schedule", "n", 'n');
+        let mut all = Vec::new();
+        match (self.at(), &self.cursor) {
+            (Some(s), Some(at)) => {
+                let turn = if s.on { "Turn Off" } else { "Turn On" };
+                let turn = key(turn, "Space", ' ');
+                let run_now = key("Run Now", "r", 'r');
+                let edit = key("Edit", "e", 'e');
+                let delete = key("Delete", "d", 'd').danger();
+                if let Item::Run(id) = at {
+                    all.push(key("Open", "↩", '\n').main());
+                    all.push(run_now);
+                    if self.runs.iter().any(|r| r.id == *id && !r.says.is_empty()) {
+                        all.push(key("Copy Answer", "y", 'y'));
+                    }
+                    all.push(key("Hide Runs", "←", '←'));
+                    all.extend([turn, edit, delete]);
+                } else {
+                    all.extend([run_now.main(), turn, edit, delete]);
+                    let open = self.open.as_ref() == Some(&s.name);
+                    let runs = if open { "Hide Runs" } else { "Show Runs" };
+                    all.push(key(runs, "↩", '\n'));
+                    all.push(key("Copy Prompt", "y", 'y'));
+                }
+                all.push(new);
+            }
+            _ => all.push(new.main()),
+        }
+        all.extend([
+            key("Edit File", "f", 'f'),
+            key("Help", "?", '?'),
+            key("Close", "q", 'q'),
+        ]);
+        all
+    }
+}
+
+/// Whether text is typed into this part of the form.
+fn is_text(p: Part) -> bool {
+    !matches!(p, Part::Agent | Part::Worktree | Part::Save | Part::On)
 }
 
 /// Columns before a field of the form.
@@ -762,12 +948,7 @@ impl<'a> Page<'a> {
             p.blank();
         }
         if v.all.is_empty() && v.bad.is_empty() {
-            p.blank();
-            p.text(2, "No schedules yet", "1");
-            p.blank();
-            let what = "A schedule gives an agent your prompt at a time you choose, say every \
-                weekday at 09:00, and keeps what came of it. n makes one.";
-            p.text(2, what, DIM);
+            p.empty();
         }
         let mut i = 0;
         for s in &v.all {
@@ -791,6 +972,36 @@ impl<'a> Page<'a> {
         p
     }
 
+    fn empty(&mut self) {
+        self.text(2, "No schedules yet", "1");
+        self.blank();
+        let what = "A schedule gives an agent your prompt at a time you choose,";
+        self.text(2, what, DIM);
+        self.text(2, "and keeps what came of each run.", DIM);
+        self.blank();
+        let new = [Button::new("New Schedule", "n", Hit::Key('n')).main()];
+        let mut ink = Ink::new(self.w);
+        ink.to(1, None);
+        let hits = put_buttons(&mut ink, &new, None, &self.v.colors, None);
+        self.put(ink, None, hits);
+        self.blank();
+        self.text(2, "Or start from an example:", DIM);
+        let chip = Some(self.v.colors.chip());
+        for (i, (name, when, _)) in EXAMPLES.iter().enumerate() {
+            let mut ink = Ink::new(self.w);
+            ink.to(2, None);
+            let from = ink.col;
+            let name = head(name, self.w.saturating_sub(6));
+            ink.put(&format!(" {name} "), "", chip);
+            let hits = vec![(from..ink.col, Hit::Example(i))];
+            let when = format!("  {when}");
+            if ink.col + cells(&when) < self.w {
+                ink.put(&when, DIM, None);
+            }
+            self.put(ink, None, hits);
+        }
+    }
+
     fn schedule(&mut self, s: &Schedule, i: usize) {
         let v = self.v;
         let lit = i == v.index && !v.all.is_empty();
@@ -799,11 +1010,14 @@ impl<'a> Page<'a> {
         let mut ink = Ink::new(self.w);
         let open = v.open.as_ref() == Some(&s.name);
         ink.put(if open { " ▾ " } else { " ▸ " }, DIM, bg);
-        ink.put(
-            if s.on { "● " } else { "○ " },
-            if s.on { "32" } else { DIM },
-            bg,
-        );
+        let from_switch = ink.col;
+        let (state, code) = match s.on {
+            true => ("● On ", "32"),
+            false => ("○ Off", DIM),
+        };
+        ink.put(state, code, bg);
+        let switch = from_switch..ink.col;
+        ink.put("  ", "", bg);
         let when = When::parse(&s.when);
         let next = match &when {
             Ok(w) if s.on => match w.next(v.now, v.zone) {
@@ -814,6 +1028,8 @@ impl<'a> Page<'a> {
         };
         let words = when.map_or(s.when.clone(), |w| w.words());
         let time = format!("{words} · {next}");
+        // For the rows under the name, which start further left.
+        let under = self.w.saturating_sub(7);
         let room = self.w.saturating_sub(ink.col + 2);
         // A cron line can be long: then it gets a row of its own.
         let wide = room > 60 && room > cells(&time) + 20;
@@ -824,11 +1040,12 @@ impl<'a> Page<'a> {
             ink.put(&time, DIM, bg);
         }
         let all = 0..self.w;
-        self.put(ink, bg, vec![(all.clone(), Hit::Item(i))]);
+        let hits = vec![(all.clone(), Hit::Item(i)), (switch, Hit::Turn(i))];
+        self.put(ink, bg, hits);
         if !wide {
             let mut ink = Ink::new(self.w);
             ink.to(5, bg);
-            ink.put(&head(&time, room), DIM, bg);
+            ink.put(&head(&time, under), DIM, bg);
             self.put(ink, bg, vec![(all.clone(), Hit::Item(i))]);
         }
         // Who, where, and how it went; that comes first when it is narrow.
@@ -840,7 +1057,7 @@ impl<'a> Page<'a> {
             .as_ref()
             .map_or(0, |(h, at)| cells(h.word()) + cells(at) + 3);
         let agent = v.agent_name(&s.agent);
-        let left = room.saturating_sub(long);
+        let left = under.saturating_sub(long);
         let folder = tail(
             &v.short(&s.dir()),
             left.saturating_sub(cells(&agent) + 3).min(40),
@@ -880,28 +1097,21 @@ impl<'a> Page<'a> {
                 DIM,
             );
         }
-        let chip = Some(mix(self.v.colors.bg, self.v.colors.fg, 0.16));
-        let turn = if s.on { "Turn off" } else { "Turn on" };
+        // Buttons act on the schedule at the cursor: only its own has them.
+        if self.v.at().is_none_or(|at| at.name != s.name) {
+            return;
+        }
+        let turn = if s.on { "Turn Off" } else { "Turn On" };
         let all = [
-            ("Run now", 'r'),
-            (turn, ' '),
-            ("Change", 'e'),
-            ("Delete", 'd'),
+            Button::new("Run Now", "r", Hit::Key('r')),
+            Button::new(turn, "Space", Hit::Key(' ')),
+            Button::new("Edit", "e", Hit::Key('e')),
+            Button::new("Delete", "d", Hit::Key('d')).danger(),
         ];
         let mut ink = Ink::new(self.w);
-        ink.to(6, None);
-        let mut hits = Vec::new();
-        // They are for the schedule at the cursor.
-        for (text, c) in all {
-            let text = format!(" {text} ");
-            if ink.col + cells(&text) + 1 > self.w {
-                break;
-            }
-            let from = ink.col;
-            ink.put(&text, "", chip);
-            hits.push((from..ink.col, Hit::Key(c)));
-            ink.put(" ", "", None);
-        }
+        ink.to(5, None);
+        let more = Some(Hit::Key('?'));
+        let hits = put_buttons(&mut ink, &all, more, &self.v.colors, None);
         self.put(ink, None, hits);
     }
 
@@ -961,6 +1171,12 @@ impl<'a> Page<'a> {
 
     fn form(v: &'a View, f: &'a Form, w: usize) -> Page<'a> {
         let mut p = Page::new(v, w);
+        let (state, code) = match f.on {
+            true => ("● On", "32"),
+            false => ("○ Off", ""),
+        };
+        p.button(f, Part::On, "Schedule", state, code);
+        p.blank();
         p.field(f, Part::Name, "Name", &f.name, 1);
         p.blank();
         p.field(f, Part::When, "When", &f.when, 1);
@@ -972,14 +1188,14 @@ impl<'a> Page<'a> {
             }
             Err(e) => (e, "31"),
         };
+        p.whens(when_kind(f.when.text()));
         p.text(LABEL + 1, &text, code);
         if f.at == Part::When {
             let how = "daily 09:00, weekdays 09:00, mon,thu 18:30, hourly :15 or cron: 0 9 * * 1-5";
             p.text(LABEL + 1, how, DIM);
         }
         p.blank();
-        let agent = format!("‹ {} ›", v.agent_name(&f.agent));
-        p.button(f, Part::Agent, "Agent", &agent, "");
+        p.agent(f);
         p.blank();
         p.field(f, Part::Folder, "Folder", &f.folder, 1);
         p.blank();
@@ -1003,8 +1219,62 @@ impl<'a> Page<'a> {
         let what = "So many minutes late it still runs when the computer was asleep";
         p.text(LABEL + 1, what, DIM);
         p.blank();
-        p.button(f, Part::Save, "", "Save  ⌘↩", "1;30;43");
+        p.save(f);
         p
+    }
+
+    /// The choices for when, on as many rows as they take.
+    fn whens(&mut self, chosen: Option<usize>) {
+        let mut ink = Ink::new(self.w);
+        ink.to(LABEL, None);
+        let mut hits = Vec::new();
+        for (i, text) in WHENS.iter().enumerate() {
+            if ink.col + cells(text) + 3 > self.w && !hits.is_empty() {
+                self.put(ink, None, std::mem::take(&mut hits));
+                ink = Ink::new(self.w);
+                ink.to(LABEL, None);
+            }
+            let from = ink.col;
+            let shade = if chosen == Some(i) { 0.34 } else { 0.16 };
+            let chip = Some(mix(self.v.colors.bg, self.v.colors.fg, shade));
+            let mark = if chosen == Some(i) { "1" } else { "" };
+            ink.put(&format!(" {text} "), mark, chip);
+            hits.push((from..ink.col, Hit::When(i)));
+            ink.put(" ", "", None);
+        }
+        self.put(ink, None, hits);
+    }
+
+    /// ‹ name ›: the arrows go through the agents, the name to the next.
+    fn agent(&mut self, f: &Form) {
+        let name = self.v.agent_name(&f.agent);
+        let name = head(&name, self.w.saturating_sub(LABEL + 7).max(4));
+        self.button(f, Part::Agent, "Agent", &format!("‹ {name} ›"), "");
+        if let Some(line) = self.lines.last_mut()
+            && let Some((all, _)) = line.hits.first().cloned()
+            && all.len() > 6
+        {
+            line.hits.extend([
+                (all.start..all.start + 3, Hit::Agent(false)),
+                (all.end - 3..all.end, Hit::Agent(true)),
+            ]);
+        }
+    }
+
+    fn save(&mut self, f: &Form) {
+        let buttons = [
+            Button::new("Save", "⌘↩", Hit::Part(Part::Save, 0, 0)).main(),
+            Button::new("Cancel", "Esc", Hit::Key('\x1b')),
+        ];
+        let mut ink = Ink::new(self.w);
+        // Narrow: from the edge, so that both fit.
+        ink.to(LABEL.min(self.w.saturating_sub(18)).saturating_sub(1), None);
+        if f.at == Part::Save {
+            ink.put("▌", ACCENT, None);
+            self.here = self.lines.len()..self.lines.len() + 1;
+        }
+        let hits = put_buttons(&mut ink, &buttons, None, &self.v.colors, None);
+        self.put(ink, None, hits);
     }
 
     fn label(&self, ink: &mut Ink, name: &str, here: bool) {
@@ -1020,8 +1290,7 @@ impl<'a> Page<'a> {
         self.label(&mut ink, name, here);
         let from = ink.col;
         let mark = if here { "▌" } else { " " };
-        let bg = chip.filter(|_| code.is_empty());
-        ink.put(&format!("{mark}{text} "), code, bg);
+        ink.put(&format!("{mark}{text} "), code, chip);
         let hits = vec![(from..ink.col, Hit::Part(part, 0, 0))];
         if here {
             self.here = self.lines.len()..self.lines.len() + 1;
@@ -1162,7 +1431,7 @@ mod tests {
     fn shows_schedules_and_their_runs() {
         let mut b = Bench::full();
         let rows = b.rows();
-        assert!(rows[2].starts_with(" ▸ ● Morning review"), "{rows:#?}");
+        assert!(rows[2].starts_with(" ▸ ● On   Morning review"), "{rows:#?}");
         assert!(rows[2].ends_with("Weekdays at 09:00 · next tomorrow 09:00"));
         assert_eq!(rows[3], "     Claude Code · ~/app · done today 09:00");
         assert!(rows[4].ends_with("Every day at 02:00 · off"));
@@ -1202,7 +1471,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(" ▾ ○ Night\n     Every day at 02:00 · off"),
+            text.contains(" ▾ ○ Off  Night\n     Every day at 02:00 · off"),
             "{text}"
         );
     }
@@ -1234,12 +1503,12 @@ mod tests {
         assert_eq!(b.did(), [Cmd::Delete(name())]);
         // Buttons belong to the unfolded one, also from a run of it.
         b.click("Night");
-        b.click("Turn on");
+        b.click("Turn On");
         assert_eq!(b.did(), [Cmd::Turn("Night".into(), true)]);
         b.click("Morning review");
         b.click("skipped");
         assert_eq!(b.did(), [], "a click only shows it");
-        b.click("Run now");
+        b.click("Run Now");
         assert_eq!(b.did(), [Cmd::Start(name())]);
         b.click("skipped");
         assert!(matches!(&b.did()[..], [Cmd::Open(r)] if r.id == 1));
@@ -1296,7 +1565,7 @@ mod tests {
         assert!(b.text().contains("New schedule"));
         b.v.set(vec![made], Vec::new(), Vec::new());
         b.v.saved("Tests");
-        assert!(b.text().contains(" ▾ ● Tests"));
+        assert!(b.text().contains(" ▾ ● On   Tests"));
     }
 
     #[test]
@@ -1325,6 +1594,176 @@ mod tests {
         assert!(!b.text().contains("Close without"));
     }
 
+    /// The footer: the last row of the 40.
+    fn foot(b: &mut Bench) -> String {
+        b.rows().pop().unwrap()
+    }
+
+    /// Clicks a button of the footer.
+    fn button(b: &mut Bench, what: &str) {
+        let line = foot(b);
+        let at = line
+            .find(what)
+            .unwrap_or_else(|| panic!("no {what}: {line}"));
+        b.v.mouse(MouseKind::Press, cells(&line[..at]), 39);
+    }
+
+    #[test]
+    fn buttons_do_what_their_keys_do() {
+        let mut b = Bench::full();
+        b.w = 160;
+        let line = foot(&mut b);
+        for what in [
+            "Run Now  r",
+            "Turn Off  Space",
+            "Edit  e",
+            "Delete  d",
+            "Show Runs  ↩",
+        ] {
+            assert!(line.contains(what), "{line}");
+        }
+        let name = || "Morning review".to_string();
+        button(&mut b, "Run Now");
+        button(&mut b, "Turn Off");
+        assert_eq!(b.did(), [Cmd::Start(name()), Cmd::Turn(name(), false)]);
+        button(&mut b, "Edit  e");
+        assert!(b.text().contains("Cancel  Esc"));
+        button(&mut b, "Cancel");
+        assert!(b.text().contains("Show Runs"));
+        button(&mut b, "Show Runs");
+        assert!(foot(&mut b).contains("Hide Runs"));
+        // Deleting asks; yes and no are clicked.
+        button(&mut b, "Delete");
+        assert!(foot(&mut b).contains("Delete \u{201c}Morning review\u{201d}?"));
+        button(&mut b, "any other key no");
+        assert_eq!(b.did(), []);
+        button(&mut b, "Delete");
+        button(&mut b, "y or ↩ yes");
+        assert_eq!(b.did(), [Cmd::Delete(name())]);
+    }
+
+    #[test]
+    fn a_double_click_does_not_say_yes() {
+        let mut b = Bench::full();
+        b.w = 30;
+        b.rows();
+        b.keys("d");
+        let line = foot(&mut b);
+        let x = cells(&line[..line.find("yes").unwrap()]);
+        b.keys("n");
+        // The press that asked, and another on the same cell.
+        b.v.presses.again(x, 39);
+        b.keys("d");
+        b.rows();
+        b.v.mouse(MouseKind::Press, x, 39);
+        assert_eq!(b.did(), []);
+        assert!(foot(&mut b).contains("yes"), "it still asks");
+    }
+
+    #[test]
+    fn the_switch_of_a_row_is_clicked() {
+        let mut b = Bench::full();
+        b.click("○ Off");
+        assert_eq!(b.did(), [Cmd::Turn("Night".into(), true)]);
+        b.click("● On");
+        assert_eq!(b.did(), [Cmd::Turn("Morning review".into(), false)]);
+        // It doesn't unfold the row.
+        assert!(!b.text().contains("All is well"));
+    }
+
+    #[test]
+    fn the_list_of_keys_is_clicked() {
+        let mut b = Bench::full();
+        b.w = 20;
+        button(&mut b, "More…");
+        assert!(b.text().contains("Keys"));
+        b.click("r         run");
+        assert_eq!(b.did(), [Cmd::Start("Morning review".into())]);
+        assert!(!b.text().contains("Keys"));
+    }
+
+    #[test]
+    fn what_is_under_the_mouse_is_lit() {
+        let mut b = Bench::full();
+        b.w = 100;
+        let before = b.v.draw(100, 40).0;
+        b.v.mouse(MouseKind::Drag, 3, 39);
+        let after = b.v.draw(100, 40).0;
+        assert_ne!(before[39], after[39]);
+        assert_eq!(before[..39], after[..39]);
+        // Moving does nothing else, and keeps a message.
+        b.v.say("Copied", false);
+        b.v.mouse(MouseKind::Drag, 4, 3);
+        assert!(foot(&mut b).contains("Copied"));
+        assert_eq!(b.did(), []);
+    }
+
+    #[test]
+    fn the_empty_screen_offers_a_start() {
+        let mut b = Bench::new();
+        let text = b.text();
+        assert!(
+            text.contains("A schedule gives an agent your prompt"),
+            "{text}"
+        );
+        b.click("New Schedule");
+        assert!(b.text().contains("New schedule"));
+        b.press(K::Esc, 0);
+        b.click("Run the tests and fix");
+        let text = b.text();
+        assert!(text.contains("Every day at 18:30"), "{text}");
+        assert!(text.contains("Run the tests. If any"), "{text}");
+        assert_eq!(b.did(), [], "nothing is saved before Save");
+        b.click("Save  ⌘↩");
+        let did = b.did();
+        let [Cmd::Save(None, s)] = &did[..] else {
+            panic!("{did:?}");
+        };
+        assert_eq!(
+            (s.name.as_str(), s.when.as_str(), s.on),
+            ("Run the tests and fix what fails", "daily 18:30", true)
+        );
+        for (name, when, prompt) in EXAMPLES {
+            assert!(When::parse(when).is_ok() && !name.is_empty() && !prompt.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_form_is_filled_by_mouse() {
+        let mut b = Bench::new();
+        b.keys("n");
+        let chosen = |b: &mut Bench| b.v.form.as_ref().unwrap().when.text().to_string();
+        for (what, text) in [
+            ("Every Day", "daily 09:00"),
+            ("Weekly", "weekly mon 09:00"),
+            ("Custom", "0 9 * * 1-5"),
+            ("Weekdays", "weekdays 09:00"),
+            ("Hourly", "hourly :00"),
+        ] {
+            b.click(what);
+            assert_eq!(chosen(&mut b), text);
+            assert!(When::parse(text).is_ok());
+        }
+        // The time stays when only the days change.
+        b.v.form.as_mut().unwrap().when.set("daily 18:30");
+        b.click("Weekdays");
+        assert_eq!(chosen(&mut b), "weekdays 18:30");
+        b.click("›");
+        assert!(b.text().contains("‹ Codex ›"));
+        b.click("‹");
+        assert!(b.text().contains("‹ Claude Code ›"));
+        b.click("● On");
+        b.click("☐ Every run");
+        let f = b.v.form.as_ref().unwrap();
+        assert!(!f.on && f.worktree);
+        assert!(b.text().contains("○ Off"));
+        // Cancel asks, as Esc does.
+        b.click("Cancel  Esc");
+        assert!(foot(&mut b).contains("Close without saving?"));
+        b.click("y or ↩ yes");
+        assert!(b.text().contains("No schedules yet"));
+    }
+
     #[test]
     fn survives_anything() {
         let mut b = Bench::full();
@@ -1338,8 +1777,8 @@ mod tests {
             match next(8) {
                 0 => {
                     let (x, y) = (next(100) as usize, next(40) as usize);
-                    let kinds = [MouseKind::Press, MouseKind::WheelDown, MouseKind::WheelUp];
-                    b.v.mouse(kinds[next(3) as usize], x, y);
+                    use MouseKind::{Drag, Press, WheelDown, WheelUp};
+                    b.v.mouse([Press, WheelDown, WheelUp, Drag][next(4) as usize], x, y);
                 }
                 1 => b.v.paste("a\nb ж"),
                 2 => b.press(K::Enter, if next(2) == 0 { m::SUPER } else { 0 }),
