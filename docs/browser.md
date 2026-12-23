@@ -14,7 +14,9 @@ It is a pane like any other: tabs, splits, moving, closing, and it comes back af
 In another terminal and on Linux, `ring browse` says so in one line and opens the address in the system's browser.
 
 ## Toolbar
-Back, forward, reload or stop, the address field (click, type, Enter; Esc leaves it), **Annotate**, the number of notes, **Send to Agent**, **Open in Browser**. A narrow pane leaves out buttons from the right; `send_to_agent` (⌘L) still works.
+Back, forward, reload or stop, the address field (click, type, Enter; Esc leaves it), **Annotate**, and a compass that opens the page in the system's browser. Once there are notes, their number and **Send to Agent** stand beside Annotate. In a narrow pane the buttons are icons.
+
+The address leaves out `https://`. A page that isn't encrypted shows its `http://`, except on this computer.
 
 What you type: `localhost:3000` and addresses of this network load over http, `example.com` over https, anything else is searched with DuckDuckGo.
 
@@ -30,12 +32,13 @@ A note carries the page's address, a selector for the part, its tag, visible tex
 - Only http, https and `about:blank` load. `file:`, app links and the like are refused with a message.
 - Links for a new window open in the same pane.
 - Nothing is downloaded: a message offers **Open in Browser**.
-- Camera, microphone, motion and location are refused. Choosing a file to upload does nothing.
+- Camera, microphone, motion and location are refused. A file field opens the system's file panel, `alert` and `confirm` open sheets; from the second one on you can tell the page to stop asking. A page in a hidden tab gets no sheet.
 - It can't reach Ringmaster: the only channel out of a page belongs to Ringmaster's own script, which the page's scripts can't see.
 
 No cookies come from your other browsers; panes share one store of their own. `web_inspector = true` in config.toml lets Safari's Web Inspector look into pages (off by default).
 
 ## Limits
-- While the page has the keyboard, only shortcuts that are in the menu bar reach Ringmaster.
+- While the page has the keyboard, Ringmaster's shortcuts win: a page never sees a ⌘ key that does something here. ⌘ with the arrows, Backspace and Delete stays the page's, and so does every ⌘ key without a binding. ⌘Z takes back what was typed into the page first, then closed tabs.
+- A page takes the keyboard by a click in it, or by itself (a field with autofocus) only while its pane is the focused one. After the palette or another tab it gets it back.
 - Without Liquid Glass (before macOS 26, `liquid_glass = false`, CPU renderer) the page is hidden while a menu, the palette, Settings or a notice lies over it.
 - A core that is still running from before an update doesn't know browser panes: use **Restart Core**.

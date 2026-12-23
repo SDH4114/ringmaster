@@ -2899,34 +2899,58 @@ pub fn browser_bar<H: Clone>(
         p.icon_button(x, y, size, symbol, mark, color, hit(act));
         x += size + px * 2;
     }
-    // From the right: what doesn't fit is left out, the address stays.
-    let mut right = bar.x + bar.w - px * 4;
+    // From the right. Without room for the words, the buttons are icons;
+    // one that still doesn't fit is left out: the address stays.
+    let mut right = bar.x + bar.w.saturating_sub(px * 4);
     let count = match b.notes {
         1 => "1 note".to_string(),
         n => format!("{n} notes"),
     };
-    let buttons = [
-        ("Open in Browser", false, WebHit::Outside),
-        ("Send to Agent", false, WebHit::Send),
-        (count.as_str(), b.list, WebHit::Notes),
-        ("Annotate", b.annotating, WebHit::Annotate),
+    let number = b.notes.to_string();
+    // Its words, the icon and its mark, whether it is on.
+    let mut buttons = vec![
+        ("", "safari", "\u{2197}", false, WebHit::Outside),
+        (
+            "Annotate",
+            "pencil.tip.crop.circle",
+            "+",
+            b.annotating,
+            WebHit::Annotate,
+        ),
     ];
-    let least = x + cw * 16;
-    let mut shown = Vec::new();
-    let mut used = 0;
-    // The most needed are placed first.
-    for i in [3, 1, 2, 0] {
-        let w = p.label_w(buttons[i].0, Style::Body) + cw * 2 + px * 4;
-        if least + used + w > right {
-            break;
-        }
-        used += w;
-        shown.push(i);
+    // Nothing to list or to send before there is a note.
+    if b.notes > 0 || b.list {
+        buttons.insert(1, (&count, "", &number, b.list, WebHit::Notes));
+        buttons.insert(1, ("Send to Agent", "paperplane", ">", false, WebHit::Send));
     }
-    shown.sort_unstable();
-    for i in shown {
-        let (label, on, act) = buttons[i];
-        right -= web_button(p, right, bar, label, on, hit(act));
+    let wide = |p: &mut Painter<H>, words: &str| match words {
+        "" => size + px * 4,
+        _ => p.label_w(words, Style::Body) + cw * 2 + px * 4,
+    };
+    let all: usize = buttons.iter().map(|b| wide(p, b.0)).sum();
+    let words = x + cw * 30 + all <= right;
+    for (label, symbol, mark, on, act) in buttons {
+        let label = match (words, symbol) {
+            (true, _) => label,
+            (false, "") => mark,
+            (false, _) => "",
+        };
+        if x + cw * 12 + wide(p, label) > right {
+            continue;
+        }
+        if !label.is_empty() {
+            right -= web_button(p, right, bar, label, on, hit(act));
+            continue;
+        }
+        let r = Rect {
+            x: right.saturating_sub(size),
+            y,
+            w: size,
+            h: size,
+        };
+        let color = if on { c.tint } else { c.fg };
+        p.icon_button(r.x, r.y, size, symbol, mark, color, hit(act));
+        right -= size + px * 4;
     }
     let bx = Rect {
         x: x + px * 4,
@@ -2941,7 +2965,7 @@ pub fn browser_bar<H: Clone>(
             let room = bx.w.saturating_sub(cw * 2);
             let (text, color) = match b.url {
                 "about:blank" => ("Address or search", c.dim),
-                url => (url, c.fg),
+                url => (crate::browser::view::shown(url), c.fg),
             };
             p.label(bx.x + cw, bx.y, bx.h, text, color, Style::Body, room);
         }
@@ -6060,8 +6084,9 @@ pub mod tests {
                 hits.iter().all(|(r, _)| r.x + r.w <= w && r.y + r.h <= h),
                 "{name}: inside the pane"
             );
-            if cells == 100 {
-                assert!(has("Send") && has("Outside") && has("Notes"));
+            // Icons where the words don't fit: nothing goes missing.
+            for want in ["Send", "Outside", "Notes"] {
+                assert!(has(want), "{name}: {want}");
             }
         }
     }

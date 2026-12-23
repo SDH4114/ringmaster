@@ -2,10 +2,13 @@
 //! changes, addresses a person types, what may be loaded, and where the
 //! parts of the pane are.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::notes::{self, Element, Note};
 use super::wire::Input;
+use crate::engine::keybind::{KeyName, Trigger, mods};
 use crate::engine::layout::Rect;
 
 /// Where a search goes.
@@ -324,6 +327,62 @@ pub fn parts(pane: Rect, line: usize, row: bool, gap: usize) -> Parts {
     Parts { bar, row, page }
 }
 
+/// Who a shortcut pressed in a page is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum For {
+    /// Text editing, or a key WebKit hands on when the page left it alone.
+    Page,
+    /// Ringmaster has something on it.
+    Window,
+    /// Nobody's yet: the menu bar's own (Hide), then the page's.
+    Anyone,
+}
+
+/// WebKit doesn't give a ⌘ key back once it has it, so it is decided before:
+/// what `bound` has is Ringmaster's, but moving and deleting in a text field
+/// stays the page's. `keys`: the spellings of the one that was pressed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn is_for(keys: &[Trigger], bound: &HashSet<Trigger>) -> For {
+    let text = |t: &Trigger| {
+        let moves = matches!(&t.key, KeyName::Named(n) if n.starts_with("arrow_")
+            || matches!(n.as_str(), "backspace" | "delete" | "home" | "end"));
+        moves && t.mods & (mods::ALT | mods::CTRL) == 0
+    };
+    if !keys.iter().any(|t| t.mods & mods::SUPER != 0) || keys.iter().any(text) {
+        For::Page
+    } else if keys.iter().any(|t| bound.contains(t)) {
+        For::Window
+    } else {
+        For::Anyone
+    }
+}
+
+/// An address as the toolbar shows it: without what every page has. One
+/// that isn't encrypted says so, except on this computer.
+pub fn shown(url: &str) -> &str {
+    let short = |s: &'static str| url.strip_prefix(s);
+    let text = short("https://").or_else(|| {
+        short("http://").filter(|rest| {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+            matches!(name, "localhost" | "127.0.0.1" | "[::1]") || name.ends_with(".localhost")
+        })
+    });
+    // `localhost:1@evil.com` is a user's name at another place.
+    let named = |t: &str| {
+        t.split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .contains('@')
+    };
+    let text = text.filter(|t| !named(t)).unwrap_or(url);
+    match text.strip_suffix('/') {
+        Some(host) if !host.is_empty() && !host.contains('/') => host,
+        _ => text,
+    }
+}
+
 /// A rectangle of window pixels as a subview's frame in points (x, y,
 /// width, height). `flipped`: the parent view's y grows downward; else it
 /// is measured from the parent's bottom, `height` points high.
@@ -371,6 +430,65 @@ mod tests {
             ("кот", "https://duckduckgo.com/?q=%D0%BA%D0%BE%D1%82"),
         ] {
             assert_eq!(address(typed), Ok(url.to_string()), "{typed}");
+        }
+    }
+
+    #[test]
+    fn shortcuts_in_a_page_go_where_they_belong() {
+        use crate::engine::input::triggers_at;
+        use crate::engine::keybind::Keybinds;
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let mut binds = Keybinds::default();
+        let bad = binds.apply(
+            "keybind = super+t=new_tab
+keybind = super+arrow_left=previous_tab
+keybind = super+alt+arrow_left=previous_tab
+keybind = super+k>s=new_tab
+keybind = ctrl+tab=next_tab",
+        );
+        assert!(bad.is_empty(), "{bad:?}");
+        let bound = binds.first_keys();
+        let at =
+            |code, plain: &str, m| is_for(&triggers_at(PhysicalKey::Code(code), plain, m), &bound);
+        let cmd = mods::SUPER;
+        assert_eq!(at(KeyCode::KeyT, "t", cmd), For::Window);
+        // Another keyboard layout, and the first key of a sequence.
+        assert_eq!(at(KeyCode::KeyT, "е", cmd), For::Window);
+        assert_eq!(at(KeyCode::KeyK, "k", cmd), For::Window);
+        // Nothing is on it: the page may have it.
+        assert_eq!(at(KeyCode::KeyB, "b", cmd), For::Anyone);
+        assert_eq!(at(KeyCode::KeyT, "T", cmd | mods::SHIFT), For::Anyone);
+        // To the start of the line, whatever is bound; not a split's key.
+        assert_eq!(at(KeyCode::ArrowLeft, "\u{f702}", cmd), For::Page);
+        assert_eq!(at(KeyCode::Backspace, "\u{7f}", cmd), For::Page);
+        assert_eq!(
+            at(KeyCode::ArrowLeft, "\u{f702}", cmd | mods::ALT),
+            For::Window
+        );
+        // Without ⌘ WebKit hands on what the page left alone.
+        assert_eq!(at(KeyCode::Tab, "\t", mods::CTRL), For::Page);
+        assert_eq!(at(KeyCode::KeyT, "t", 0), For::Page);
+    }
+
+    #[test]
+    fn a_shown_address_says_what_matters() {
+        for (url, text) in [
+            ("https://docs.rs/", "docs.rs"),
+            ("https://docs.rs/serde/", "docs.rs/serde/"),
+            ("http://localhost:5173/", "localhost:5173"),
+            ("http://127.0.0.1:18765/a?b=c", "127.0.0.1:18765/a?b=c"),
+            ("http://app.localhost/", "app.localhost"),
+            ("http://[::1]:3000/", "[::1]:3000"),
+            // Not encrypted, and a name that only looks like this computer.
+            ("http://example.com/", "http://example.com/"),
+            ("http://localhost.evil.com/x", "http://localhost.evil.com/x"),
+            (
+                "http://localhost:1@evil.com/",
+                "http://localhost:1@evil.com/",
+            ),
+            ("about:blank", "about:blank"),
+        ] {
+            assert_eq!(shown(url), text, "{url}");
         }
     }
 

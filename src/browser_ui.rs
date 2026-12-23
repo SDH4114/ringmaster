@@ -30,6 +30,9 @@ struct BrowserUi {
     notice: Option<(String, Option<String>)>,
     list: bool,
     annotating: bool,
+    /// The page had the keyboard when something came over it or the person
+    /// went elsewhere: it gets it back after that.
+    keys_later: bool,
 }
 
 /// The words of a note being written.
@@ -237,6 +240,10 @@ impl App {
         }
         let glass = self.glass_ok && self.user.config.liquid_glass;
         let inspect = self.user.config.web_inspector;
+        if self.web_keys.is_empty() {
+            self.web_keys = Rc::new(self.user.keybinds.first_keys());
+        }
+        let pending = !(self.pending_keys.is_empty() && self.key_tables.is_empty());
         for (wid, w) in &mut self.wins {
             let panes: Vec<PaneId> = w
                 .panes
@@ -371,6 +378,7 @@ impl App {
                     || w.ghost.is_some()
                     || w.drop.is_some()
                     || w.inspector && w.focused == id;
+                let had_keys = view.has_keys();
                 view.show(&w.window, page.filter(|_| !hidden), &over);
                 let modal = w.popup.is_some()
                     || w.palette.is_some()
@@ -378,8 +386,14 @@ impl App {
                     || w.space_form.is_some()
                     || w.cmd_form.is_some()
                     || w.notice.is_some();
-                if view.has_keys() && (hidden || modal || b.ui.typing() || w.focused != id) {
+                // The next key of a sequence is Ringmaster's as well.
+                let away = hidden || modal || pending || b.ui.typing() || b.ui.list;
+                view.keys(w.focused == id && !away, &self.web_keys);
+                if had_keys && (away || w.focused != id) {
                     view.give_keys_back(&w.window);
+                    b.ui.keys_later = true;
+                } else if !away && w.focused == id && std::mem::take(&mut b.ui.keys_later) {
+                    view.take_keys();
                 }
             }
         }
@@ -549,6 +563,7 @@ impl App {
                         view.load(&url);
                     }
                     (b.tried, ui.notice) = (url, None);
+                    ui.keys_later = true;
                 }
                 Err(why) => ui.notice = Some((why, None)),
             }
@@ -604,6 +619,12 @@ impl App {
         let b = self.browsers.get_mut(&id)?;
         let keys = b.view.as_ref().is_some_and(webview::View::has_keys);
         let what = match action {
+            // What was typed into the page; else a closed tab, as anywhere.
+            Action::Undo | Action::Redo => {
+                let redo = matches!(action, Action::Redo);
+                let page = b.view.as_ref().filter(|_| keys && !b.ui.typing());
+                return page.is_some_and(|v| v.undo(redo)).then_some(true);
+            }
             Action::CopyToClipboard => webview::Edit::Copy,
             Action::PasteFromClipboard => webview::Edit::Paste,
             Action::SelectAll => webview::Edit::SelectAll,
@@ -640,6 +661,7 @@ impl App {
                         *all = true;
                     }
                 }
+                webview::Edit::Cut => {}
             }
         } else if keys && let Some(view) = &b.view {
             view.edit(what);

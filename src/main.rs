@@ -2013,6 +2013,8 @@ struct App {
     program_keys: bool,
     /// Browser panes: the web view and what the window knows of each.
     browsers: HashMap<PaneId, Browser>,
+    /// The keys that stay Ringmaster's in a page; empty = not looked up yet.
+    web_keys: Rc<HashSet<engine::keybind::Trigger>>,
     /// The next pane is local whatever space is current (a new space or
     /// window being made).
     local_next: bool,
@@ -2222,6 +2224,7 @@ impl App {
             recording_key: false,
             program_keys: false,
             browsers: HashMap::new(),
+            web_keys: Rc::default(),
             local_next: false,
             env_next: None,
             workspace_retry: Default::default(),
@@ -12518,6 +12521,7 @@ impl App {
         self.start_status_command();
         self.palette_entries = palette::with_plugins();
         self.shortcuts = None;
+        self.web_keys = Rc::default();
         self.theme_name = self.configured_theme();
         self.theme_picked = false;
         self.install_menu_bar();
