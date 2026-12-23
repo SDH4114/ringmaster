@@ -393,13 +393,18 @@ impl App {
         let mut found = top::ports_of(&self.first_programs());
         found.retain(|(_, p)| p.number == port);
         found.sort_by_key(|(id, _)| !here.contains(id));
-        let pane = found.first().map(|(id, _)| *id);
-        let pane = pane.and_then(|id| self.wins.values().find_map(|w| w.panes.get(&id)));
-        let printed = pane.map(|p| p.term.recent_text(2000)).unwrap_or_default();
-        let address = procs::address(port, &printed);
+        let address = self.port_address(port, found.first().map(|(id, _)| *id));
         if let Err(e) = os::open_command().arg(&address).spawn() {
             self.error_toast("Couldn't open the browser", &e.to_string());
         }
+    }
+
+    /// The address of the server on `port`, as the terminal of `pane`
+    /// printed it.
+    fn port_address(&self, port: u16, pane: Option<PaneId>) -> String {
+        let pane = pane.and_then(|id| self.wins.values().find_map(|w| w.panes.get(&id)));
+        let printed = pane.map(|p| p.term.recent_text(2000)).unwrap_or_default();
+        procs::address(port, &printed)
     }
 
     /// Looks at the programs in the terminals on a thread, when something

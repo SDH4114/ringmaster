@@ -758,8 +758,7 @@ impl App {
     /// The program of a chat pane: `ring chat <args>` with the PATH of the
     /// user's shell.
     fn chat_spec(&self, args: Vec<String>, cwd: PathBuf) -> shell::SpawnSpec {
-        let mut argv = vec!["ring".to_string(), "chat".to_string()];
-        argv.extend(args);
+        let argv = program_argv(args);
         let mut spec = daemon::server::default_spec(&self.user, &argv, cwd);
         spec.program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ring"));
         spec.argv = argv;

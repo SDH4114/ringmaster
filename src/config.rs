@@ -173,6 +173,8 @@ panel_width = 34
 # opened or pushed to under its answer in a chat. While they show, or their
 # checks run, GitHub is asked through your `gh` every minute or two.
 pull_request_status = true
+# Safari's web inspector may look into pages of browser panes.
+web_inspector = false
 # SSH machines in the sidebar (user@host or a Host from ~/.ssh/config).
 # A space on a machine starts `ssh -t <machine>` for its tabs and splits.
 machines = []
@@ -361,6 +363,7 @@ pub struct Config {
     pub worktree_dir: String,
     pub panel_width: u16,
     pub pull_request_status: bool,
+    pub web_inspector: bool,
     pub machines: Vec<String>,
     pub agent_toasts: bool,
     pub notify_finished: bool,
@@ -458,6 +461,7 @@ impl Default for Config {
             worktree_dir: "~/.ring/worktrees".into(),
             panel_width: 34,
             pull_request_status: true,
+            web_inspector: false,
             machines: Vec::new(),
             agent_toasts: true,
             notify_finished: true,

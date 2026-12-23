@@ -377,6 +377,7 @@ pub fn with_plugins() -> Vec<(String, Action)> {
 const COMMANDS: &[(&str, &str)] = &[
     ("New Window", "new_window"),
     ("New Tab", "new_tab"),
+    ("New Browser Tab", "open_browser"),
     ("Open File in Editor…", "edit_file"),
     ("Reset Settings to Defaults…", "reset_settings"),
     ("Import Settings From Ghostty…", "import_settings:ghostty"),
