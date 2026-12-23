@@ -1324,7 +1324,18 @@ pub fn empty_screen<H: Clone>(
     let title_h = ch * 2;
     let sub_h = ch + ch / 2;
     let bh = ch + ch / 2;
-    let block = big + px * 16 + title_h + sub_h + px * 20 + bh;
+    let room = area.w.saturating_sub(px * 24);
+    let sub = wrap(p, sub, Style::Body, room);
+    let widths: Vec<usize> = buttons
+        .iter()
+        .map(|(l, _)| (p.label_w(l, Style::Body) + px * 32).min(room))
+        .collect();
+    let total = widths.iter().sum::<usize>() + buttons.len().saturating_sub(1) * px * 10;
+    // Without the room for a row they stand below each other.
+    let column = total > room;
+    let rows = if column { buttons.len().max(1) } else { 1 };
+    let buttons_h = rows * bh + (rows - 1) * px * 8;
+    let block = big + px * 16 + title_h + sub_h * sub.len() + px * 20 + buttons_h;
     let mut y = area.y + area.h.saturating_sub(block) / 2;
     let cx = area.x + area.w / 2;
     p.symbol(
@@ -1347,24 +1358,18 @@ pub fn empty_screen<H: Clone>(
         area.w,
     );
     y += title_h;
-    let sw = p.label_w(sub, Style::Body).min(area.w);
-    p.label(
-        cx.saturating_sub(sw / 2),
-        y,
-        sub_h,
-        sub,
-        c.dim,
-        Style::Body,
-        area.w,
-    );
-    y += sub_h + px * 20;
-    let widths: Vec<usize> = buttons
-        .iter()
-        .map(|(l, _)| p.label_w(l, Style::Body) + px * 32)
-        .collect();
-    let total = widths.iter().sum::<usize>() + buttons.len().saturating_sub(1) * px * 10;
+    for line in &sub {
+        let sw = p.label_w(line, Style::Body).min(area.w);
+        let x = cx.saturating_sub(sw / 2);
+        p.label(x, y, sub_h, line, c.dim, Style::Body, area.w);
+        y += sub_h;
+    }
+    y += px * 20;
     let mut x = cx.saturating_sub(total / 2);
     for (n, ((label, h), bw)) in buttons.iter().zip(widths).enumerate() {
+        if column {
+            x = cx.saturating_sub(bw / 2);
+        }
         let b = Rect { x, y, w: bw, h: bh };
         let primary = n == 0;
         let over = p.hovered(b);
@@ -1376,9 +1381,13 @@ pub fn empty_screen<H: Clone>(
         };
         p.round(b, bh / 2, fill);
         let tc = if primary { white } else { c.fg };
-        p.label(x + px * 16, y, bh, label, tc, Style::Body, bw);
+        let inside = bw.saturating_sub(px * 32);
+        p.label(x + px * 16, y, bh, label, tc, Style::Body, inside);
         p.hit(b, h.clone());
-        x += bw + px * 10;
+        match column {
+            true => y += bh + px * 8,
+            false => x += bw + px * 10,
+        }
     }
 }
 
@@ -6844,5 +6853,37 @@ pub mod tests {
         let mid = b.x + b.w / 2;
         assert!(mid.abs_diff(w / 2) <= r.ui_w, "centered");
         snapshot("empty_screen", &buf, w, h);
+
+        // A narrow pane between two bars: nothing gets over its edges.
+        let mut frame = Frame::pixels(&mut buf, w, h);
+        let mut p = Painter {
+            clip: None,
+            r: &mut r,
+            frame: &mut frame,
+            c: Colors::of(&theme),
+            hover: None,
+            tick: 0,
+            hits: Vec::new(),
+            glass: false,
+        };
+        let area = Rect {
+            x: w / 3,
+            y: 0,
+            w: w / 3,
+            h,
+        };
+        let three = [
+            ("New Terminal", T::New),
+            ("Start Agent", T::Foot("agent")),
+            ("Close Space", T::Foot("close")),
+        ];
+        empty_screen(&mut p, area, "No terminals", OPEN_HERE, &three);
+        assert_eq!(p.hits.len(), 3);
+        for (b, _) in &p.hits {
+            assert!(b.x >= area.x && b.x + b.w <= area.x + area.w, "{b:?}");
+            assert!(b.y + b.h <= h, "{b:?}");
+        }
+        assert!(p.hits[0].0.y + p.hits[0].0.h <= p.hits[1].0.y);
+        snapshot("empty_screen_narrow", &buf, w, h);
     }
 }
