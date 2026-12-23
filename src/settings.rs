@@ -197,7 +197,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
                 item(
                     "pull_request_status",
                     "Pull request status",
-                    "How they stand, in Changes and in chats, asked through your gh",
+                    "How they stand, in Changes and in chats, asked through your gh or glab",
                     Kind::Bool,
                 ),
                 item(

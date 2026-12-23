@@ -145,7 +145,7 @@ sidebar_width = 30
 # the dimmer detail (joined with " · "; a token without a value is left out).
 # Space rows: name, branch, sync (↑ahead ↓behind its upstream, counted every
 # 30 s without fetching), pr (the branch's pull request, asked through
-# `gh`), ports (servers running in its terminals), machine, folder, path,
+# `gh`, on GitLab the merge request, through `glab`), ports (servers running in its terminals), machine, folder, path,
 # tabs, muted.
 # Agent cards: agent, state, place, space, tab, folder, title, terminal,
 # and $<key> for a terminal's label (`ring label t3 task="fix login"`).
@@ -171,8 +171,12 @@ worktree_dir = "~/.ring/worktrees"
 panel_width = 34
 # Show how pull requests stand: the branch's above Changes, those an agent
 # opened or pushed to under its answer in a chat. While they show, or their
-# checks run, GitHub is asked through your `gh` every minute or two.
+# checks run, GitHub is asked through your `gh` every minute or two (GitLab
+# through your `glab`).
 pull_request_status = true
+# Hosts that run GitLab, as "git.example.com". gitlab.com is known, and so is
+# every host `glab` is signed in to (glab auth login --hostname HOST).
+gitlab_hosts = []
 # SSH machines in the sidebar (user@host or a Host from ~/.ssh/config).
 # A space on a machine starts `ssh -t <machine>` for its tabs and splits.
 machines = []
@@ -367,6 +371,7 @@ pub struct Config {
     pub worktree_dir: String,
     pub panel_width: u16,
     pub pull_request_status: bool,
+    pub gitlab_hosts: Vec<String>,
     pub machines: Vec<String>,
     pub agent_toasts: bool,
     pub notify_finished: bool,
@@ -466,6 +471,7 @@ impl Default for Config {
             worktree_dir: "~/.ring/worktrees".into(),
             panel_width: 34,
             pull_request_status: true,
+            gitlab_hosts: Vec::new(),
             machines: Vec::new(),
             agent_toasts: true,
             notify_finished: true,

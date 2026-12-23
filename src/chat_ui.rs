@@ -384,7 +384,7 @@ impl App {
                     };
                     let tx = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let found = pr::repair(&pr::gh::Gh::new(&cwd), &url);
+                        let found = pr::repair(&*pr::hub::about(&cwd, Some(&url)), &url);
                         let _ = tx.send_event(UserEvent::PullRepair(id, found));
                     });
                 }
@@ -540,7 +540,7 @@ impl App {
             return;
         }
         sound::play(sound);
-        let mut body = format!("#{} {}", b.number, b.title);
+        let mut body = format!("{} {}", b.name(), b.title);
         if b.failed > 0 {
             body += &format!(": {} failed", b.failed);
         }

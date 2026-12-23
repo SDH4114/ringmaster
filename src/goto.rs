@@ -158,17 +158,18 @@ impl Pool {
             to,
             icon: None,
         };
-        let number = query.starts_with('#') || query.starts_with("https://github.com/");
+        let page = |q: &str| q.starts_with("https://github.com/") || q.contains("/-/");
+        let number = query.starts_with(['#', '!']) || page(query);
         if number
             && self.root.is_some()
             && let Some(what) = crate::pr::source::asks(query)
         {
-            let name = match what.contains('/') {
-                true => what.clone(),
-                false => format!("#{what}"),
+            let title = format!("New worktree from {}", crate::pr::source::written(&what));
+            let detail = match query.starts_with('!') || query.contains("/-/") {
+                true => "issue or merge request",
+                false => "issue or pull request",
             };
-            let title = format!("New worktree from {name}");
-            return Some(place(title, "issue or pull request", To::From(what)));
+            return Some(place(title, detail, To::From(what)));
         }
         if let Some(link) = link(query) {
             return Some(place(format!("Open {link}"), "browser", To::Link(link)));
@@ -426,6 +427,15 @@ mod tests {
         assert_eq!(
             first(&p, issue),
             Some((new.clone(), To::From(issue.into())))
+        );
+        let merge = "https://gitlab.com/g/s/r/-/merge_requests/12";
+        assert_eq!(
+            first(&p, "!12"),
+            Some((new.clone(), To::From("merge/12".into())))
+        );
+        assert_eq!(
+            first(&p, merge),
+            Some((new.clone(), To::From(merge.into())))
         );
         // A number alone is a search.
         assert!(p.rows("12").is_empty());

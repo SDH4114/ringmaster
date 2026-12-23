@@ -65,17 +65,18 @@ The folder keeps its name, since the agent works in it. A branch that was pushed
 
 ### Start from an issue, a pull request or a branch
 
-**Spaces + → New Worktree From…**, ⌘⌥B (Linux: Ctrl+Shift+Alt+B) or `workspace_from` lists the open pull requests and issues of the repository on GitHub, the last touched first, and its branches. Search in it, or type a number or paste an address to get one that isn't listed. GitHub is asked through `gh`; without it the list has the branches.
+**Spaces + → New Worktree From…**, ⌘⌥B (Linux: Ctrl+Shift+Alt+B) or `workspace_from` lists the open pull requests and issues of the repository on GitHub, the last touched first, and its branches. Search in it, or type a number or paste an address to get one that isn't listed. GitHub is asked through `gh`, GitLab through `glab`; without them the list has the branches.
 
 - **Enter** fills in the New Worktree window. ⌘Enter makes the worktree at once with the first installed agent.
 - **An issue** gets a branch like `12-fold-the-sidebar` from the default branch. Its title, address and text wait in the agent's message field, quoted, for you to finish and send. A pull request opened from that branch gets "Closes #12".
 - **A pull request** is checked out with `gh pr checkout` as its own branch, or `pr-12` when it comes from a fork. Push and Pull go where it came from.
+- **A merge request** (`!12`, on GitLab) is checked out with `glab mr checkout`, as `mr-12` when it comes from a fork. A number alone is the issue with it, else the merge request.
 - **A branch** that is only on the remote gets a local one that follows it.
 - One that is checked out already opens its folder instead.
 
 The branch it starts from is fetched first, so the work begins with what is on the remote now. The other ways to make a worktree fetch nothing.
 
-`workspace_from:issue/12`, `:pull/3`, `:branch/feat/x`, a number or an address go straight to that one; a command after it (`workspace_from:12 claude`, or `none` for a plain shell) skips the window.
+`workspace_from:issue/12`, `:pull/3`, `:merge/3`, `:branch/feat/x`, a number or an address go straight to that one; a command after it (`workspace_from:12 claude`, or `none` for a plain shell) skips the window.
 
 The project's saved root stays fixed when a terminal changes directory. Terminal cwd is still used to restore each shell and for commands that inherit its cwd.
 
@@ -185,7 +186,7 @@ In a local repository, **Stage File** puts the selected file's current changes i
 - **New**: a terminal, the installed agents, a worktree from an issue, a pull request or a branch.
 - **Continue a session**: saved sessions of the agents in this folder. One that is open is shown instead of being started twice.
 
-Typed as they are: `#12` or a GitHub address makes a worktree from it, a web address or `localhost:3000` opens in the browser, `~/folder` opens as a space and `~/notes.txt` in the editor. In an editor tab Cmd-P is the editor's own file finder.
+Typed as they are: `#12`, `!12` (a merge request) or an address on GitHub or GitLab makes a worktree from it, a web address or `localhost:3000` opens in the browser, `~/folder` opens as a space and `~/notes.txt` in the editor. In an editor tab Cmd-P is the editor's own file finder.
 
 - **Jump to Workspace…** in the command palette searches open spaces across windows by name, branch, host or path.
 - **Find Files in Project…** matches words in any order and favors names over directories. **Search Text in Project…** opens the project root in Files and searches contents. Use the two magnifying glasses for the current folder, or right-click a folder to narrow the search.

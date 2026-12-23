@@ -51,6 +51,7 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Task schedules with run history; a setup script needs a yes, agents can only write schedules that are off.
 - [ ] Event triggers.
 - [x] Dictation into chats and terminals, on this Mac only (macOS).
+- [x] GitLab like GitHub, through `glab`: merge requests with their jobs, chats' cards, worktrees from issues and merge requests. Not tried with the real program yet.
 - [ ] GitHub, Linear, Jira and Slack integrations, with per-project permissions.
 - [ ] Manage skills, tools, MCP servers, plugin catalogs and declarative plugin interfaces.
 

@@ -2,6 +2,7 @@
 //! on GitHub yet, and what a new pull request would bring.
 
 use super::gh::Pr;
+use super::hub::{self, Service};
 use super::prompt::Branch;
 use crate::gitreview::{Sync, SyncPlan};
 use crate::review::repo::{git, line};
@@ -39,30 +40,58 @@ pub struct Local {
     pub place: Option<Place>,
 }
 
-/// OWNER and REPO of a remote's address; None for a folder.
-pub fn repo_of(url: &str) -> Option<(&str, &str)> {
+/// Host (with a web server's port) and path of a remote's address; None for
+/// a folder.
+fn parts(url: &str) -> Option<(&str, &str)> {
     let url = url.trim().trim_end_matches('/');
     if url.starts_with(['/', '.', '~']) || url.starts_with("file:") {
         return None;
     }
-    let mut parts = url.trim_end_matches(".git").rsplit(['/', ':']);
-    let (name, owner) = (parts.next()?, parts.next()?);
-    let login = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
-    (!owner.is_empty() && owner.bytes().all(login)).then_some((owner, name))
+    let (host, path) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (host, path) = rest.split_once('/')?;
+            let host = host.rsplit('@').next()?;
+            match scheme {
+                "http" | "https" => (host, path),
+                // SSH has a port of its own.
+                _ => (host.split(':').next()?, path),
+            }
+        }
+        // `git@github.com:ana/shop`; without a colon it's a folder.
+        None => match url.split_once(':') {
+            Some((host, path)) if !host.contains('/') => (host.rsplit('@').next()?, path),
+            _ => ("", url),
+        },
+    };
+    Some((host, path.trim_matches('/').trim_end_matches(".git")))
+}
+
+/// Who has the repository at a remote's address, and its name; None for a
+/// folder. On GitLab the owner may be a group in a group: `tools/web`.
+pub fn repo_of(url: &str) -> Option<(&str, &str)> {
+    let (owner, name) = parts(url)?.1.rsplit_once('/')?;
+    let part = |p: &str| {
+        let fits = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+        !p.is_empty() && p.bytes().all(fits)
+    };
+    (!name.is_empty() && owner.split('/').all(part)).then_some((owner, name))
+}
+
+/// The host at a remote's address, or its name in ~/.ssh/config.
+pub fn host_of(url: &str) -> Option<String> {
+    let (host, _) = parts(url)?;
+    (!host.is_empty()).then(|| host.to_lowercase())
+}
+
+/// `OWNER/REPO` at a remote's address.
+pub fn path_of(url: &str) -> Option<String> {
+    repo_of(url).map(|(owner, name)| format!("{owner}/{name}"))
 }
 
 /// The page of the repository at a remote's address.
 pub fn page_of(url: &str) -> Option<String> {
     let (owner, name) = repo_of(url)?;
-    let url = without_login(url.trim());
-    let (scheme, rest) = url.split_once("://").unwrap_or(("ssh", &url));
-    let host = rest.split('/').next()?;
-    // `github.com:ana/shop`, `ssh://git@github.com:22/ana/shop`; a port of
-    // a web server stays.
-    let host = match scheme {
-        "http" | "https" => host,
-        _ => host.split(':').next()?,
-    };
+    let (host, _) = parts(url)?;
     host.contains('.')
         .then(|| format!("https://{host}/{owner}/{name}"))
 }
@@ -70,9 +99,16 @@ pub fn page_of(url: &str) -> Option<String> {
 /// Whether the address is `repo`'s (OWNER/REPO). Only the owner counts: a
 /// renamed repository keeps its old addresses.
 fn is_of(url: &str, repo: &str) -> bool {
-    let owner = repo.split('/').next().unwrap_or_default();
+    let owner = repo.rsplit_once('/').map_or("", |(owner, _)| owner);
     // A folder doesn't say whose it is.
     !owner.is_empty() && repo_of(url).is_none_or(|(o, _)| o.eq_ignore_ascii_case(owner))
+}
+
+/// The number in `refs/pull/3/head`, GitLab's `refs/merge-requests/3/head`.
+pub fn read_only(what: &str) -> Option<u64> {
+    ["refs/pull/", "refs/merge-requests/"]
+        .iter()
+        .find_map(|p| what.strip_prefix(p)?.strip_suffix("/head")?.parse().ok())
 }
 
 /// Where `branch` comes from, if that is the pull request's branch: the
@@ -84,8 +120,9 @@ fn place(root: &Path, branch: &str, pr: &Pr) -> Option<Place> {
     let remote = conf("pushRemote").or_else(|| conf("remote"));
     if let (Some(remote), Some(what)) = (remote.filter(|r| r != "."), conf("merge")) {
         let url = address(&remote).unwrap_or_else(|| remote.clone());
-        // `gh pr checkout` of a fork that lets nobody else push.
-        let reads = what == format!("refs/pull/{}/head", pr.number);
+        // `gh pr checkout` of a fork that lets nobody else push; `glab mr
+        // checkout` of one that can't be reached.
+        let reads = read_only(&what) == Some(pr.number);
         if reads || what == theirs && is_of(&url, &pr.from) {
             return Some(Place { remote, what });
         }
@@ -225,10 +262,13 @@ pub fn home(dir: &Path, pull: &crate::chat::pulls::Pull) -> PathBuf {
         Pull::Pushed { to, .. } => is_remote(r, to),
         Pull::Opened(url) => {
             let page = url.split("/pull/").next().unwrap_or_default();
+            let page = page.split("/-/").next().unwrap_or_default();
             let all = git(r, &["remote", "-v"], None).unwrap_or_default();
             let all = String::from_utf8_lossy(&all);
             let mut urls = all.lines().filter_map(|l| l.split_whitespace().nth(1));
-            urls.any(|u| page_of(u).is_some_and(|p| p.eq_ignore_ascii_case(page)))
+            // A server of its own may do without https.
+            let bare = |p: &str| p.split_once("://").map(|(_, p)| p.to_lowercase());
+            urls.any(|u| page_of(u).is_some_and(|p| bare(&p) == bare(page)))
         }
     };
     let repos = crate::taskfolder::repos(dir);
@@ -266,17 +306,26 @@ fn without_login(url: &str) -> String {
     }
 }
 
-/// The repository's form for a pull request.
+/// The repository's form for a pull request: GitHub's places for it, or
+/// GitLab's (doc/user/project/description_templates.md, "default.md" in any
+/// case).
 fn template(root: &Path) -> String {
-    [".github", "", "docs"]
+    const HUB: [&str; 2] = ["pull_request_template.md", "pull_request_template.txt"];
+    let hub = [".github", "", "docs"].map(|d| (d, &HUB[..]));
+    let lab = [(".gitlab/merge_request_templates", &["default.md"][..])];
+    let places = match hub::guess(root) {
+        Service::GitHub => &hub[..],
+        Service::GitLab => &lab[..],
+    };
+    places
         .iter()
-        .filter_map(|d| std::fs::read_dir(root.join(d)).ok())
-        .flatten()
-        .flatten()
-        .find(|e| {
+        .filter_map(|(d, names)| Some((std::fs::read_dir(root.join(d)).ok()?, names)))
+        .flat_map(|(dir, names)| dir.flatten().map(move |e| (e, names)))
+        .find(|(e, names)| {
             let name = e.file_name().to_string_lossy().to_lowercase();
-            ["pull_request_template.md", "pull_request_template.txt"].contains(&&*name)
+            names.contains(&&*name)
         })
+        .map(|(e, _)| e)
         .and_then(|e| std::fs::read_to_string(e.path()).ok())
         .unwrap_or_default()
 }
@@ -335,6 +384,7 @@ pub fn changes(root: &Path, base: &str, head: &str) -> Result<Branch, String> {
     }
     let range = format!("{from}...HEAD");
     Ok(Branch {
+        service: hub::guess(root),
         head: head.into(),
         base: base.into(),
         commits,
@@ -401,6 +451,51 @@ mod tests {
         for url in ["/srv/ana/shop.git", "../hub.git", "work:ana/shop.git", ""] {
             assert_eq!(page(url), "", "{url}");
         }
+    }
+
+    #[test]
+    fn groups_in_groups() {
+        for url in [
+            "git@gitlab.com:tools/web/shop.git",
+            "ssh://git@gitlab.com:2222/tools/web/shop.git",
+            "https://oauth2:token@gitlab.com/tools/web/shop/",
+        ] {
+            assert_eq!(repo_of(url), Some(("tools/web", "shop")), "{url}");
+            assert_eq!(host_of(url).as_deref(), Some("gitlab.com"), "{url}");
+            let page = "https://gitlab.com/tools/web/shop";
+            assert_eq!(page_of(url).as_deref(), Some(page), "{url}");
+        }
+        assert_eq!(path_of("work:a.b/shop.git").as_deref(), Some("a.b/shop"));
+        assert_eq!(host_of("Work:a.b/shop.git").as_deref(), Some("work"));
+        for url in ["https://github.com/shop", "/srv/ana/shop", "", "a/b"] {
+            assert_eq!(host_of(url).filter(|_| repo_of(url).is_some()), None);
+        }
+        // The same name in another group is another repository.
+        assert!(is_of("git@gitlab.com:tools/web/shop.git", "tools/web/shop"));
+        assert!(!is_of(
+            "git@gitlab.com:tools/app/shop.git",
+            "tools/web/shop"
+        ));
+        let head = head_ref("git@gitlab.com:ana/shop.git", "tools/web/shop", "x");
+        assert_eq!(head, "ana:x");
+    }
+
+    #[test]
+    fn gitlab_has_its_own_form_and_refs() {
+        let t = branch("mr-words");
+        run(
+            &t,
+            &["remote", "add", "origin", "git@gitlab.com:ana/shop.git"],
+        );
+        write(&t, ".github/pull_request_template.md", "## Hub\n");
+        assert_eq!(template(&t.0), "");
+        write(&t, ".gitlab/merge_request_templates/Default.md", "## Lab\n");
+        assert_eq!(template(&t.0), "## Lab\n");
+        let conf = |k: &str, v: &str| run(&t, &["config", &format!("branch.mr-3.{k}"), v]);
+        conf("remote", "origin");
+        conf("merge", "refs/merge-requests/3/head");
+        let p = super::place(&t.0, "mr-3", &pull("bob/shop", "main", "")).unwrap();
+        assert_eq!(p.branch(), None);
     }
 
     #[test]

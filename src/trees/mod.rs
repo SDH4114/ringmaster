@@ -7,7 +7,8 @@ pub mod look;
 pub mod view;
 
 use crate::editor::keys::Event;
-use crate::pr::gh::{Gh, Past};
+use crate::pr::gh::Past;
+use crate::pr::hub::{self, Hub, Service};
 use crate::projectsetup::{Teardown, teardown_of};
 use crate::taskfolder::{self, Task};
 use crate::tui::{LIST_KEYS, Screen, copy, window};
@@ -171,12 +172,13 @@ fn look_into(repos: &[Repo], each: impl Fn(&Worktree, Result<Held, String>, Vec<
 }
 
 /// What GitHub knows of the checkouts of a repository.
-fn pulls(gh: &Gh, r: &Repo) -> Result<Vec<(PathBuf, Past)>, String> {
+fn pulls(gh: &dyn Hub, r: &Repo) -> Result<Vec<(PathBuf, Past)>, String> {
     if crate::pr::local::origin(&r.root).is_empty() {
         return Ok(Vec::new());
     }
     let all = match gh.past() {
         Err(e) if e.contains(crate::pr::gh::ELSEWHERE) => return Ok(Vec::new()),
+        Err(e) if gh.service() == Service::GitLab => return Err(look::not_asked(gh.service(), &e)),
         r => r?,
     };
     let its = |t: &Tree| {
@@ -213,8 +215,12 @@ fn list(place: &Place, json: bool) -> Result<i32, String> {
     });
     let mut found = found.into_inner().unwrap_or_default();
     for r in &mut repos {
-        let online = pulls(&Gh::new(&r.root), r).unwrap_or_else(|e| {
-            eprintln!("ring worktrees: GitHub wasn't asked: {e}");
+        let hub = hub::of(&r.root);
+        let online = pulls(&*hub, r).unwrap_or_else(|e| {
+            match hub.service() {
+                Service::GitHub => eprintln!("ring worktrees: GitHub wasn't asked: {e}"),
+                Service::GitLab => eprintln!("ring worktrees: {e}"),
+            }
             Vec::new()
         });
         for t in &mut r.trees {
@@ -588,7 +594,7 @@ impl Program {
             std::thread::scope(|s| {
                 s.spawn(|| {
                     for r in repos.iter().filter(|r| !r.trees.is_empty()) {
-                        let found = pulls(&Gh::new(&r.root), r);
+                        let found = pulls(&*hub::of(&r.root), r);
                         let _ = tx.send(News::Pulls(r.root.clone(), found));
                     }
                 });
@@ -904,7 +910,7 @@ mod tests {
         let expected = [("trees-list".into(), true), ("two".into(), false)];
         assert_eq!(here, expected);
         // No remote: GitHub isn't asked.
-        let none = Gh::new(Path::new("/nowhere"));
+        let none = crate::pr::gh::Gh::new(Path::new("/nowhere"));
         assert_eq!(pulls(&none, &repos[0]), Ok(Vec::new()));
         let found = Mutex::new(Vec::new());
         look_into(&repos, |t, held, runs| {

@@ -3,7 +3,8 @@
 //! under its answer. GitHub is asked on a thread, and the answer kept for
 //! a while.
 
-use super::gh::{self, Decision, Gh, Merge, Pr, Run, State};
+use super::gh::{self, Decision, Merge, Pr, Run, State};
+use super::hub::{self, Hub, Service};
 use super::{local, source};
 use crate::chat::pulls::Pull;
 use std::collections::HashMap;
@@ -48,6 +49,8 @@ pub enum Found {
     Nothing,
     /// The branch has commits and no pull request.
     CanOpen,
+    /// The same on GitLab.
+    CanOpenMerge,
     Pr(Brief),
 }
 
@@ -94,6 +97,15 @@ impl Brief {
         }
     }
 
+    pub fn service(&self) -> Service {
+        Service::of_page(&self.url)
+    }
+
+    /// "#12", on GitLab "!12".
+    pub fn name(&self) -> String {
+        self.service().numbered(self.number)
+    }
+
     /// For the sidebar: "#12 ✓".
     pub fn short(&self) -> String {
         let mark = match self.tone {
@@ -102,12 +114,12 @@ impl Brief {
             Tone::Good => "✓",
             Tone::Quiet => &self.word,
         };
-        format!("#{} {mark}", self.number)
+        format!("{} {mark}", self.name())
     }
 }
 
-/// Asks GitHub about `branch` of the checkout `root`.
-fn ask(gh: &Gh, root: &Path, branch: &str) -> Result<Found, String> {
+/// Asks GitHub or GitLab about `branch` of the checkout `root`.
+fn ask(gh: &dyn Hub, root: &Path, branch: &str) -> Result<Found, String> {
     if local::origin(root).is_empty() {
         return Ok(Found::Nothing);
     }
@@ -117,15 +129,27 @@ fn ask(gh: &Gh, root: &Path, branch: &str) -> Result<Found, String> {
     let base = crate::review::repo::base(root).unwrap_or_default();
     let base = base.trim_start_matches("origin/");
     let new = base != branch && local::commits(root, base).is_ok_and(|c| !c.is_empty());
-    Ok(if new { Found::CanOpen } else { Found::Nothing })
+    Ok(match (new, gh.service()) {
+        (false, _) => Found::Nothing,
+        (_, Service::GitHub) => Found::CanOpen,
+        (_, Service::GitLab) => Found::CanOpenMerge,
+    })
+}
+
+/// Who knows about a pull request of a chat: its address says it.
+fn hub_of(root: &Path, pull: &Pull) -> Box<dyn Hub> {
+    match pull {
+        Pull::Opened(url) => hub::about(root, Some(url)),
+        Pull::Pushed { .. } => hub::of(root),
+    }
 }
 
 /// Asks GitHub about a pull request a chat opened, or about the branch it
 /// pushed.
-fn ask_about(gh: &Gh, root: &Path, pull: &Pull) -> Result<Found, String> {
+fn ask_about(gh: &dyn Hub, root: &Path, pull: &Pull) -> Result<Found, String> {
     let home = local::home(root, pull);
     if home != root {
-        return ask_about(&Gh::new(&home), &home, pull);
+        return ask_about(&*hub_of(&home, pull), &home, pull);
     }
     let (to, branch) = match pull {
         Pull::Opened(url) => {
@@ -287,10 +311,9 @@ fn look(key: Key, branch: &str, done: impl FnOnce() + Send + 'static) -> (Found,
         let branch = branch.to_string();
         std::thread::spawn(move || {
             let (root, pull) = &key;
-            let gh = Gh::new(root);
             let r = match pull {
-                Some(p) => ask_about(&gh, root, p),
-                None => ask(&gh, root, &branch),
+                Some(p) => ask_about(&*hub_of(root, p), root, p),
+                None => ask(&*hub::of(root), root, &branch),
             };
             if let Ok(mut known) = KNOWN.lock() {
                 known.answer(&key, &branch, r, Instant::now());
@@ -489,6 +512,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ask_about(&gh, &t.0, &pushed(&to, "x")), Ok(Found::Nothing));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_merge_request_has_its_mark() {
+        use super::super::glab::tests as lab;
+        let hub = repo("brief-lab-hub");
+        write(&hub, "a.txt", "one\n");
+        commit(&hub);
+        let t = repo("brief-lab");
+        let d = g::temp("brief-lab");
+        let gl = lab::fake(&d);
+        lab::project(&d);
+        let run = |args: &[&str]| git(&t.0, args, None).unwrap();
+        let to = hub.0.to_string_lossy().into_owned();
+        run(&["remote", "add", "origin", &to]);
+        run(&["fetch", "-q", "origin"]);
+        run(&["reset", "-q", "--hard", "origin/main"]);
+        let Ok(Found::Pr(b)) = ask_about(
+            &gl,
+            &t.0,
+            &Pull::Pushed {
+                to: to.clone(),
+                branch: "feat/fold".into(),
+            },
+        ) else {
+            panic!("no merge request");
+        };
+        assert_eq!((b.short(), b.word.as_str()), ("!12 ✗".into(), "1 failed"));
+        assert_eq!((b.added, b.removed, b.over), (30, 4, 2));
+        // A branch without one.
+        lab::answer(&d, "projects/7/merge_requests", &serde_json::json!([]));
+        std::fs::remove_file(d.join("calls")).unwrap();
+        git(&d, &["init", "-q", "-b", "fold"], None).unwrap();
+        run(&["switch", "-q", "-c", "fold"]);
+        write(&t, "b.txt", "x\n");
+        commit(&t);
+        assert_eq!(ask(&gl, &t.0, "fold"), Ok(Found::CanOpenMerge));
         let _ = std::fs::remove_dir_all(d);
     }
 }

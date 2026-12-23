@@ -3,10 +3,12 @@
 //! stand is asked elsewhere (`pr/brief.rs`).
 
 use super::model::{Item, Kind, ToolKind};
+use crate::pr::hub::Service;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Pull {
-    /// Its address on GitHub, `https://github.com/ana/shop/pull/12`.
+    /// Its address, `https://github.com/ana/shop/pull/12` or
+    /// `https://gitlab.com/ana/shop/-/merge_requests/12`.
     Opened(String),
     /// A branch went to a repository (its address as Git printed it): it
     /// may have a pull request.
@@ -26,12 +28,13 @@ pub fn of(items: &[Item]) -> Vec<Pull> {
         let Kind::Tool(t) = &i.kind else { continue };
         let has = |w: &str| t.target.contains(w);
         // Nearly all commands are about something else.
-        let may = has("gh") && has("pr") || has("git") && has("push");
+        let may = has("gh") && has("pr") || has("glab") && has("mr") || has("git") && has("push");
         if t.kind != ToolKind::Run || !may {
             continue;
         }
         let commands = commands(&t.target);
-        for url in opened_by(&commands, &t.output) {
+        let by = |s| opened_by(s, &commands, &t.output);
+        for url in [by(Service::GitHub), by(Service::GitLab)].concat() {
             let p = Pull::Opened(url);
             if !opened.contains(&p) {
                 opened.push(p);
@@ -46,10 +49,24 @@ pub fn of(items: &[Item]) -> Vec<Pull> {
     if opened.is_empty() { pushed } else { opened }
 }
 
-/// Addresses on lines of their own in the output of `gh pr create`, unless
-/// something else in the script may have printed them.
-fn opened_by(commands: &[Command], output: &str) -> Vec<String> {
-    let creates = |c: &Command| matches!(c.sub("gh"), Some(["pr", "create" | "new"]));
+/// Addresses on lines of their own in the output of `gh pr create`, `glab mr
+/// create` or a push that asks GitLab to open one, unless something else in
+/// the script may have printed them.
+fn opened_by(on: Service, commands: &[Command], output: &str) -> Vec<String> {
+    // docs.gitlab.com/topics/git/commit/#push-options-for-merge-requests
+    let pushes = |c: &Command| {
+        let asks = |w: &String| w.ends_with("merge_request.create");
+        on == Service::GitLab
+            && matches!(c.sub("git"), Some(["push", _]))
+            && c.words.iter().any(asks)
+    };
+    let creates = |c: &Command| {
+        let sub = c.sub(on.program());
+        match on {
+            Service::GitHub => matches!(sub, Some(["pr", "create" | "new"])),
+            Service::GitLab => matches!(sub, Some(["mr", "create" | "new"])) || pushes(c),
+        }
+    };
     let many = commands.iter().filter(|c| creates(c)).count();
     // What only makes its arguments prints nothing: `--body "$(cat …)"`.
     let inside = |c: &Command| {
@@ -64,16 +81,26 @@ fn opened_by(commands: &[Command], output: &str) -> Vec<String> {
     };
     let others = || commands.iter().filter(|c| !creates(c) && !inside(c));
     let lists = others().any(|c| {
-        matches!(
-            c.sub("gh"),
-            Some(["pr", "list" | "ls" | "status"] | ["search", "prs"] | ["api", _])
-        )
+        let sub = c.sub(on.program());
+        match on {
+            Service::GitHub => matches!(
+                sub,
+                Some(["pr", "list" | "ls" | "status"] | ["search", "prs"] | ["api", _])
+            ),
+            Service::GitLab => matches!(sub, Some(["mr", "list" | "ls"] | ["api", _])),
+        }
     });
     if many == 0 || lists {
         return Vec::new();
     }
     let mut found: Vec<String> = Vec::new();
-    for url in output.lines().filter_map(|l| address(l.trim())) {
+    // What the server says to a push comes after "remote:".
+    let said = |l: &'_ str| match commands.iter().any(pushes) {
+        true => address(l.trim().trim_start_matches("remote:").trim()),
+        false => address(l.trim()),
+    };
+    let its = |url: &String| Service::of_page(url) == on;
+    for url in output.lines().filter_map(said).filter(its) {
         // `gh pr view 12`, `echo …/pull/12`: it was there before.
         if !found.contains(&url) && !others().any(|c| c.names(number(&url))) {
             found.push(url);
@@ -87,15 +114,21 @@ fn opened_by(commands: &[Command], output: &str) -> Vec<String> {
 
 /// A pull request's address without what may follow (`/files`).
 pub fn address(text: &str) -> Option<String> {
+    let word = |w: &str| {
+        let ok = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+        !w.is_empty() && w.bytes().all(ok)
+    };
+    if let Some((host, path, n)) = crate::pr::glab::address(text) {
+        let scheme = text.split("://").next()?;
+        let host_is = word(host.split(':').next()?);
+        return (host_is && path.contains('/') && path.split('/').all(word))
+            .then(|| format!("{scheme}://{host}/{path}/-/merge_requests/{n}"));
+    }
     let rest = text.strip_prefix("https://")?;
     let mut parts = rest.split('/');
     let (host, owner, repo) = (parts.next()?, parts.next()?, parts.next()?);
     let pull = parts.next()? == "pull";
     let n = parts.next()?.split(['?', '#']).next()?;
-    let word = |w: &str| {
-        let ok = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
-        !w.is_empty() && w.bytes().all(ok)
-    };
     let number = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     (pull && number && word(host) && word(owner) && word(repo))
         .then(|| format!("https://{host}/{owner}/{repo}/pull/{n}"))
@@ -667,5 +700,71 @@ mod tests {
         // Its pull request says more than the branch.
         let both = [run("git push", out), run("gh pr create -f", NEW)];
         assert_eq!(of(&both), [Pull::Opened(NEW.into())]);
+    }
+
+    #[test]
+    fn a_turn_opens_a_merge_request() {
+        let url = "https://gitlab.com/tools/web/shop/-/merge_requests/12";
+        let made = format!("\nCreating merge request for x into main in tools/web/shop\n\n{url}\n");
+        for command in [
+            "glab mr create --fill --yes",
+            "cd a && glab mr new -t \"$(cat t)\"",
+        ] {
+            assert_eq!(opened(command, &made), [url], "{command}");
+        }
+        // A person's terminal has more around it.
+        assert_eq!(
+            opened("glab mr create", &format!("!12 Fold it (x)\n {url}\n")),
+            [url]
+        );
+        // They were there before.
+        for command in [
+            "glab mr list",
+            "glab mr create && glab mr list",
+            "gh pr create",
+        ] {
+            assert!(opened(command, &made).is_empty(), "{command}");
+        }
+        assert!(opened("glab mr create; echo 12", &made).is_empty());
+        // What a push prints: a page to open one is none, and the one that
+        // is there counts for the pushed branch.
+        let remote = "To gitlab.com:tools/web/shop.git\n * [new branch]      x -> x\n";
+        let page = format!(
+            "remote: To create a merge request for x, visit:\n\
+            remote:   https://gitlab.com/tools/web/shop/-/merge_requests/new?m%5Bx%5D=x\n{remote}"
+        );
+        let there = format!("remote: View merge request for x:\nremote:   {url}\n{remote}");
+        let pushed = [Pull::Pushed {
+            to: "gitlab.com:tools/web/shop.git".into(),
+            branch: "x".into(),
+        }];
+        assert_eq!(of(&[run("git push -u origin x", &page)]), pushed);
+        assert_eq!(of(&[run("git push", &there)]), pushed);
+        assert_eq!(
+            opened("git push && glab mr create --fill", &(page + &made)),
+            [url]
+        );
+        for ask in [
+            "-o merge_request.create",
+            "--push-option=merge_request.create",
+        ] {
+            assert_eq!(opened(&format!("git push {ask} origin x"), &there), [url]);
+        }
+    }
+
+    #[test]
+    fn addresses_of_gitlab() {
+        let of = |u: &str| address(u).unwrap_or_default();
+        let url = "https://git.example.com:8443/a/b.c/d/-/merge_requests/7";
+        assert_eq!(of(&format!("{url}/diffs?x=1")), url);
+        assert_eq!(number(url), "7");
+        for no in [
+            "https://gitlab.com/shop/-/merge_requests/7",
+            "https://gitlab.com/a/$(x)/-/merge_requests/7",
+            "https://gitlab.com/a/b/-/merge_requests/new",
+            "https://gitlab.com/a/b/-/issues/7",
+        ] {
+            assert_eq!(of(no), "", "{no}");
+        }
     }
 }

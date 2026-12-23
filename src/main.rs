@@ -373,6 +373,7 @@ struct WorkspaceCreation {
 
 /// The open list of what new work can start from.
 struct Sources {
+    service: pr::hub::Service,
     wid: WindowId,
     root: PathBuf,
     branches: Vec<pr::source::Item>,
@@ -5284,12 +5285,15 @@ impl App {
                 };
                 let row = match &pull_request {
                     pr::brief::Found::Pr(b) if kind == panels::Kind::Changes => Some((
-                        format!("#{}  {}", b.number, b.title),
+                        format!("{}  {}", b.name(), b.title),
                         b.word.as_str(),
                         pull_color(b.tone, pal, p.c.dim),
                     )),
                     pr::brief::Found::CanOpen if kind == panels::Kind::Changes => {
                         Some(("Create Pull Request…".into(), "", p.c.dim))
+                    }
+                    pr::brief::Found::CanOpenMerge if kind == panels::Kind::Changes => {
+                        Some(("Create Merge Request…".into(), "", p.c.dim))
                     }
                     _ => None,
                 };
@@ -6914,7 +6918,7 @@ impl App {
             let word = match (&r.error, &r.stopped, found) {
                 (Some(e), ..) => (e.lines().next().unwrap_or_default().into(), Tone::Bad),
                 (_, Some(s), _) => (s.title(), Tone::Bad),
-                (_, _, Found::Pr(b)) => (format!("#{} {}", b.number, b.word), b.tone),
+                (_, _, Found::Pr(b)) => (format!("{} {}", b.name(), b.word), b.tone),
                 _ => (branch(), Tone::Quiet),
             };
             words.insert(r.path.clone(), word);
@@ -8524,11 +8528,10 @@ impl App {
                     && request.draft.is_none()
                 {
                     pr::source::note(&path, branch, pr::source::Note::Issue, n);
-                    let issue = pr::gh::Gh::new(&path).issue(n);
-                    request.draft = Some(
-                        issue
-                            .map_or_else(|_| pr::source::short_draft(n), |i| pr::source::draft(&i)),
-                    );
+                    let hub = pr::hub::of(&path);
+                    let short = |_| pr::source::short_draft(hub.service(), n);
+                    request.draft =
+                        Some(hub.issue(n).map_or_else(short, |i| pr::source::draft(&i)));
                 }
                 let runs = |s: &Setup| {
                     s.config
@@ -10875,6 +10878,11 @@ impl App {
             && self.space_folder().is_some_and(|d| {
                 worktree::toplevel(&d).is_ok() || !taskfolder::repos(&d).is_empty()
             });
+        let on = match self.space_folder().filter(|_| repo) {
+            Some(d) => pr::hub::guess(&d),
+            None => pr::hub::Service::GitHub,
+        };
+        let from = format!("issue, {}, branch", on.request());
         let mut out = vec![
             item(
                 "New Space…",
@@ -10900,7 +10908,7 @@ impl App {
             out.push(wt);
             let mut from = item(
                 "New Worktree From…",
-                "issue, pull request, branch",
+                &from,
                 chrome::PULL_SYMBOL,
                 Action::WorkspaceFrom(String::new()),
             );
@@ -16081,6 +16089,8 @@ impl ApplicationHandler<UserEvent> for App {
                 });
                 if let Some(s) = self.sources.as_mut().filter(|s| s.root == root) {
                     s.online = Some(said);
+                    // Known by now, whoever it is.
+                    s.service = pr::hub::guess(&root);
                 }
                 self.fill_sources();
             }
