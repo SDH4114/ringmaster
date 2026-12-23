@@ -26,6 +26,9 @@ pub struct Config {
     pub teardown: Option<String>,
     /// What New Worktree offers under "Only folders".
     pub folder_sets: Vec<Vec<String>>,
+    /// In a folder with several repositories: the branch each starts from
+    /// (`web = "origin/develop"`).
+    pub start_from: BTreeMap<String, String>,
 }
 
 /// What `worktree_teardown` may say.

@@ -7,13 +7,14 @@ use crate::pr::gh::{Past, State};
 use crate::pr::source;
 use crate::projectsetup::Teardown;
 use crate::review::repo::{self, git, line};
+use crate::taskfolder;
 use crate::worktree::{self, Worktree};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 impl Held {
     /// Files that are nowhere else.
-    fn at_risk(&self) -> bool {
+    pub(super) fn at_risk(&self) -> bool {
         !self.changed.is_empty() || !self.ignored.is_empty()
     }
 }
@@ -334,7 +335,9 @@ pub fn working(path: &Path) -> Vec<(libc::pid_t, String)> {
     const SHELLS: &[&str] = &["zsh", "bash", "sh", "fish", "nu", "elvish", "dash", "login"];
     let path = path.canonicalize().unwrap_or(path.into());
     let me = std::process::id() as libc::pid_t;
-    crate::procs::inside(&path)
+    // Who sits in the folder of a task works in all of its repositories.
+    let top = taskfolder::around(&path).map_or(path.clone(), |(folder, _)| folder);
+    crate::procs::inside(&path, &top)
         .into_iter()
         .filter(|(pid, name)| *pid != me && !SHELLS.contains(&name.trim_start_matches('-')))
         .map(|(pid, name)| match crate::agents::is_agent(&name) {
@@ -601,19 +604,23 @@ impl Removed {
         } else {
             "removed"
         };
+        format!("{folder}, {}", self.branch_text())
+    }
+
+    pub fn branch_text(&self) -> String {
         match (&self.branch, &self.stayed) {
             (Some((name, commit)), _) => {
                 let short: String = commit.chars().take(9).collect();
-                format!("{folder}, its branch too: git branch {name} {short} brings it back")
+                format!("its branch too: git branch {name} {short} brings it back")
             }
-            (_, Some(why)) => format!("{folder}, its branch stays: {why}"),
-            _ => format!("{folder}, its branch stays"),
+            (_, Some(why)) => format!("its branch stays: {why}"),
+            _ => "its branch stays".into(),
         }
     }
 }
 
 /// Whether it can still go as it was agreed to: what is there now.
-fn still(d: &Doomed) -> Result<(Worktree, Held), String> {
+pub(super) fn still(d: &Doomed) -> Result<(Worktree, Held), String> {
     let changed = "It changed meanwhile: look again";
     let list = worktree::list(&d.repo)?;
     let t = list.into_iter().find(|w| w.path == d.tree.path);
@@ -660,6 +667,18 @@ pub fn remove(d: &Doomed, trash: fn(&Path) -> Result<(), String>) -> Result<Remo
     if trashed {
         trash(&t.path)?;
     }
+    let removed = take_out(d, &t, &held, trashed)?;
+    taskfolder::tidy(&t.path);
+    Ok(removed)
+}
+
+/// Tells Git that it is gone, with its folder unless that is in the Trash.
+pub(super) fn take_out(
+    d: &Doomed,
+    t: &Worktree,
+    held: &Held,
+    trashed: bool,
+) -> Result<Removed, String> {
     // Where nothing was to be lost Git looks once more itself.
     worktree::remove(&d.repo, &t.path, trashed || held.paused.is_some())?;
     let mut out = Removed {

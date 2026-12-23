@@ -370,7 +370,9 @@ impl App {
                 }
                 Effect::Pull(url) => {
                     let cwd = self.with_chat(id, |_, c| PathBuf::from(&c.cwd));
-                    let root = worktree::toplevel(&cwd.unwrap_or_default());
+                    let pull = chat::pulls::Pull::Opened(url.clone());
+                    let home = pr::local::home(&cwd.unwrap_or_default(), &pull);
+                    let root = worktree::toplevel(&home);
                     match root {
                         Ok(root) => self.open_pull(&url, root),
                         Err(e) => self.error_toast("Pull request", &e),

@@ -5,7 +5,7 @@ use super::gh::Pr;
 use super::prompt::Branch;
 use crate::gitreview::{Sync, SyncPlan};
 use crate::review::repo::{git, line};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Where a pull request's branch is, as this folder reaches it.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,7 +140,7 @@ pub fn look(root: &Path, pr: Option<&Pr>) -> Local {
 
 /// Where a pull request's branch came from, when that isn't origin's branch
 /// of its name: `gh pr checkout` writes it into the branch's settings.
-fn elsewhere(root: &Path) -> Option<Place> {
+pub fn elsewhere(root: &Path) -> Option<Place> {
     let branch = line(root, &["symbolic-ref", "--short", "-q", "HEAD"])?;
     let conf = |k: &str| line(root, &["config", "--get", &format!("branch.{branch}.{k}")]);
     let remote = conf("pushRemote").or_else(|| conf("remote"))?;
@@ -215,6 +215,25 @@ pub fn follow(root: &Path, branch: &str) {
 
 pub fn origin(root: &Path) -> String {
     line(root, &["remote", "get-url", "--push", "origin"]).unwrap_or_default()
+}
+
+/// The repository a pull request of a chat in `dir` is about: in a folder
+/// with several the one that has its address, else `dir`.
+pub fn home(dir: &Path, pull: &crate::chat::pulls::Pull) -> PathBuf {
+    use crate::chat::pulls::Pull;
+    let fits = |r: &PathBuf| match pull {
+        Pull::Pushed { to, .. } => is_remote(r, to),
+        Pull::Opened(url) => {
+            let page = url.split("/pull/").next().unwrap_or_default();
+            let all = git(r, &["remote", "-v"], None).unwrap_or_default();
+            let all = String::from_utf8_lossy(&all);
+            let mut urls = all.lines().filter_map(|l| l.split_whitespace().nth(1));
+            urls.any(|u| page_of(u).is_some_and(|p| p.eq_ignore_ascii_case(page)))
+        }
+    };
+    let repos = crate::taskfolder::repos(dir);
+    let mut there = repos.iter().map(|r| dir.join(r));
+    there.find(fits).unwrap_or_else(|| dir.into())
 }
 
 /// Whether a push to `address`, as Git printed it, went to one of the
@@ -339,6 +358,28 @@ mod tests {
 
     fn run(t: &Temp, args: &[&str]) {
         git(&t.0, args, None).unwrap();
+    }
+
+    #[test]
+    fn a_pull_request_in_a_folder_with_several_repositories() {
+        use crate::chat::pulls::Pull;
+        use crate::taskfolder::tests::{acme, git};
+        let (_t, a) = acme("pulls");
+        for (r, url) in [
+            ("api", "git@github.com:ana/api.git"),
+            ("tools", "https://github.com/ana/tools"),
+        ] {
+            git(&a.join(r), &["remote", "add", "origin", url]);
+        }
+        let of = |pull| home(&a, &pull);
+        let opened = |r: &str| Pull::Opened(format!("https://github.com/ana/{r}/pull/7"));
+        assert_eq!(of(opened("api")), a.join("api"));
+        assert_eq!(of(opened("tools")), a.join("tools"));
+        assert_eq!(of(opened("other")), a);
+        let (to, branch) = ("https://github.com/ana/tools".into(), "x".into());
+        assert_eq!(of(Pull::Pushed { to, branch }), a.join("tools"));
+        // In a repository it's that one.
+        assert_eq!(home(&a.join("api"), &opened("tools")), a.join("api"));
     }
 
     #[test]

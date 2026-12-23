@@ -29,6 +29,7 @@ pub enum Field {
     Branch,
     Start,
     Only,
+    Repos,
     Agent,
     Layout,
     Tabs,
@@ -48,6 +49,7 @@ const ORDER: &[Field] = &[
     Field::Branch,
     Field::Start,
     Field::Only,
+    Field::Repos,
     Field::Agent,
     Field::Layout,
     Field::Tabs,
@@ -70,6 +72,10 @@ pub struct SpaceForm {
     pub only: Palette,
     /// Those the project's ringmaster.toml offers.
     pub sets: Vec<String>,
+    /// The repositories in a folder that is none itself, and which of them
+    /// take part; `repo_at` is the one the keys are at.
+    pub repos: Vec<(PathBuf, bool)>,
+    pub repo_at: usize,
     /// (name, command); the first is "None" with an empty command.
     pub agents: Vec<(String, String)>,
     pub agent: usize,
@@ -167,6 +173,8 @@ impl SpaceForm {
             start_at: None,
             only: field(""),
             sets: Vec::new(),
+            repos: Vec::new(),
+            repo_at: 0,
             agents: all,
             agent: 0,
             layout: 0,
@@ -211,6 +219,7 @@ impl SpaceForm {
     pub fn moved(&mut self) {
         self.refs.clear();
         self.sets.clear();
+        self.repos.clear();
         self.start_at = None;
         if self.work.take().is_some() && self.start.query.is_empty() {
             self.start = field("HEAD");
@@ -229,7 +238,9 @@ impl SpaceForm {
         match f {
             Field::Every => self.agent > 0 && LAYOUTS[self.layout].1 > 1,
             Field::Recent => !self.recent.is_empty(),
-            Field::Branch | Field::Only => self.worktree,
+            Field::Branch => self.worktree,
+            Field::Only => self.worktree && self.repos.is_empty(),
+            Field::Repos => self.worktree && !self.repos.is_empty(),
             // A pull request, or a branch that is there already.
             Field::Start => self.worktree && self.work.as_ref().is_none_or(|w| !w.start.is_empty()),
             _ => true,
@@ -284,6 +295,9 @@ impl SpaceForm {
                 let i = wrap(at.map_or(0, |i| i + 1), n);
                 self.only = field(i.checked_sub(1).map_or("", |i| self.sets[i].as_str()));
             }
+            Field::Repos if !self.repos.is_empty() => {
+                self.repo_at = wrap(self.repo_at, self.repos.len());
+            }
             Field::Tabs => {
                 self.tabs = (self.tabs as i32 + delta).clamp(1, MAX_TABS as i32) as usize
             }
@@ -303,6 +317,20 @@ impl SpaceForm {
         }
     }
 
+    /// The repository takes part, or not any more.
+    pub fn toggle_repo(&mut self, i: usize) {
+        if let Some(r) = self.repos.get_mut(i) {
+            r.1 = !r.1;
+            self.repo_at = i;
+        }
+    }
+
+    /// Those of a task folder; none for a worktree of one repository.
+    pub fn picked_repos(&self) -> Vec<PathBuf> {
+        let picked = self.repos.iter().filter(|r| r.1 && self.worktree);
+        picked.map(|r| r.0.clone()).collect()
+    }
+
     pub fn folder_path(&self) -> PathBuf {
         crate::worktree::expand(self.folder.query.trim())
     }
@@ -319,7 +347,9 @@ impl SpaceForm {
     /// The branch can get its name from the first message to the agent.
     pub fn names_itself(&self) -> bool {
         let id = &self.agents[self.agent].1;
-        self.chats && crate::chat::supports(&profiles::agent_of(&self.profiles, id))
+        self.repos.is_empty()
+            && self.chats
+            && crate::chat::supports(&profiles::agent_of(&self.profiles, id))
     }
 
     pub fn refresh_refs(&mut self) {
@@ -333,6 +363,12 @@ impl SpaceForm {
             true => folder_sets(&self.folder_path()),
             false => Vec::new(),
         };
+        let repos = match self.worktree {
+            true => crate::taskfolder::repos(&self.folder_path()),
+            false => Vec::new(),
+        };
+        self.repos = repos.into_iter().map(|r| (r, true)).collect();
+        self.repo_at = 0;
     }
 
     /// Why Create can't work yet, if it can't.
@@ -345,10 +381,15 @@ impl SpaceForm {
         } else if self.save && self.name().is_empty() {
             Some("A preset needs a name".into())
         } else if self.worktree && self.branch_name().is_empty() && !self.names_itself() {
-            Some(match self.chats && self.agent == 0 {
-                true => "Enter a branch name, or pick an agent that names it".into(),
-                false => "Enter a branch name".into(),
-            })
+            Some(
+                match self.chats && self.agent == 0 && self.repos.is_empty() {
+                    true => "Enter a branch name, or pick an agent that names it".into(),
+                    false => "Enter a branch name".into(),
+                },
+            )
+        } else if self.shows(Field::Repos) {
+            let none = self.picked_repos().is_empty();
+            none.then(|| "Pick a repository".into())
         } else {
             self.only_folders().err()
         }
@@ -356,7 +397,7 @@ impl SpaceForm {
 
     /// The folders a new worktree is limited to.
     pub fn only_folders(&self) -> Result<Vec<String>, String> {
-        match self.worktree {
+        match self.shows(Field::Only) {
             true => crate::worktree::folders(&self.only.query),
             false => Ok(Vec::new()),
         }
@@ -379,7 +420,7 @@ impl SpaceForm {
         if let Some(p) = self.problem() {
             return Err(p);
         }
-        if self.worktree {
+        if self.worktree && self.repos.is_empty() {
             crate::worktree::toplevel(&self.folder_path())
                 .map_err(|_| "Choose a Git repository for the worktree".to_string())?;
         }
@@ -491,6 +532,34 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_with_several_repositories() {
+        let (_t, a) = crate::taskfolder::tests::acme("form");
+        let mut f = SpaceForm::new(&a.to_string_lossy(), Vec::new());
+        f.chats = true;
+        assert!(!f.shows(Field::Repos));
+        f.step(Field::Worktree, 1);
+        assert!(f.shows(Field::Repos) && !f.shows(Field::Only));
+        let all = ["api", "packages/web", "tools"].map(PathBuf::from);
+        assert_eq!(f.picked_repos(), all);
+        assert_eq!(f.problem().as_deref(), Some("Enter a branch name"));
+        f.branch.insert("feat/x");
+        f.step(Field::Repos, -1);
+        assert_eq!(f.repo_at, 2);
+        f.toggle_repo(2);
+        assert_eq!(f.picked_repos(), all[..2]);
+        assert!(f.to_preset().is_ok(), "the folder needn't be a repository");
+        f.toggle_repo(0);
+        f.toggle_repo(1);
+        assert_eq!(f.problem().as_deref(), Some("Pick a repository"));
+        // Without a worktree it's a space in the folder.
+        f.step(Field::Worktree, 1);
+        assert!(f.problem().is_none() && f.picked_repos().is_empty());
+        f.step(Field::Worktree, 1);
+        f.moved();
+        assert!(!f.shows(Field::Repos) && f.shows(Field::Only));
+    }
+
+    #[test]
     fn work_on_something_fills_the_window_in() {
         let work = |start: &str| Work {
             label: "Issue #12  Fold it".into(),
@@ -540,6 +609,8 @@ mod tests {
         f.step(Field::Tabs, 100);
         assert_eq!(f.tabs, MAX_TABS);
         f.step(Field::Worktree, 1);
+        // Whatever lies in the /tmp of this computer.
+        f.repos.clear();
         assert!(f.problem().unwrap().contains("branch"));
         f.name.query = "feat/x".into();
         assert!(f.problem().is_none());

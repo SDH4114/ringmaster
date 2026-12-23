@@ -69,6 +69,7 @@ mod spaceform;
 #[cfg_attr(not(target_os = "macos"), path = "linux/symbols.rs")]
 mod symbols;
 mod tabstatus;
+mod taskfolder;
 mod top;
 mod trees;
 mod tui;
@@ -195,8 +196,8 @@ fn dialog_check_needed(term: &Term, reported: bool) -> bool {
 enum UserEvent {
     Repositories(WindowId, workspace::SpaceId, Result<Vec<PathBuf>, String>),
     LocalOperation(WindowId, &'static str, Result<String, String>),
-    GitSync(WindowId, gitreview::SyncPlan),
-    CommitStaged(WindowId, PathBuf, String),
+    GitSync(WindowId, Vec<gitreview::SyncPlan>),
+    CommitStaged(WindowId, gitreview::Batch, String),
     IndexChanged(WindowId, Result<(), String>),
     FileResults(
         WindowId,
@@ -253,9 +254,9 @@ enum UserEvent {
     /// What is in a checkout that is to be deleted, for the sheet that asks.
     WorktreeSeen(WindowId, Result<Box<trees::Deletion>, String>),
     /// The yes to it.
-    DeleteWorktree(WindowId, Box<trees::look::Doomed>),
+    DeleteWorktree(WindowId, Box<trees::Doom>),
     /// The project's teardown script ran in it: whether it worked.
-    TornDown(WindowId, Box<trees::look::Doomed>, Result<(), String>),
+    TornDown(WindowId, Box<trees::Doom>, Result<(), String>),
     WorktreeDeleted(Result<String, String>),
     /// New output of the tab row's status command (from runner `0`).
     StatusText(u64, String),
@@ -316,6 +317,20 @@ struct NewTree {
     branch: String,
     start: Option<String>,
     only: Vec<String>,
+    /// A task over these repositories in the folder; none: it is one.
+    repos: Vec<PathBuf>,
+}
+
+/// A `ringmaster.toml` a new workspace is set up by.
+#[derive(Clone)]
+struct Setup {
+    /// Its repository in the folder of a task, blank for the workspace.
+    at: PathBuf,
+    config: projectsetup::Config,
+    prepared: bool,
+    /// Ran successfully: a retry (after the space couldn't open) doesn't
+    /// run it again.
+    done: bool,
 }
 
 /// What a new workspace is made for.
@@ -339,12 +354,9 @@ struct WorkspaceCreation {
     only: Vec<String>,
     save: bool,
     parent: Option<workspace::SpaceId>,
-    config: Option<projectsetup::Config>,
+    repos: Vec<PathBuf>,
+    setups: Vec<Setup>,
     created: Option<PathBuf>,
-    prepared: bool,
-    /// Setup ran successfully: a retry (after the space couldn't open)
-    /// doesn't run it again.
-    setup_done: bool,
     /// Shared folders left out because the source didn't have them yet.
     skipped: Vec<String>,
     why: Why,
@@ -744,12 +756,71 @@ struct PanelView {
     root: Option<PathBuf>,
     /// The merge that waits there (Changes).
     stopped: Option<panels::Stopped>,
+    /// The repositories of a folder that is none itself, and the one that
+    /// was picked; None is all of them (Changes).
+    repos: Vec<panels::Repo>,
+    repo: Option<PathBuf>,
     /// The folders its checkout is limited to (Files).
     only: Option<Vec<String>>,
     note: String,
     /// Folders expanded (Files).
     open: std::collections::HashSet<PathBuf>,
     scroll: usize,
+}
+
+impl PanelView {
+    /// What changed in `dir`. In a folder with several repositories that is
+    /// all of them, or the one that was picked: `root` says which.
+    fn changes(&mut self, dir: &std::path::Path) -> Result<(PathBuf, Vec<panels::Row>), String> {
+        let one = match taskfolder::read(dir) {
+            Some(_) => Err(String::new()),
+            None => panels::changes(dir),
+        };
+        let Err(why) = one else {
+            self.repos.clear();
+            return one;
+        };
+        let all = taskfolder::repos(dir);
+        if all.is_empty() {
+            return Err(why);
+        }
+        if all.len() > taskfolder::MOST {
+            let n = all.len();
+            return Err(format!("{n} repositories: open one as a space"));
+        }
+        self.repo = self
+            .repo
+            .take()
+            .filter(|r| all.iter().any(|a| dir.join(a) == *r));
+        let (repos, rows) = panels::changes_of(dir, &all, self.repo.as_deref());
+        self.repos = repos;
+        Ok((self.repo.clone().unwrap_or(dir.into()), rows))
+    }
+
+    /// Changes of several repositories, none of them picked.
+    fn several(&self) -> bool {
+        !self.repos.is_empty() && self.repo.is_none()
+    }
+
+    /// The repository this file is in, of several.
+    fn repo_of(&self, path: &std::path::Path) -> Option<&panels::Repo> {
+        self.repos.iter().find(|r| path.starts_with(&r.path))
+    }
+
+    /// The files in the list, without the headings.
+    fn files(&self) -> usize {
+        self.rows.iter().filter(|r| !r.dir).count()
+    }
+}
+
+/// The color of what is said about a pull request.
+fn pull_color(tone: pr::brief::Tone, palette: &[u32], quiet: u32) -> u32 {
+    match tone {
+        pr::brief::Tone::Bad => palette[9],
+        pr::brief::Tone::Busy => palette[11],
+        pr::brief::Tone::Good => palette[10],
+        pr::brief::Tone::Quiet => quiet,
+    }
 }
 
 /// The block a list sits in.
@@ -1122,9 +1193,9 @@ impl Win {
                     v.root = None;
                     v.note = "Changes on SSH hosts are not available yet".into();
                 }
-                panels::Kind::Changes => match panels::changes(&dir) {
+                panels::Kind::Changes => match v.changes(&dir) {
                     Ok((top, rows)) => {
-                        v.note = if rows.is_empty() {
+                        v.note = if rows.iter().all(|r| r.dir) {
                             "No changes".into()
                         } else {
                             String::new()
@@ -1136,6 +1207,7 @@ impl Win {
                     Err(e) => {
                         v.note = e;
                         v.root = None;
+                        v.repos.clear();
                         v.stopped = None;
                         v.rows.clear();
                     }
@@ -4541,9 +4613,10 @@ impl App {
         let changes_root = self
             .wins
             .get(&wid)
-            .and_then(|w| w.changes.as_ref()?.root.clone())
+            .and_then(|w| w.changes.as_ref().filter(|v| !v.several())?.root.clone())
             .filter(|_| self.user.config.pull_request_status);
         let pull_request = changes_root.map_or(pr::brief::Found::Nothing, |r| self.pr_brief(&r));
+        let repo_words = self.repo_words(wid);
         let Some(w) = win!(self) else { return };
         let size = w.window.inner_size();
         let (width, height) = (size.width as usize, size.height as usize);
@@ -5123,6 +5196,10 @@ impl App {
                     .iter()
                     .enumerate()
                     .map(|(i, r)| chrome::ListRow {
+                        word: repo_words
+                            .get(&r.path)
+                            .filter(|_| r.dir && kind == panels::Kind::Changes)
+                            .map(|(word, tone)| (word.as_str(), pull_color(*tone, pal, p.c.dim))),
                         mark: &r.mark,
                         mark_color: match r.mark.trim_end_matches(['✓', '±']) {
                             "M" | "R" => pal[11],
@@ -5155,7 +5232,7 @@ impl App {
                     panels::Kind::Changes => chrome::CHANGES_SYMBOL,
                 };
                 let title = match kind {
-                    panels::Kind::Changes => format!("CHANGES  {}", rows.len()),
+                    panels::Kind::Changes => format!("CHANGES  {}", view.files()),
                     panels::Kind::Files => "FILES".to_string(),
                 };
                 let rect = if kind == panels::Kind::Files {
@@ -5187,12 +5264,7 @@ impl App {
                     pr::brief::Found::Pr(b) if kind == panels::Kind::Changes => Some((
                         format!("#{}  {}", b.number, b.title),
                         b.word.as_str(),
-                        match b.tone {
-                            pr::brief::Tone::Bad => pal[9],
-                            pr::brief::Tone::Busy => pal[11],
-                            pr::brief::Tone::Good => pal[10],
-                            pr::brief::Tone::Quiet => p.c.dim,
-                        },
+                        pull_color(b.tone, pal, p.c.dim),
                     )),
                     pr::brief::Found::CanOpen if kind == panels::Kind::Changes => {
                         Some(("Create Pull Request…".into(), "", p.c.dim))
@@ -6791,6 +6863,30 @@ impl App {
 
     /// What is known about the pull request of the branch in `root`; a new
     /// answer draws the windows again.
+    /// What the headings of Changes say about their repositories: branch,
+    /// a merge that stopped, how the pull request stands.
+    fn repo_words(&self, wid: WindowId) -> HashMap<PathBuf, (String, pr::brief::Tone)> {
+        use pr::brief::{Found, Tone};
+        let view = self.wins.get(&wid).and_then(|w| w.changes.as_ref());
+        let repos = view.map(|v| v.repos.as_slice()).unwrap_or_default();
+        let mut words = HashMap::new();
+        for r in repos {
+            let found = match self.user.config.pull_request_status {
+                true => self.pr_brief(&r.path),
+                false => Found::Nothing,
+            };
+            let branch = || sidebar::git_branch_cached(&r.path).unwrap_or_default();
+            let word = match (&r.error, &r.stopped, found) {
+                (Some(e), ..) => (e.lines().next().unwrap_or_default().into(), Tone::Bad),
+                (_, Some(s), _) => (s.title(), Tone::Bad),
+                (_, _, Found::Pr(b)) => (format!("#{} {}", b.number, b.word), b.tone),
+                _ => (branch(), Tone::Quiet),
+            };
+            words.insert(r.path.clone(), word);
+        }
+        words
+    }
+
     fn pr_brief(&self, root: &std::path::Path) -> pr::brief::Found {
         let Some(branch) = sidebar::git_branch_cached(root) else {
             return pr::brief::Found::Nothing;
@@ -6900,8 +6996,19 @@ impl App {
                         if wants_sync && let Some(sync) = sidebar::git_sync_cached(d) {
                             fields.push(("sync".into(), sync));
                         }
-                        if wants_pr && let pr::brief::Found::Pr(b) = self.pr_brief(d) {
-                            fields.push(("pr".into(), b.short()));
+                        let task = wants_pr.then(|| taskfolder::read(d)).flatten();
+                        let roots = match &task {
+                            Some(t) => t.repos.iter().map(|r| d.join(r)).collect(),
+                            None => vec![d.clone()],
+                        };
+                        let pulls = roots.iter().filter(|_| wants_pr);
+                        let pulls = pulls.filter_map(|r| match self.pr_brief(r) {
+                            pr::brief::Found::Pr(b) => Some(b.short()),
+                            _ => None,
+                        });
+                        let pulls = pulls.collect::<Vec<_>>().join(" ");
+                        if !pulls.is_empty() {
+                            fields.push(("pr".into(), pulls));
                         }
                     }
                 }
@@ -8211,9 +8318,9 @@ impl App {
         save: bool,
         why: Why,
     ) {
-        let (branch, start, only) = match tree {
-            Some(t) => (Some(t.branch), t.start, t.only),
-            None => (None, None, Vec::new()),
+        let (branch, start, only, repos) = match tree {
+            Some(t) => (Some(t.branch), t.start, t.only, t.repos),
+            None => (None, None, Vec::new(), Vec::new()),
         };
         let Some(wid) = self.active else { return };
         if self.workspace_busy.contains(&wid) {
@@ -8223,7 +8330,7 @@ impl App {
             );
             return;
         }
-        let source = if branch.is_some() {
+        let source = if branch.is_some() && repos.is_empty() {
             match worktree::toplevel(&source) {
                 Ok(path) => path,
                 Err(e) => {
@@ -8234,13 +8341,22 @@ impl App {
         } else {
             source
         };
-        let config = match projectsetup::load(&source) {
-            Ok(config) => config,
-            Err(e) => {
-                self.error_toast("Project settings", &e);
-                return;
+        let mut setups = Vec::new();
+        for at in std::iter::once(&PathBuf::new()).chain(&repos) {
+            match projectsetup::load(&source.join(at)) {
+                Ok(Some(config)) => setups.push(Setup {
+                    at: at.clone(),
+                    config,
+                    prepared: false,
+                    done: false,
+                }),
+                Ok(None) => {}
+                Err(e) => {
+                    self.error_toast("Project settings", &e);
+                    return;
+                }
             }
-        };
+        }
         let parent = branch.as_ref().and_then(|_| {
             let w = win_ref!(self)?;
             let source_space = w
@@ -8260,22 +8376,29 @@ impl App {
             only,
             save,
             parent,
-            config,
+            repos,
+            setups,
             created: None,
-            prepared: false,
-            setup_done: false,
             skipped: Vec::new(),
             why,
             draft: None,
         });
-        if request.config.as_ref().is_some_and(|c| !c.is_empty()) {
+        let asking: Vec<&Setup> = request
+            .setups
+            .iter()
+            .filter(|s| !s.config.is_empty())
+            .collect();
+        if !asking.is_empty() {
             let Some(w) = self.wins.get(&wid) else { return };
             let proxy = self.proxy.clone();
-            let config = request.config.as_ref().unwrap();
             let message = format!("Trust project settings in {}?", request.source.display());
+            let of = |s: &&Setup| {
+                let file = s.at.join("ringmaster.toml");
+                format!("{} asks for:\n{}", file.display(), s.config.trust_summary())
+            };
             let details = format!(
-                "ringmaster.toml asks for:\n{}\nOnly continue if you trust this project.",
-                config.trust_summary()
+                "{}\nOnly continue if you trust this project.",
+                asking.iter().map(of).collect::<Vec<_>>().join("\n\n")
             );
             os::confirm_required(
                 &w.window,
@@ -8310,6 +8433,19 @@ impl App {
                 let path = match &request.created {
                     Some(path) => path.clone(),
                     None => match &request.branch {
+                        Some(branch) if !request.repos.is_empty() => {
+                            let own = request.setups.iter().find(|s| s.at.as_os_str().is_empty());
+                            let own = own.map(|s| s.config.clone()).unwrap_or_default();
+                            taskfolder::make(&taskfolder::New {
+                                from: &request.source,
+                                branch,
+                                root: &root,
+                                start: request.start.as_deref(),
+                                starts: &own.start_from,
+                                repos: &request.repos,
+                                skip: &[own.copy_files, own.shared_dirs].concat(),
+                            })?
+                        }
                         Some(none) if none.is_empty() => {
                             let name = branchname::stand_in(&request.source, &root)?;
                             let (start, only) = (request.start.as_deref(), &request.only);
@@ -8339,32 +8475,45 @@ impl App {
                             .map_or_else(|_| pr::source::short_draft(n), |i| pr::source::draft(&i)),
                     );
                 }
-                if let Some(config) = &request.config {
+                let runs = |s: &Setup| {
+                    s.config
+                        .setup
+                        .as_ref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                };
+                // Started from the Dock, the app's PATH lacks the user's
+                // tools (npm, pnpm...): use the login shell's.
+                let waiting = request.setups.iter().any(|s| runs(s) && !s.done);
+                let login_path = match request.branch.is_some() && waiting {
+                    true => agenttask::login_path(&shell),
+                    false => None,
+                };
+                for s in &mut request.setups {
+                    let (source, dest) = (request.source.join(&s.at), path.join(&s.at));
+                    let of = |e: String| match s.at.as_os_str().is_empty() {
+                        true => e,
+                        false => format!("{}: {e}", s.at.display()),
+                    };
                     if request.branch.is_some() {
-                        if !request.prepared {
-                            request.skipped =
-                                projectsetup::prepare(&request.source, &path, config)?;
-                            request.prepared = true;
+                        if !s.prepared {
+                            let skipped =
+                                projectsetup::prepare(&source, &dest, &s.config).map_err(of)?;
+                            let at = |f: String| s.at.join(f).display().to_string();
+                            request.skipped.extend(skipped.into_iter().map(at));
+                            s.prepared = true;
                         }
-                        // Started from the Dock, the app's PATH lacks the
-                        // user's tools (npm, pnpm...): use the login shell's.
-                        if !request.setup_done {
-                            let login_path = config
-                                .setup
-                                .as_ref()
-                                .filter(|s| !s.trim().is_empty())
-                                .and_then(|_| agenttask::login_path(&shell));
-                            projectsetup::run_setup(
-                                &request.source,
-                                &path,
-                                &request.preset.name,
-                                config,
-                                login_path.as_deref(),
-                            )?;
-                            request.setup_done = true;
+                        if !s.done {
+                            let name = &request.preset.name;
+                            let path = login_path.as_deref();
+                            projectsetup::run_setup(&source, &dest, name, &s.config, path)
+                                .map_err(of)?;
+                            s.done = true;
                         }
                     }
-                    request.preset.env.extend(config.env.clone());
+                    // A repository's own variables are for its setup only.
+                    if s.at.as_os_str().is_empty() {
+                        request.preset.env.extend(s.config.env.clone());
+                    }
                 }
                 Ok(path)
             }))
@@ -10642,9 +10791,9 @@ impl App {
             .and_then(|w| w.book.space(w.book.current_space()))
             .is_none_or(|s| s.machine.is_none());
         let repo = local
-            && self
-                .space_folder()
-                .is_some_and(|d| worktree::toplevel(&d).is_ok());
+            && self.space_folder().is_some_and(|d| {
+                worktree::toplevel(&d).is_ok() || !taskfolder::repos(&d).is_empty()
+            });
         let mut out = vec![
             item(
                 "New Space…",
@@ -11125,6 +11274,8 @@ impl App {
         let folder = self
             .space_folder()
             .unwrap_or_else(|| self.user.config.start_dir());
+        // The next task is made of the originals too.
+        let folder = taskfolder::read(&folder).map_or(folder, |t| t.from);
         let form = spaceform::SpaceForm::new(&spaceform::tilde(&folder, &home), agents)
             .with_recent(spaceform::load_recent(&recent_folders_path()));
         let chats = self.user.config.agent_view != "terminal";
@@ -11156,6 +11307,11 @@ impl App {
                 return;
             }
             chrome::FormHit::Focus(field) => f.focus = field,
+            chrome::FormHit::RepoAt(i) => (f.focus, f.repo_at) = (Field::Repos, i),
+            chrome::FormHit::Repo(i) => {
+                f.focus = Field::Repos;
+                f.toggle_repo(i);
+            }
             chrome::FormHit::Step(field, d) => {
                 f.focus = field;
                 f.step(field, d);
@@ -11215,6 +11371,7 @@ impl App {
             start: start.filter(|s| !s.is_empty() && s != "HEAD"),
             // `to_preset` has checked them.
             only: f.only_folders().unwrap_or_default(),
+            repos: f.picked_repos(),
         });
         let typed = f.folder.query.trim().to_string();
         let why = match f.work.clone().filter(|_| make_worktree) {
@@ -11351,7 +11508,10 @@ impl App {
                     self.form_run(event_loop, field);
                     return true;
                 }
-                f.step(field, 1);
+                match field {
+                    Field::Repos => f.toggle_repo(f.repo_at),
+                    _ => f.step(field, 1),
+                }
             }
             _ => {
                 if f.focus == Field::Folder {
@@ -11474,6 +11634,9 @@ impl App {
                     .filter(|s| s.machine.is_none())
                     .and_then(|_| self.space_folder());
                 let top = folder.as_deref().and_then(|d| worktree::toplevel(d).ok());
+                let task = folder.as_deref().filter(|_| top.is_none());
+                let several = task.is_some_and(|d| !taskfolder::repos(d).is_empty());
+                let task = folder.as_deref().and_then(taskfolder::read).is_some();
                 let worktree = folder
                     .as_deref()
                     .and_then(|d| worktree::list(d).ok())
@@ -11488,8 +11651,8 @@ impl App {
                         .and_then(|w| w.book.space(w.book.current_space()))
                         .is_some_and(|s| s.muted);
                     let space = menu::SpaceFacts {
-                        repo: top.is_some(),
-                        worktree,
+                        repo: top.is_some() || several,
+                        worktree: worktree || task,
                         preset,
                         muted,
                         asleep: win_ref!(self).is_some_and(Win::asleep),
@@ -12615,6 +12778,14 @@ impl App {
         if kind == panels::Kind::Files {
             view.selected = i;
         }
+        if row.dir && kind == panels::Kind::Changes {
+            // Its buttons and rows are for this repository; again: for all.
+            let path = Some(row.path).filter(|p| view.repo.as_ref() != Some(p));
+            view.repo = path;
+            view.scroll = 0;
+            w.refresh_panels();
+            return;
+        }
         if row.dir {
             if let Some(browser) = view.browsers.get_mut(&sid).filter(|b| !b.filter.is_empty()) {
                 if let Err(e) = browser.visit(&row.path) {
@@ -12632,9 +12803,9 @@ impl App {
             w.refresh_panels();
             return;
         }
-        let cwd = view
-            .root
-            .clone()
+        let repo = view.repo_of(&row.path).map(|r| r.path.clone());
+        let cwd = repo
+            .or_else(|| view.root.clone())
             .unwrap_or_else(|| self.user.config.start_dir());
         if kind == panels::Kind::Files {
             view.keyboard = false;
@@ -15523,20 +15694,23 @@ impl ApplicationHandler<UserEvent> for App {
                     Err(e) => self.error_toast("Repositories", &e),
                 }
             }
-            UserEvent::GitSync(wid, plan) => {
-                self.run_local(wid, plan.action.label(), move || plan.run());
+            UserEvent::GitSync(wid, plans) => {
+                let title = plans.first().map_or("Git", |p| p.action.label());
+                self.run_local(wid, title, move || gitreview::run_all(&plans));
             }
-            UserEvent::CommitStaged(wid, root, message) => {
-                self.run_local(wid, "Git commit", move || {
-                    gitreview::commit(&root, &message)
-                });
+            UserEvent::CommitStaged(wid, batch, message) => {
+                self.run_local(wid, "Git commit", move || batch.commit(&message));
             }
             UserEvent::LocalOperation(wid, title, result) => {
                 if let Some(w) = self.wins.get_mut(&wid) {
                     w.refresh_panels();
                     // A push starts its checks again.
-                    if let Some(root) = w.changes.as_ref().and_then(|v| v.root.as_ref()) {
-                        pr::brief::forget(root);
+                    if let Some(v) = &w.changes {
+                        let several = v.repos.iter().map(|r| &r.path);
+                        v.root
+                            .iter()
+                            .chain(several)
+                            .for_each(|r| pr::brief::forget(r));
                     }
                     // In the window that started it, not the front one.
                     let prev = self.active;

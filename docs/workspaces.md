@@ -8,6 +8,7 @@ Open **Spaces + → New Worktree…**, or right-click a project's space.
 - **Name:** the workspace's display name.
 - **Branch:** a new branch or an existing local branch; blank uses Name. With both blank and an agent that opens as a chat, the branch starts as `task-1` and is named after your first message (see below).
 - **Start from:** HEAD, a local/remote ref, tag or commit. The arrows cycle through known branches. No network fetch happens automatically. Existing local branches use their existing history; leave Start from at HEAD for those. A new branch doesn't follow the one it starts from, so `git push` never offers to push into `main`; it follows only the remote's branch of the same name.
+- **Repositories:** in a folder with several repositories, those that take part (see below).
 - **Only folders:** check out only these folders of a large repository, `web, docs/api`, and leave the rest out (see below). Blank checks out everything.
 - Choose the agent, panels and tabs, then **Create**.
 
@@ -25,6 +26,36 @@ folder_sets = [["web", "docs/api"], ["server"]]
 ```
 
 `git sparse-checkout add shared` in the worktree brings in one more folder, `git sparse-checkout disable` everything. Git keeps these settings for each worktree by itself, for which it turns on `extensions.worktreeConfig` in the repository. A worktree made from a sparse one with the field blank gets the same folders.
+
+### A task over several repositories
+
+When the folder is no repository itself but has some in it (`acme/api`, `acme/packages/web`), New Worktree lists them under **Repositories**. All of them take part until you click one away (or ← → and Space). Create makes one folder for the task, in `worktree_dir/acme/<branch>`:
+
+- a worktree of each repository, at the same place as in the original and on the same branch;
+- links to the other files of the original folder, such as a shared `AGENTS.md`. Big folders, `node_modules` and the like are left out. An edit to a linked file changes the original.
+
+The agent starts in that folder and sees the repositories side by side. If one of them can't take part, nothing stays behind. Repositories are found up to three folders down.
+
+**Start from** counts for all of them. Left at HEAD, each starts from what it has checked out, or from what the `ringmaster.toml` of the original folder says:
+
+```toml
+[workspace.start_from]
+"packages/web" = "origin/develop"
+```
+
+Each repository's own `ringmaster.toml` prepares its worktree, the one of the folder the task's folder; you are asked once for all of them. Variables of the folder's file are set in the terminals, those of a repository only while its setup runs.
+
+**Changes** shows each repository with its branch, or how its pull request stands, and its files below. The buttons at the top are for all of them:
+
+- **Commit** takes what is staged, in every repository that has something staged. When nothing is staged anywhere it takes everything that changed, and says so before.
+- **Draft** reads the same changes.
+- **Push** and **Pull** name each repository and what will happen in it. Those with nothing to push are left out.
+
+A click on a repository narrows the list and the buttons to it, and its pull request and conflicts get their row; a second click shows all again. Review and the pull request screen need one repository: the one you clicked, or the only one with changes. The original folder opened as a space works the same way, with up to 12 repositories.
+
+**Delete Worktree Checkout…** looks at every worktree in the folder and at files that are only there, and deletes all or nothing. What would be lost goes to the Trash in one piece.
+
+In a chat, the files a turn changed can be undone across the repositories. Forking an agent, helper agents and New Worktree From… work in one repository, not in a task's folder.
 
 ### A branch named after its task
 

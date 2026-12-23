@@ -2133,6 +2133,79 @@ pub enum FormHit {
     Step(crate::spaceform::Field, i32),
     /// The folder's "Choose…" button.
     Choose,
+    /// One of the folder's repositories: in or out, or only shown.
+    Repo(usize),
+    RepoAt(usize),
+}
+
+/// The repositories of a folder in one line, those that take part filled.
+/// What doesn't fit is left out from the start, so that the one the keys
+/// are `at` is there; "‹" and "›" say that there are more.
+fn repo_chips<H: Clone>(
+    p: &mut Painter<H>,
+    room: Rect,
+    bg: u32,
+    repos: &[(std::path::PathBuf, bool)],
+    at: Option<usize>,
+    hit: &dyn Fn(FormHit) -> H,
+) {
+    let (cw, px, rad) = (p.cw(), p.px(), p.radius());
+    let names: Vec<String> = repos.iter().map(|r| r.0.display().to_string()).collect();
+    let width = |p: &Painter<H>, i: usize| p.text_w(&names[i], repos[i].1) + 2 * cw;
+    let gap = cw / 2;
+    let more = 2 * cw;
+    let inner = room.w.saturating_sub(2 * more);
+    let last = at.unwrap_or(0).min(repos.len().saturating_sub(1));
+    let (mut first, mut used) = (last, width(p, last));
+    while first > 0 && used + gap + width(p, first - 1) <= inner {
+        first -= 1;
+        used += gap + width(p, first);
+    }
+    let all: usize = (0..repos.len()).map(|i| width(p, i) + gap).sum();
+    let fits = all <= room.w + gap;
+    let mut x = room.x + if fits { 0 } else { more };
+    let end = room.x + room.w - if fits { 0 } else { more };
+    let ty = room.y + (room.h - p.ch()) / 2;
+    if !fits && first > 0 {
+        let r = Rect { w: more, ..room };
+        p.text(r.x, ty, "‹", p.c.dim, true, 1);
+        p.hit(r, hit(FormHit::RepoAt(first - 1)));
+    }
+    for i in first..repos.len() {
+        let w = width(p, i);
+        if x + w > end && i > first {
+            let r = Rect {
+                x: end,
+                w: more,
+                ..room
+            };
+            p.text(end + cw / 2, ty, "›", p.c.dim, true, 1);
+            p.hit(r, hit(FormHit::RepoAt(i)));
+            break;
+        }
+        let r = Rect {
+            x,
+            w: w.min(end.saturating_sub(x)),
+            ..room
+        };
+        let (on, tint, fg) = (repos[i].1, p.c.tint, p.c.fg);
+        if at == Some(i) {
+            p.round(r, rad, fg);
+        } else {
+            p.round(r, rad, if on { tint } else { mix(bg, fg, 0.25) });
+        }
+        let inside = Rect {
+            x: r.x + px,
+            y: r.y + px,
+            w: r.w.saturating_sub(2 * px),
+            h: r.h.saturating_sub(2 * px),
+        };
+        p.round(inside, rad.saturating_sub(px), if on { tint } else { bg });
+        let color = if on { p.c.on_tint } else { p.c.dim };
+        p.text(r.x + cw, ty, &names[i], color, on, (r.w - cw) / cw);
+        p.hit(r, hit(FormHit::Repo(i)));
+        x += w + gap;
+    }
 }
 
 /// The New Space window, centered in `area`. Buttons (Empty Space,
@@ -2157,6 +2230,7 @@ pub fn space_form<H: Clone>(
         Field::Branch,
         Field::Start,
         Field::Only,
+        Field::Repos,
         Field::Agent,
         Field::Layout,
         Field::Tabs,
@@ -2275,6 +2349,7 @@ pub fn space_form<H: Clone>(
             Field::Branch => "Branch",
             Field::Start => "Start from",
             Field::Only => "Only folders",
+            Field::Repos => "Repositories",
             Field::Every => "Agent runs in",
             Field::Save => "Save as preset",
             _ => "",
@@ -2387,6 +2462,16 @@ pub fn space_form<H: Clone>(
                     };
                     p.fill(line, c.dim);
                 }
+            }
+            Field::Repos => {
+                let room = Rect {
+                    x: cx,
+                    y: y + (row_h - ch * 5 / 4) / 2,
+                    w: cwide,
+                    h: ch * 5 / 4,
+                };
+                let at = focused.then_some(f.repo_at);
+                repo_chips(p, room, bg, &f.repos, at, hit);
             }
             Field::Every => {
                 let v = if f.every {
@@ -3251,6 +3336,8 @@ pub struct ListRow<'a> {
     pub text: &'a str,
     pub depth: usize,
     pub bold: bool,
+    /// At the right end, in a color.
+    pub word: Option<(&'a str, u32)>,
 }
 
 /// The right-hand panel: a title, an optional note (an error, "no
@@ -3502,8 +3589,18 @@ pub fn side_list<H: Clone>(
                 tx += s + cw / 2;
             }
         }
-        let room = (area.x + area.w).saturating_sub(tx + cw) / cw;
-        p.text(tx, y + ch / 8, row.text, c.fg, row.bold, room);
+        let mut end = area.x + area.w;
+        if let Some((word, color)) = row.word {
+            end = p.text_right(end - cw, y + ch / 8, word, color, area.w / cw / 2);
+        }
+        let room = end.saturating_sub(tx + cw) / cw;
+        // A repository in a folder: its own name says more than the way.
+        let name = row.text.rsplit('/').next().unwrap_or_default();
+        let short = match row.word {
+            Some(_) if row.text.chars().count() > room && name != row.text => format!("…/{name}"),
+            _ => row.text.to_string(),
+        };
+        p.text(tx, y + ch / 8, &short, c.fg, row.bold, room);
         p.hit(r, row_hit(i));
         y += row_h;
     }
@@ -5450,6 +5547,37 @@ pub mod tests {
             );
         });
         snapshot("new_worktree", &buf, w, h);
+        // Several repositories: more than one line has room for.
+        f.repos = [
+            "api",
+            "packages/web",
+            "infra",
+            "mobile",
+            "tools/release",
+            "docs",
+        ]
+        .map(|r| (r.into(), r != "infra"))
+        .to_vec();
+        f.focus = Field::Repos;
+        for (at, first) in [(0, "Repo(0)"), (5, "Repo(2)")] {
+            f.repo_at = at;
+            let mut hits = Vec::new();
+            let (buf, w, h) = painter_test(90, 30, |p, area| {
+                let hit = |h| T::Row(format!("{h:?}"));
+                space_form(p, area, &f, &hit, T::None, T::Foot("in"));
+                hits = std::mem::take(&mut p.hits);
+            });
+            let chips: Vec<_> = hits
+                .iter()
+                .filter(|(_, t)| matches!(t, T::Row(s) if s.starts_with("Repo(")))
+                .collect();
+            assert_eq!(chips[0].1, T::Row(first.into()));
+            assert!(chips.iter().any(|c| c.1 == T::Row(format!("Repo({at})"))));
+            for two in chips.windows(2) {
+                assert!(two[0].0.x + two[0].0.w <= two[1].0.x, "{two:?}");
+            }
+            snapshot(&format!("new_task_{at}"), &buf, w, h);
+        }
         let work = crate::pr::source::Work {
             label: "Issue #12  Fold the sidebar when a window gets narrow, please".into(),
             name: "#12 Fold the sidebar when a window gets".into(),
@@ -6416,6 +6544,7 @@ pub mod tests {
                 text: n,
                 depth: 0,
                 bold: false,
+                word: None,
             })
             .collect();
         side_list(
@@ -6481,6 +6610,7 @@ pub mod tests {
                     text: name,
                     depth: 0,
                     bold: false,
+                    word: None,
                 })
                 .collect();
             side_list(

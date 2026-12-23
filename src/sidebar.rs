@@ -698,8 +698,13 @@ pub fn git_dir(top: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// The git branch checked out in `dir` or a parent (reads `.git/HEAD`,
 /// following a worktree's `.git` file). None outside a repo; a short
-/// commit id when detached.
+/// commit id when detached. For the folder of a task that of its first
+/// repository: they are made on one branch.
 pub fn git_branch(dir: &std::path::Path) -> Option<String> {
+    if let Some(task) = crate::taskfolder::read(dir) {
+        let there = task.repos.iter().map(|r| dir.join(r));
+        return there.filter(|r| r.is_dir()).find_map(|r| git_branch(&r));
+    }
     let mut d = Some(dir);
     while let Some(here) = d {
         let head = git_dir(here).and_then(|g| std::fs::read_to_string(g.join("HEAD")).ok());
@@ -1007,6 +1012,18 @@ mod tests {
         std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
         assert_eq!(git_branch(&wt).as_deref(), Some("w"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_task_has_the_branch_of_its_repositories() {
+        use crate::taskfolder::tests::{acme, new};
+        let (t, a) = acme("branch");
+        assert_eq!(git_branch(&a), None);
+        let two = ["api", "tools"].map(Into::into);
+        let p = crate::taskfolder::make(&new(&a, &t.0.join("trees"), &two)).unwrap();
+        assert_eq!(git_branch(&p).as_deref(), Some("feat/x"));
+        std::fs::remove_dir_all(p.join("api")).unwrap();
+        assert_eq!(git_branch(&p).as_deref(), Some("feat/x"));
     }
 
     #[test]

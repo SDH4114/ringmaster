@@ -15,7 +15,7 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 - [x] Put a space to sleep and wake it; idle chat agents end by themselves.
 - [x] Sparse checkout: a worktree with only some folders, sets of folders a project offers.
 - [x] Workspace status and notes, nested repository discovery and opening folders as child spaces.
-- [ ] Coordinated multi-repository worktrees, unified Changes and project import.
+- [x] A task over several repositories: a worktree of each on one branch, one Changes, commit and push for all.
 
 ## Interface
 

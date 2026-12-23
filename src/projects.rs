@@ -155,10 +155,23 @@ mod tests {
 /// One discovery pass from a parent project. A .git file marks a linked
 /// worktree too. Stop at each repository and never follow directory links.
 pub fn nested(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut pending = std::collections::VecDeque::from([root.to_owned()]);
+    match nested_within(root, 50_000, usize::MAX)? {
+        (repos, true) => Ok(repos),
+        _ => Err("Too many entries. Select a smaller folder.".into()),
+    }
+}
+
+/// The same after at most `most` entries, nearest first, no more than
+/// `deep` folders down, and whether nothing was left out for `most`.
+pub fn nested_within(
+    root: &Path,
+    most: usize,
+    deep: usize,
+) -> Result<(Vec<PathBuf>, bool), String> {
+    let mut pending = std::collections::VecDeque::from([(root.to_owned(), 1)]);
     let mut repos = Vec::new();
     let mut visited = 0;
-    while let Some(dir) = pending.pop_front() {
+    while let Some((dir, depth)) = pending.pop_front() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(e) if dir == root => return Err(e.to_string()),
@@ -166,8 +179,9 @@ pub fn nested(root: &Path) -> Result<Vec<PathBuf>, String> {
         };
         for entry in entries.flatten() {
             visited += 1;
-            if visited > 50000 {
-                return Err("Too many entries. Select a smaller folder.".into());
+            if visited > most {
+                repos.sort();
+                return Ok((repos, false));
             }
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
@@ -189,13 +203,13 @@ pub fn nested(root: &Path) -> Result<Vec<PathBuf>, String> {
                 .is_ok_and(|m| m.is_dir() || m.is_file())
             {
                 repos.push(path);
-            } else {
-                pending.push_back(path);
+            } else if depth < deep {
+                pending.push_back((path, depth + 1));
             }
         }
     }
     repos.sort();
-    Ok(repos)
+    Ok((repos, true))
 }
 
 #[cfg(test)]

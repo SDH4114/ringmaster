@@ -43,12 +43,13 @@ pub fn all() -> Vec<libc::pid_t> {
         .collect()
 }
 
-/// The programs whose current folder is `dir` or in it. `dir` without
-/// links in it, as the system names it.
-pub fn inside(dir: &Path) -> Vec<(libc::pid_t, String)> {
+/// The programs whose current folder is `dir`, in it, or above it up to
+/// `top`. Both without links in them, as the system names them.
+pub fn inside(dir: &Path, top: &Path) -> Vec<(libc::pid_t, String)> {
+    let there = |c: &Path| c.starts_with(dir) || dir.starts_with(c) && c.starts_with(top);
     all()
         .into_iter()
-        .filter(|p| cwd_of(*p).is_some_and(|c| c.starts_with(dir)))
+        .filter(|p| cwd_of(*p).is_some_and(|c| there(&c)))
         .map(|p| (p, name_of(p)))
         .collect()
 }
@@ -795,13 +796,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("in")).unwrap();
         let dir = dir.canonicalize().unwrap();
         assert!(all().contains(&(std::process::id() as libc::pid_t)));
-        assert_eq!(inside(&dir), []);
+        assert_eq!(inside(&dir, &dir), []);
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .current_dir(dir.join("in"))
             .spawn()
             .unwrap();
-        let found = inside(&dir);
+        let found = inside(&dir, &dir);
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(found, [(child.id() as libc::pid_t, "sleep".to_string())]);

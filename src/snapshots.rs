@@ -191,6 +191,9 @@ pub struct Folder {
     store: PathBuf,
     /// The Git folder all checkouts of the project share.
     project: Option<PathBuf>,
+    /// The repositories in a folder that is none itself: their places in
+    /// it, and their Git folders.
+    members: Vec<(PathBuf, PathBuf)>,
     /// "sha1" or "sha256", as in the project.
     format: String,
     /// `-c` settings: what this disk can do, the person's ignored files.
@@ -382,25 +385,38 @@ impl Folder {
             c.args(args);
             git(c, None, until).map(trimmed)
         };
-        let found = ask(&[
+        let about = [
             "rev-parse",
             "--path-format=absolute",
             "--show-toplevel",
             "--git-common-dir",
             "--show-object-format",
-        ]);
-        let (top, project, format) = match found {
-            Ok(text) => match text.lines().collect::<Vec<_>>()[..] {
+        ];
+        let mut members = Vec::new();
+        let task = crate::taskfolder::read(&cwd).is_some();
+        let (top, project, format) = match ask(&about) {
+            Ok(text) if !task => match text.lines().collect::<Vec<_>>()[..] {
                 [top, common, format] => {
                     (PathBuf::from(top), Some(common.into()), format.to_string())
                 }
                 _ => return Err("Git gives no plain path of this folder".into()),
             },
             Err(e) if e == LATE => return Err(e),
-            Err(_) if ask(&["rev-parse", "--git-dir"]).is_ok() => {
+            Err(_) if !task && ask(&["rev-parse", "--git-dir"]).is_ok() => {
                 return Err("This is a folder of Git's own".into());
             }
-            Err(_) => (cwd.clone(), None, "sha1".to_string()),
+            _ => {
+                let all = crate::taskfolder::repos(&cwd);
+                for at in all.iter().filter(|_| all.len() <= crate::taskfolder::MOST) {
+                    let mut c = plain_git(&cwd.join(at));
+                    c.args(about);
+                    let text = git(c, None, until).map(trimmed)?;
+                    if let [_, common, "sha1"] = text.lines().collect::<Vec<_>>()[..] {
+                        members.push((at.clone(), common.into()));
+                    }
+                }
+                (cwd.clone(), None, "sha1".to_string())
+            }
         };
         // Everything the person has isn't a project, and macOS would ask
         // about Documents, Desktop and the rest.
@@ -431,6 +447,7 @@ impl Folder {
             top,
             store: stores.join(week),
             project,
+            members,
             format,
             config,
         })
@@ -519,6 +536,37 @@ impl Folder {
         git(c, None, until)
     }
 
+    /// What Git says in each of the folder's repositories.
+    fn members(&self, args: &[&str], until: Instant) -> Vec<Result<Vec<u8>, String>> {
+        std::thread::scope(|s| {
+            let ask = |at: &Path| {
+                let mut c = plain_git(&self.top.join(at));
+                c.args(args);
+                s.spawn(move || git(c, None, until))
+            };
+            let all: Vec<_> = self.members.iter().map(|(at, _)| ask(at)).collect();
+            let failed = |_| Err("no thread".to_string());
+            all.into_iter()
+                .map(|t| t.join().unwrap_or_else(failed))
+                .collect()
+        })
+    }
+
+    /// The files it lists there, from this folder.
+    fn members_files(&self, args: &[&str], until: Instant) -> Result<HashSet<Vec<u8>>, String> {
+        let mut out = HashSet::new();
+        for ((at, _), files) in self.members.iter().zip(self.members(args, until)) {
+            let at = at.as_os_str().as_bytes();
+            out.extend(parts(&files?).map(|f| [at, b"/", f].concat()));
+        }
+        Ok(out)
+    }
+
+    fn in_member(&self, path: &[u8]) -> bool {
+        let path = Path::new(OsStr::from_bytes(path));
+        self.members.iter().any(|(at, _)| path.starts_with(at))
+    }
+
     /// Chats in the same folder take turns.
     fn lock(&self, until: Instant) -> Result<File, String> {
         let dir = self.store.parent().ok_or("no folder for snapshots")?;
@@ -573,9 +621,13 @@ impl Folder {
             None => NO_GIT_EXCLUDE.into(),
         };
         write_if_new(&self.store.join("info/exclude"), &exclude)?;
-        if let Some(p) = &self.project {
-            let mut from = p.join("objects").into_os_string().into_encoded_bytes();
+        let projects = self.project.iter().chain(self.members.iter().map(|m| &m.1));
+        let mut from = Vec::new();
+        for p in projects {
+            from.extend(p.join("objects").into_os_string().into_encoded_bytes());
             from.push(b'\n');
+        }
+        if !from.is_empty() {
             write_if_new(&self.store.join("objects/info/alternates"), &from)?;
         }
         Ok(())
@@ -620,13 +672,36 @@ impl Folder {
         let forced = forced.map_err(|_| "no thread")??;
         let kept = kept.map_err(|_| "no thread")??;
         // No commit yet is fine.
-        let head = head
+        let mut head = head
             .map_err(|_| "no thread")?
             .map(trimmed)
             .unwrap_or_default();
+        // The folder's repositories say themselves what belongs to them:
+        // Git doesn't look into them from here.
+        let (mut own, mut known) = (HashSet::new(), Vec::new());
+        if !self.members.is_empty() {
+            let args = ["ls-files", "-z", "-c", "-o", "--exclude-standard"];
+            own = self.members_files(&args, until)?;
+            known = self.git(&["ls-files", "-z"], None, until)?;
+            let heads = self.members(&["rev-parse", "-q", "--verify", "HEAD"], until);
+            let heads = heads
+                .into_iter()
+                .map(|h| h.map(trimmed).unwrap_or_default());
+            head = heads.collect::<Vec<_>>().join(" ");
+        }
+        let known: HashSet<&[u8]> = parts(&known).collect();
+        let there_still = |p: &[u8]| {
+            let full = self.top.join(OsStr::from_bytes(p));
+            full.symlink_metadata().is_ok()
+        };
         let forced: HashSet<&[u8]> = parts(&forced).collect();
         // Kept so far, but a new rule ignores them.
-        let dropped: HashSet<&[u8]> = parts(&kept).filter(|p| !forced.contains(p)).collect();
+        let mut dropped: HashSet<&[u8]> = parts(&kept)
+            .filter(|p| !forced.contains(p) && !own.contains(*p))
+            .collect();
+        let not_theirs = known.iter().filter(|p| self.in_member(p));
+        let not_theirs = not_theirs.filter(|p| !own.contains(**p) && there_still(p));
+        dropped.extend(not_theirs.copied());
         let mut left_out: Vec<String> = dropped
             .iter()
             .map(|p| String::from_utf8_lossy(p).into_owned())
@@ -635,6 +710,8 @@ impl Folder {
         let mut there: Vec<(&[u8], u64)> = Vec::new();
         let mut seen = HashMap::new();
         let mut paths: BTreeSet<&[u8]> = parts(&changed).chain(forced.iter().copied()).collect();
+        paths.retain(|p| !self.in_member(p) || own.contains(*p) || known.contains(p));
+        paths.extend(own.iter().map(Vec::as_slice).filter(|p| !known.contains(p)));
         paths.retain(|p| !dropped.contains(p));
         for p in paths {
             // A repository of its own.
@@ -664,7 +741,10 @@ impl Folder {
             // What is in Git may be as big as it likes.
             let tracked = self.project(&["ls-files", "-z"], until)?;
             let tracked: HashSet<&[u8]> = parts(&tracked).collect();
-            let new = there.iter().filter(|(p, _)| !tracked.contains(p));
+            let theirs = self.members_files(&["ls-files", "-z"], until)?;
+            let new = there
+                .iter()
+                .filter(|(p, _)| !tracked.contains(p) && !theirs.contains(*p));
             if too_many(&new.copied().collect::<Vec<_>>()) {
                 return Err("Too many files here that aren't in Git".into());
             }
@@ -699,11 +779,25 @@ impl Folder {
             return false;
         }
         let args = ["log", "-g", "-n", "500", "--format=%H %gs", "HEAD", "--"];
-        let log = self.project(&args, Instant::now() + LOOK);
-        let log = trimmed(log.unwrap_or_default());
+        let until = Instant::now() + LOOK;
+        if self.members.is_empty() {
+            let log = self.project(&args, until).unwrap_or_default();
+            return Folder::jumped(&trimmed(log), &from.head, &to.head);
+        }
+        let heads = |s: &Snap| s.head.split(' ').map(String::from).collect::<Vec<_>>();
+        let (from, to, logs) = (heads(from), heads(to), self.members(&args, until));
+        // One came or went.
+        from.len() != to.len()
+            || from.iter().zip(&to).zip(logs).any(|((from, to), log)| {
+                from != to && Folder::jumped(&trimmed(log.unwrap_or_default()), from, to)
+            })
+    }
+
+    /// Whether more than commits lies between the two in this history.
+    fn jumped(log: &str, from: &str, to: &str) -> bool {
         let lines = log.lines().map(|l| l.split_once(' ').unwrap_or((l, "")));
-        for (commit, what) in lines.skip_while(|(commit, _)| *commit != to.head) {
-            if commit == from.head {
+        for (commit, what) in lines.skip_while(|(commit, _)| *commit != to) {
+            if commit == from {
                 return false;
             }
             if !what.starts_with("commit") || what.starts_with("commit (merge)") {
@@ -711,7 +805,7 @@ impl Folder {
             }
         }
         // Before the first commit there is nothing to find.
-        !from.head.is_empty()
+        !from.is_empty()
     }
 
     fn entries(&self, step: &Step, until: Instant) -> Result<Vec<Entry>, String> {
@@ -1555,6 +1649,78 @@ pub mod tests {
         f.take_back(&[turn], LONG).unwrap();
         assert_eq!(read(&t, "later.txt"), "x\n");
         assert_eq!(read(&t, ".gitignore"), "*.log\nbuild/\n");
+    }
+
+    #[test]
+    fn a_folder_with_several_repositories() {
+        use crate::taskfolder::tests::{acme, git, new, put};
+        let s = state("members");
+        let (t, a) = acme("snapshots");
+        put(&a, "api/.gitignore", "*.log\n");
+        put(&a, "api/kept.log", "in Git anyway\n");
+        git(&a.join("api"), &["add", "-f", "-A"]);
+        git(&a.join("api"), &["commit", "-qm", "logs"]);
+        let two = ["api", "packages/web"].map(PathBuf::from);
+        let p = crate::taskfolder::make(&new(&a, &t.0.join("trees"), &two)).unwrap();
+        let web = p.join("packages/web");
+        let f = Folder::open_in(&s.0, &p, "1").unwrap();
+        assert_eq!((f.top.as_path(), f.members.len()), (p.as_path(), 2));
+        let from = take(&f);
+        // What is in Git costs nothing here either.
+        let count = trimmed(
+            f.git(&["count-objects"], None, Instant::now() + LONG)
+                .unwrap(),
+        );
+        let objects: usize = count.split(' ').next().unwrap().parse().unwrap();
+        assert!(objects <= 12, "{count}");
+        put(&p, "api/src/main.rs", "fn main() { api() }\n");
+        put(&p, "api/kept.log", "changed\n");
+        put(&p, "api/x.log", "ignored\n");
+        put(&p, "packages/web/new.rs", "new\n");
+        put(&p, "notes.md", "beside them\n");
+        let to = take(&f);
+        assert!(!f.switched(&from, &to));
+        let turn = step(from, to.clone());
+        let four = [
+            "api/kept.log",
+            "api/src/main.rs",
+            "notes.md",
+            "packages/web/new.rs",
+        ];
+        assert_eq!(paths(&f, &turn), four);
+        // Back and there again; Git in them saw nothing of it.
+        f.take_back(std::slice::from_ref(&turn), LONG).unwrap();
+        assert!(!p.join("notes.md").exists() && !web.join("new.rs").exists());
+        assert_eq!(git(&p.join("api"), &["status", "--porcelain"]), "");
+        assert!(p.join("api/x.log").is_file());
+        let back = Step {
+            from: turn.to.clone(),
+            to: turn.from.clone(),
+            ..turn.clone()
+        };
+        f.take_back(&[back], LONG).unwrap();
+        assert_eq!(fs::read_to_string(web.join("new.rs")).unwrap(), "new\n");
+        // Commits are no switch, another branch in one of them is.
+        let from = take(&f);
+        assert!(from.same_files(&to));
+        git(&web, &["add", "-A"]);
+        git(&web, &["commit", "-qm", "new"]);
+        let to = take(&f);
+        assert!(from.same_files(&to) && !f.switched(&from, &to));
+        git(&web, &["checkout", "-q", "--detach", "main"]);
+        let away = take(&f);
+        assert!(!away.same_files(&to) && f.switched(&to, &away));
+        // A new rule for a file that was kept isn't its end.
+        put(&p, "api/later.txt", "x\n");
+        let with = take(&f);
+        put(&p, "api/.gitignore", "*.log\nlater.txt\n");
+        let turn = step(with, take(&f));
+        assert_eq!(paths(&f, &turn), ["api/.gitignore"]);
+        // The folder they are from is kept as well.
+        let f = Folder::open_in(&s.0, &a, "1").unwrap();
+        let from = take(&f);
+        put(&a, "tools/x.sh", "x\n");
+        assert_eq!(paths(&f, &step(from, take(&f))), ["tools/x.sh"]);
     }
 
     #[test]

@@ -296,7 +296,16 @@ impl App {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if let Ok(root) = worktree::toplevel(&folder) {
+        let task = taskfolder::read(&folder);
+        for r in task.iter().flat_map(|t| &t.repos) {
+            if self.user.config.pull_request_status
+                && let pr::brief::Found::Pr(b) = self.pr_brief(&folder.join(r))
+            {
+                let text = format!("Pull Request #{} of {}", b.number, r.display());
+                out.push((text, b.url));
+            }
+        }
+        if let (None, Ok(root)) = (task, worktree::toplevel(&folder)) {
             let branch = sidebar::git_branch_cached(&root).unwrap_or_default();
             if let Some((n, url)) = pr::source::issue_page(&root, &branch) {
                 out.push((format!("Issue #{n}"), url));
@@ -464,22 +473,23 @@ impl App {
         };
         let Some(w) = self.wins.get(&wid) else { return };
         let proxy = self.proxy.clone();
-        let mut doomed = d.doomed;
+        let mut doomed = d.doom;
         let mode = self.user.config.worktree_teardown.as_str();
         if mode == "skip" {
-            doomed.teardown = None;
+            doomed = doomed.without_scripts();
         }
-        let Some(script) = doomed.teardown.as_ref().map(|t| t.command.clone()) else {
+        let scripts = doomed.scripts();
+        if scripts.is_empty() {
             os::confirm_required(&w.window, &d.title, &d.info, d.ok, move || {
                 let yes = UserEvent::DeleteWorktree(wid, Box::new(doomed.clone()));
                 let _ = proxy.send_event(yes);
             });
             return;
-        };
+        }
         let info = format!(
             "{}\n\nThe project's teardown script runs first (ringmaster.toml):\n{}",
             d.info,
-            script.trim()
+            scripts.join("\n")
         );
         if mode == "run" {
             os::confirm_required(&w.window, &d.title, &info, d.ok, move || {
@@ -490,11 +500,11 @@ impl App {
         }
         let ways = [&format!("Run Script and {}", d.ok), "Skip Script"];
         os::confirm_choice(&w.window, &d.title, &info, ways, move |way| {
-            let mut doomed = Box::new(doomed.clone());
-            if way == 1 {
-                doomed.teardown = None;
-            }
-            let _ = proxy.send_event(UserEvent::DeleteWorktree(wid, doomed));
+            let doomed = match way {
+                1 => doomed.clone().without_scripts(),
+                _ => doomed.clone(),
+            };
+            let _ = proxy.send_event(UserEvent::DeleteWorktree(wid, Box::new(doomed)));
         });
     }
 
@@ -504,10 +514,10 @@ impl App {
         &mut self,
         event_loop: &ActiveEventLoop,
         wid: WindowId,
-        doomed: Box<trees::look::Doomed>,
+        doomed: Box<trees::Doom>,
         result: Result<(), String>,
     ) {
-        self.tearing.remove(&doomed.tree.path);
+        self.tearing.remove(&doomed.folder);
         let Err(e) = result else {
             return self.delete_worktree(event_loop, wid, doomed);
         };
@@ -516,7 +526,8 @@ impl App {
         let info = format!("{}\n\nNothing was deleted yet.", e.trim());
         let title = "The teardown script failed. Delete the worktree anyway?";
         os::confirm_required(&w.window, title, &info, "Delete Anyway", move || {
-            let _ = proxy.send_event(UserEvent::DeleteWorktree(wid, doomed.clone()));
+            let doomed = doomed.clone().without_scripts();
+            let _ = proxy.send_event(UserEvent::DeleteWorktree(wid, Box::new(doomed)));
         });
     }
 
@@ -524,12 +535,12 @@ impl App {
         &mut self,
         event_loop: &ActiveEventLoop,
         wid: WindowId,
-        mut doomed: Box<trees::look::Doomed>,
+        mut doomed: Box<trees::Doom>,
     ) {
-        if doomed.teardown.is_some() {
-            let place = doomed.tree.path.display().to_string();
+        if !doomed.scripts().is_empty() {
+            let place = doomed.folder.display().to_string();
             // It may take minutes: asked again meanwhile, it isn't run twice.
-            let new = self.tearing.insert(doomed.tree.path.clone());
+            let new = self.tearing.insert(doomed.folder.clone());
             let says = if new { "Running" } else { "Still running" };
             self.push_toast(format!("{says} the teardown script"), place, "working", None);
             if !new {
@@ -539,13 +550,13 @@ impl App {
             std::thread::spawn(move || {
                 // From the Dock the app has only the system's short PATH.
                 let path = agenttask::login_path(&shell);
-                let r = trees::look::tear_down(&mut doomed, path.as_deref());
+                let r = doomed.tear_down(path.as_deref());
                 let _ = proxy.send_event(UserEvent::TornDown(wid, doomed, r));
             });
             return;
         }
         // Its terminals end first: what runs in them holds the folder.
-        self.close_folder(event_loop, &doomed.tree.path);
+        self.close_folder(event_loop, &doomed.folder);
         self.active = Some(wid).filter(|w| self.wins.contains_key(w)).or(self.active);
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {

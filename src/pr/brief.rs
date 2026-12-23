@@ -123,6 +123,10 @@ fn ask(gh: &Gh, root: &Path, branch: &str) -> Result<Found, String> {
 /// Asks GitHub about a pull request a chat opened, or about the branch it
 /// pushed.
 fn ask_about(gh: &Gh, root: &Path, pull: &Pull) -> Result<Found, String> {
+    let home = local::home(root, pull);
+    if home != root {
+        return ask_about(&Gh::new(&home), &home, pull);
+    }
     let (to, branch) = match pull {
         Pull::Opened(url) => {
             let pr = gh.brief(Some(url))?;

@@ -8,7 +8,8 @@ pub mod view;
 
 use crate::editor::keys::Event;
 use crate::pr::gh::{Gh, Past};
-use crate::projectsetup::teardown_of;
+use crate::projectsetup::{Teardown, teardown_of};
+use crate::taskfolder::{self, Task};
 use crate::tui::{LIST_KEYS, Screen, copy, window};
 use crate::worktree::{self, Worktree};
 use look::{Doomed, Fate, Held, Removed};
@@ -299,33 +300,145 @@ pub struct Deletion {
     pub title: String,
     pub info: String,
     pub ok: &'static str,
-    pub doomed: Doomed,
+    pub doom: Doom,
 }
 
-/// Looks through the checkout around `dir`. `terminals` are the window's:
-/// their space's folder and their process. The ones in it end with it.
+/// One checkout, or the folder of a task with one of each repository.
+#[derive(Clone, Debug)]
+pub struct Doom {
+    pub folder: PathBuf,
+    trees: Vec<Doomed>,
+    task: Option<Task>,
+    /// The script of the folder a task is from.
+    teardown: Option<Teardown>,
+}
+
+impl Doom {
+    /// The teardown scripts that run first.
+    pub fn scripts(&self) -> Vec<String> {
+        let of_trees = self.trees.iter().filter_map(|d| d.teardown.as_ref());
+        let all = self.teardown.iter().chain(of_trees);
+        all.map(|t| t.command.trim().to_string()).collect()
+    }
+
+    pub fn without_scripts(mut self) -> Doom {
+        self.teardown = None;
+        for d in &mut self.trees {
+            d.teardown = None;
+        }
+        self
+    }
+
+    /// Runs them. After a failure those that didn't run are still there.
+    pub fn tear_down(&mut self, path: Option<&str>) -> Result<(), String> {
+        if let (Some(script), Some(task)) = (self.teardown.take(), &self.task) {
+            script.run(&task.from, &self.folder, path)?;
+        }
+        for d in &mut self.trees {
+            look::tear_down(d, path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Looks through the checkout around `dir`, or the task's folder it is.
+/// `terminals` are the window's: their space's folder and their process.
+/// The ones in it end with it.
 pub fn deletion(dir: &Path, terminals: &[(PathBuf, i32)]) -> Result<Deletion, String> {
-    let top = worktree::toplevel(dir)?;
-    let top = top.canonicalize().unwrap_or(top);
-    let list = worktree::list(&top)?;
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let task = taskfolder::around(&dir).filter(|(folder, _)| {
+        let mut repos = taskfolder::repos(folder).into_iter();
+        !repos.any(|r| dir.starts_with(folder.join(r)))
+    });
+    let (folder, tops, task) = match task {
+        Some((folder, task)) => {
+            let repos = taskfolder::repos(&folder);
+            let tops = repos.iter().map(|r| folder.join(r)).collect();
+            (folder, tops, Some(task))
+        }
+        None => {
+            let top = worktree::toplevel(&dir)?;
+            let top = top.canonicalize().unwrap_or(top);
+            (top.clone(), vec![top], None)
+        }
+    };
+    let ending: Vec<i32> = terminals
+        .iter()
+        .filter(|(at, _)| at.starts_with(&folder))
+        .map(|t| t.1)
+        .collect();
+    let (ending, others): (Vec<_>, Vec<_>) = look::working(&folder)
+        .into_iter()
+        .partition(|(pid, _)| crate::procs::under(*pid, &ending));
+    let others = look::called(others);
+    let mut says = Vec::new();
+    let ending = look::called(ending);
+    if !ending.is_empty() {
+        let s = if ending.len() == 1 { "ends" } else { "end" };
+        says.push(sentence(&format!("{} {s}", look::names(&ending, 3))));
+    }
+    let (mut trees, mut trash, mut name) = (Vec::new(), false, String::new());
+    for top in tops {
+        let of = top.strip_prefix(&folder).ok().filter(|_| task.is_some());
+        let of = of.map(|p| format!("{}: ", p.display())).unwrap_or_default();
+        let one = one(&top, &others).map_err(|e| format!("{of}{e}"))?;
+        says.extend(one.says.iter().map(|s| format!("{of}{}", sentence(s))));
+        trash |= one.trash;
+        if name.is_empty() {
+            name = Tree::new(one.doomed.tree.clone()).name();
+        }
+        trees.push(one.doomed);
+    }
+    let mut teardown = None;
+    let mut title = format!("Delete the worktree of {name}?");
+    if let Some(t) = &task {
+        title = format!(
+            "Delete the folder of {name} with its {} worktrees?",
+            trees.len()
+        );
+        let own = taskfolder::own_files(&folder, t);
+        if !own.is_empty() {
+            let own: Vec<String> = own.iter().map(|f| f.display().to_string()).collect();
+            says.push(format!("Also to the Trash: {}.", look::names(&own, 3)));
+            trash = true;
+        }
+        let mut why = Vec::new();
+        teardown = script_of(&t.from, &mut why);
+        says.extend(why.iter().map(|s| sentence(s)));
+    }
+    Ok(Deletion {
+        title,
+        info: format!("{}\n\n{}", folder.display(), says.join("\n")),
+        ok: if trash { "Move to Trash" } else { "Delete" },
+        doom: Doom {
+            folder,
+            trees,
+            task,
+            teardown,
+        },
+    })
+}
+
+/// One checkout of a deletion.
+struct One {
+    doomed: Doomed,
+    says: Vec<String>,
+    trash: bool,
+}
+
+/// `programs` are in the way.
+fn one(top: &Path, programs: &[String]) -> Result<One, String> {
+    let list = worktree::list(top)?;
     let root = list.first().map(|w| w.path.clone()).unwrap_or_default();
     let tree = list
         .into_iter()
         .find(|w| w.path == top)
         .ok_or("Git doesn't know this checkout")?;
     let held = look::read(&root, &tree)?;
-    let ending: Vec<i32> = terminals
-        .iter()
-        .filter(|(folder, _)| folder.starts_with(&top))
-        .map(|t| t.1)
-        .collect();
-    let (ending, others): (Vec<_>, Vec<_>) = look::working(&top)
-        .into_iter()
-        .partition(|(pid, _)| crate::procs::under(*pid, &ending));
     let facts = look::Facts {
         tree: &tree,
         held: &held,
-        programs: &look::called(others),
+        programs,
         // Asking GitHub takes a while: without it a branch stays rather.
         pull: None,
         here: false,
@@ -335,23 +448,10 @@ pub fn deletion(dir: &Path, terminals: &[(PathBuf, i32)]) -> Result<Deletion, St
         return Err(why);
     }
     let mut says = facts.after();
-    let ending = look::called(ending);
-    if !ending.is_empty() {
-        let s = if ending.len() == 1 { "ends" } else { "end" };
-        says.insert(0, format!("{} {s}", look::names(&ending, 3)));
-    }
-    let teardown = teardown_of(&root).unwrap_or_else(|e| {
-        says.push(format!("no teardown script runs: {e}"));
-        None
-    });
-    let says: Vec<String> = says.iter().map(|s| sentence(s)).collect();
-    let name = Tree::new(tree.clone()).name();
+    let teardown = script_of(&root, &mut says);
     let gone = tree.gone;
     let (trash, with_branch) = (facts.at_risk(), facts.branch_goes());
-    Ok(Deletion {
-        title: format!("Delete the worktree of {name}?"),
-        info: format!("{}\n\n{}", top.display(), says.join("\n")),
-        ok: if trash { "Move to Trash" } else { "Delete" },
+    Ok(One {
         doomed: Doomed {
             repo: root,
             tree,
@@ -360,6 +460,15 @@ pub fn deletion(dir: &Path, terminals: &[(PathBuf, i32)]) -> Result<Deletion, St
             with_branch,
             teardown: teardown.filter(|_| !gone),
         },
+        says,
+        trash,
+    })
+}
+
+fn script_of(root: &Path, says: &mut Vec<String>) -> Option<Teardown> {
+    teardown_of(root).unwrap_or_else(|e| {
+        says.push(format!("no teardown script runs: {e}"));
+        None
     })
 }
 
@@ -371,12 +480,40 @@ fn sentence(text: &str) -> String {
 }
 
 /// Removes it once the programs of its closed terminals have ended.
-pub fn delete(d: &Doomed) -> Result<String, String> {
+pub fn delete(d: &Doom) -> Result<String, String> {
+    delete_with(d, crate::os::trash)
+}
+
+fn delete_with(d: &Doom, trash: fn(&Path) -> Result<(), String>) -> Result<String, String> {
     let until = Instant::now() + Duration::from_secs(5);
-    while !look::programs(&d.tree.path).is_empty() && Instant::now() < until {
+    while !look::programs(&d.folder).is_empty() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
     }
-    look::remove(d, crate::os::trash).map(|r| r.text())
+    let (Some(task), false) = (&d.task, d.trees.is_empty()) else {
+        let one = d.trees.first().ok_or("Nothing is in it")?;
+        return look::remove(one, trash).map(|r| r.text());
+    };
+    let named = |t: &Doomed, e: String| {
+        let name = t.tree.path.strip_prefix(&d.folder).unwrap_or(&t.tree.path);
+        format!("{}: {e}", name.display())
+    };
+    // All of them are looked at before the first one goes.
+    let mut now = Vec::new();
+    for t in &d.trees {
+        now.push(look::still(t).map_err(|e| named(t, e))?);
+    }
+    let own = !taskfolder::own_files(&d.folder, task).is_empty();
+    let risk = own || now.iter().any(|(_, held)| held.at_risk());
+    if risk {
+        trash(&d.folder)?;
+    }
+    let mut says = vec![if risk { "in the Trash" } else { "removed" }.to_string()];
+    for (t, (tree, held)) in d.trees.iter().zip(&now) {
+        let r = look::take_out(t, tree, held, risk).map_err(|e| named(t, e))?;
+        says.push(named(t, r.branch_text()));
+    }
+    taskfolder::tidy(&d.trees[0].tree.path);
+    Ok(says.join("; "))
 }
 
 // ── The program ─────────────────────────────────────────────────────────
@@ -681,6 +818,77 @@ mod tests {
         assert_eq!(mine.ok, "Move to Trash");
         let says = "Sleep ends.\nIts folder goes to the Trash with .env.\nIts branch";
         assert!(mine.info.contains(says), "{}", mine.info);
+    }
+
+    #[test]
+    fn a_task_goes_with_all_of_its_worktrees() {
+        use crate::taskfolder::tests::{acme, git, new, put};
+        // The Trash of a test: beside the folder.
+        fn trash(p: &Path) -> Result<(), String> {
+            std::fs::rename(p, p.with_extension("trash")).map_err(|e| e.to_string())
+        }
+        let (t, a) = acme("delete");
+        let root = t.0.join("trees");
+        let two = ["api", "packages/web"].map(PathBuf::from);
+        put(
+            &a,
+            "ringmaster.toml",
+            "[workspace]\nteardown = \"touch $RING_ROOT_PATH/down\"\n",
+        );
+        let make = || crate::taskfolder::make(&new(&a, &root, &two)).unwrap();
+        let p = make();
+        let web = p.join("packages/web");
+        git(&web, &["commit", "-q", "--allow-empty", "-m", "work"]);
+
+        // One of them alone, from inside of it.
+        let one = deletion(&p.join("api/src"), &[]).unwrap();
+        assert_eq!((one.doom.folder, one.doom.trees.len()), (p.join("api"), 1));
+
+        let d = deletion(&p, &[]).unwrap();
+        assert_eq!(d.title, "Delete the folder of feat/x with its 2 worktrees?");
+        let says = "api: Its branch goes too: main has every commit of it.\npackages/web: The branch stays with its 1 commit.";
+        assert_eq!(d.info, format!("{}\n\n{says}", p.display()));
+        assert_eq!((d.ok, d.doom.scripts().len()), ("Delete", 1));
+        let mut doom = d.doom;
+        doom.tear_down(None).unwrap();
+        assert!(a.join("down").is_file() && doom.scripts().is_empty());
+        let text = delete_with(&doom, trash).unwrap();
+        assert!(
+            text.starts_with("removed; api: its branch too: git branch feat/x "),
+            "{text}"
+        );
+        assert!(text.ends_with("; packages/web: its branch stays"), "{text}");
+        assert!(!p.exists() && a.join("AGENTS.md").is_file());
+        assert_eq!(worktree::list(&a.join("packages/web")).unwrap().len(), 1);
+
+        // What is only there goes to the Trash, all in one piece.
+        let p = make();
+        put(&p, "notes.md", "mine");
+        let d = deletion(&p, &[]).unwrap();
+        assert!(
+            d.info.contains("Also to the Trash: notes.md."),
+            "{}",
+            d.info
+        );
+        assert_eq!(d.ok, "Move to Trash");
+        // Something new in one of them: none goes.
+        put(&p, "packages/web/new.rs", "");
+        assert!(
+            delete_with(&d.doom, trash)
+                .unwrap_err()
+                .starts_with("packages/web: It changed")
+        );
+        assert!(p.join("api/src/main.rs").is_file());
+        let d = deletion(&p, &[]).unwrap();
+        assert!(
+            delete_with(&d.doom, trash)
+                .unwrap()
+                .starts_with("in the Trash; ")
+        );
+        let kept = p.with_extension("trash");
+        assert!(!p.exists() && kept.join("notes.md").is_file());
+        assert!(kept.join("packages/web/new.rs").is_file());
+        assert_eq!(worktree::list(&a.join("api")).unwrap().len(), 1);
     }
 
     #[test]

@@ -296,49 +296,79 @@ pub fn add_from(
     only: &[String],
 ) -> Result<PathBuf, String> {
     let branch = branch.trim();
+    let from = beginning(dir, branch, start, only)?;
+    let path = new_path(dir, branch, root)?;
+    put(dir, branch, &path, from, only)?;
+    Ok(path)
+}
+
+/// The same in this folder, which isn't there yet.
+pub fn add_at(dir: &Path, branch: &str, path: &Path, start: Option<&str>) -> Result<(), String> {
+    let from = beginning(dir, branch, start, &[])?;
+    put(dir, branch, path, from, &[])
+}
+
+/// What a checkout of `branch` starts from. None: the branch is there.
+fn beginning<'a>(
+    dir: &Path,
+    branch: &str,
+    start: Option<&'a str>,
+    only: &[String],
+) -> Result<Option<&'a str>, String> {
     if branch.is_empty() || branch.starts_with('-') {
         return Err("no branch name".into());
     }
+    let there = branch_exists(dir, branch);
     let start = start.map(str::trim).filter(|s| !s.is_empty());
     if let Some(s) = start {
         if s.starts_with('-') {
             return Err("invalid start ref".into());
         }
         git(dir, &["rev-parse", "--verify", &format!("{s}^{{commit}}")])?;
-        if branch_exists(dir, branch) {
+        if there {
             return Err("An existing branch cannot have a new start ref".into());
         }
     }
-    let there = branch_exists(dir, branch);
     let start = start.unwrap_or("HEAD");
     all_there(dir, if there { branch } else { start }, only)?;
-    let path = new_path(dir, branch, root)?;
+    Ok((!there).then_some(start))
+}
+
+fn put(
+    dir: &Path,
+    branch: &str,
+    path: &Path,
+    start: Option<&str>,
+    only: &[String],
+) -> Result<(), String> {
     let p = path.to_string_lossy().into_owned();
     let mut add = vec!["worktree", "add"];
     if !only.is_empty() {
         add.push("--no-checkout");
     }
-    if there {
-        add.extend([p.as_str(), branch]);
-    } else {
-        // By default Git makes it follow a remote's branch it starts from,
-        // whatever its name; `git push` then offers to push into that one.
-        let same = start.split_once('/').is_some_and(|(_, b)| b == branch);
-        let track = if same { "--track" } else { "--no-track" };
-        add.extend([track, "-b", branch, &p, start]);
+    match start {
+        None => add.extend([p.as_str(), branch]),
+        Some(start) => {
+            // By default Git makes it follow a remote's branch it starts
+            // from, whatever its name; `git push` then offers to push into
+            // that one.
+            let same = start.split_once('/').is_some_and(|(_, b)| b == branch);
+            let track = if same { "--track" } else { "--no-track" };
+            add.extend([track, "-b", branch, &p, start]);
+        }
     }
     git(dir, &add)?;
     if !only.is_empty()
-        && let Err(e) = fill(&path, only)
+        && let Err(e) = fill(path, only)
     {
         // Made a moment ago, nothing is in it.
-        let _ = remove(dir, &path, true);
-        if !there {
+        let _ = remove(dir, path, true);
+        if start.is_some() {
             let _ = delete_branch(dir, branch, true);
         }
         return Err(e);
     }
-    Ok(path)
+    Ok(())
 }
 
 /// Deletes a checkout's folder (`git worktree remove`; the branch stays).

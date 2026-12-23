@@ -393,8 +393,10 @@ impl App {
             }
             Stage | Unstage => {
                 let proxy = self.proxy.clone();
+                let repo = view.repo_of(&path).map(|r| r.path.clone());
+                let root = repo.unwrap_or(target.root);
                 std::thread::spawn(move || {
-                    let result = panels::change_index(&target.root, &path, op == Stage);
+                    let result = panels::change_index(&root, &path, op == Stage);
                     let _ = proxy.send_event(UserEvent::IndexChanged(target.window, result));
                 });
             }
@@ -548,7 +550,52 @@ impl App {
             .map(PathBuf::from)
             .or_else(|| w.space_cwd(sid))
             .ok_or("Open a repository first")?;
-        worktree::toplevel(&dir)
+        let several = path.is_none() && taskfolder::read(&dir).is_some();
+        let e = match several {
+            true => String::new(),
+            false => match worktree::toplevel(&dir) {
+                Ok(top) => return Ok(top),
+                Err(e) => e,
+            },
+        };
+        // A folder with several repositories: the one picked in Changes,
+        // or the only one it can be about.
+        let repos = match path {
+            Some(_) => Vec::new(),
+            None => taskfolder::repos(&dir),
+        };
+        let view = w.changes.as_ref().filter(|v| !v.repos.is_empty());
+        if let Some(picked) = view.and_then(|v| v.repo.clone()) {
+            return Ok(picked);
+        }
+        let mut changed = view.iter().flat_map(|v| &v.repos).filter(|r| r.files > 0);
+        match (changed.next(), changed.next(), &repos[..]) {
+            (Some(one), None, _) => Ok(one.path.clone()),
+            (_, _, [one]) => Ok(dir.join(one)),
+            (_, _, []) => Err(e),
+            _ => Err("Pick a repository in Changes first".into()),
+        }
+    }
+
+    /// The repositories a commit or a push is for: with several in the
+    /// folder all of them, unless one is picked. Their folder comes first.
+    fn git_roots(&self) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        let view = win_ref!(self).and_then(|w| w.changes.as_ref());
+        if let Some(v) = view.filter(|v| v.several())
+            && let Some(dir) = &v.root
+        {
+            return Ok((dir.clone(), v.repos.iter().map(|r| r.path.clone()).collect()));
+        }
+        self.git_root(None).map(|root| (root.clone(), vec![root]))
+    }
+
+    /// What a commit takes now.
+    fn commit_batch(&self) -> Result<gitreview::Batch, String> {
+        let (dir, mut roots) = self.git_roots()?;
+        match roots.len() {
+            1 => Ok(gitreview::Batch::staged(roots.remove(0))),
+            _ => gitreview::Batch::plan(&dir, &roots),
+        }
     }
 
     fn git_view(&mut self, review: gitreview::Review, path: Option<&std::path::Path>) {
@@ -610,7 +657,7 @@ impl App {
 
     /// `ring conflicts`: what a merge or rebase stopped at, at this file.
     fn review_conflicts(&mut self, file: Option<&std::path::Path>) {
-        let root = match self.git_root(None) {
+        let root = match self.git_root(file).or_else(|_| self.git_root(None)) {
             Ok(root) => root,
             Err(e) => return self.error_toast("Conflicts", &e),
         };
@@ -640,16 +687,23 @@ impl App {
     }
 
     fn ask_git_commit(&mut self) {
-        if let Err(e) = self.git_root(None) {
-            self.error_toast("Git", &e);
-            return;
-        }
+        self.ask_commit_message(String::new());
+    }
+
+    fn ask_commit_message(&mut self, message: String) {
+        let batch = match self.commit_batch() {
+            Ok(b) => b,
+            Err(e) => return self.error_toast("Git", &e),
+        };
+        let what = if batch.all { "all" } else { "staged" };
+        let title = match batch.roots.len() {
+            1 if !batch.all => "Commit staged changes · message".into(),
+            1 => format!("Commit all changes in {} · message", batch.names()),
+            n => format!("Commit {what} changes in {n} repositories · message"),
+        };
         if let Some(w) = win!(self) {
-            w.palette = Some(palette::Palette::asking(
-                "Commit staged changes · message".into(),
-                String::new(),
-                palette::Answer::Commit(w.book.current_space()),
-            ));
+            let to = palette::Answer::Commit(w.book.current_space());
+            w.palette = Some(palette::Palette::asking(title, message, to));
             w.window.request_redraw();
         }
     }
@@ -658,22 +712,30 @@ impl App {
         let Some(w) = win_ref!(self).filter(|w| w.book.current_space() == sid) else {
             return;
         };
-        let root = match self.git_root(None) {
-            Ok(root) => root,
+        let batch = match self.commit_batch() {
+            Ok(b) => b,
             Err(e) => {
                 self.error_toast("Git", &e);
                 return;
             }
         };
+        let title = match batch.all {
+            true => "Nothing is staged. Commit everything that changed?",
+            false => "Commit all staged changes?",
+        };
+        let mut place = batch.dir.display().to_string();
+        if batch.all || batch.roots.len() > 1 {
+            place.push_str(&format!("\n{}", batch.names()));
+        }
         let wid = w.window.id();
         let tx = self.proxy.clone();
         os::confirm_required(
             &w.window,
-            "Commit all staged changes?",
-            &format!("{}\n\n{}", root.display(), message),
+            title,
+            &format!("{place}\n\n{message}"),
             "Commit",
             move || {
-                let _ = tx.send_event(UserEvent::CommitStaged(wid, root.clone(), message.clone()));
+                let _ = tx.send_event(UserEvent::CommitStaged(wid, batch.clone(), message.clone()));
             },
         );
     }
@@ -682,25 +744,34 @@ impl App {
 impl App {
     fn confirm_git_sync(&mut self, action: gitreview::Sync) {
         let Some(w) = win_ref!(self) else { return };
-        let plan = match self
-            .git_root(None)
-            .and_then(|dir| pr::local::sync(&dir, action))
-        {
-            Ok(plan) => plan,
+        let found = self.git_roots().and_then(|(dir, roots)| match &roots[..] {
+            [one] => pr::local::sync(one, action).map(|p| (vec![p], Vec::new())),
+            _ => gitreview::sync_all(&dir, &roots, action),
+        });
+        let (plans, not) = match found {
+            Ok(found) => found,
             Err(e) => {
                 self.error_toast("Git", &e);
                 return;
             }
         };
+        let title = match &plans[..] {
+            [one] => one.question(),
+            all => format!("{} {} repositories?", action.label(), all.len()),
+        };
+        let mut info: Vec<String> = plans.iter().map(|p| p.description()).collect();
+        if !not.is_empty() {
+            info.push(format!("Left out:\n{}", not.join("\n")));
+        }
         let tx = self.proxy.clone();
         let wid = w.window.id();
         os::confirm_required(
             &w.window,
-            &plan.question(),
-            &plan.description(),
+            &title,
+            &info.join("\n\n"),
             action.label(),
             move || {
-                let _ = tx.send_event(UserEvent::GitSync(wid, plan.clone()));
+                let _ = tx.send_event(UserEvent::GitSync(wid, plans.clone()));
             },
         );
     }
@@ -851,8 +922,8 @@ impl App {
     /// from the staged diff, then opens the commit prompt with it.
     fn draft_commit(&mut self) {
         const TITLE: &str = "Draft commit message";
-        let root = match self.git_root(None) {
-            Ok(root) => root,
+        let batch = match self.commit_batch() {
+            Ok(batch) => batch,
             Err(e) => return self.error_toast(TITLE, &e),
         };
         let installed = self.found_agents();
@@ -869,33 +940,22 @@ impl App {
         let proxy = self.proxy.clone();
         self.push_toast(
             "Drafting commit message".into(),
-            format!("{} reads the staged diff", agents::display_name(&agent)),
+            {
+                let what = if batch.all { "whole" } else { "staged" };
+                format!("{} reads the {what} diff", agents::display_name(&agent))
+            },
             "working",
             None,
         );
         std::thread::spawn(move || {
             let result = (|| {
-                let git = |args: &[&str]| -> Result<String, String> {
-                    let out = std::process::Command::new("git")
-                        .arg("-C")
-                        .arg(&root)
-                        .args(["--no-pager", "-c", "color.ui=never"])
-                        .args(args)
-                        .output()
-                        .map_err(|e| e.to_string())?;
-                    if !out.status.success() {
-                        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-                    }
-                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-                };
-                let stat = git(&["diff", "--cached", "--stat"])?;
+                let (stat, diff) = batch.diff()?;
                 if stat.trim().is_empty() {
                     return Err("Nothing is staged.".to_string());
                 }
-                let diff = git(&["diff", "--cached", "--no-ext-diff"])?;
                 let prompt = agenttask::commit_prompt(&stat, &diff);
                 let limit = Duration::from_secs(120);
-                let reply = agenttask::ask_headless(&shell, &agent, &prompt, &root, limit)?;
+                let reply = agenttask::ask_headless(&shell, &agent, &prompt, &batch.dir, limit)?;
                 agenttask::parse_subject(&reply)
                     .ok_or_else(|| "The agent gave no subject.".to_string())
             })();
@@ -916,12 +976,8 @@ impl App {
         if w.palette.is_some() {
             return self.push_toast("Commit message drafted".into(), message, "done", None);
         }
-        w.palette = Some(palette::Palette::asking(
-            "Commit staged changes · message".into(),
-            message,
-            palette::Answer::Commit(sid),
-        ));
-        w.window.request_redraw();
+        self.active = Some(wid);
+        self.ask_commit_message(message);
     }
 }
 
@@ -1021,6 +1077,7 @@ impl App {
             branch,
             start: Some(base),
             only: Vec::new(),
+            repos: Vec::new(),
         };
         self.create_workspace(preset, root, Some(tree), false, Why::Fork(fork));
     }

@@ -141,6 +141,60 @@ pub fn changes(dir: &Path) -> Result<(PathBuf, Vec<Row>), String> {
     Ok((top, rows))
 }
 
+/// A repository of a folder that is none itself, in Changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Repo {
+    pub path: PathBuf,
+    /// Changed files.
+    pub files: usize,
+    pub stopped: Option<Stopped>,
+    /// Why Git can't tell.
+    pub error: Option<String>,
+}
+
+/// The changes of the repositories `repos` in `dir`, each under a heading
+/// (a row that is a folder). With `only` one, the others are headings.
+pub fn changes_of(dir: &Path, repos: &[PathBuf], only: Option<&Path>) -> (Vec<Repo>, Vec<Row>) {
+    let all: Vec<_> = std::thread::scope(|s| {
+        let asked: Vec<_> = repos
+            .iter()
+            .map(|r| s.spawn(move || changes(&dir.join(r))))
+            .collect();
+        let failed = |_| Err("Git stopped unexpectedly".to_string());
+        asked
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(failed))
+            .collect()
+    });
+    let (mut out, mut rows) = (Vec::new(), Vec::new());
+    for (name, found) in repos.iter().zip(all) {
+        let path = dir.join(name);
+        let open = only.is_none_or(|o| o == path);
+        rows.push(Row {
+            mark: if open { "▾" } else { "▸" }.into(),
+            text: name.display().to_string(),
+            depth: 0,
+            path: path.clone(),
+            dir: true,
+            line: None,
+        });
+        let (files, error) = match found {
+            Ok((_, files)) => (files, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        out.push(Repo {
+            stopped: Stopped::of(&path, &files),
+            path,
+            files: files.len(),
+            error,
+        });
+        if open {
+            rows.extend(files.into_iter().map(|r| Row { depth: 1, ..r }));
+        }
+    }
+    (out, rows)
+}
+
 /// Why Files can't list `dir`, said so the user can fix it (None: it can).
 /// macOS answers "Operation not permitted" for Documents, Desktop and
 /// Downloads until the app is allowed in Privacy & Security.
@@ -271,6 +325,43 @@ pub fn drop_text(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_repositories_under_a_heading_each() {
+        use crate::taskfolder::tests::{acme, git, put};
+        let (_t, a) = acme("changes");
+        put(&a, "api/src/main.rs", "fn main() { }\n");
+        put(&a, "api/new.rs", "");
+        put(&a, "tools/x.sh", "");
+        git(&a.join("tools"), &["add", "-A"]);
+        let all = crate::taskfolder::repos(&a);
+        let said = |rows: &[Row]| -> Vec<String> {
+            let row = |r: &Row| format!("{} {} {}", r.depth, r.mark, r.text);
+            rows.iter().map(row).collect()
+        };
+        let (repos, rows) = changes_of(&a, &all, None);
+        let files: Vec<usize> = repos.iter().map(|r| r.files).collect();
+        assert_eq!(files, [2, 0, 1]);
+        let expected = [
+            "0 ▾ api",
+            "1 M src/main.rs",
+            "1 ?? new.rs",
+            "0 ▾ packages/web",
+            "0 ▾ tools",
+            "1 A✓ x.sh",
+        ];
+        assert_eq!(said(&rows), expected);
+        assert_eq!(rows[1].path, a.join("api/src/main.rs"));
+        let (repos, rows) = changes_of(&a, &all, Some(&a.join("tools")));
+        assert_eq!(repos[0].files, 2, "counted all the same");
+        let expected = ["0 ▸ api", "0 ▸ packages/web", "0 ▾ tools", "1 A✓ x.sh"];
+        assert_eq!(said(&rows), expected);
+        // One that is broken doesn't hide the rest.
+        std::fs::remove_dir_all(a.join("api/.git/objects")).unwrap();
+        let (repos, rows) = changes_of(&a, &all, None);
+        assert!(repos[0].error.is_some() && repos[2].files == 1);
+        assert_eq!(rows.len(), 4);
+    }
 
     #[test]
     fn unreadable_folders_say_why() {
