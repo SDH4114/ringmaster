@@ -431,6 +431,23 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
             ],
         },
         Section {
+            title: "Editor",
+            items: vec![
+                item(
+                    "editor_autosave",
+                    "Autosave",
+                    "focus: when you leave the file or pane · delay: 1 s after typing",
+                    choice(&crate::config::EDITOR_AUTOSAVE),
+                ),
+                item(
+                    "editor_format_on_save",
+                    "Format on save",
+                    "With rustfmt, prettier, ruff… if installed, or your [formatters]",
+                    Kind::Bool,
+                ),
+            ],
+        },
+        Section {
             title: "Terminal",
             items: vec![
                 item(
@@ -690,6 +707,8 @@ pub fn current(cfg: &Config, key: &str) -> String {
         "option_as_alt" => b(cfg.option_as_alt),
         "mouse_reporting" => b(cfg.mouse_reporting),
         "clipboard_write" => b(cfg.clipboard_write),
+        "editor_autosave" => cfg.editor_autosave.clone(),
+        "editor_format_on_save" => b(cfg.editor_format_on_save),
         "shell_integration" => b(cfg.shell_integration),
         "shell_cursor" => b(cfg.shell_cursor),
         "tab_bar_command_interval" => n(cfg.tab_bar_command_interval),

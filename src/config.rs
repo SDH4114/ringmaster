@@ -10,6 +10,9 @@ use serde::Deserialize;
 use crate::engine::grid::CursorShape;
 use crate::engine::keybind::Keybinds;
 
+/// `editor_autosave`.
+pub const EDITOR_AUTOSAVE: [&str; 3] = ["off", "focus", "delay"];
+
 pub const DEFAULT_CONFIG: &str = r##"# Ringmaster config. Every line is optional: delete what you don't change.
 # Reload with Cmd+Shift+, (open this file with Cmd+,).
 
@@ -249,6 +252,23 @@ confirm_close = true
 # Quick terminal (toggle_quick_terminal): share of the screen height.
 quick_terminal_height = 0.4
 
+# --- Editor (ring edit) -----------------------------------------------
+# Save by itself: "off", "focus" (when you leave the file or the pane) or
+# "delay" (a second after you stop typing). It never writes over a file that
+# changed, moved or was deleted on disk.
+editor_autosave = "off"
+# Cmd+S and Save run the formatter that fits the file first (autosave never
+# does): rustfmt, ruff, gofmt, clang-format, swift-format or prettier, if
+# installed, or one of your own.
+editor_format_on_save = false
+# Your own, by file name pattern or extension: a command that reads the text
+# on stdin and prints it formatted; {path} is the file's path. It is started
+# without a shell, in the file's folder. "" = none for these files. A table
+# goes to the end of this file:
+# [formatters]
+# "*.rs" = "rustfmt --edition 2024"
+# "*.md" = "prettier --stdin-filepath {path}"
+
 # --- Window -----------------------------------------------------------
 # Size of a new window, in cells.
 columns = 110
@@ -402,6 +422,10 @@ pub struct Config {
     pub mouse_hide_while_typing: bool,
     pub mouse_scroll_multiplier: f64,
     pub word_separators: String,
+    pub editor_autosave: String,
+    pub editor_format_on_save: bool,
+    /// File name pattern or extension -> command (see editor/format.rs).
+    pub formatters: std::collections::BTreeMap<String, String>,
     pub columns: u16,
     pub rows: u16,
 }
@@ -532,6 +556,9 @@ impl Default for Config {
             mouse_hide_while_typing: false,
             mouse_scroll_multiplier: 1.0,
             word_separators: " \t'\"│`|:;,()[]{}<>$".into(),
+            editor_autosave: "off".into(),
+            editor_format_on_save: false,
+            formatters: Default::default(),
             columns: 110,
             rows: 32,
         }
@@ -1228,6 +1255,9 @@ mod tests {
         assert_eq!(parsed.mouse_reporting, d.mouse_reporting);
         assert_eq!(parsed.tab_inherit_cwd, d.tab_inherit_cwd);
         assert_eq!(parsed.link_url, d.link_url);
+        assert_eq!(parsed.editor_autosave, d.editor_autosave);
+        assert_eq!(parsed.editor_format_on_save, d.editor_format_on_save);
+        assert_eq!(parsed.formatters, d.formatters);
     }
 
     #[test]
