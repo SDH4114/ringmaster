@@ -115,10 +115,9 @@ impl App {
         if !list.is_empty() && !new.is_empty() {
             entries.push(popup::Entry::separator());
         }
-        for cmd in new {
-            let name = format!("New {}", agents::display_name(&cmd));
-            let mut e = popup::Entry::item(name, to(cmd.clone()));
-            e.icon = icons::find(&cmd);
+        for l in new {
+            let mut e = popup::Entry::item(format!("New {}", l.name), to(l.id));
+            e.icon = icons::find(&l.agent);
             entries.push(e);
         }
         // From the keyboard it opens where the eyes are.

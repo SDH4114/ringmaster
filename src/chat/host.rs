@@ -19,6 +19,7 @@ use super::model::{
 use super::said::{self, Piece};
 use super::wire::{self, Decoder, Typed};
 use super::{Adapter, Answer, Out, Start, history, tools};
+use crate::profiles::{self, Profile};
 
 const HELP: &str = "ring chat: talk to a coding agent in a chat Ringmaster draws
 
@@ -27,7 +28,7 @@ Usage: ring chat <agent> [options] [first message]
 
 Agents: claude, codex, opencode, agy, gemini, qwen, goose, kimi, copilot,
 cursor-agent, auggie, cline, droid, hermes, kiro-cli (each must be installed
-and signed in)
+and signed in), or the name of a table in agents.toml
 
 Options:
   --resume <id>       continue a saved session
@@ -165,7 +166,14 @@ fn search_path(path: String) -> String {
 }
 
 /// Starts the agent's program and the threads that read it.
-fn launch(argv: &[String], cwd: &str, run: u32, tx: &Sender<Event>) -> Result<Agent, String> {
+fn launch(
+    of: &Profile,
+    argv: Vec<String>,
+    cwd: &str,
+    run: u32,
+    tx: &Sender<Event>,
+) -> Result<Agent, String> {
+    let argv = of.argv(argv);
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(cwd)
@@ -183,9 +191,7 @@ fn launch(argv: &[String], cwd: &str, run: u32, tx: &Sender<Event>) -> Result<Ag
     ] {
         cmd.env_remove(v);
     }
-    for (k, v) in super::acp::env(&argv[0]) {
-        cmd.env(k, v);
-    }
+    cmd.envs(super::acp::env(&of.agent)).envs(of.env());
     cmd.env(
         "PATH",
         search_path(std::env::var("PATH").unwrap_or_default()),
@@ -293,6 +299,16 @@ struct Session {
 }
 
 impl Session {
+    /// A chat with a profile's agent.
+    fn of(p: &Profile, start: Start) -> Option<Session> {
+        let mut s = Session::new(&p.agent, start)?;
+        if p.id != p.agent {
+            s.chat.profile = p.id.clone();
+        }
+        s.chat.name = p.name.clone();
+        Some(s)
+    }
+
     fn new(agent: &str, start: Start) -> Option<Session> {
         let wanted = start.settings.clone();
         let session = start.resume.clone().unwrap_or_default();
@@ -1414,13 +1430,16 @@ impl Report {
 }
 
 struct Args {
-    agent: String,
+    profile: Profile,
     start: Start,
     prompt: String,
     images: Vec<String>,
 }
 
-fn parse(args: &[String]) -> Result<Args, String> {
+fn parse(
+    args: &[String],
+    resolve: impl Fn(&str) -> Result<Profile, String>,
+) -> Result<Args, String> {
     let mut agent = None;
     let mut start = Start {
         cwd: std::env::current_dir()
@@ -1465,11 +1484,18 @@ fn parse(args: &[String]) -> Result<Args, String> {
         (Some(_), None) => return Err("--at goes with --fork".into()),
         _ => {}
     }
-    if !super::supports(&agent) {
+    let profile = resolve(&agent)?;
+    if !super::supports(&profile.agent) {
         return Err(format!("{agent} has no chat (ring chat --help lists them)"));
     }
+    // What was said here comes before what the file says.
+    for (id, value) in profile.settings() {
+        if !start.settings.iter().any(|(k, _)| *k == id) {
+            start.settings.push((id, value));
+        }
+    }
     Ok(Args {
-        agent,
+        profile,
         start,
         prompt: prompt.join(" "),
         images,
@@ -1514,7 +1540,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--list") {
         return history::list_command(args);
     }
-    let args = match parse(args) {
+    let args = match parse(args, profiles::resolve) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("ring chat: {e}");
@@ -1589,12 +1615,12 @@ fn talk(args: Args) -> i32 {
         run: 1,
         ..args.start.clone()
     };
-    let Some(mut s) = Session::new(&args.agent, first) else {
+    let Some(mut s) = Session::of(&args.profile, first) else {
         return 2;
     };
     if let Some(id) = &args.start.resume {
         let until = args.start.copy.as_deref().filter(|at| !at.is_empty());
-        history::fill(&args.agent, &cwd, id, until, &mut s.chat);
+        history::fill(&args.profile, &cwd, id, until, &mut s.chat);
     }
     s.send(&args.prompt, args.images.clone(), false);
     for t in early {
@@ -1604,7 +1630,7 @@ fn talk(args: Args) -> i32 {
     let mut report = Report::default();
     let begin = |s: &mut Session, run: &mut u32| -> Option<Agent> {
         *run += 1;
-        match launch(&s.adapter.argv(), &cwd, *run, &tx) {
+        match launch(&args.profile, s.adapter.argv(), &cwd, *run, &tx) {
             Ok(a) => {
                 s.with(|a, out| a.start(out));
                 Some(a)
@@ -1649,7 +1675,8 @@ fn talk(args: Args) -> i32 {
                 a.send(&lines);
             }
         }
-        if let Some(u) = s.usage.take() {
+        // The bar shows the usual account.
+        if let Some(u) = s.usage.take().filter(|_| args.profile.env.is_empty()) {
             // The bar just stays older when this fails.
             let _ = crate::usage::save_claude(&crate::usage::cache_dir(), &u);
         }
@@ -1706,7 +1733,7 @@ fn talk(args: Args) -> i32 {
                 run: run + 1,
                 settings: wanted.clone(),
             };
-            let Some(mut next) = Session::new(&args.agent, start) else {
+            let Some(mut next) = Session::of(&args.profile, start) else {
                 break;
             };
             next.chat.queue = std::mem::take(&mut s.chat.queue);
@@ -2585,8 +2612,9 @@ mod tests {
     #[test]
     fn arguments() {
         let a = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let parse = |args: &[String]| super::parse(args, |id| Ok(Profile::plain(id)));
         let p = parse(&a("claude --resume abc --model opus fix it")).unwrap();
-        assert_eq!(p.agent, "claude");
+        assert_eq!(p.profile.agent, "claude");
         assert_eq!(p.start.resume.as_deref(), Some("abc"));
         assert_eq!(p.start.settings, [("model".into(), "opus".into())]);
         assert_eq!(p.prompt, "fix it");
@@ -2603,5 +2631,32 @@ mod tests {
         assert!(parse(&a("claude --resume abc --at p")).is_err());
         assert!(parse(&a("nano")).is_err());
         assert!(parse(&a("claude --what")).is_err());
+    }
+
+    #[test]
+    fn a_chat_with_a_profile() {
+        let work = Profile {
+            id: "work".into(),
+            name: "Claude (work)".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            ..Profile::plain("claude")
+        };
+        let words = ["work", "--model", "haiku", "hi"].map(String::from);
+        let args = parse(&words, |_| Ok(work.clone())).unwrap();
+        let set = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let wanted = [set("model", "haiku"), set("effort", "high")];
+        assert_eq!(args.start.settings, wanted, "said here comes first");
+        let mut s = Session::of(&work, args.start).unwrap();
+        assert_eq!((s.chat.agent.as_str(), s.chat.id()), ("claude", "work"));
+        assert_eq!(s.chat.name, "Claude (work)");
+        s.chat.session = "abc".into();
+        assert_eq!(s.chat.again(), "work --resume abc");
+        let plain = Session::of(&Profile::plain("claude"), Start::default()).unwrap();
+        assert_eq!(
+            (plain.chat.id(), plain.chat.profile.as_str()),
+            ("claude", "")
+        );
+        assert!(parse(&words, |_| Err("broken".into())).is_err());
     }
 }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::palette::Palette;
 use crate::pr::source::Work;
 use crate::presets::{Preset, Tab};
+use crate::profiles::{self, Profile};
 
 /// (label, panes, split).
 pub const LAYOUTS: &[(&str, usize, &str)] = &[
@@ -84,6 +85,8 @@ pub struct SpaceForm {
     pub work: Option<Work>,
     /// Agents open as chats here, where their first message is seen.
     pub chats: bool,
+    /// What the names in `agents` stand for (agents.toml).
+    pub profiles: Vec<Profile>,
 }
 
 /// Most tabs the window makes at once.
@@ -157,6 +160,7 @@ impl SpaceForm {
             tabs: 1,
             work: None,
             chats: false,
+            profiles: Vec::new(),
         }
     }
 
@@ -286,7 +290,8 @@ impl SpaceForm {
 
     /// The branch can get its name from the first message to the agent.
     pub fn names_itself(&self) -> bool {
-        self.chats && crate::chat::supports(&self.agents[self.agent].1)
+        let id = &self.agents[self.agent].1;
+        self.chats && crate::chat::supports(&profiles::agent_of(&self.profiles, id))
     }
 
     pub fn refresh_refs(&mut self) {

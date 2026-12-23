@@ -345,11 +345,13 @@ pub fn with_plugins() -> Vec<(String, Action)> {
             Action::EditCommand(c.name),
         ));
     }
-    for (name, cmd) in crate::agents::KNOWN {
-        all.push((
-            format!("Start Agent: {name}"),
-            Action::StartAgent(cmd.to_string()),
-        ));
+    let (own, _) = crate::profiles::load();
+    let known = crate::agents::KNOWN.iter().map(|(_, cmd)| cmd.to_string());
+    let more = own.iter().map(|p| p.id.clone());
+    let more = more.filter(|id| !crate::agents::KNOWN.iter().any(|(_, c)| c == id));
+    for id in known.chain(more) {
+        let name = crate::profiles::name_of(&own, &id);
+        all.push((format!("Start Agent: {name}"), Action::StartAgent(id)));
     }
     let (plugins, _) = crate::daemon::plugins::discover();
     for p in plugins {
@@ -543,6 +545,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("Terminal Inspector", "inspector"),
     ("Open Config", "open_config"),
+    ("Open Agents File", "open_agents"),
     ("Reload Config", "reload_config"),
     ("Window Theme: Dark", "set_window_theme:dark"),
     ("Window Theme: Light", "set_window_theme:light"),

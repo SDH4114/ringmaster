@@ -410,6 +410,10 @@ pub struct Origin {
 pub struct Chat {
     /// The agent's command ("claude"), for its logo.
     pub agent: String,
+    /// The table of agents.toml it was started with, when that isn't named
+    /// like the agent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile: String,
     /// Its name for people.
     pub name: String,
     pub cwd: String,
@@ -694,14 +698,22 @@ impl Chat {
     pub fn again(&self) -> String {
         match &self.origin {
             Some(o) => self.copy_of(&o.session, &o.at).join(" "),
-            None if self.session.is_empty() => self.agent.clone(),
-            None => format!("{} --resume {}", self.agent, self.session),
+            None if self.session.is_empty() => self.id().to_string(),
+            None => format!("{} --resume {}", self.id(), self.session),
+        }
+    }
+
+    /// What starts it: its profile, else its agent.
+    pub fn id(&self) -> &str {
+        match self.profile.is_empty() {
+            true => &self.agent,
+            false => &self.profile,
         }
     }
 
     /// The words that start a new chat like this one.
     pub fn alike(&self) -> Vec<String> {
-        let mut words = vec![self.agent.clone()];
+        let mut words = vec![self.id().to_string()];
         for id in ["model", "effort", "mode"] {
             if let Some(s) = self.setting(id).filter(|s| !s.value.is_empty()) {
                 words.extend([format!("--{id}"), s.value.clone()]);

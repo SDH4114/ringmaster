@@ -81,6 +81,27 @@ When a turn ends because the plan's usage limit is used up, the row above the me
 - Claude Code and Codex say when their limits reset. When an agent doesn't, or the reset is more than a month away, the chat waits for you.
 - The chat has to stay open. A computer that sleeps through the reset goes on when it wakes up; see *Keep the computer awake* in [workspaces.md](workspaces.md).
 
+### Agent profiles
+
+`agents.toml` in `~/.config/ringmaster` says how your agents start: with which model, permissions, arguments, program or account. **Open Agents File** (Settings → Agents, or the palette) opens it and explains every field the first time.
+
+```toml
+[claude]                # named like an agent: how it always starts
+model = "opus"
+
+[claude-work]           # any other name: one more agent in the menus
+agent = "claude"
+name = "Claude (work)"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+```
+
+- A profile stands in the + menu, Go To, New Space, Send to Agent and Hand Off like any agent, and a chat keeps it: also after a relaunch, in a copy, and when it switches to the terminal. `default = true` puts one first.
+- By name: `ring chat claude-work`, `ring agent start claude-work --task …`, `start_agent:claude-work`, and `ring agent exec claude-work` in a terminal.
+- `model`, `effort` and `mode` are named as the agent names them. In an agent's own terminal interface they work for Claude Code, Codex and Antigravity; for others put its flags into `args`.
+- A mistake in a table shows in the + menu, and that agent doesn't start until it is fixed: it could run with the wrong account.
+- An account of its own signs in by itself the first time. The usage bar shows your usual one. For its state in the sidebar when it runs in a terminal: `CLAUDE_CONFIG_DIR=~/.claude-work ring integration install claude`.
+- The file is plain text: better no API keys in it. On SSH machines the plain agent starts.
+
 ### When nobody writes
 
 An agent that waits for a message still takes memory. After 30 minutes without one its program ends; the chat stays as it is, and your next message starts it again with the same conversation and settings.

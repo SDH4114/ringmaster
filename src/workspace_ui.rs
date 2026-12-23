@@ -123,7 +123,7 @@ impl App {
             return;
         }
         (*tries, *busy) = (*tries + 1, true);
-        let installed = self.installed_agents();
+        let installed = self.found_agents();
         let has = |a: &str| installed.iter().any(|i| i == a);
         let agent = match () {
             _ if has("claude") => Some("claude --model haiku"),
@@ -612,7 +612,7 @@ impl App {
     /// The chosen row's worktree with the first agent there is, without
     /// the window.
     fn source_at_once(&mut self) {
-        let agent = self.installed_agents().into_iter().next();
+        let agent = self.installed_agents().into_iter().next().map(|l| l.id);
         let Some(p) = win!(self).and_then(|w| w.palette.take()) else {
             return;
         };

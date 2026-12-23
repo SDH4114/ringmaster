@@ -28,17 +28,18 @@ fn chat_words(args: &str) -> Vec<String> {
     args.split_whitespace().map(String::from).collect()
 }
 
-/// The command that opens an agent's own interface with a session.
-fn terminal_command(agent: &str, session: &str) -> String {
+/// The command that opens an agent's own interface with a session. `id`:
+/// the agent, or a profile of it (`profiles::shell_line` starts that).
+fn terminal_command(id: &str, agent: &str, session: &str) -> String {
     let flag = match agent {
-        _ if session.is_empty() => return agent.to_string(),
+        _ if session.is_empty() => return id.to_string(),
         "claude" => "--resume",
         "codex" => "resume",
         "opencode" => "--session",
         "agy" => "--conversation",
-        _ => return agent.to_string(),
+        _ => return id.to_string(),
     };
-    format!("{agent} {flag} {}", shell_quote(session))
+    format!("{id} {flag} {}", shell_quote(session))
 }
 
 /// Whether a link may open outside Ringmaster: pages and mail only (an
@@ -731,7 +732,7 @@ impl App {
     /// talk to, started plainly, here (a machine has no `ring`).
     fn opens_as_chat(&self, cmd: &str) -> bool {
         self.user.config.agent_view != "terminal"
-            && chat::supports(cmd)
+            && chat::supports(&profiles::agent_of(&profiles::load().0, cmd))
             && self.spawn_machine().is_none()
     }
 
@@ -759,6 +760,15 @@ impl App {
     }
 
     fn agent_terminal(&mut self, cmd: &str, cwd: PathBuf, beside: bool) {
+        let id = cmd.split_whitespace().next().unwrap_or_default();
+        if let Err(e) = profiles::resolve(id) {
+            return self.error_toast("Couldn't start it", &e);
+        }
+        let line = match self.spawn_machine().is_some() {
+            // No `ring` and no agents.toml there.
+            true => cmd.replacen(id, &profiles::agent_of(&profiles::load().0, id), 1),
+            false => profiles::shell_line(&profiles::load().0, cmd),
+        };
         let space = win_ref!(self).is_none_or(|w| w.empty);
         let made = if beside && !space {
             let right = engine::layout::Direction::Right;
@@ -769,7 +779,7 @@ impl App {
         match made {
             // The shell reads it once it's ready (typed ahead), so it stays
             // a shell after the agent exits.
-            Ok(id) => self.type_into(id, cmd),
+            Ok(id) => self.type_into(id, &line),
             Err(e) => self.error_toast("Couldn't start it", &e),
         }
         self.redraw_all();
@@ -777,10 +787,11 @@ impl App {
 
     /// A chat in a new tab, or `beside` the focused pane.
     fn open_chat(&mut self, args: Vec<String>, cwd: PathBuf, beside: bool) {
-        let agent = args.first().map_or("", String::as_str);
-        if !chat::supports(agent) {
-            self.error_toast("No chat for this agent", agent);
-            return;
+        let id = args.first().map_or("", String::as_str);
+        match profiles::resolve(id) {
+            Ok(p) if chat::supports(&p.agent) => {}
+            Ok(_) => return self.error_toast("No chat for this agent", id),
+            Err(e) => return self.error_toast("Couldn't start it", &e),
         }
         if self.spawn_machine().is_some() {
             self.error_toast("No chats on machines yet", "The agent runs in its terminal there");
@@ -822,6 +833,7 @@ impl App {
             Some(c) => Some(c.agent.clone()),
             None => pane_agent(p, &self.core_infos),
         };
+        let own = pane_profile(p);
         let session = p.status.as_ref().map(|s| s.session.clone()).unwrap_or_default();
         let cwd = Self::pane_cwd(p).unwrap_or_else(|| self.user.config.start_dir());
         let Some(agent) = agent else {
@@ -855,17 +867,25 @@ impl App {
         if shown {
             return self.switch_view(pane, None);
         }
+        let id = own.unwrap_or_else(|| agent.clone());
         if !session.is_empty() {
-            return self.switch_view(pane, Some(format!("{agent} --resume {session}")));
+            return self.switch_view(pane, Some(format!("{id} --resume {session}")));
         }
+        let of = match profiles::resolve(&id) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error_toast(TITLE, &e);
+                return false;
+            }
+        };
         // The agent didn't say which session it is: the one this folder
         // used last (some agents have to be asked, which takes a moment).
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let last = chat::history::list(&agent, &cwd.to_string_lossy());
+            let last = chat::history::list(&of, &cwd.to_string_lossy());
             let args = match last.first() {
-                Some(s) => format!("{agent} --resume {}", s.id),
-                None => agent,
+                Some(s) => format!("{id} --resume {}", s.id),
+                None => id,
             };
             let _ = proxy.send_event(UserEvent::SwitchToChat(pane, args));
         });
@@ -893,7 +913,7 @@ impl App {
             .term
             .chat
             .as_ref()
-            .map(|c| terminal_command(&c.agent, &c.session));
+            .map(|c| terminal_command(c.id(), &c.agent, &c.session));
         let cwd = cwd.unwrap_or_else(|| self.user.config.start_dir());
         self.chat_next = chat.as_deref().map(chat_words);
         let made = self.spawn_pane(cols, rows, cwd);
@@ -914,7 +934,7 @@ impl App {
         if chat.is_none()
             && let Some(c) = command
         {
-            self.type_into(id, &c);
+            self.type_into(id, &profiles::shell_line(&profiles::load().0, &c));
         }
         self.redraw_all();
         true
@@ -951,7 +971,9 @@ impl App {
         if self.opens_as_chat(agent) {
             return self.start_chat_in(args, cwd);
         }
-        let command = terminal_command(agent, id);
+        let all = profiles::load().0;
+        let of = profiles::agent_of(&all, agent);
+        let command = profiles::shell_line(&all, &terminal_command(agent, &of, id));
         let space = win_ref!(self).is_none_or(|w| w.empty);
         match self.new_tab(cwd, None, space) {
             Ok(id) => self.type_into(id, &command),
@@ -1039,8 +1061,9 @@ mod chat_ui_tests {
         assert!(opens_outside("https://example.com"));
         assert!(!opens_outside("file:///etc/passwd"));
         assert!(!opens_outside("javascript:alert(1)"));
-        assert_eq!(terminal_command("claude", ""), "claude");
-        assert!(terminal_command("claude", "ab-1").starts_with("claude --resume "));
-        assert!(terminal_command("codex", "ab-1").starts_with("codex resume "));
+        assert_eq!(terminal_command("claude", "claude", ""), "claude");
+        assert!(terminal_command("claude", "claude", "ab-1").starts_with("claude --resume "));
+        assert!(terminal_command("codex", "codex", "ab-1").starts_with("codex resume "));
+        assert!(terminal_command("night", "codex", "ab-1").starts_with("night resume "));
     }
 }

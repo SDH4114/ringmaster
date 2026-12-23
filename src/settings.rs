@@ -29,6 +29,8 @@ pub const GALLERY: &str = "Themes";
 /// The section that lists quick commands (edit, delete, new) instead of
 /// option rows.
 pub const COMMANDS: &str = "Commands";
+/// The section about agents: its footer opens agents.toml.
+pub const AGENTS: &str = "Agents";
 /// The section for the right end of the tab row (`tab_bar_status`).
 pub const STATUS: &str = "Status Bar";
 
@@ -302,7 +304,7 @@ pub fn sections(themes: Vec<String>, fonts: Vec<String>, sounds: Vec<String>) ->
             ],
         },
         Section {
-            title: "Agents",
+            title: AGENTS,
             items: vec![
                 item(
                     "agent_toasts",

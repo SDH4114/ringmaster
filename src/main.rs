@@ -51,6 +51,7 @@ mod pr;
 mod present;
 mod presets;
 mod procs;
+mod profiles;
 mod projects;
 mod projectsetup;
 mod quickcmd;
@@ -5756,9 +5757,13 @@ impl App {
                 hits: std::mem::take(&mut w.hits),
                 glass: glass_on,
             };
+            let file = match titles.get(section).is_some_and(|t| *t == settings::AGENTS) {
+                true => ("Open Agents File", Ui::Act(Action::OpenAgents)),
+                false => ("Open Config File", Ui::Act(Action::OpenConfig)),
+            };
             let footer = [
                 ("Reset to Defaults…", Ui::Act(Action::ResetSettings)),
-                ("Open Config File", Ui::Act(Action::OpenConfig)),
+                file,
                 ("Done", Ui::SettingsClose),
             ];
             let keys_file = Ui::Set(chrome::SetHit::Keys(shortcuts::view::Hit::OpenFile));
@@ -7939,13 +7944,14 @@ impl App {
                     };
                     let mut launch = p.launch.clone();
                     if let Some(c) = &p.term.chat {
-                        let args = if sessions { c.again() } else { c.agent.clone() };
+                        let args = if sessions { c.again() } else { c.id().into() };
                         launch.command = format!("{CHAT_COMMAND}{args}");
                     } else if let Some(s) = p.status.as_ref()
                         && sessions
                         && !s.session.is_empty()
                     {
-                        launch.command = terminal_command(&s.app, &s.session);
+                        let id = pane_profile(p).unwrap_or_else(|| s.app.clone());
+                        launch.command = terminal_command(&id, &s.app, &s.session);
                     }
                     if launch.command.is_empty() {
                         launch.command = p
@@ -8416,6 +8422,7 @@ impl App {
                 return false;
             }
         };
+        let (own, _) = profiles::load();
         let mut space = into;
         let mut first = None;
         let mut commands = Vec::new();
@@ -8426,7 +8433,11 @@ impl App {
             for ((id, pane), launch) in panes.into_iter().zip(launches) {
                 // A chat runs already.
                 if !launch.command.starts_with(CHAT_COMMAND) {
-                    commands.push((id, launch.command));
+                    let line = match preset.machine {
+                        Some(_) => launch.command,
+                        None => profiles::shell_line(&own, &launch.command),
+                    };
+                    commands.push((id, line));
                 }
                 w.panes.insert(id, pane);
             }
@@ -8822,6 +8833,7 @@ impl App {
                 | Action::Settings(_)
                 | Action::KeybindHelp
                 | Action::OpenConfig
+                | Action::OpenAgents
                 | Action::ReloadConfig
                 | Action::SetWindowTheme(_)
                 | Action::CheckForUpdates
@@ -10059,6 +10071,21 @@ impl App {
                 pbcopy(&w.title());
                 true
             }
+            Action::OpenAgents => {
+                let path = profiles::path();
+                let made = match path.exists() {
+                    true => Ok(()),
+                    false => config::ensure_starter_files()
+                        .and_then(|_| std::fs::write(&path, profiles::STARTER)),
+                };
+                match made.and_then(|()| open_text_command().arg(&path).spawn()) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        self.error_toast("Couldn't open agents.toml", &e.to_string());
+                        false
+                    }
+                }
+            }
             Action::OpenConfig => match config::ensure_starter_files() {
                 Ok(path) => open_text_command().arg(path).spawn().is_ok(),
                 Err(e) => {
@@ -10448,37 +10475,30 @@ impl App {
             Entry::separator(),
             Entry::heading("Start an agent"),
         ];
-        for (i, (name, cmd)) in agents::KNOWN.iter().enumerate() {
-            // Still checking: the usual ones, enabled.
-            let ok = match &found {
-                Some(f) => f.iter().any(|c| c == cmd),
-                None => i < agents::ALWAYS_LISTED,
+        let (own, bad) = profiles::load();
+        for l in profiles::listed(&own, found.as_deref()) {
+            let name = match l.there {
+                true => l.name,
+                false => format!("{} — not installed", l.name),
             };
-            if !ok && i >= agents::ALWAYS_LISTED {
-                continue;
-            }
-            let mut e = Entry::item(
-                if ok {
-                    name.to_string()
-                } else {
-                    format!("{name} — not installed")
-                },
-                Action::StartAgent(cmd.to_string()),
-            );
-            e.enabled = ok;
-            e.icon = icons::find(cmd);
+            let mut e = Entry::item(name, Action::StartAgent(l.id.clone()));
+            e.enabled = l.there;
+            e.icon = icons::find(&l.agent);
             // The other view by its button.
-            if ok && chat::supports(cmd) && self.spawn_machine().is_none() {
-                if self.opens_as_chat(cmd) {
+            if l.there && chat::supports(&l.agent) && self.spawn_machine().is_none() {
+                if self.opens_as_chat(&l.id) {
                     e.detail = "chat".into();
-                    e.edit = Some(Action::AgentTerminal(cmd.to_string()));
+                    e.edit = Some(Action::AgentTerminal(l.id));
                     e.edit_symbol = "terminal";
                 } else {
-                    e.edit = Some(Action::StartChat(cmd.to_string()));
+                    e.edit = Some(Action::StartChat(l.id));
                     e.edit_symbol = "bubble.left";
                 }
             }
             entries.push(e);
+        }
+        for b in bad {
+            entries.push(Entry::hint(format!("agents.toml: {b}")));
         }
         entries.push(Entry {
             symbol: Some("clock.arrow.circlepath"),
@@ -11035,6 +11055,7 @@ impl App {
 
     fn open_space_form(&mut self) {
         let agents = self.agents_here();
+        let agents = agents.into_iter().map(|l| (l.name, l.id)).collect();
         let home = dirs::home_dir().unwrap_or_default();
         let folder = self
             .space_folder()
@@ -11042,7 +11063,11 @@ impl App {
         let form = spaceform::SpaceForm::new(&spaceform::tilde(&folder, &home), agents)
             .with_recent(spaceform::load_recent(&recent_folders_path()));
         let chats = self.user.config.agent_view != "terminal";
-        let form = spaceform::SpaceForm { chats, ..form };
+        let form = spaceform::SpaceForm {
+            chats,
+            profiles: profiles::load().0,
+            ..form
+        };
         if win_ref!(self).is_none() {
             return;
         }
@@ -11130,8 +11155,10 @@ impl App {
         };
         w.space_form = None;
         let _ = spaceform::remember(&recent_folders_path(), &typed);
+        let (all, _) = profiles::load();
         for cmd in preset.tabs.iter_mut().flat_map(|t| &mut t.panes) {
-            if self.user.config.agent_view != "terminal" && chat::supports(cmd) {
+            let agent = profiles::agent_of(&all, cmd);
+            if self.user.config.agent_view != "terminal" && chat::supports(&agent) {
                 *cmd = format!("{CHAT_COMMAND}{cmd}");
             }
         }

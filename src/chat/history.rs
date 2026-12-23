@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::claude::Claude;
 use super::model::{Chat, EARLIER, Item, Kind, MAX_OUTPUT};
 use super::{Out, Start, acp, s};
+use crate::profiles::{self, Profile};
 
 /// Items of a long session that are shown (the last ones).
 const MAX_ITEMS: usize = 600;
@@ -21,6 +22,7 @@ const OLD_OUTPUT: usize = MAX_OUTPUT / 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Saved {
+    /// What continues it: an agent, or a profile of agents.toml.
     pub agent: String,
     pub id: String,
     pub title: String,
@@ -29,8 +31,12 @@ pub struct Saved {
     pub cwd: String,
 }
 
-fn claude_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
+/// Where Claude Code keeps the sessions of `of`.
+fn claude_dir(of: &Profile) -> Option<PathBuf> {
+    const DIR: &str = "CLAUDE_CONFIG_DIR";
+    let own = of.env().find(|(k, _)| *k == DIR);
+    own.map(|(_, v)| v.into())
+        .or_else(|| std::env::var_os(DIR))
         .map(PathBuf::from)
         .or_else(|| Some(dirs::home_dir()?.join(".claude")))
         .map(|d| d.join("projects"))
@@ -43,12 +49,12 @@ fn slug(cwd: &str) -> String {
         .collect()
 }
 
-fn claude_file(cwd: &str, id: &str) -> Option<PathBuf> {
+fn claude_file(of: &Profile, cwd: &str, id: &str) -> Option<PathBuf> {
     // The id names a file: nothing that leaves the folder.
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
-    let dir = claude_dir()?;
+    let dir = claude_dir(of)?;
     let name = format!("{id}.jsonl");
     let here = dir.join(slug(cwd)).join(&name);
     if here.is_file() {
@@ -64,11 +70,11 @@ fn claude_file(cwd: &str, id: &str) -> Option<PathBuf> {
 
 /// Puts a saved session's messages into the chat, up to the point `until`.
 /// Only Claude Code's: the others replay theirs when they load.
-pub fn fill(agent: &str, cwd: &str, id: &str, until: Option<&str>, chat: &mut Chat) {
-    if agent != "claude" {
+pub fn fill(of: &Profile, cwd: &str, id: &str, until: Option<&str>, chat: &mut Chat) {
+    if of.agent != "claude" {
         return;
     }
-    let Some(file) = claude_file(cwd, id).and_then(|p| std::fs::File::open(p).ok()) else {
+    let Some(file) = claude_file(of, cwd, id).and_then(|p| std::fs::File::open(p).ok()) else {
         return;
     };
     fill_from(BufReader::new(file), cwd, until, chat);
@@ -213,18 +219,21 @@ fn fill_from(lines: impl BufRead, cwd: &str, until: Option<&str>, chat: &mut Cha
 }
 
 /// Sessions of `cwd` for an agent, the newest first.
-pub fn list(agent: &str, cwd: &str) -> Vec<Saved> {
-    let mut all = match agent {
-        "claude" => claude_list(cwd),
-        "codex" => codex_list(cwd),
-        _ => acp_list(agent, cwd),
+pub fn list(of: &Profile, cwd: &str) -> Vec<Saved> {
+    let mut all = match of.agent.as_str() {
+        "claude" => claude_list(of, cwd),
+        "codex" => codex_list(of, cwd),
+        _ => acp_list(of, cwd),
     };
+    for s in &mut all {
+        s.agent = of.id.clone();
+    }
     all.sort_by_key(|s| std::cmp::Reverse(s.at));
     all
 }
 
-fn claude_list(cwd: &str) -> Vec<Saved> {
-    let Some(dir) = claude_dir().map(|d| d.join(slug(cwd))) else {
+fn claude_list(of: &Profile, cwd: &str) -> Vec<Saved> {
+    let Some(dir) = claude_dir(of).map(|d| d.join(slug(cwd))) else {
         return Vec::new();
     };
     let Ok(files) = std::fs::read_dir(dir) else {
@@ -299,8 +308,10 @@ pub fn use_path(path: &str) {
 
 /// Runs an agent's server only to ask it something: sends `lines`,
 /// returns the answer with the id `want`.
-fn ask(argv: &[String], cwd: &str, lines: &[Value], want: u64) -> Option<Value> {
+fn ask(of: &Profile, argv: Vec<String>, cwd: &str, lines: &[Value], want: u64) -> Option<Value> {
+    let argv = of.argv(argv);
     let mut cmd = Command::new(argv.first()?);
+    cmd.envs(of.env());
     if let Some(p) = SHELL_PATH.get() {
         cmd.env("PATH", p);
     }
@@ -355,7 +366,7 @@ fn ask(argv: &[String], cwd: &str, lines: &[Value], want: u64) -> Option<Value> 
     found.map(|v| v["result"].clone())
 }
 
-fn codex_list(cwd: &str) -> Vec<Saved> {
+fn codex_list(of: &Profile, cwd: &str) -> Vec<Saved> {
     let info = json!({"name": "ringmaster", "title": "Ringmaster",
         "version": env!("CARGO_PKG_VERSION")});
     let lines = [
@@ -363,8 +374,8 @@ fn codex_list(cwd: &str) -> Vec<Saved> {
         json!({"method": "initialized"}),
         json!({"id": 2, "method": "thread/list", "params": {"cwd": cwd, "limit": 60}}),
     ];
-    let argv = ["codex".to_string(), "app-server".to_string()];
-    let r = ask(&argv, cwd, &lines, 2).unwrap_or_default();
+    let argv = vec!["codex".to_string(), "app-server".to_string()];
+    let r = ask(of, argv, cwd, &lines, 2).unwrap_or_default();
     codex_threads(&r)
 }
 
@@ -389,8 +400,8 @@ fn codex_threads(r: &Value) -> Vec<Saved> {
         .collect()
 }
 
-fn acp_list(agent: &str, cwd: &str) -> Vec<Saved> {
-    let Some(argv) = acp::command(agent) else {
+fn acp_list(of: &Profile, cwd: &str) -> Vec<Saved> {
+    let Some(argv) = acp::command(&of.agent) else {
         return Vec::new();
     };
     let lines = [
@@ -398,8 +409,8 @@ fn acp_list(agent: &str, cwd: &str) -> Vec<Saved> {
             "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {"cwd": cwd}}),
     ];
-    let r = ask(&argv, cwd, &lines, 2).unwrap_or_default();
-    acp_sessions(agent, cwd, &r)
+    let r = ask(of, argv, cwd, &lines, 2).unwrap_or_default();
+    acp_sessions(&of.agent, cwd, &r)
 }
 
 fn acp_sessions(agent: &str, cwd: &str, r: &Value) -> Vec<Saved> {
@@ -433,15 +444,24 @@ pub fn list_command(args: &[String]) -> i32 {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let agents: Vec<&str> = match agent {
-        Some(a) if super::supports(a) => vec![a],
-        Some(a) => {
-            eprintln!("ring chat: {a} has no chat");
-            return 2;
-        }
+    let ids: Vec<&str> = match agent {
+        Some(a) => vec![a],
         None => vec!["claude", "codex"],
     };
-    let mut all: Vec<Saved> = agents.iter().flat_map(|a| list(a, &cwd)).collect();
+    let mut all = Vec::new();
+    for id in ids {
+        let of = profiles::resolve(id).and_then(|p| match super::supports(&p.agent) {
+            true => Ok(p),
+            false => Err(format!("{id} has no chat")),
+        });
+        match of {
+            Ok(p) => all.extend(list(&p, &cwd)),
+            Err(e) => {
+                eprintln!("ring chat: {e}");
+                return 2;
+            }
+        }
+    }
     all.sort_by_key(|s| std::cmp::Reverse(s.at));
     if args.iter().any(|a| a == "--json") {
         println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
@@ -659,8 +679,9 @@ mod tests {
 
     #[test]
     fn ids_stay_in_the_folder() {
-        assert_eq!(claude_file("/w", "../../etc/passwd"), None);
-        assert_eq!(claude_file("/w", ""), None);
+        let claude = Profile::plain("claude");
+        assert_eq!(claude_file(&claude, "/w", "../../etc/passwd"), None);
+        assert_eq!(claude_file(&claude, "/w", ""), None);
         assert_eq!(slug("/Users/a/my.app"), "-Users-a-my-app");
     }
 

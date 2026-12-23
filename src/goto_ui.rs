@@ -79,13 +79,13 @@ impl App {
             icon,
         };
         let mut out = vec![place("New Terminal", "", Action::NewTab, None)];
-        for (name, cmd) in self.agents_here() {
-            let detail = match self.opens_as_chat(&cmd) {
+        for l in self.agents_here() {
+            let detail = match self.opens_as_chat(&l.id) {
                 true => "new chat",
                 false => "new terminal",
             };
-            let icon = icons::find(&cmd);
-            out.push(place(&name, detail, Action::StartAgent(cmd), icon));
+            let icon = icons::find(&l.agent);
+            out.push(place(&l.name, detail, Action::StartAgent(l.id), icon));
         }
         if local {
             let from = Action::WorkspaceFrom(String::new());
@@ -95,19 +95,13 @@ impl App {
         out
     }
 
-    /// Name and command of the agents that are installed; the usual ones
-    /// while nobody knows yet.
-    fn agents_here(&self) -> Vec<(String, String)> {
+    /// The agents that can be started; the usual ones while nobody knows
+    /// yet which are installed.
+    fn agents_here(&self) -> Vec<profiles::Listed> {
         let found = self.agents_found.lock().ok().and_then(|f| f.clone());
-        agents::KNOWN
-            .iter()
-            .enumerate()
-            .filter(|(i, (_, cmd))| match &found {
-                Some(f) => f.iter().any(|c| c == cmd),
-                None => *i < agents::ALWAYS_LISTED,
-            })
-            .map(|(_, (n, c))| (n.to_string(), c.to_string()))
-            .collect()
+        let mut all = profiles::listed(&profiles::load().0, found.as_deref());
+        all.retain(|l| l.there);
+        all
     }
 
     /// Something was typed into the open list.
@@ -159,18 +153,21 @@ impl App {
             self.chat_sessions.clear();
         }
         let found = self.agents_found.lock().ok().and_then(|f| f.clone());
-        for (_, cmd) in agents::KNOWN {
-            let there = found
-                .as_ref()
-                .map_or(*cmd == "claude", |f| f.iter().any(|c| c == cmd));
+        let found = found.unwrap_or_else(|| vec!["claude".into()]);
+        let (all, _) = profiles::load();
+        for l in profiles::listed(&all, Some(&found)) {
+            let own = all.iter().find(|p| p.id == l.id);
+            // A profile without a home of its own has its agent's sessions.
+            let same = l.id != l.agent && own.is_none_or(|p| p.env.is_empty());
             // Claude's are files here, quickly read again.
-            if !there || !chat::supports(cmd) || kept && *cmd != "claude" {
+            if !l.there || same || !chat::supports(&l.agent) || kept && l.agent != "claude" {
                 continue;
             }
+            let of = own.cloned().unwrap_or_else(|| profiles::Profile::plain(&l.id));
             let (proxy, dirs) = (self.proxy.clone(), dirs.clone());
             std::thread::spawn(move || {
                 for d in dirs {
-                    let list = chat::history::list(cmd, &d.to_string_lossy());
+                    let list = chat::history::list(&of, &d.to_string_lossy());
                     if !list.is_empty() {
                         let _ = proxy.send_event(UserEvent::ChatSessions(wid, list));
                     }
@@ -192,21 +189,28 @@ impl App {
         }
         self.chat_sessions.sort_by_key(|s| std::cmp::Reverse(s.at));
         let now = (chat::host::now_ms() / 1000) as i64;
+        let (all, _) = profiles::load();
         let places: Vec<palette::Place> = self
             .chat_sessions
             .iter()
             .map(|s| palette::Place {
                 tab: None,
                 title: s.title.clone(),
-                detail: match self.pane_of_session(&s.id) {
-                    Some(_) => "open".into(),
-                    None => chat::history::ago(now - s.at),
+                detail: {
+                    let when = match self.pane_of_session(&s.id) {
+                        Some(_) => "open".into(),
+                        None => chat::history::ago(now - s.at),
+                    };
+                    match s.agent == profiles::agent_of(&all, &s.agent) {
+                        true => when,
+                        false => format!("{} · {when}", profiles::name_of(&all, &s.agent)),
+                    }
                 },
                 to: sidebar::Click::Chat(
                     format!("{} --resume {}", s.agent, s.id),
                     s.cwd.clone(),
                 ),
-                icon: icons::find(&s.agent),
+                icon: icons::find(&profiles::agent_of(&all, &s.agent)),
             })
             .collect();
         let Some(w) = self.wins.get_mut(&wid) else { return };

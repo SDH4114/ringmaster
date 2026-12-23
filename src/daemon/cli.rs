@@ -72,6 +72,9 @@ Agents directing helper agents (from inside a Ringmaster terminal):
                          default ring/<name>), as a tab in your space; it
                          gets T as its first message. At most
                          agent_helpers_max (config) helpers at once
+                         <agent> may be a table of agents.toml
+  ring agent exec <name> [arguments]
+                         become the agent of that table, here
   ring agent list        your helpers: state, branch, worktree
   ring agent finish <t> --merge|--keep|--drop
                          end a helper: merge its branch into the main
@@ -822,6 +825,11 @@ fn core_cmd(rest: &[String]) -> Res {
 
 /// `ring agent start|list|finish`: helpers in their own worktrees.
 fn agent_cmd(rest: &[String]) -> Res {
+    if let [exec, id, args @ ..] = rest
+        && exec == "exec"
+    {
+        return Err(bad(crate::profiles::exec(id, args)));
+    }
     let a = Args::parse(rest, &["task", "worktree", "name"]);
     let sub = a.pos.first().map(String::as_str);
     let me = me()
@@ -894,6 +902,9 @@ fn agent_cmd(rest: &[String]) -> Res {
                 Some(Err(e)) => return Err(bad(format!("template {what}: {e}"))),
                 None => None,
             };
+            if template.is_none() {
+                crate::profiles::resolve(what).map_err(bad)?;
+            }
             let base = what.rsplit('/').next().unwrap_or(what);
             let root = crate::worktree::expand(&cfg.worktree_dir);
             let taken = |name: &str| {
@@ -936,7 +947,14 @@ fn agent_cmd(rest: &[String]) -> Res {
                     vec![t.command.clone()],
                     super::templates::first_message(t, &task),
                 ),
-                None => (vec![what.clone()], task.clone()),
+                None => {
+                    let own = crate::profiles::load().0.iter().any(|p| p.id == *what);
+                    let argv = match own {
+                        true => crate::profiles::exec_words(what),
+                        false => vec![what.clone()],
+                    };
+                    (argv, task.clone())
+                }
             };
             let spec = setup.as_ref().map(|config| {
                 let mut spec = super::server::default_spec(&user, &argv, dir.clone());

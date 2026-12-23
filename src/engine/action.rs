@@ -86,6 +86,8 @@ pub enum Action {
     CloseWindow,
     Quit,
     OpenConfig,
+    /// Opens agents.toml: how agents are started.
+    OpenAgents,
     ReloadConfig,
     ToggleFullscreen,
     NewSplit(Direction),
@@ -440,6 +442,7 @@ impl Action {
             "close_window" => Action::CloseWindow,
             "quit" => Action::Quit,
             "open_config" => Action::OpenConfig,
+            "open_agents" => Action::OpenAgents,
             "reload_config" => Action::ReloadConfig,
             "reset_settings" => Action::ResetSettings,
             "toggle_fullscreen" => Action::ToggleFullscreen,

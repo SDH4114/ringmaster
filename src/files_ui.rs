@@ -712,30 +712,39 @@ impl App {
         }
     }
 
-    /// Installed agents, in the "+" menu's order (empty until found).
-    fn installed_agents(&self) -> Vec<String> {
-        let found = self
-            .agents_found
-            .lock()
-            .ok()
-            .and_then(|f| f.clone())
-            .unwrap_or_default();
-        agents::KNOWN
-            .iter()
-            .map(|(_, cmd)| cmd.to_string())
-            .filter(|cmd| found.contains(cmd))
-            .collect()
+    /// Agents that can be started, in the "+" menu's order, profiles of
+    /// agents.toml among them (empty until found).
+    fn installed_agents(&self) -> Vec<profiles::Listed> {
+        let found = self.found_agents();
+        let all = profiles::listed(&profiles::load().0, Some(&found));
+        match found.is_empty() {
+            true => Vec::new(),
+            false => all.into_iter().filter(|l| l.there).collect(),
+        }
+    }
+
+    /// The agents' own programs in the PATH (none until found).
+    fn found_agents(&self) -> Vec<String> {
+        let found = self.agents_found.lock().ok().and_then(|f| f.clone());
+        found.unwrap_or_default()
     }
 
     /// An agent in a new tab of the current space, in `cwd`, that gets
     /// `task` as its first message once its output settles.
     fn start_agent_task(&mut self, agent: &str, task: String, cwd: PathBuf) -> Result<(), String> {
+        let (all, bad) = profiles::load();
+        let name = profiles::name_of(&all, agent);
+        let own = all.iter().any(|p| p.id == agent);
+        profiles::pick((all, bad), agent)?;
         let run = daemon::proto::Run {
-            argv: vec![agent.to_string()],
+            argv: match own {
+                true => profiles::exec_words(agent),
+                false => vec![agent.to_string()],
+            },
             task: Some(task),
             ready_quiet: true,
             cwd: Some(cwd.to_string_lossy().into_owned()),
-            name: Some(agents::display_name(agent).to_string()),
+            name: Some(name),
             window: true,
             notify: false,
             answer_now: true,
@@ -801,18 +810,16 @@ impl App {
         let installed = self.installed_agents();
         let agent = match agent {
             Some(agent) => agent.to_string(),
-            None if installed.len() == 1 => installed[0].clone(),
+            None if installed.len() == 1 => installed[0].id.clone(),
             None if installed.is_empty() => {
                 return self.error_toast(TITLE, "No coding agent was found on this Mac.");
             }
             None => {
                 let mut entries = vec![popup::Entry::heading("Resolve conflicts with")];
-                for cmd in installed {
-                    let mut e = popup::Entry::item(
-                        agents::display_name(&cmd),
-                        Action::ResolveConflicts(Some(cmd.clone())),
-                    );
-                    e.icon = icons::find(&cmd);
+                for l in installed {
+                    let mut e =
+                        popup::Entry::item(l.name, Action::ResolveConflicts(Some(l.id)));
+                    e.icon = icons::find(&l.agent);
                     entries.push(e);
                 }
                 return self.place_popup(entries, true, None);
@@ -832,7 +839,7 @@ impl App {
             Ok(root) => root,
             Err(e) => return self.error_toast(TITLE, &e),
         };
-        let installed = self.installed_agents();
+        let installed = self.found_agents();
         let Some(agent) = agenttask::HEADLESS
             .iter()
             .find(|a| installed.iter().any(|i| i == *a))
@@ -912,6 +919,16 @@ fn pane_agent(p: &Pane, infos: &[daemon::proto::Info]) -> Option<String> {
         .filter(|a| agents::is_agent(a))
 }
 
+/// The profile of agents.toml a pane's agent was started with.
+fn pane_profile(p: &Pane) -> Option<String> {
+    let chat = p.term.chat.as_ref();
+    let id = match chat {
+        Some(c) => c.profile.as_str(),
+        None => profiles::in_command(&p.launch.command)?,
+    };
+    (!id.is_empty()).then(|| id.to_string())
+}
+
 /// Continuing an agent's work elsewhere: in a fork (a new worktree) or
 /// with another agent in the same folder. The new session gets the end of
 /// the old one's terminal as its first message; the old one keeps running.
@@ -923,6 +940,7 @@ impl App {
         let id = pane.unwrap_or(w.focused);
         let p = w.panes.get(&id).ok_or("That terminal is gone")?;
         let agent = pane_agent(p, &self.core_infos).ok_or("No coding agent runs in this terminal")?;
+        let agent = pane_profile(p).unwrap_or(agent);
         let text = agenttask::transcript_tail(&p.term.recent_text(2000), agenttask::TRANSCRIPT_BUDGET);
         if text.is_empty() {
             return Err("The terminal is empty: nothing to carry over".into());
@@ -997,18 +1015,15 @@ impl App {
         let to = match to {
             Some(a) => a.to_string(),
             None => {
-                let others: Vec<String> =
-                    self.installed_agents().into_iter().filter(|a| *a != from).collect();
+                let mut others = self.installed_agents();
+                others.retain(|l| l.id != from);
                 if others.is_empty() {
                     return self.error_toast(TITLE, "No other coding agent was found on this Mac.");
                 }
                 let mut entries = vec![popup::Entry::heading("Hand off to")];
-                for cmd in others {
-                    let mut e = popup::Entry::item(
-                        agents::display_name(&cmd),
-                        Action::HandOff(pane, Some(cmd.clone())),
-                    );
-                    e.icon = icons::find(&cmd);
+                for l in others {
+                    let mut e = popup::Entry::item(l.name, Action::HandOff(pane, Some(l.id)));
+                    e.icon = icons::find(&l.agent);
                     entries.push(e);
                 }
                 return self.place_popup(entries, true, None);
@@ -1023,7 +1038,8 @@ impl App {
         {
             return self.error_toast(TITLE, "Hand-off works on local projects only.");
         }
-        let task = agenttask::handoff_prompt(&agents::display_name(&from), &dir, &transcript);
+        let name = profiles::name_of(&profiles::load().0, &from);
+        let task = agenttask::handoff_prompt(&name, &dir, &transcript);
         if let Err(e) = self.start_agent_task(&to, task, dir) {
             self.error_toast(TITLE, &e);
         }
