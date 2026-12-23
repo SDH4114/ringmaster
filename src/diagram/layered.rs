@@ -151,7 +151,11 @@ pub fn lay(nodes: &[Node], links: &[Link], groups: &[Group], space: Space) -> Op
             chains.push((Vec::new(), None));
             continue;
         }
-        let (a, b) = if *back { (l.to, l.from) } else { (l.from, l.to) };
+        let (a, b) = if *back {
+            (l.to, l.from)
+        } else {
+            (l.from, l.to)
+        };
         let (ra, rb) = (ranks[a], ranks[b]);
         let mut chain = vec![a];
         // Beside the box it comes from: there one looks for it.
@@ -244,7 +248,7 @@ pub fn lay(nodes: &[Node], links: &[Link], groups: &[Group], space: Space) -> Op
     for _ in 0..2 {
         tops.clear();
         let mut y = 0.0f32;
-        for r in 0..depth {
+        for (r, tall) in high.iter().enumerate() {
             let most = |v: &[f32], side: &dyn Fn(&(usize, usize)) -> usize, at: usize| {
                 let there = spans.iter().zip(v).filter(|(s, _)| s.0 != usize::MAX);
                 there
@@ -257,7 +261,7 @@ pub fn lay(nodes: &[Node], links: &[Link], groups: &[Group], space: Space) -> Op
             }
             y += most(&before, &|s| s.0, r);
             tops.push(y);
-            y += high[r];
+            y += tall;
         }
         for &g in &inner_first {
             let (a, z) = spans[g];
@@ -364,7 +368,11 @@ fn ranks(
     }
     let mut edges: Vec<(usize, usize, usize)> = Vec::new();
     for (l, back) in links.iter().zip(&back).filter(|(l, _)| !l.ghost) {
-        let (a, b) = if *back { (l.to, l.from) } else { (l.from, l.to) };
+        let (a, b) = if *back {
+            (l.to, l.from)
+        } else {
+            (l.from, l.to)
+        };
         edges.push((a, b, l.len * step));
     }
     let drawn = edges.len();
@@ -391,7 +399,11 @@ fn ranks(
         }
     }
     // Boxes with more links on than back go near what they point to.
-    for &a in order.iter().rev().filter(|a| links_of[**a].1 > links_of[**a].0) {
+    for &a in order
+        .iter()
+        .rev()
+        .filter(|a| links_of[**a].1 > links_of[**a].0)
+    {
         if let Some(r) = from[a].iter().map(|(b, len)| rank[*b] - len).min() {
             rank[a] = r;
         }
@@ -1025,6 +1037,8 @@ mod tests {
             let links: Vec<Link> = (0..next(2 * n) + 1)
                 .map(|_| (next(n), next(n)))
                 .filter(|(a, b)| a != b)
+                .collect::<Vec<_>>()
+                .into_iter()
                 .map(|(a, b)| Link {
                     label: (next(4) == 0).then_some((14.0, 2.0, 40.0)),
                     ghost: next(9) == 0,

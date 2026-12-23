@@ -45,6 +45,8 @@ This is a development checklist. Unchecked items are proposals. They do not impl
 ## Agents and automation
 
 - [x] Native chat, searchable session history, switching between chat and terminal with session continuity.
+- [x] Diagrams (Mermaid) and charts in answers, drawn by Ringmaster.
+- [ ] Class, entity and Gantt diagrams; telling agents that diagrams are drawn.
 - [x] Searchable activity for open panes, unread events, attention queue and live CLI filters.
 - [x] Keep the computer awake while agents work.
 - [x] Chats go on by themselves when a usage limit resets.

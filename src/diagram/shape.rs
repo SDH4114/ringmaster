@@ -543,7 +543,7 @@ fn dashes(points: &[P], on: f32, off: f32) -> Vec<Vec<P>> {
 /// Points of a cubic curve without its first one.
 pub fn curve(a: P, c1: P, c2: P, b: P, out: &mut Vec<P>) {
     let far = (b.0 - a.0).abs() + (b.1 - a.1).abs();
-    let n = (far / 6.0).clamp(6.0, 48.0) as usize;
+    let n = (far / 6.0).clamp(14.0, 60.0) as usize;
     for i in 1..=n {
         let t = i as f32 / n as f32;
         let s = 1.0 - t;

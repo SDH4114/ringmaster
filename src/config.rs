@@ -211,6 +211,8 @@ chat_idle_stop = 30
 # the turn can be undone. They are in Ringmaster's state folder (also of files
 # that aren't in Git; not of ignored ones) for two to three weeks.
 chat_snapshots = true
+# Diagrams (mermaid) and charts in answers are drawn. false = as code.
+chat_diagrams = true
 # More apps for "Open In" (menus of spaces and files), by name: on macOS as
 # in the Applications folder, on Linux the program. Known editors are found
 # by themselves.
@@ -410,6 +412,7 @@ pub struct Config {
     pub continue_after_limit: bool,
     pub chat_idle_stop: u32,
     pub chat_snapshots: bool,
+    pub chat_diagrams: bool,
     pub keep_awake: String,
     pub dictation_language: String,
     pub dictation_silence: u32,
@@ -517,6 +520,7 @@ impl Default for Config {
             continue_after_limit: true,
             chat_idle_stop: 30,
             chat_snapshots: true,
+            chat_diagrams: true,
             keep_awake: "off".into(),
             dictation_language: "system".into(),
             dictation_silence: 5,

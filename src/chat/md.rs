@@ -20,6 +20,8 @@ pub enum Kind {
     Code {
         lang: String,
         text: String,
+        /// Its end is there: nothing more is written into it.
+        closed: bool,
     },
     Table {
         head: Vec<Vec<Span>>,
@@ -252,10 +254,12 @@ impl Parser {
                 self.end_para();
                 let lang = info.split([' ', ',', '{']).next().unwrap_or("").to_string();
                 let mut code = Vec::new();
+                let mut closed = false;
                 i += 1;
                 while i < lines.len() {
                     if fence(lines[i]).is_some_and(|(x, m, r)| x == c && m >= n && r.is_empty()) {
                         i += 1;
+                        closed = true;
                         break;
                     }
                     // Without the indentation of the fence itself.
@@ -270,6 +274,7 @@ impl Parser {
                 self.push(Kind::Code {
                     lang,
                     text: code.join("\n"),
+                    closed,
                 });
                 continue;
             }
@@ -632,7 +637,7 @@ mod tests {
                 let body = match &b.kind {
                     Kind::Para(s) => format!("p:{}", plain(s)),
                     Kind::Heading(n, s) => format!("h{n}:{}", plain(s)),
-                    Kind::Code { lang, text } => format!("code[{lang}]:{text}"),
+                    Kind::Code { lang, text, .. } => format!("code[{lang}]:{text}"),
                     Kind::Table { head, rows, .. } => {
                         format!("table {}x{}", head.len(), rows.len())
                     }

@@ -4,19 +4,22 @@
 //! the text being written.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use super::dock::Dock;
+use super::dock::{Dock, Press};
+use super::larger::Larger;
 use super::model::{Ask, Changes, Chat, Diff, Input, Item, Kind, State, Status, Tool, ToolKind};
-use super::page::{self, Act, Area, Block, Builder, Line, Shape, Shown, Style};
+use super::page::{self, Act, Area, Block, Builder, Drawn, Line, Shape, Shown, Style};
 use super::pulls::{self, Pull};
 use super::said;
 use super::text::{self, Look, Run};
 use super::tools;
 use crate::chrome::{Colors, Painter, corner_masks};
 use crate::config::Theme;
+use crate::diagram::{self, Picture};
 use crate::engine::layout::Rect;
 use crate::engine::render::mix;
 use crate::engine::scene::Mask;
@@ -215,6 +218,13 @@ pub struct View {
     pub asks: Vec<Pull>,
     /// The address of the one whose logs are being read (`Effect::Fix`).
     pub reading: String,
+    /// Diagrams are drawn, not shown as code.
+    pub diagrams: bool,
+    /// The diagram that is open over the chat.
+    larger: Option<Larger>,
+    /// The wide diagram the mouse moves: how far it was, where the mouse
+    /// was.
+    panning: Option<(Wide, f32, f64)>,
 }
 
 impl Default for View {
@@ -243,6 +253,9 @@ impl Default for View {
             pulls: HashMap::new(),
             asks: Vec::new(),
             reading: String::new(),
+            diagrams: true,
+            larger: None,
+            panning: None,
         }
     }
 }
@@ -278,6 +291,14 @@ impl View {
         let parts = self.open.iter().filter(|(k, _)| of(k));
         let sum = parts.map(stamp).fold(0, u64::wrapping_add);
         stamp((sum, self.finding()))
+    }
+
+    /// The same for its diagrams that are shown as code.
+    fn as_code(&self, id: &str) -> u64 {
+        let of = |k: &str| k.strip_prefix(id).is_some_and(|k| k.starts_with("/d"));
+        let parts = self.open.iter().filter(|(k, v)| **v && of(k));
+        let sum = parts.map(|(k, _)| stamp(k)).fold(0, u64::wrapping_add);
+        stamp((sum, self.diagrams))
     }
 
     fn toggle(&mut self, key: &str) {
@@ -554,10 +575,14 @@ impl View {
                 }
                 _ => continue,
             };
+            let rev = match &what {
+                What::Text(_) | What::Plan(..) => stamp((item.rev, self.as_code(&item.id))),
+                _ => item.rev,
+            };
             out.push(RowSpec {
                 key,
                 gap,
-                stamp: item.rev,
+                stamp: rev,
                 what,
             });
         }
@@ -704,6 +729,14 @@ impl View {
 
     fn build(&self, r: &RowSpec, s: Style, w: f32, chat: &Chat, local: bool) -> Block {
         let mut b = Builder::new(s, w, &chat.cwd, local);
+        let as_code = |part: &str| self.is_open(part, false);
+        if self.diagrams && matches!(r.what, What::Text(_) | What::Plan(..)) {
+            b.drawn = Some(Drawn {
+                key: &r.key,
+                code: &as_code,
+                count: 0,
+            });
+        }
         let c = s.c;
         let pt = |v: f32| s.pt(v);
         // "Worked for 12s ›": a quiet line that opens something.
@@ -807,7 +840,8 @@ impl View {
                     y.x += dx;
                 }
                 for shape in &mut b.out.shapes {
-                    let (Shape::Bar { at, .. } | Shape::Box { at, .. }) = shape;
+                    let (Shape::Bar { at, .. } | Shape::Box { at, .. } | Shape::Drawing { at, .. }) =
+                        shape;
                     at.x += dx;
                 }
                 for spot in &mut b.out.spots {
@@ -1176,6 +1210,15 @@ impl View {
             u: (p.ui_px() / 13.0) as f32,
         };
         let was = p.clip.replace(area);
+        if let Some(l) = &mut self.larger {
+            self.alive = false;
+            let there = l.draw(p, area, s);
+            if there {
+                p.clip = was;
+                return;
+            }
+            self.larger = None;
+        }
         p.fill(area, s.c.bg);
         let side = s.pt(18.0).min(area.w as f32 / 16.0);
         let w = (area.w as f32 - 2.0 * side)
@@ -1578,7 +1621,12 @@ impl View {
         Some(Pos {
             key: b.key.clone(),
             line: i,
-            ch: text::at_x(&l.row, x - l.x),
+            // A picture is taken as a whole or not.
+            ch: match l.cover {
+                true if y < b.y + l.y + l.h / 2.0 => 0,
+                true => l.row.text().chars().count(),
+                false => text::at_x(&l.row, x - l.x),
+            },
         })
     }
 
@@ -1663,6 +1711,9 @@ impl View {
     /// Whether a click there does something (a hand for the mouse), or
     /// None over text.
     pub fn clickable(&self, x: f64, y: f64) -> Option<bool> {
+        if let Some(l) = &self.larger {
+            return Some(l.hot(x, y).is_some());
+        }
         if self.dock.over(x, y) {
             return self.dock.clickable(x, y);
         }
@@ -1672,6 +1723,9 @@ impl View {
         {
             return Some(true);
         }
+        if self.wide_at(x, y).is_some() {
+            return Some(false);
+        }
         if self.body.contains(x, y) {
             return None;
         }
@@ -1680,6 +1734,10 @@ impl View {
 
     /// A press of the left button; `clicks` 1–3.
     pub fn press(&mut self, x: f64, y: f64, clicks: u8, shift: bool, chat: &Chat) -> Vec<Effect> {
+        if let Some(l) = &mut self.larger {
+            l.press(x, y);
+            return Vec::new();
+        }
         self.pressed = None;
         self.hint = self.hint.map(|(r, _)| (r, CLICKED));
         let menu = self.dock.over(x, y);
@@ -1703,6 +1761,11 @@ impl View {
         self.dock.close_menu();
         if let Some(act) = self.spot(x, y) {
             self.pressed = Some((act, (x, y)));
+        } else if let Some(wide) = self.wide_at(x, y) {
+            let from = wide.pan.get();
+            self.panning = Some((wide, from, x));
+            self.selection = None;
+            return Vec::new();
         }
         let Some(at) = self.pos_at(x, y) else {
             return Vec::new();
@@ -1723,6 +1786,13 @@ impl View {
 
     /// The mouse moved with the button down. True = redraw.
     pub fn drag(&mut self, x: f64, y: f64) -> bool {
+        if let Some(l) = &mut self.larger {
+            return l.drag(x, y);
+        }
+        if let Some((wide, was, from)) = &self.panning {
+            wide.move_to(was + (x - from) as f32);
+            return true;
+        }
         if self.dock.drag(x, y) {
             return true;
         }
@@ -1750,6 +1820,15 @@ impl View {
     }
 
     pub fn release(&mut self, now: u64, chat: &Chat) -> Vec<Effect> {
+        if let Some(l) = &mut self.larger {
+            if !l.release() {
+                self.larger = None;
+            }
+            return Vec::new();
+        }
+        if self.panning.take().is_some() {
+            return Vec::new();
+        }
         self.offer |= self.dragging && self.pressed.is_none();
         self.dragging = false;
         self.dock.release();
@@ -1791,6 +1870,10 @@ impl View {
                 let id = id.to_string();
                 vec![Effect::Send(Input::Undo { id, undo })]
             }
+            Some(Act::Larger(lang, text)) => {
+                self.larger = Some(Larger::new(lang, text));
+                Vec::new()
+            }
             Some(Act::Link(l)) => vec![Effect::Link(l.to_string())],
             Some(Act::Pull(which)) => vec![Effect::Pull(which.to_string())],
             Some(Act::Fix(url)) => {
@@ -1807,6 +1890,54 @@ impl View {
             }
             None => Vec::new(),
         }
+    }
+
+    /// The diagram at a point that is wider than its place: how far it is
+    /// moved, and how far it can be.
+    fn wide_at(&self, x: f64, y: f64) -> Option<Wide> {
+        if !self.body.contains(x, y) {
+            return None;
+        }
+        let (x, y) = (x as f32 - self.left, y as f32);
+        self.placed.iter().find_map(|b| {
+            b.block.shapes.iter().find_map(|s| match s {
+                Shape::Drawing { at, picture, pan } if at.has(x, y - b.y) => {
+                    let ends = pans(at, picture)?;
+                    let pan = pan.clone();
+                    Some(Wide { pan, ends })
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// Moves the wide diagram under the mouse. False: there is none.
+    pub fn wheel_aside(&mut self, x: f64, y: f64, dx: f32) -> bool {
+        let Some(wide) = self.wide_at(x, y) else {
+            return false;
+        };
+        wide.move_to(wide.pan.get() + dx);
+        true
+    }
+
+    pub fn larger(&mut self) -> Option<&mut Larger> {
+        self.larger.as_mut()
+    }
+
+    /// Closes the diagram that is open over the chat, if one is.
+    pub fn close_larger(&mut self) -> bool {
+        self.larger.take().is_some()
+    }
+
+    /// A key while a diagram is open over the chat: it takes them all.
+    pub fn larger_key(&mut self, k: &Press) -> bool {
+        let Some(l) = &mut self.larger else {
+            return false;
+        };
+        if !l.key(k) {
+            self.larger = None;
+        }
+        true
     }
 
     /// Scrolls by `dy` pixels (up is positive).
@@ -1867,6 +1998,9 @@ impl View {
     /// The clickable thing under the mouse: the window draws again when it
     /// changes.
     pub fn hot(&self, x: f64, y: f64) -> Option<Rect> {
+        if let Some(l) = &self.larger {
+            return l.hot(x, y);
+        }
         if self.dock.over(x, y) || !self.body.contains(x, y) {
             return self.dock.hot(x, y);
         }
@@ -2046,6 +2180,26 @@ fn letters(text: &str) -> Vec<(Option<&str>, &str)> {
     out
 }
 
+/// A diagram wider than its place.
+struct Wide {
+    /// How far it is moved, and how far it can be.
+    pan: Rc<Cell<f32>>,
+    ends: (f32, f32),
+}
+
+impl Wide {
+    fn move_to(&self, x: f32) {
+        self.pan.set(x.clamp(self.ends.0, self.ends.1));
+    }
+}
+
+/// How far a diagram can be moved in its place; None when it fits.
+fn pans(at: &Area, p: &Picture) -> Option<(f32, f32)> {
+    // The room beside it that it begins with, at its end, too.
+    let pad = ((at.h - p.h) / 2.0).max(0.0) + 14.0;
+    (p.w > at.w).then_some((at.w - p.w - pad, pad))
+}
+
 // ---- drawing with signed places (a block may start above the frame) ----
 
 fn cut(a: Area) -> Rect {
@@ -2056,6 +2210,16 @@ fn cut(a: Area) -> Rect {
         y: y0 as usize,
         w: (x1 - x0).max(0.0) as usize,
         h: (y1 - y0).max(0.0) as usize,
+    }
+}
+
+fn both(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    Rect {
+        x,
+        y,
+        w: (a.x + a.w).min(b.x + b.w).saturating_sub(x),
+        h: (a.y + a.h).min(b.y + b.h).saturating_sub(y),
     }
 }
 
@@ -2269,6 +2433,20 @@ pub fn paint<H: Clone>(
                 let r = cut(Area::new(x0 + at.x, y0 + at.y, at.w, at.h.max(1.0)));
                 p.frame.fill(clip, r.x, r.y, r.w, r.h.max(1), *color);
             }
+            Shape::Drawing { at, picture, pan } if seen(at.y, at.h) => {
+                let a = Area::new(x0 + at.x, y0 + at.y, at.w, at.h);
+                let inside = both(clip, cut(a));
+                diagram::paint(p, picture, a.x + pan.get(), a.y, inside);
+                if let Some((least, most)) = pans(at, picture) {
+                    // A bar shows that there is more, and where one is.
+                    let track = at.w - s.pt(16.0);
+                    let w = (track * at.w / picture.w).max(s.pt(24.0));
+                    let gone = (most - pan.get()) / (most - least);
+                    let x = a.x + s.pt(8.0) + (track - w) * gone.clamp(0.0, 1.0);
+                    let bar = Area::new(x, a.y + at.h + s.pt(7.0), w, s.pt(4.0));
+                    round(p, bar, s.pt(2.0), mix(s.c.bg, s.c.fg, 0.32), 255);
+                }
+            }
             _ => {}
         }
     }
@@ -2293,6 +2471,23 @@ pub fn paint<H: Clone>(
                 );
                 round(p, a, s.pt(4.0), back, 255);
             }
+        }
+        if l.cover {
+            let a = Area::new(x, y, l.row.w, l.h);
+            let taken = sel.is_some_and(|(from, to)| {
+                let (first, last) = (i == from.0, i == to.0);
+                i >= from.0
+                    && i <= to.0
+                    && !(first && from.1 > 0 && !last)
+                    && !(last && to.1 == 0 && !first)
+            });
+            if taken {
+                round(p, a, s.pt(8.0), s.c.tint, 60);
+            }
+            if let Some(m) = marks.iter().filter(|m| m.0 == i).max_by_key(|m| m.3) {
+                round(p, a, s.pt(8.0), s.c.tint, if m.3 { 70 } else { 34 });
+            }
+            continue;
         }
         if let Some((from, to)) = sel
             && l.real
@@ -3268,7 +3463,9 @@ mod tests {
         let all = Act::Toggle("u4/0/all".into());
         let more = b.block.spots.iter().find(|s| s.act == all).unwrap();
         let bubble = b.block.shapes.iter().map(|s| match s {
-            Shape::Box { at, .. } | Shape::Bar { at, .. } => at.x + at.w,
+            Shape::Box { at, .. } | Shape::Bar { at, .. } | Shape::Drawing { at, .. } => {
+                at.x + at.w
+            }
         });
         let bubble = bubble.fold(0.0, f32::max);
         assert!(more.at.x + more.at.w <= bubble, "{:?} {bubble}", more.at);
@@ -3682,5 +3879,233 @@ mod tests {
         let all = v.selected().unwrap();
         assert!(all.starts_with("question 0"), "{}", &all[..40]);
         assert!(all.ends_with("answer 59"));
+    }
+
+    const FLOW: &str = "```mermaid\nflowchart TD\n    A([Order placed]) --> B{In stock?}\n    \
+        B -->|yes| C[Reserve the items]\n    B -->|no| D[Tell the customer]\n    \
+        subgraph Payment\n        C --> E[Ask the bank]\n        E --> F{Paid?}\n        \
+        F -->|yes| G[(Save the order)]\n    end\n    F -->|no, after 3 tries| D\n    \
+        G --> H[[Pack and ship]]\n    H -.-> I[/Send an email/]\n    D --> J((End))\n    \
+        I --> J\n```";
+    const TALK: &str = "```mermaid\nsequenceDiagram\n    autonumber\n    actor U as User\n    \
+        participant W as Web app\n    participant A as API\n    participant D as Database\n    \
+        U->>W: Opens the cart\n    W->>+A: GET /cart\n    A->>+D: SELECT items\n    \
+        D-->>-A: 3 rows\n    loop each item\n        A->>A: Work out the price\n    end\n    \
+        A-->>-W: 200, the cart\n    alt it is empty\n        W-->>U: Shows an empty cart\n    \
+        else\n        W-->>U: Shows the items\n    end\n    Note over W,A: Kept for a minute\n```";
+    const BARS: &str = "```mermaid\nxychart-beta\n    title \"Startup time, ms\"\n    \
+        x-axis [1.3, 1.4, 1.5, 1.6, 1.7]\n    bar \"Cold\" [420, 390, 310, 260, 240]\n    \
+        bar \"Warm\" [210, 205, 180, 140, 120]\n```";
+    const LINES: &str = "```chart\n{\"type\":\"line\",\"title\":\"Memory of a window, MB\",\
+        \"labels\":[\"Mon\",\"Tue\",\"Wed\",\"Thu\",\"Fri\",\"Sat\",\"Sun\"],\"series\":[\
+        {\"name\":\"Before\",\"values\":[610,640,720,800,870,930,960]},\
+        {\"name\":\"After\",\"values\":[290,300,296,310,305,312,308]}]}\n```";
+    const PIE: &str = "```mermaid\npie showData title Lines of code\n    \"Rust\" : 81200\n    \
+        \"Markdown\" : 9400\n    \"Swift\" : 2100\n    \"Shell\" : 1300\n```";
+    const STATES: &str = "```mermaid\nstateDiagram-v2\n    direction LR\n    [*] --> Idle\n    \
+        Idle --> Working: a message\n    Working --> Blocked: asks\n    Blocked --> Working: allowed\n    \
+        Working --> Idle: done\n    Working --> [*]: quits\n```";
+    const RACKS: &str = "```chart\n{\"type\":\"bar\",\"title\":\"Slowest tests, s\",\
+        \"labels\":[\"engine::shell real zsh prompt\",\"daemon::server attach and snapshot\",\
+        \"trees::look removes with the trash\"],\"series\":[{\"values\":[4.2,2.75,1.1]}]}\n```";
+    const WIDE: &str = "```mermaid\nflowchart LR\n    A[Read the settings] --> B[Find the project]\n    \
+        B --> C[Start the core]\n    C --> D[Attach the window]\n    D --> E[Draw the first frame]\n    \
+        E --> F[Look for updates]\n```";
+
+    const NESTED: &str = "```mermaid\nflowchart LR\n    subgraph app [Ringmaster]\n        \
+        direction TB\n        ui[Window] <--> core((Core))\n        subgraph store [State folder]\n            \
+        s1[(session.toml)]\n            s2[(spaces.toml)]\n        end\n        core --> store\n    end\n    \
+        app ==>|starts| agents{{Agents}}\n    agents --> agents\n    agents -->|asks| app\n    \
+        agents --o git[Git] & gh[GitHub] & glab[GitLab]\n    classDef hot fill:#f96\n    \
+        class agents hot\n    lone[Nothing leads here]\n```";
+    const MIXED: &str = "```mermaid\nxychart-beta\n    title \"Balance by month\"\n    \
+        x-axis \"Month\" [January, February, March, April, May, June, July, August, September, October, November, December]\n    \
+        y-axis \"Thousands of euros\"\n    bar [12, -4, 8, 15, -9, 3, 7, 11, 14, 9, -2, 18]\n    \
+        line [12, 8, 16, 31, 22, 25, 32, 43, 57, 66, 64, 82]\n```";
+    const PEOPLE: &str = "```mermaid\nsequenceDiagram\n    box Blue Our side\n    \
+        participant M as Manager\n    participant H as Helper\n    end\n    \
+        participant R as Reviewer\n    M->>+H: Write the parser, with tests for everything that can go wrong\n    \
+        par in its worktree\n        H-)H: cargo test\n    and meanwhile\n        M->>R: Get ready\n    end\n    \
+        H--xM: Failed\n    Note right of R: Reads only\n    Note left of M: Waits\n    \
+        rect rgb(200, 220, 255)\n    H->>R: Look at it\n    R<<-->>M: Talk\n    end\n    deactivate H\n```";
+
+    /// A finished turn whose answer is `text`.
+    fn drawn(text: &str) -> Chat {
+        let mut c = chat();
+        put_item(&mut c, "u1", user("Draw it"));
+        put_item(&mut c, "a1", said(text));
+        let end = Kind::End {
+            status: Status::Done,
+            ms: 12_000,
+            cost: 0.0,
+            at: 0,
+            point: String::new(),
+            changes: None,
+        };
+        put_item(&mut c, "e1", end);
+        c
+    }
+
+    fn picture_of(v: &View) -> Option<(Area, f32)> {
+        v.placed.iter().find_map(|b| {
+            b.block.shapes.iter().find_map(|s| match s {
+                Shape::Drawing { at, pan, .. } => {
+                    Some((Area::new(v.left + at.x, b.y + at.y, at.w, at.h), pan.get()))
+                }
+                _ => None,
+            })
+        })
+    }
+
+    #[test]
+    fn pictures_of_diagrams() {
+        let dark = Theme::ringmaster();
+        let light = Theme::builtin("ringmaster-light").unwrap();
+        for (name, code) in [
+            ("flow", FLOW),
+            ("sequence", TALK),
+            ("bars", BARS),
+            ("line", LINES),
+            ("pie", PIE),
+            ("states", STATES),
+            ("lying", RACKS),
+            ("wide", WIDE),
+            ("nested", NESTED),
+            ("mixed", MIXED),
+            ("people", PEOPLE),
+        ] {
+            let c = drawn(&format!("Here it is:\n\n{code}\n\nThat is all."));
+            for (look, theme, w) in [
+                ("dark", &dark, W),
+                ("light", &light, W),
+                ("narrow", &dark, 620),
+            ] {
+                let mut v = View::default();
+                shot(&mut v, &c, &format!("diagram-{name}-{look}"), theme, w);
+                assert!(picture_of(&v).is_some(), "{name} is drawn");
+            }
+        }
+        let c = drawn(FLOW);
+        let mut v = View::default();
+        shot(&mut v, &c, "diagram-first", &dark, W);
+        let larger = |a: &Act| matches!(a, Act::Larger(..));
+        click(&mut v, &c, "a1", &larger);
+        shot(&mut v, &c, "diagram-larger", &dark, W);
+        shot(&mut v, &c, "diagram-larger-narrow", &light, 620);
+    }
+
+    fn click(v: &mut View, c: &Chat, key: &str, act: &dyn Fn(&Act) -> bool) -> Vec<Effect> {
+        let (x, y) = button(v, key, act).expect("the button");
+        v.press(x, y, 1, false, c);
+        v.release(0, c)
+    }
+
+    #[test]
+    fn a_diagram_is_a_picture_or_its_code() {
+        let dark = Theme::ringmaster();
+        let c = drawn(FLOW);
+        let mut v = View::default();
+        shot(&mut v, &c, "diagram-code-0", &dark, W);
+        assert!(picture_of(&v).is_some());
+        let source = FLOW
+            .trim_start_matches("```mermaid\n")
+            .trim_end_matches("\n```");
+        let copy = |a: &Act| matches!(a, Act::Copy(_));
+        assert_eq!(
+            click(&mut v, &c, "a1", &copy),
+            [Effect::Copy(source.into())]
+        );
+        // Selected with the rest, its code is copied.
+        v.select_all();
+        assert!(v.selected().is_some_and(|t| t.contains(source)));
+        v.unselect();
+        let toggle = |a: &Act| matches!(a, Act::Toggle(_));
+        click(&mut v, &c, "a1", &toggle);
+        shot(&mut v, &c, "diagram-code-1", &dark, W);
+        assert!(picture_of(&v).is_none());
+        click(&mut v, &c, "a1", &toggle);
+        shot(&mut v, &c, "diagram-code-2", &dark, W);
+        assert!(picture_of(&v).is_some());
+        // The setting.
+        v.diagrams = false;
+        shot(&mut v, &c, "diagram-code-3", &dark, W);
+        assert!(picture_of(&v).is_none());
+        assert!(button(&v, "a1", &toggle).is_none());
+    }
+
+    #[test]
+    fn what_is_unfinished_or_unknown_stays_code() {
+        let dark = Theme::ringmaster();
+        for (text, picture) in [
+            (FLOW.trim_end_matches("\n```"), false),
+            ("```mermaid\ngantt\ntitle A plan\n```", false),
+            ("```rust\nfn main() {}\n```", false),
+            (FLOW, true),
+        ] {
+            let mut v = View::default();
+            shot(&mut v, &drawn(text), "diagram-none", &dark, W);
+            assert_eq!(picture_of(&v).is_some(), picture, "{text}");
+            let larger = |a: &Act| matches!(a, Act::Larger(..));
+            assert_eq!(button(&v, "a1", &larger).is_some(), picture);
+        }
+    }
+
+    #[test]
+    fn a_wide_diagram_moves_sideways() {
+        let dark = Theme::ringmaster();
+        let c = drawn(WIDE);
+        let mut v = View::default();
+        shot(&mut v, &c, "diagram-wide-0", &dark, 620);
+        let (at, was) = picture_of(&v).expect("a picture");
+        let (x, y) = (f64::from(at.x + 200.0), f64::from(at.y + 20.0));
+        assert_eq!(v.clickable(x, y), Some(false));
+        v.press(x, y, 1, false, &c);
+        assert!(v.drag(x - 120.0, y));
+        v.release(0, &c);
+        assert_eq!(picture_of(&v).expect("a picture").1, was - 120.0);
+        assert!(v.wheel_aside(x, y, -100_000.0));
+        let end = picture_of(&v).expect("a picture").1;
+        shot(&mut v, &c, "diagram-wide-1", &dark, 620);
+        assert!(v.wheel_aside(x, y, -10.0));
+        assert_eq!(
+            picture_of(&v).expect("a picture").1,
+            end,
+            "not past its end"
+        );
+        assert!(!v.wheel_aside(x, 1.0, 10.0), "not beside it");
+    }
+
+    #[test]
+    fn a_larger_diagram_takes_the_keys_until_it_is_closed() {
+        let dark = Theme::ringmaster();
+        let c = drawn(FLOW);
+        let mut v = View::default();
+        shot(&mut v, &c, "diagram-keys", &dark, W);
+        assert!(!v.larger_key(&Press::Esc));
+        let larger = |a: &Act| matches!(a, Act::Larger(..));
+        click(&mut v, &c, "a1", &larger);
+        shot(&mut v, &c, "diagram-keys", &dark, W);
+        assert!(v.larger_key(&Press::Text("x".into())));
+        assert!(v.dock.field.is_empty(), "nothing is typed behind it");
+        let l = v.larger().expect("open");
+        l.zoom(3.0, (700.0, 700.0));
+        l.shift(-50.0, -30.0);
+        shot(&mut v, &c, "diagram-zoomed", &dark, W);
+        let close = |v: &mut View| {
+            let l = v.larger().expect("open");
+            let found = l
+                .buttons
+                .iter()
+                .find(|b| b.1 == super::super::larger::Button::Close);
+            let r = found.expect("a button").0;
+            (r.x as f64 + 3.0, r.y as f64 + 3.0)
+        };
+        let (x, y) = close(&mut v);
+        assert_eq!(v.clickable(x, y), Some(true));
+        v.press(x, y, 1, false, &c);
+        v.release(0, &c);
+        assert!(v.larger().is_none());
+        click(&mut v, &c, "a1", &larger);
+        assert!(v.larger_key(&Press::Esc) && v.larger().is_none());
     }
 }

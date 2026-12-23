@@ -224,6 +224,9 @@ impl App {
             return false;
         };
         let ctrl = self.modifiers.control_key();
+        if self.with_chat(id, |v, _| v.larger_key(&press)) == Some(true) {
+            return true;
+        }
         let effects = self.with_chat(id, |v, c| {
             let text = matches!(&press, Press::Text(_));
             // With nothing written these are the transcript's.
@@ -744,16 +747,32 @@ impl App {
         let speed = self.user.config.mouse_scroll_multiplier.clamp(0.01, 100.0);
         let (x, y) = (self.mouse.x, self.mouse.y);
         let Some(w) = win_ref!(self) else { return };
-        let dy = match delta {
-            MouseScrollDelta::LineDelta(_, y) => y as f64 * 3.0 * w.renderer.ui_h as f64,
-            MouseScrollDelta::PixelDelta(p) => p.y,
-        } * speed;
-        if dy == 0.0 {
+        let line = 3.0 * w.renderer.ui_h as f64;
+        let (dx, dy, fingers) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (x as f64 * line, y as f64 * line, false),
+            MouseScrollDelta::PixelDelta(p) => (p.x, p.y, true),
+        };
+        let (dx, dy) = ((dx * speed) as f32, (dy * speed) as f32);
+        if dx == 0.0 && dy == 0.0 {
             return;
         }
+        let zooms = !fingers || self.modifiers.super_key() || self.modifiers.control_key();
         self.with_chat(id, |v, c| {
-            if !v.dock.wheel(x, y, dy as f32, c) {
-                v.wheel(dy as f32);
+            if let Some(l) = v.larger() {
+                match zooms {
+                    true => l.zoom(dy / line as f32, (x, y)),
+                    false => l.shift(dx, dy),
+                }
+                return;
+            }
+            if dx.abs() > dy.abs() && v.wheel_aside(x, y, dx) {
+                return;
+            }
+            if dy == 0.0 {
+                return;
+            }
+            if !v.dock.wheel(x, y, dy, c) {
+                v.wheel(dy);
             }
         });
     }

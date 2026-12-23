@@ -96,6 +96,27 @@ At the end of an answer a card lists the files that changed during the turn, who
 - When another agent worked in the same folder during the turn, the card has only the files this agent's own tools changed.
 - Settings → Agents → *Undo for chats* (`chat_snapshots`, on by default) turns it off. The card then shows what the agent's tools say they changed, without Undo.
 
+### Diagrams and charts
+
+A finished ` ```mermaid ` or ` ```chart ` block in an answer is drawn as a picture, in the colors of your theme. Under it:
+
+- **Show Code** / **Show Diagram** switches between the picture and its text.
+- **Copy Code** copies the text. Selecting over a picture and copying takes its text along, too.
+- **Open Larger** puts it over the whole chat: drag to move it, the wheel (or ⌘ and two fingers, `+`, `-`) to zoom, `0` or **Fit** for all of it, Esc or **Close** to go back.
+
+A picture that is too wide gets a little smaller; if that isn't enough, drag it sideways.
+
+From [Mermaid](https://mermaid.js.org) these are drawn: `flowchart`/`graph` with subgraphs, `sequenceDiagram`, `stateDiagram`, `pie` and `xychart`. Everything else, and a diagram with something in it that Ringmaster doesn't know, stays code. So does one that is very big (200 boxes, 400 links, 400 messages, 20,000 characters).
+
+A `chart` block is JSON. `type` is `bar`, `line` or `pie` (one series), and `null` is a gap:
+
+```json
+{"type": "line", "title": "Build time, s", "labels": ["Mon", "Tue", "Wed"],
+ "series": [{"name": "debug", "values": [41, 38, null]}, {"name": "release", "values": [190, 184, 171]}]}
+```
+
+Agents don't know about `chart` blocks by themselves; ask for one, or write it into the project's AGENTS.md. Settings → Agents → *Diagrams in chats* (`chat_diagrams`, on by default) turns the pictures off.
+
 ### Its pull request
 
 When a turn opened a pull request (`gh pr create`) or pushed a branch, a row under the answer shows it: number, title, size, and how its checks stand, kept up to date while you look. A click opens it in Ringmaster, the arrow opens the page on GitHub.
